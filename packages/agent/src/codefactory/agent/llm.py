@@ -9,6 +9,7 @@ from openhands.tools.task_tracker import TaskTrackerTool
 from openhands.tools.terminal import TerminalTool
 from pydantic import SecretStr
 
+from codefactory.agent.types import ModelEndpoint
 from codefactory.contracts import AgentProfile, ModelRef
 
 _TOOL_NAMES = {
@@ -50,8 +51,21 @@ def vizhi_tags(*, task_id: str, profile: str) -> str:
     return f"codefactory,task-{task_id},profile-{profile}"
 
 
-def build_llm(profile: AgentProfile, *, task_id: str, base_url: str, api_key: SecretStr) -> LLM:
+def build_llm(
+    profile: AgentProfile,
+    *,
+    task_id: str,
+    base_url: str | None = None,
+    api_key: SecretStr | None = None,
+    endpoint: ModelEndpoint | None = None,
+) -> LLM:
+    """The agent's model client. ``endpoint`` (the model proxy and a per-task token, step 5) replaces ``base_url`` and
+    ``api_key``, so the long-lived key never travels to the sandbox (D-16). One of the two must be given."""
     ref = profile.model
+    if endpoint is not None:
+        base_url, api_key = endpoint.base_url, endpoint.api_key
+    if not base_url or api_key is None:
+        raise ValueError("build_llm needs base_url and api_key, or an endpoint")
     cost_in, cost_out = prices_per_token(ref)
     return LLM(
         usage_id="agent",

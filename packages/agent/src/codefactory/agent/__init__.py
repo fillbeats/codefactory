@@ -11,6 +11,7 @@ from codefactory.agent.types import (
     AgentSession,
     AgentWorkspace,
     CommandResult,
+    ModelEndpoint,
     OpenedAgent,
     OutcomeKind,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "AgentSession",
     "AgentWorkspace",
     "CommandResult",
+    "ModelEndpoint",
     "OpenedAgent",
     "OutcomeKind",
     "render_task_prompt",

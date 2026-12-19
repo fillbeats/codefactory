@@ -9,6 +9,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
+from pydantic import SecretStr
+
 from codefactory.contracts import AgentProfile, ErrorInfo, Limits, SandboxHandle, TaskEventKind
 
 
@@ -113,6 +115,17 @@ class OpenedAgent:
     workspace: AgentWorkspace
 
 
+class ModelEndpoint(Protocol):
+    """Where the agent's model calls go instead of the profile's endpoint: the model proxy's URL and a per-task token
+    (step 5, D-16). ``codefactory.modelproxy.Grant`` has this shape."""
+
+    @property
+    def base_url(self) -> str: ...
+
+    @property
+    def api_key(self) -> SecretStr: ...
+
+
 class AgentEngine(Protocol):
     """Connects to the agent-server in a sandbox and prepares a session for one task."""
 
@@ -124,4 +137,7 @@ class AgentEngine(Protocol):
         limits: Limits,
         task_id: str,
         workdir: str,
-    ) -> OpenedAgent: ...
+        model_endpoint: ModelEndpoint | None = None,
+    ) -> OpenedAgent:
+        """``model_endpoint``, when given, replaces the profile's model URL and key (the model proxy)."""
+        ...

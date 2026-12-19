@@ -13,10 +13,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
-from codefactory.contracts import RepoSourceSpec, SandboxHandle, SandboxSpec
+from codefactory.agent import ModelEndpoint
+from codefactory.contracts import ModelRef, RepoSourceSpec, SandboxHandle, SandboxSpec
 from codefactory.repo import RepoBaseline, RepoSource
 
-__all__ = ["RepoBaseline", "RepoSource", "RepoSourceFactory", "SandboxProvider"]
+__all__ = ["ModelAccess", "ModelEndpoint", "RepoBaseline", "RepoSource", "RepoSourceFactory", "SandboxProvider"]
 
 
 class SandboxProvider(Protocol):
@@ -34,3 +35,19 @@ class SandboxProvider(Protocol):
 
 
 RepoSourceFactory = Callable[[RepoSourceSpec], RepoSource]
+
+
+class ModelAccess(Protocol):
+    """Per-task model credentials (step 5, D-16): the sandbox gets a token for the model proxy, never the real key.
+
+    ``codefactory.modelproxy.ModelProxy`` satisfies it. The runner grants right before opening the agent and always
+    revokes in its clean-up, whatever happened.
+    """
+
+    async def grant(self, *, task_id: str, owner: str, model: ModelRef, budget_usd: float | None) -> ModelEndpoint:
+        """A token that may call only ``model.model`` for this task, up to ``budget_usd`` (None: no ceiling)."""
+        ...
+
+    async def revoke(self, task_id: str) -> None:
+        """End the task's token. Idempotent."""
+        ...

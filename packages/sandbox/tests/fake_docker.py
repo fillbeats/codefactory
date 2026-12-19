@@ -19,6 +19,12 @@ class FakeContainer:
     removed: bool = False
     remove_error: Exception | None = None
     run_kwargs: dict[str, Any] = field(default_factory=dict)
+    # network name → IP address; filled from run(network=...) and FakeNetwork.connect
+    networks: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def name(self) -> str:
+        return str(self.run_kwargs.get("name", self.id))
 
     @property
     def attrs(self) -> dict[str, Any]:
@@ -27,7 +33,7 @@ class FakeContainer:
             "Id": self.id,
             "Config": {"Labels": self.labels, "Image": self.run_kwargs.get("image", "img")},
             "State": {"Status": self.status},
-            "NetworkSettings": {"Ports": ports},
+            "NetworkSettings": {"Ports": ports, "Networks": {n: {"IPAddress": ip} for n, ip in self.networks.items()}},
         }
 
     def reload(self) -> None:
@@ -39,8 +45,8 @@ class FakeContainer:
             raise self.remove_error
         self.removed = True
 
-    def logs(self, stdout: bool = True, stderr: bool = True, tail: int = 200) -> bytes:
-        return b"\n".join(self.log_bytes.splitlines()[-tail:])
+    def logs(self, stdout: bool = True, stderr: bool = True, tail: int | str = 200) -> bytes:
+        return b"\n".join(self.log_bytes.splitlines()[-int(tail) :])
 
 
 class FakeContainers:
@@ -54,15 +60,29 @@ class FakeContainers:
     def run(self, **kwargs: Any) -> FakeContainer:
         if self.run_error is not None:
             raise self.run_error
+        name = kwargs.get("name")
+        if name is not None and any(c.name == name and not c.removed for c in self.by_id.values()):
+            raise api_error(409, "name in use")
         cid = f"c{len(self.by_id) + 1:063d}"
+        # Docker publishes no ports on an internal network.
+        internal = kwargs.get("network") in self.client.networks.by_name and "ports" not in kwargs
         container = FakeContainer(
-            id=cid, labels=dict(kwargs["labels"]), status=self.next_status, log_bytes=self.next_logs, run_kwargs=kwargs
+            id=cid,
+            labels=dict(kwargs["labels"]),
+            status=self.next_status,
+            log_bytes=self.next_logs,
+            run_kwargs=kwargs,
+            host_port=None if internal else "49999",
         )
+        if kwargs.get("environment", {}).get("ALLOW_HOSTS") is not None:
+            container.log_bytes = b"egress proxy on :3128"
+        if kwargs.get("network"):
+            container.networks[str(kwargs["network"])] = f"10.0.0.{len(self.by_id) + 2}"
         self.by_id[cid] = container
         return container
 
     def get(self, cid: str) -> FakeContainer:
-        found = self.by_id.get(cid)
+        found = self.by_id.get(cid) or next((c for c in self.by_id.values() if c.name == cid and not c.removed), None)
         if found is None or found.removed:
             raise docker.errors.NotFound("no such container")
         return found
@@ -74,6 +94,49 @@ class FakeContainers:
             if not container.removed and not any(container.labels.get(k) != v for k, v in wanted.items()):
                 matches.append(container)
         return matches
+
+
+@dataclass
+class FakeNetwork:
+    name: str
+    kwargs: dict[str, Any]
+    connected: list[tuple[str, list[str]]] = field(default_factory=list)
+    removed: bool = False
+
+    @property
+    def attrs(self) -> dict[str, Any]:
+        return {"Name": self.name, "Labels": self.kwargs.get("labels", {}), "Internal": self.kwargs.get("internal")}
+
+    def connect(self, container: FakeContainer, aliases: list[str] | None = None) -> None:
+        self.connected.append((container.name, list(aliases or [])))
+        container.networks[self.name] = f"10.1.0.{len(self.connected) + 1}"
+
+    def remove(self) -> None:
+        self.removed = True
+
+
+class FakeNetworks:
+    def __init__(self) -> None:
+        self.by_name: dict[str, FakeNetwork] = {}
+        self.created: list[dict[str, Any]] = []
+
+    def list(self, names: list[str] | None = None) -> list[FakeNetwork]:
+        found = [n for n in self.by_name.values() if not n.removed]
+        return [n for n in found if names is None or n.name in names]
+
+    def create(self, name: str, **kwargs: Any) -> FakeNetwork:
+        if name in self.by_name and not self.by_name[name].removed:
+            raise api_error(409, "network exists")
+        self.created.append({"name": name, **kwargs})
+        network = FakeNetwork(name=name, kwargs=kwargs)
+        self.by_name[name] = network
+        return network
+
+    def get(self, name: str) -> FakeNetwork:
+        found = self.by_name.get(name)
+        if found is None or found.removed:
+            raise docker.errors.NotFound("no such network")
+        return found
 
 
 class FakeImages:
@@ -88,6 +151,7 @@ class FakeImages:
 
 class FakeClient:
     def __init__(self) -> None:
+        self.networks = FakeNetworks()
         self.containers = FakeContainers(self)
         self.images = FakeImages()
         self.images.labels["codefactory-sandbox:local"] = {}  # the image the tests' specs use is "built"

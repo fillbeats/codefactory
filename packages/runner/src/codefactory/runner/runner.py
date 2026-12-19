@@ -56,8 +56,9 @@ from codefactory.core import (
 )
 from codefactory.repo import RepoBaseline, bundle_change, commit_change, default_branch, default_commit_message
 from codefactory.runner.artifacts import ArtifactStore
-from codefactory.runner.ports import RepoSourceFactory, SandboxProvider
+from codefactory.runner.ports import ModelAccess, ModelEndpoint, RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
+from codefactory.runner.safety import sandbox_network_policy
 from codefactory.runner.sinks import EventSink
 from codefactory.runner.workspace_ops import (
     collect_diff,
@@ -110,6 +111,7 @@ class _RunState:
     """The committed change (``pushed=False``), set right after the diff when delivery was asked for."""
     delivery: DeliveryResult | None = None
     """Set once the bundle is saved, only for a run that succeeded."""
+    model_granted: bool = False  # a model grant may exist; clean-up revokes it
 
 
 class _Emitter:
@@ -166,7 +168,10 @@ class TaskRunner:
         clock: Clock | None = None,
         owner: str = "local",
         keep_sandbox: bool = False,
+        model_access: ModelAccess | None = None,
     ) -> None:
+        """``model_access`` (step 5): when given, the agent gets a per-task model-proxy token instead of the profile's
+        key (D-16)."""
         self._sandboxes = sandboxes
         self._engine = engine
         self._repo_sources = repo_sources
@@ -177,6 +182,7 @@ class TaskRunner:
         self._clock = clock or SystemClock()
         self._owner = owner
         self._keep_sandbox = keep_sandbox
+        self._model_access = model_access
 
     async def run(
         self,
@@ -242,6 +248,7 @@ class TaskRunner:
             image=self._settings.sandbox_image,
             ttl_seconds=limits.max_wall_seconds + 1800,
             labels={"codefactory.profile": profile.name},
+            network=sandbox_network_policy(self._settings),
         )
         # Not raced against cancel: an interrupted create could leave a container nobody knows about.
         state.handle = await self._sandboxes.create(sandbox_spec, owner=self._owner, task_id=spec.id)
@@ -249,8 +256,19 @@ class TaskRunner:
             await self._unless_cancelled(self._sandboxes.wait_ready(state.handle), cancel)
 
             await emitter.status(TaskStatus.preparing_repo, "Copying the repository in")
+            endpoint: ModelEndpoint | None = None
+            if self._model_access is not None:
+                state.model_granted = True  # set first: a grant interrupted half-way is still revoked
+                endpoint = await self._model_access.grant(
+                    task_id=spec.id, owner=self._owner, model=profile.model, budget_usd=limits.max_budget_usd
+                )
             state.opened = await self._engine.open(
-                sandbox=state.handle, profile=profile, limits=limits, task_id=spec.id, workdir=WORKDIR
+                sandbox=state.handle,
+                profile=profile,
+                limits=limits,
+                task_id=spec.id,
+                workdir=WORKDIR,
+                model_endpoint=endpoint,
             )
             baseline = await self._unless_cancelled(
                 self._repo_sources(spec.repo).materialize(state.opened.workspace, workdir=WORKDIR), cancel
@@ -448,6 +466,12 @@ class TaskRunner:
                 await state.opened.session.close()
             except Exception as e:
                 log.warning("session_close_failed", error=type(e).__name__)
+        if state.model_granted and self._model_access is not None:
+            state.model_granted = False
+            try:
+                await self._model_access.revoke(spec.id)
+            except Exception as e:
+                log.error("model_revoke_failed", error=type(e).__name__)
         handle, state.handle = state.handle, None  # cleanup runs at most once per sandbox
         if handle is None:
             return

@@ -36,6 +36,7 @@ from codefactory.sandbox.base import (
     SandboxInfo,
 )
 from codefactory.sandbox.connection import connect
+from codefactory.sandbox.network import SANDBOX_NETWORK, EgressManager, network_url, proxy_env
 
 log = get_logger(__name__)
 
@@ -88,19 +89,33 @@ def build_run_kwargs(
     session_key: str,
     name: str,
     extra_hosts: Mapping[str, str] | None = None,
+    proxy_url: str | None = None,
+    network: str = SANDBOX_NETWORK,
 ) -> dict[str, Any]:
     """Arguments for ``containers.run``: resource limits and hardening from brief §4.2.
 
     The session key goes into the environment, never onto a command line. ``SandboxSpec.env`` may override the
     defaults but never ``SESSION_API_KEY``. ``extra_hosts`` is added only when given (see ``DockerSandboxProvider``).
+
+    In ``allowlist`` network mode (step 5, ``codefactory.sandbox.network``) the container joins only the internal
+    ``network``, publishes no port (an internal network cannot) and gets the egress proxy at ``proxy_url`` in its
+    environment, which ``SandboxSpec.env`` cannot override.
     """
+    allowlist = spec.network.mode == "allowlist"
+    if allowlist and not proxy_url:
+        raise SandboxError("egress_proxy_missing", "An allowlist sandbox needs the egress proxy's URL.")
     memory = f"{spec.memory_mb}m"
     kwargs: dict[str, Any] = {
         "image": spec.image,
         "name": name,
         "detach": True,
         "auto_remove": True,
-        "environment": {**DEFAULT_ENV, **spec.env, "SESSION_API_KEY": session_key},
+        "environment": {
+            **DEFAULT_ENV,
+            **spec.env,
+            **(proxy_env(proxy_url) if allowlist and proxy_url else {}),
+            "SESSION_API_KEY": session_key,
+        },
         "labels": dict(labels),
         "nano_cpus": int(spec.cpus * 1_000_000_000),
         "mem_limit": memory,
@@ -112,7 +127,10 @@ def build_run_kwargs(
         # Port 0: Docker picks a free port, which is read back afterwards (no race with other processes).
         "ports": {AGENT_SERVER_PORT: (BIND_HOST, 0)},
     }
-    if extra_hosts:
+    if allowlist:
+        del kwargs["ports"]
+        kwargs["network"] = network
+    elif extra_hosts:
         kwargs["extra_hosts"] = dict(extra_hosts)
     return kwargs
 
@@ -148,7 +166,7 @@ def info_from_attrs(attrs: Mapping[str, Any]) -> SandboxInfo:
         image=str(config.get("Image") or ""),
         owner=labels.get(LABEL_OWNER),
         task_id=labels.get(LABEL_TASK_ID),
-        url=published_url(attrs) if status == "running" else None,
+        url=(published_url(attrs) or network_url(attrs)) if status == "running" else None,
         created_at=_parse_time(labels.get(LABEL_CREATED_AT)),
         expires_at=_parse_time(labels.get(LABEL_EXPIRES_AT)),
         labels=labels,
@@ -173,10 +191,15 @@ class DockerSandboxProvider:
         probe: Probe = http_status,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         extra_hosts: Mapping[str, str] | None = None,
+        egress: EgressManager | None = None,
     ) -> None:
         """``extra_hosts`` adds ``/etc/hosts`` entries to every sandbox. Off by default: sandboxes get no route to the
         host. Tests that run a model on the host pass ``{"host.docker.internal": "host-gateway"}``, which Linux needs
-        (Docker Desktop provides that name itself)."""
+        (Docker Desktop provides that name itself).
+
+        ``egress`` makes the internal network and egress proxies for ``allowlist`` sandboxes (default settings when
+        omitted); see ``codefactory.sandbox.network``."""
+        self._egress = egress or EgressManager()
         self._client_factory = client_factory
         self._extra_hosts = dict(extra_hosts or {})
         self._clock: Clock = clock or SystemClock()
@@ -235,12 +258,22 @@ class DockerSandboxProvider:
         created_at = self._clock.now()
         expires_at = created_at + timedelta(seconds=spec.ttl_seconds)
         labels = build_labels(spec, owner=owner, task_id=task_id, created_at=created_at, expires_at=expires_at)
+        proxy_url: str | None = None
+        if spec.network.mode == "allowlist":
+            allow = spec.network.allow
+            proxy_url = await self._run(
+                lambda: self._egress.ensure(self._docker(), allow),
+                code="egress_proxy_failed",
+                doing="start the sandbox network's egress proxy",
+            )
         kwargs = build_run_kwargs(
             spec,
             labels=labels,
             session_key=session_key,
             name=_container_name(task_id),
             extra_hosts=self._extra_hosts,
+            proxy_url=proxy_url,
+            network=self._egress.network,
         )
 
         abandoned = threading.Event()
@@ -308,12 +341,14 @@ class DockerSandboxProvider:
                 raise SandboxError(
                     "sandbox_exited", "The sandbox stopped right after starting. Run sandbox-image/smoke.sh."
                 ) from None
-            url = published_url(container.attrs)
+            url = published_url(container.attrs) or network_url(container.attrs, self._egress.network)
             if url:
                 return url
             if attempt < attempts - 1:
                 time.sleep(PORT_POLL_S)
-        raise SandboxError("sandbox_create_failed", "Docker did not publish the sandbox's port on 127.0.0.1.")
+        raise SandboxError(
+            "sandbox_create_failed", "Docker did not publish the sandbox's port on 127.0.0.1 (or give it an address)."
+        )
 
     def _remove_abandoned(self, work: asyncio.Future[tuple[str, str]]) -> None:
         if work.cancelled() or work.exception() is not None:

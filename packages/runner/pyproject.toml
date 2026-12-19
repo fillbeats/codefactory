@@ -9,6 +9,7 @@ dependencies = [
     "codefactory-sandbox",
     "codefactory-repo",
     "codefactory-agent",
+    "codefactory-modelproxy",
     "pyyaml>=6.0",
 ]
 
@@ -25,3 +26,4 @@ codefactory-core = { workspace = true }
 codefactory-sandbox = { workspace = true }
 codefactory-repo = { workspace = true }
 codefactory-agent = { workspace = true }
+codefactory-modelproxy = { workspace = true }

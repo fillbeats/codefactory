@@ -33,7 +33,7 @@ from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
 from codefactory.agent.llm import build_agent, build_llm
 from codefactory.agent.mapping import finish_message, is_agent_step, map_record, slim_raw
-from codefactory.agent.types import AgentEvent, AgentOutcome, CommandResult, OpenedAgent, OutcomeKind
+from codefactory.agent.types import AgentEvent, AgentOutcome, CommandResult, ModelEndpoint, OpenedAgent, OutcomeKind
 from codefactory.contracts import AgentProfile, ErrorInfo, Limits, SandboxHandle
 from codefactory.core import (
     AgentError,
@@ -91,10 +91,12 @@ class OpenHandsEngine:
         limits: Limits,
         task_id: str,
         workdir: str,
+        model_endpoint: ModelEndpoint | None = None,
     ) -> OpenedAgent:
-        base_url = lookup_env(profile.model.base_url_env)
-        api_key = lookup_secret(profile.model.api_key_env)
-        if not base_url or api_key is None:
+        # With a model endpoint (the model proxy, step 5) the profile's key is never read here or sent to the sandbox.
+        base_url = None if model_endpoint else lookup_env(profile.model.base_url_env)
+        api_key = None if model_endpoint else lookup_secret(profile.model.api_key_env)
+        if model_endpoint is None and (not base_url or api_key is None):
             raise ConfigError(
                 "model_not_configured",
                 f"Profile {profile.name!r} needs {profile.model.base_url_env} and {profile.model.api_key_env} "
@@ -109,7 +111,7 @@ class OpenHandsEngine:
                 "agent_server_unreachable", "Could not reach the agent server in the sandbox.", retryable=True
             ) from e
         self._check_version(info)
-        llm = build_llm(profile, task_id=task_id, base_url=base_url, api_key=api_key)
+        llm = build_llm(profile, task_id=task_id, base_url=base_url, api_key=api_key, endpoint=model_endpoint)
         agent = build_agent(profile, llm)
         session = OpenHandsSession(
             workspace=remote,

@@ -1,0 +1,173 @@
+"""Per-task model grants: a random token, the one model it may call, and a USD budget (brief 02 WS-P 1, D-16).
+
+Grants live in memory in the worker process. A token is ``sk-cf-`` plus 32 random bytes (urlsafe base64), so the
+shared redaction in ``codefactory.core`` already recognises it. Only its SHA-256 is used as a lookup key; the match is
+then confirmed with ``hmac.compare_digest``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+import secrets
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from pydantic import SecretStr
+
+from codefactory.contracts import ModelRef
+from codefactory.core import get_logger
+from codefactory.modelproxy.upstream import Upstream, upstream_from_env
+
+log = get_logger(__name__)
+
+TOKEN_PREFIX = "sk-cf-"  # noqa: S105 - a public prefix, not a secret
+TOKEN_BYTES = 32
+_TAG_UNSAFE = re.compile(r"[^A-Za-z0-9_.\-]")
+
+
+def _digest(token: str) -> bytes:
+    return hashlib.sha256(token.encode()).digest()
+
+
+def _tag_value(text: str) -> str:
+    return _TAG_UNSAFE.sub("_", text)[:80] or "_"
+
+
+@dataclass(frozen=True, slots=True)
+class Grant:
+    """What a sandbox gets: the proxy's OpenAI-compatible base URL and its own token. Satisfies the runner's
+    ``ModelEndpoint`` (``base_url``, ``api_key``)."""
+
+    task_id: str
+    model: str
+    base_url: str
+    api_key: SecretStr
+
+
+@dataclass(slots=True)
+class GrantState:
+    """The proxy's side of a grant. ``spent_usd`` grows with each call's usage; ``revoked`` ends it."""
+
+    task_id: str
+    owner: str
+    model: ModelRef
+    budget_usd: float | None
+    upstream: Upstream
+    token: SecretStr
+    spent_usd: float = 0.0
+    calls: int = 0
+    revoked: bool = False
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    @property
+    def tags(self) -> list[str]:
+        """``X-Vizhi-Tags`` entries the proxy always sets (task and owner), whatever the sandbox sends."""
+        return ["codefactory", f"task-{_tag_value(self.task_id)}", f"owner-{_tag_value(self.owner)}"]
+
+    def over_budget(self) -> bool:
+        return self.budget_usd is not None and self.spent_usd >= self.budget_usd
+
+    def cost(self, prompt_tokens: int, completion_tokens: int) -> float:
+        """USD for one call from the profile's per-million prices. An unknown price counts as 0 (warned at grant)."""
+        cost_in = (self.model.input_cost_per_mtok or 0.0) * prompt_tokens / 1_000_000
+        cost_out = (self.model.output_cost_per_mtok or 0.0) * completion_tokens / 1_000_000
+        return cost_in + cost_out
+
+    def charge(self, prompt_tokens: int, completion_tokens: int) -> float:
+        """Add one call's cost; returns it. Thread-safe."""
+        amount = self.cost(max(prompt_tokens, 0), max(completion_tokens, 0))
+        with self._lock:
+            self.spent_usd += amount
+            self.calls += 1
+        return amount
+
+
+UpstreamResolver = Callable[[ModelRef], Upstream]
+
+
+class ModelGrants:
+    """The grant table. Thread-safe; every method is cheap and synchronous."""
+
+    def __init__(self, *, public_base_url: str, upstream_for: UpstreamResolver = upstream_from_env) -> None:
+        """``public_base_url`` is the proxy as sandboxes reach it (``Settings.model_proxy_url``); ``/v1`` is added.
+        ``upstream_for`` turns the profile's ``ModelRef`` into the real endpoint and key (default: its ``CF_*``
+        environment variables, D-12)."""
+        base = public_base_url.rstrip("/")
+        self._base_url = base if base.endswith("/v1") else f"{base}/v1"
+        self._upstream_for = upstream_for
+        self._by_task: dict[str, GrantState] = {}
+        self._by_digest: dict[bytes, GrantState] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    def grant(self, *, task_id: str, owner: str, model: ModelRef, budget_usd: float | None) -> Grant:
+        """A new token for ``task_id`` that may call only ``model.model``, up to ``budget_usd`` (None: no ceiling).
+
+        Granting again for the same task revokes the earlier token. Raises ``ConfigError`` when the profile's model
+        endpoint is not configured.
+        """
+        upstream = self._upstream_for(model)
+        token = TOKEN_PREFIX + secrets.token_urlsafe(TOKEN_BYTES)
+        state = GrantState(
+            task_id=task_id, owner=owner, model=model, budget_usd=budget_usd, upstream=upstream, token=SecretStr(token)
+        )
+        with self._lock:
+            self._drop(task_id)
+            self._by_task[task_id] = state
+            self._by_digest[_digest(token)] = state
+        if budget_usd is not None and model.input_cost_per_mtok is None and model.output_cost_per_mtok is None:
+            log.warning("model_proxy_prices_unknown", task_id=task_id, model=model.model)
+        log.info("model_grant_created", task_id=task_id, model=model.model, budget_usd=budget_usd)
+        return Grant(task_id=task_id, model=model.model, base_url=self._base_url, api_key=SecretStr(token))
+
+    def revoke(self, task_id: str) -> GrantState | None:
+        """End the task's grant. Idempotent; returns the final state (spend) when there was one."""
+        with self._lock:
+            state = self._drop(task_id)
+        if state is not None:
+            log.info(
+                "model_grant_revoked",
+                task_id=task_id,
+                calls=state.calls,
+                spent_usd=round(state.spent_usd, 6),
+            )
+        return state
+
+    def revoke_all(self) -> None:
+        with self._lock:
+            task_ids = list(self._by_task)
+        for task_id in task_ids:
+            self.revoke(task_id)
+
+    def _drop(self, task_id: str) -> GrantState | None:
+        state = self._by_task.pop(task_id, None)
+        if state is not None:
+            state.revoked = True
+            self._by_digest.pop(_digest(state.token.get_secret_value()), None)
+        return state
+
+    def authenticate(self, token: str) -> GrantState | None:
+        """The live grant for ``token``, or None. The final comparison is constant-time."""
+        if not token:
+            return None
+        with self._lock:
+            state = self._by_digest.get(_digest(token))
+        if state is None or state.revoked:
+            return None
+        if not hmac.compare_digest(state.token.get_secret_value().encode(), token.encode()):
+            return None
+        return state
+
+    def get(self, task_id: str) -> GrantState | None:
+        with self._lock:
+            return self._by_task.get(task_id)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._by_task)
