@@ -1,0 +1,23 @@
+# Non-secret settings (CF_* environment variables, see packages/core/src/codefactory/core/settings.py). Secrets go in
+# the codefactory-secrets Secret (secret.example.yaml). Replace the example.com values.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: codefactory-config
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/part-of: codefactory
+data:
+  CF_LOG_FORMAT: json
+  CF_LOG_LEVEL: INFO
+  CF_SUPERFILL_URL: https://superfill.example.com
+  CF_VIZHI_BASE_URL: https://vizhi.example.com
+  CF_MODEL_PROXY: "true"
+  CF_SANDBOX_PROVIDER: kubernetes
+  CF_K8S_NAMESPACE: codefactory-sandboxes
+  # CF_K8S_RUNTIME_CLASS: gvisor   # set when the nodes have gVisor or Kata installed (strongly recommended)
+  CF_SANDBOX_IMAGE: registry.example.com/codefactory-sandbox:1.73.1-e677905b
+  CF_SANDBOX_NETWORK: open
+  CF_WORKER_SLOTS: "4"
+  CF_PER_USER_RUNNING: "1"
+  CF_WARM_POOL_SIZE: "0"

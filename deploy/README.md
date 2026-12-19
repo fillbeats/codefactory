@@ -1,0 +1,174 @@
+# Deploying Code Factory
+
+Two ways to run Code Factory: **one Docker host** with Compose (sandboxes are sibling containers), or **Kubernetes**
+(each sandbox is a Pod in its own namespace). Both run the same two images:
+
+| Image | Dockerfile | Runs | Contains |
+|---|---|---|---|
+| `codefactory-api` | `api.Dockerfile` | `python -m codefactory.api` (port 8080), and `python -m codefactory.store.migrate` | api, store, core, contracts. No OpenHands, Docker SDK or git (D-14) |
+| `codefactory-worker` | `worker.Dockerfile` | `python -m codefactory.worker` (model proxy on 8790) | everything the runner needs, git, `profiles/` |
+
+Both images are built with `uv sync --frozen` from `uv.lock`, run as UID 10001 and take all configuration from `CF_*`
+environment variables (D-9, D-12). Nothing is read from the working directory.
+
+The sandbox image (`sandbox-image/`) is built separately with `sandbox-image/build.sh`.
+
+## Building the images
+
+From the repository root:
+
+```bash
+docker build -f deploy/api.Dockerfile    -t codefactory-api:local .
+docker build -f deploy/worker.Dockerfile -t codefactory-worker:local .
+# If github.com/fillbeats/beats is private, give the worker build a read-only token as a BuildKit secret:
+GITHUB_TOKEN=... docker build --secret id=github_token,env=GITHUB_TOKEN -f deploy/worker.Dockerfile -t codefactory-worker:local .
+```
+
+Each Dockerfile has a `<name>.Dockerfile.dockerignore` next to it, so only sources and the lock file go into the build
+context. The token never reaches a layer: it lives only in the environment of the one `RUN` that fetches the beats
+packages.
+
+On the shared development machine, wrap any build or `docker compose up` in the Docker lock:
+`uv run python scripts/docker_lock.py <command>`.
+
+## Option 1: one Docker host (Compose)
+
+```bash
+cp deploy/.env.example deploy/.env      # fill in; every value in the example is a placeholder
+sandbox-image/build.sh                  # the sandbox image must exist on this host
+docker compose -f deploy/docker-compose.yml up -d --build
+docker compose -f deploy/docker-compose.yml config   # check the file without starting anything
+```
+
+Services: `postgres` (port 5432 on 127.0.0.1), `migrate` (runs once, then exits), `api` (127.0.0.1:8080), `worker`,
+and `egress-proxy` (only with `--profile allowlist`).
+
+The worker's constraints follow from the Docker driver:
+
+- **It mounts `/var/run/docker.sock`.** That is root on the host. Use a dedicated host, and set `DOCKER_GID` in
+  `deploy/.env` to the socket's group (`stat -c %g /var/run/docker.sock`).
+- **It uses the host's network (`network_mode: host`).** The driver publishes each sandbox's agent-server on the
+  host's `127.0.0.1` and hands that URL to the runner, so the worker must share the host's network to reach it. This
+  needs a Linux host (or Docker Desktop with host networking turned on). That is also why Postgres is published on
+  127.0.0.1 and the worker connects to `127.0.0.1:5432`.
+- **The model proxy** (when `CF_MODEL_PROXY=true`) listens on the host's 8790. Sandboxes reach it at
+  `CF_MODEL_PROXY_URL` (default `http://host.docker.internal:8790`). Linux needs the sandbox to get a
+  `host.docker.internal:host-gateway` entry (`DockerSandboxProvider(extra_hosts=...)`).
+- **The allowlist mode** needs the egress proxy (`--profile allowlist`, built from `sandbox-image/egress-proxy/`) and
+  the internal network `codefactory-sandboxes`. See WS-P's notes for the worker-side constraints.
+
+## Option 2: Kubernetes
+
+The manifests in `k8s/`:
+
+| File | What |
+|---|---|
+| `namespaces.yaml` | `codefactory` (services) and `codefactory-sandboxes` (one Pod per task). Both enforce Pod Security `restricted` |
+| `rbac.yaml` | Service accounts for the worker and the API. The worker gets a Role in the sandbox namespace only: pods (get, list, create, delete, patch), pods/log (get), services, secrets and networkpolicies (create, delete, patch). It cannot read Secrets. A unit test checks that the Role matches exactly what the driver calls |
+| `config.yaml` | ConfigMap with the non-secret `CF_*` settings |
+| `secret.example.yaml` | Example Secret with placeholders (**not** applied by kustomize). Create the real one yourself |
+| `sandbox-defaults.yaml` | Default-deny NetworkPolicy and a ResourceQuota (sandbox count and resources) for the sandbox namespace |
+| `api.yaml` | API Deployment (2 replicas) and ClusterIP Service on port 80 |
+| `worker.yaml` | Worker Deployment, and the RWX volume for artifacts |
+| `migrations-job.yaml` | Alembic migrations, one Job per release (**not** in kustomize; Jobs are immutable) |
+| `autoscaling/keda-scaledobject.yaml` | KEDA ScaledObject for the worker, on the job queue |
+| `autoscaling/hpa.yaml` | The same with a plain HPA on an external metric (needs a metrics adapter) |
+| `optional/egress-proxy.yaml` | The egress proxy for `CF_SANDBOX_NETWORK=allowlist` |
+
+### Steps
+
+```bash
+# 1. Images in a registry the cluster can pull from
+docker build -f deploy/api.Dockerfile -t registry.example.com/codefactory-api:0.1.0 . && docker push ...
+docker build -f deploy/worker.Dockerfile -t registry.example.com/codefactory-worker:0.1.0 . && docker push ...
+sandbox-image/build.sh && docker tag codefactory-sandbox:local registry.example.com/codefactory-sandbox:<tag> && docker push ...
+
+# 2. Edit k8s/config.yaml (URLs, CF_SANDBOX_IMAGE, CF_K8S_RUNTIME_CLASS) and the image names in k8s/kustomization.yaml
+
+# 3. Namespaces, then the Secret (keys as in secret.example.yaml)
+kubectl apply -f deploy/k8s/namespaces.yaml
+kubectl -n codefactory create secret generic codefactory-secrets --from-env-file=codefactory-secrets.env
+
+# 4. Migrations, then everything else
+kubectl apply -f deploy/k8s/migrations-job.yaml
+kubectl -n codefactory wait --for=condition=complete job/codefactory-migrate --timeout=5m
+kubectl apply -k deploy/k8s
+
+# 5. Autoscaling: one of
+kubectl apply -f deploy/k8s/autoscaling/keda-scaledobject.yaml   # KEDA installed
+kubectl apply -f deploy/k8s/autoscaling/hpa.yaml                 # Prometheus + prometheus-adapter
+```
+
+On every release: build and push, delete and re-apply the migrations Job, then `kubectl apply -k deploy/k8s`.
+
+### What a sandbox is on Kubernetes
+
+`KubernetesSandboxProvider` (`packages/sandbox/src/codefactory/sandbox/kubernetes.py`) makes four objects per task,
+all named `cf-<task>-<random>` in `CF_K8S_NAMESPACE`:
+
+1. a **NetworkPolicy**: ingress only from worker Pods on 8000. Egress to DNS and the worker's model proxy (8790), plus
+   either the internet without private and link-local ranges (`open`; this also blocks the cloud metadata endpoint and
+   other in-cluster services) or only the egress proxy (`allowlist`);
+2. a **Secret** with `SESSION_API_KEY`;
+3. the **Pod**: UID 10001, `runAsNonRoot`, `allowPrivilegeEscalation: false`, all capabilities dropped, seccomp
+   `RuntimeDefault`, no service-account token, no service links, no volumes, CPU and memory limits from the task's
+   `SandboxSpec` (memory request = limit; CPU request = half the limit), 20 GiB ephemeral storage, optional
+   `runtimeClassName`, and `activeDeadlineSeconds` = TTL + 10 minutes as a backstop for the reaper;
+4. a ClusterIP **Service**. The runner reaches the agent-server at `http://<name>.<namespace>.svc:8000`, so the worker
+   must run inside the cluster.
+
+The NetworkPolicy and Secret are created before the Pod, so the Pod never runs without them. The Secret,
+NetworkPolicy and Service carry an owner reference to the Pod: `kubectl delete pod` cleans up everything. Labels:
+`codefactory.managed=true`, `codefactory.owner`, `codefactory.task_id` (hashed when a value is not a valid label
+value) and `codefactory.sandbox=<name>`. The exact Docker-style label map (owner, task, created and expiry times) is in
+the `codefactory.labels` annotation.
+
+Find and clean up sandboxes by hand:
+
+```bash
+kubectl -n codefactory-sandboxes get pods -l codefactory.managed=true -L codefactory.owner,codefactory.task_id
+kubectl -n codefactory-sandboxes delete pod <name>          # owner references remove the rest
+```
+
+### Cluster requirements
+
+- **A CNI that enforces NetworkPolicy** (Calico, Cilium, and the managed equivalents). Without it the sandbox's
+  network rules silently do nothing.
+- **gVisor or Kata strongly recommended** for untrusted code: install the runtime on a node pool, create its
+  RuntimeClass, set `CF_K8S_RUNTIME_CLASS`.
+- **A process limit per Pod.** Kubernetes has no per-Pod `pids_limit` field: set the kubelet's `podPidsLimit`
+  (e.g. 1024) on the sandbox nodes. Likewise, the `nofile` ulimit comes from the container runtime's default.
+- **A ReadWriteMany storage class** for the worker's artifacts (`worker.yaml`). Delivery bundles are pushed after
+  approval, possibly from another worker (D-15).
+- Sandbox nodes big enough for a sandbox (default 2 CPU, 4 GiB) plus overhead. A dedicated node pool with a taint
+  works with `KubernetesOptions(node_selector=..., tolerations=...)`.
+
+### Autoscaling
+
+Workers mostly wait on agents, so CPU says nothing about load. Scale on the queue instead:
+
+- **KEDA** (`keda-scaledobject.yaml`): a `postgresql` trigger on `SELECT COUNT(*) FROM jobs`, i.e. jobs waiting
+  *plus* jobs being worked on (a finished job is removed from the table). Replicas = ceil(jobs / 4); set the target
+  to `CF_WORKER_SLOTS`. Counting only waiting jobs would scale busy workers down the moment the queue empties. It
+  needs `KEDA_POSTGRES_CONNECTION` (a libpq URL, ideally a read-only user) in the Secret. A commented `metrics-api`
+  trigger on the API's `/metrics` works without database access.
+- **HPA** (`hpa.yaml`): an external metric `codefactory_jobs_pending`, from Prometheus scraping the API's `/metrics`
+  through prometheus-adapter.
+
+Scale-down is slow on purpose (one Pod per 5 minutes, after 10 minutes of low load), and a worker gets 15 minutes
+(`terminationGracePeriodSeconds`) to finish or release its jobs. The sandbox ResourceQuota is the hard ceiling,
+whatever the number of workers.
+
+### Warm pool
+
+`CF_WARM_POOL_SIZE=N` keeps N ready sandboxes per worker (`codefactory.sandbox.warm_pool.WarmPoolProvider`). A task
+whose sandbox spec matches the pool's (same image, resources, network, env) gets one immediately; the pool then refills
+in the background. Pooled sandboxes have the owner label `pool` until handed over; on Kubernetes their labels are then
+rewritten to the real owner and task. The pool's sandboxes count against the ResourceQuota: size the quota for
+`workers × (CF_WORKER_SLOTS + CF_WARM_POOL_SIZE)`.
+
+## Status
+
+The Kubernetes driver and manifests are **not yet verified on a real cluster**. They were tested against a fake API
+server and by parsing the manifests. Run a smoke task on a staging cluster before relying on them. See
+`docs/handoffs/ws-k.md`.

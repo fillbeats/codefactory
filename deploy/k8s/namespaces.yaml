@@ -1,0 +1,19 @@
+# Two namespaces: Code Factory's services, and the sandboxes (one Pod per task). Both enforce the "restricted" Pod
+# Security Standard; the sandbox Pod spec built by KubernetesSandboxProvider meets it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: codefactory
+  labels:
+    app.kubernetes.io/part-of: codefactory
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: codefactory-sandboxes
+  labels:
+    app.kubernetes.io/part-of: codefactory
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

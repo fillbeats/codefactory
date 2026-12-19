@@ -1139,6 +1139,8 @@ dependencies = [
     { name = "codefactory-contracts" },
     { name = "codefactory-core" },
     { name = "docker" },
+    { name = "httpx" },
+    { name = "pyyaml" },
 ]
 
 [package.metadata]
@@ -1146,6 +1148,8 @@ requires-dist = [
     { name = "codefactory-contracts", editable = "packages/contracts" },
     { name = "codefactory-core", editable = "packages/core" },
     { name = "docker", specifier = ">=7.1,<8" },
+    { name = "httpx", specifier = ">=0.28" },
+    { name = "pyyaml", specifier = ">=6.0" },
 ]
 
 [[package]]
