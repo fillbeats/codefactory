@@ -1,0 +1,108 @@
+"""Structured logging and redaction.
+
+Call ``configure_logging(settings)`` once at process start. Logs go to stderr so a command's stdout (for example
+``cf run --json``) stays machine-readable. ``redact_value`` and ``redact_record`` are the same redaction the logs use;
+the runner applies them to stored events and artifacts too. Redaction is a last line of defence: secrets should never
+reach a log call in the first place.
+"""
+
+import re
+import sys
+from collections.abc import Generator, Mapping, MutableMapping
+from contextlib import contextmanager
+from typing import Any, cast
+
+import structlog
+from pydantic import BaseModel, SecretBytes, SecretStr
+from structlog.typing import EventDict, FilteringBoundLogger, Processor, WrappedLogger
+
+from codefactory.core.settings import Settings
+
+REDACTED = "[REDACTED]"
+
+_SECRET_KEY = re.compile(r"key|token|secret|password|authorization", re.IGNORECASE)
+_SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\b(bearer|token|basic)(\s+)[A-Za-z0-9\-._~+/]{8,}=*"), rf"\1\2{REDACTED}"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"), REDACTED),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), REDACTED),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), REDACTED),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), REDACTED),
+)
+_LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
+
+
+def redact_text(text: str) -> str:
+    """Replace anything shaped like a bearer token or a well-known API key in free text."""
+    for pattern, replacement in _SECRET_SHAPES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def redact_value(value: object, *, key: str | None = None) -> object:
+    """Return a redacted copy of ``value``.
+
+    - Secret types are always replaced.
+    - Under a key that looks secret (``key|token|secret|password|authorization``), text is replaced. Numbers and
+      booleans are kept, so counters such as ``prompt_tokens`` survive.
+    - Text anywhere is scanned for bearer-shaped values.
+    - Mappings, sequences and Pydantic models are walked recursively.
+    """
+    if isinstance(value, SecretStr | SecretBytes):
+        return REDACTED
+    if isinstance(value, BaseModel):
+        value = value.model_dump(mode="json")
+    secret_key = key is not None and _SECRET_KEY.search(key) is not None
+    if isinstance(value, str | bytes):
+        if secret_key:
+            return REDACTED
+        return redact_text(value) if isinstance(value, str) else value
+    if isinstance(value, Mapping):
+        mapping = cast(Mapping[object, object], value)
+        return {k: redact_value(v, key=str(k)) for k, v in mapping.items()}
+    if isinstance(value, list | tuple | set | frozenset):
+        items = cast(list[object], list(cast(Any, value)))
+        return [redact_value(item, key=key) for item in items]
+    return value
+
+
+def redact_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Redact a raw record (an event's data, a raw SDK event) for storage."""
+    return {k: redact_value(v, key=k) for k, v in record.items()}
+
+
+def _redact_processor(_logger: WrappedLogger, _method: str, event_dict: EventDict) -> EventDict:
+    return cast(MutableMapping[str, Any], redact_record(event_dict))
+
+
+def configure_logging(settings: Settings) -> None:
+    """Configure structlog for this process. Safe to call again (tests, CLI re-entry)."""
+    processors: list[Processor] = [
+        structlog.contextvars.merge_contextvars,
+        structlog.processors.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso", utc=True),
+        structlog.processors.format_exc_info,
+        _redact_processor,
+    ]
+    if settings.log_format == "json":
+        processors.append(structlog.processors.JSONRenderer())
+    else:
+        processors.append(structlog.dev.ConsoleRenderer(colors=sys.stderr.isatty()))
+    structlog.configure(
+        processors=processors,
+        wrapper_class=structlog.make_filtering_bound_logger(_LEVELS[settings.log_level]),
+        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
+        cache_logger_on_first_use=False,
+    )
+
+
+def get_logger(name: str) -> FilteringBoundLogger:
+    """A logger that carries ``logger=<name>`` on every line."""
+    return cast(FilteringBoundLogger, structlog.get_logger().bind(logger=name))
+
+
+@contextmanager
+def log_context(*, task_id: str | None = None, sandbox_id: str | None = None) -> Generator[None]:
+    """Bind ``task_id`` and ``sandbox_id`` to every log line in this context (also across ``await``)."""
+    values = {k: v for k, v in (("task_id", task_id), ("sandbox_id", sandbox_id)) if v is not None}
+    with structlog.contextvars.bound_contextvars(**values):
+        yield

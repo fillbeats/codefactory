@@ -945,6 +945,7 @@ dependencies = [
     { name = "codefactory-contracts" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "python-dotenv" },
     { name = "structlog" },
 ]
 
@@ -953,6 +954,7 @@ requires-dist = [
     { name = "codefactory-contracts", editable = "packages/contracts" },
     { name = "pydantic", specifier = ">=2.11" },
     { name = "pydantic-settings", specifier = ">=2.10" },
+    { name = "python-dotenv", specifier = ">=1.1" },
     { name = "structlog", specifier = ">=25.4" },
 ]
 

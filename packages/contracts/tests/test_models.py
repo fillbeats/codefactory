@@ -1,0 +1,269 @@
+import ast
+import inspect
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
+
+import codefactory.contracts as contracts
+from codefactory.contracts import (
+    SUMMARY_MAX_CHARS,
+    AgentProfile,
+    CheckResult,
+    DiffStats,
+    ErrorInfo,
+    LimitOverrides,
+    Limits,
+    LocalRepoSource,
+    ModelRef,
+    NetworkPolicy,
+    RunMetrics,
+    RunResult,
+    SandboxHandle,
+    SandboxSpec,
+    TaskEvent,
+    TaskEventKind,
+    TaskSpec,
+    TaskStatus,
+)
+
+NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+TASK_ID = "01936f3e-8b2a-7c4d-9e5f-0a1b2c3d4e5f"
+
+
+def _metrics() -> RunMetrics:
+    return RunMetrics(
+        duration_s=12.5,
+        agent_duration_s=10.0,
+        iterations=7,
+        prompt_tokens=1000,
+        completion_tokens=200,
+        cost_usd=0.01,
+        model="code-model",
+    )
+
+
+def _result(**changes: object) -> RunResult:
+    values: dict[str, object] = {
+        "task_id": TASK_ID,
+        "status": TaskStatus.succeeded,
+        "agent_finished": True,
+        "summary": "Added GET /health",
+        "diff_stats": DiffStats(files_changed=2, insertions=20, deletions=1, files=["src/server.js", "test/h.js"]),
+        "checks": [CheckResult(command="npm test", exit_code=0, duration_s=1.2, output_tail="ok")],
+        "metrics": _metrics(),
+        "error": None,
+        "artifacts_path": ".cf/runs/x",
+    }
+    values.update(changes)
+    return RunResult.model_validate(values)
+
+
+EXAMPLES: list[BaseModel] = [
+    Limits(),
+    LimitOverrides(max_wall_seconds=60),
+    LocalRepoSource(path="/repo"),
+    TaskSpec(id=TASK_ID, prompt="Add /health", repo=LocalRepoSource(path="/repo"), checks=["npm test"]),
+    ModelRef(model="code-model", temperature=0.2),
+    AgentProfile(name="default", model=ModelRef(model="code-model")),
+    NetworkPolicy(),
+    SandboxSpec(image="codefactory-sandbox:local", env={"A": "b"}, labels={"x": "y"}),
+    TaskEvent(task_id=TASK_ID, seq=1, at=NOW, kind=TaskEventKind.command, summary="npm test", data={"n": 1}),
+    ErrorInfo(code="checks_failed", message="1 check failed"),
+    _metrics(),
+    _result(),
+]
+
+
+# --- valid examples and JSON round trip ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("model", EXAMPLES, ids=lambda m: type(m).__name__)
+def test_json_round_trip(model: BaseModel) -> None:
+    again = type(model).model_validate_json(model.model_dump_json())
+    assert again == model
+
+
+def test_sandbox_handle_round_trip_keeps_secret_out_of_json() -> None:
+    handle = SandboxHandle(
+        id="c1",
+        provider="docker",
+        url="http://127.0.0.1:49152",
+        session_key=SecretStr("very-secret-session-key"),
+        created_at=NOW,
+        expires_at=NOW + timedelta(hours=1),
+    )
+    dumped = handle.model_dump_json()
+    assert "very-secret-session-key" not in dumped
+    assert "very-secret-session-key" not in repr(handle)
+    assert handle.session_key.get_secret_value() == "very-secret-session-key"
+
+
+# --- inputs forbid extras, outputs ignore them ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("model", "valid"),
+    [
+        (Limits, {}),
+        (LimitOverrides, {}),
+        (LocalRepoSource, {"path": "/r"}),
+        (TaskSpec, {"id": TASK_ID, "prompt": "p", "repo": {"kind": "local", "path": "/r"}}),
+        (ModelRef, {"model": "m"}),
+        (AgentProfile, {"name": "n", "model": {"model": "m"}}),
+        (NetworkPolicy, {}),
+        (SandboxSpec, {"image": "i"}),
+    ],
+)
+def test_inputs_forbid_unknown_fields(model: type[BaseModel], valid: dict[str, object]) -> None:
+    model.model_validate(valid)
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        model.model_validate({**valid, "typo_field": 1})
+
+
+def test_outputs_ignore_unknown_fields_from_newer_writers() -> None:
+    raw = json.loads(_result().model_dump_json())
+    raw["field_added_later"] = "x"
+    assert RunResult.model_validate(raw) == _result()
+
+
+def test_models_are_frozen() -> None:
+    with pytest.raises(ValidationError):
+        Limits().max_iterations = 5  # type: ignore[misc]
+
+
+# --- invalid examples -----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("model", "data"),
+    [
+        (Limits, {"max_iterations": 0}),
+        (Limits, {"max_budget_usd": -1}),
+        (TaskSpec, {"id": TASK_ID, "prompt": "", "repo": {"kind": "local", "path": "/r"}}),
+        (AgentProfile, {"name": "n", "model": {"model": "m"}, "tools": ["browser"]}),
+        (SandboxSpec, {"image": "i", "network": {"mode": "allowlist"}}),
+        (TaskEvent, {"task_id": "t", "seq": 0, "at": NOW.isoformat(), "kind": "status", "summary": "s"}),
+        (TaskEvent, {"task_id": "t", "seq": 1, "at": "2026-12-20T12:00:00", "kind": "status", "summary": "s"}),
+        (TaskEvent, {"task_id": "t", "seq": 1, "at": NOW.isoformat(), "kind": "nope", "summary": "s"}),
+    ],
+)
+def test_invalid_examples_are_rejected(model: type[BaseModel], data: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        model.model_validate(data)
+
+
+def test_repo_source_needs_kind_in_json_but_not_from_code() -> None:
+    spec = TaskSpec(id=TASK_ID, prompt="p", repo=LocalRepoSource(path="/r"))
+    assert spec.repo.kind == "local"
+    TaskSpec.model_validate({"id": TASK_ID, "prompt": "p", "repo": {"kind": "local", "path": "/r"}})
+    with pytest.raises(ValidationError):
+        TaskSpec.model_validate({"id": TASK_ID, "prompt": "p", "repo": {"path": "/r"}})
+
+
+def test_repo_excludes_default_is_not_shared() -> None:
+    first, second = LocalRepoSource(path="/a"), LocalRepoSource(path="/b")
+    assert first.exclude == list(contracts.DEFAULT_REPO_EXCLUDES)
+    assert first.exclude is not second.exclude
+
+
+# --- limit merging --------------------------------------------------------------------------------------------
+
+
+def test_overrides_replace_only_the_fields_they_set() -> None:
+    profile = Limits(max_iterations=100, max_budget_usd=5.0, max_wall_seconds=900)
+    merged = profile.with_overrides(LimitOverrides(max_wall_seconds=60))
+    assert merged == Limits(max_iterations=100, max_budget_usd=5.0, max_wall_seconds=60)
+
+
+def test_empty_overrides_keep_profile_limits_including_no_budget_ceiling() -> None:
+    profile = Limits(max_budget_usd=None)
+    assert profile.with_overrides(LimitOverrides()) == profile
+
+
+def test_overrides_survive_a_json_round_trip() -> None:
+    spec = TaskSpec(id=TASK_ID, prompt="p", repo=LocalRepoSource(path="/r"), limits=LimitOverrides(max_iterations=5))
+    stored = TaskSpec.model_validate_json(spec.model_dump_json())
+    profile = Limits(max_iterations=100, max_budget_usd=5.0, max_wall_seconds=900)
+    assert profile.with_overrides(stored.limits) == Limits(max_iterations=5, max_budget_usd=5.0, max_wall_seconds=900)
+
+
+# --- events and results ---------------------------------------------------------------------------------------
+
+
+def test_event_summary_is_one_line_and_capped() -> None:
+    event = TaskEvent(task_id="t", seq=1, at=NOW, kind=TaskEventKind.agent_message, summary="a\nb  " + "x" * 400)
+    assert "\n" not in event.summary
+    assert len(event.summary) == SUMMARY_MAX_CHARS
+    assert event.summary.startswith("a b ")
+    assert event.summary.endswith("…")
+
+
+def test_unknown_event_kinds_are_not_silently_accepted_by_the_enum() -> None:
+    assert TaskEventKind("other") is TaskEventKind.other
+    with pytest.raises(ValueError, match="not a valid"):
+        TaskEventKind("renamed_upstream")
+
+
+def test_terminal_statuses() -> None:
+    terminal = {s for s in TaskStatus if s.is_terminal}
+    assert terminal == {"succeeded", "failed", "cancelled", "timed_out", "budget_exceeded"}
+
+
+def test_run_result_requires_terminal_status() -> None:
+    with pytest.raises(ValidationError, match="terminal"):
+        _result(status=TaskStatus.running_agent)
+
+
+def test_succeeded_result_cannot_carry_error() -> None:
+    with pytest.raises(ValidationError, match="succeeded"):
+        _result(error=ErrorInfo(code="x", message="y"))
+    failed = _result(status=TaskStatus.failed, error=ErrorInfo(code="checks_failed", message="1 failed"))
+    assert failed.error is not None
+
+
+def test_check_result_passed() -> None:
+    assert CheckResult(command="c", exit_code=0, duration_s=1, output_tail="").passed
+    assert not CheckResult(command="c", exit_code=1, duration_s=1, output_tail="").passed
+    assert not CheckResult(command="c", exit_code=None, duration_s=1, output_tail="", timed_out=True).passed
+
+
+# --- guard rails on the contract module itself ----------------------------------------------------------------
+
+
+def _exported_models() -> list[type[BaseModel]]:
+    return [
+        obj
+        for name in contracts.__all__
+        if inspect.isclass(obj := getattr(contracts, name)) and issubclass(obj, BaseModel)
+    ]
+
+
+@pytest.mark.parametrize("model", _exported_models(), ids=lambda m: m.__name__)
+def test_every_field_has_a_description(model: type[BaseModel]) -> None:
+    missing = [name for name, field in model.model_fields.items() if not field.description]
+    assert missing == []
+
+
+@pytest.mark.parametrize("model", _exported_models(), ids=lambda m: m.__name__)
+def test_json_schema_can_be_generated(model: type[BaseModel]) -> None:
+    schema = TypeAdapter(model).json_schema()
+    assert schema["type"] == "object"
+
+
+def test_contracts_import_only_pydantic_and_stdlib() -> None:
+    allowed_roots = {"__future__", "datetime", "enum", "typing", "collections", "pydantic"}
+    package_dir = Path(contracts.__file__).parent
+    for path in package_dir.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                modules = [node.module]
+            else:
+                continue
+            for module in modules:
+                ok = module.split(".")[0] in allowed_roots or module.startswith("codefactory.contracts")
+                assert ok, f"{path.name} imports {module}"

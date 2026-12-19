@@ -8,9 +8,9 @@ Owner of: root `pyproject.toml`, `Makefile`, `.github/`, `.python-version`, `.gi
 | Milestone | State |
 |---|---|
 | Setup (§2): initial commit `91cb98b` on `main`, worktrees `codefactory-ws1/2/3` | done |
-| **M1** skeleton | done on `ws1-foundation`, waiting for review and merge |
-| **M2** contracts + core | next |
-| **M6** cli | after M2 |
+| **M1** skeleton | done on `ws1-foundation` (`f79f9fb`), waiting for review and merge |
+| **M2** contracts + core | done on `ws1-m2-contracts-core` (stacked on M1), waiting for review and merge |
+| **M6** cli | next; builds against the interfaces with fakes until WS-3 M5c lands |
 
 ### M1 contents
 
@@ -23,6 +23,34 @@ Owner of: root `pyproject.toml`, `Makefile`, `.github/`, `.python-version`, `.gi
 - `Makefile` (`lint`, `format`, `typecheck`, `arch`, `test`, `test-docker`, `check`) and `.github/workflows/ci.yml`
   (check job; docker job that builds the image once `sandbox-image/build.sh` exists).
 - `cf --version` entry point.
+
+### M2 contents
+
+- `codefactory.contracts` (`models.py`): every model in brief §3.5 plus `ErrorInfo`, `CONTRACT_VERSION = "1.0.0"`,
+  `TERMINAL_STATUSES` / `TaskStatus.is_terminal`, `CheckResult.passed`. Inputs forbid unknown fields; outputs ignore
+  them (older readers can read newer records); all models are frozen; every field has a description (tested).
+- `codefactory.core`: `Settings` (+ `require_vizhi()`), `lookup_env()` / `lookup_secret()`, `configure_logging()`,
+  `get_logger()`, `log_context()`, `redact_value()` / `redact_record()` / `redact_text()`, the error hierarchy,
+  `new_id()` (UUIDv7, ordered within a millisecond and across threads), `Clock` / `SystemClock`, and
+  `codefactory.core.testing.FakeClock`.
+- 106 new unit tests. Contracts are now **frozen** (work plan §5): changes go through a request to WS-1.
+
+### What WS-2 and WS-3 should know about M2
+
+- **`TaskSpec.limits` is `LimitOverrides`, not `Limits`** (deviation 7 below). Resolve with
+  `profile.limits.with_overrides(spec.limits)`.
+- **JSON for `TaskSpec.repo` must include `"kind": "local"`.** Building `LocalRepoSource(path=...)` in code needs no
+  `kind`.
+- **Read a profile's model URL and key with `lookup_env(ref.base_url_env)` / `lookup_secret(ref.api_key_env)`**, not
+  `os.environ`. Values that live only in `.env` are not in `os.environ`.
+- **`Settings.allow_version_mismatch`** (`CF_ALLOW_VERSION_MISMATCH`) is the override for the D-3 version check.
+- **Use `redact_record()` on every stored event and raw record** (brief §4.6). Under secret-looking keys it replaces
+  text but keeps numbers, so `prompt_tokens` survives.
+- **`TaskEvent.summary` is normalized to one line and cut to 300 characters by the model itself**, so the mapper cannot
+  fail on a long message.
+- **Logs go to stderr**, so `cf run --json` keeps stdout clean.
+- **Not in contracts, by design:** `SandboxInfo`, `AgentOutcome`, `RepoBaseline` and `SandboxFiles` belong to their
+  owning packages (sandbox, agent, repo). Ask if one of them needs to cross a package boundary as data.
 
 ## Decisions and deviations from the brief
 
@@ -38,6 +66,15 @@ Owner of: root `pyproject.toml`, `Makefile`, `.github/`, `.python-version`, `.gi
    import-linter "only X imports Y" contracts and the pin test are meaningful from M1. WS-2 and WS-3 own those
    packages from here on.
 6. `make test-docker` treats "no tests collected" as success until the first docker tests exist.
+7. **`TaskSpec.limits: LimitOverrides`** (all fields optional, None = keep the profile's value) instead of `Limits`.
+   The brief's "task overrides profile field by field when set" cannot rely on Pydantic's `model_fields_set`: after a
+   JSON round trip every field counts as set (verified), so a task stored in a queue or database (step 3) would
+   silently replace the profile's limits with the defaults. Cost: a task cannot remove the profile's budget ceiling;
+   only a profile can say "no ceiling".
+8. **Additive to the brief:** `ErrorInfo` (named in `RunResult` but not defined), `CONTRACT_VERSION`,
+   `Settings.allow_version_mismatch` (§4.4 needs a setting), `Settings.require_vizhi()`, `lookup_env` / `lookup_secret`,
+   `FakeClock`. Timestamps are `AwareDatetime` (naive times rejected).
+9. **Redaction extends "bearer-shaped"** to well-known key shapes: `sk-…`, `ghp_…` / `gho_…`, `github_pat_…`, JWTs.
 
 ## Requests to other workstreams
 
