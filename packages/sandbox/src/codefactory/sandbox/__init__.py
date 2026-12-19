@@ -13,6 +13,7 @@ from codefactory.sandbox.base import (
     SandboxProvider,
 )
 from codefactory.sandbox.docker_provider import DockerSandboxProvider
+from codefactory.sandbox.network import SANDBOX_NETWORK, EgressManager
 
 __all__ = [
     "LABEL_CREATED_AT",
@@ -20,7 +21,9 @@ __all__ = [
     "LABEL_MANAGED",
     "LABEL_OWNER",
     "LABEL_TASK_ID",
+    "SANDBOX_NETWORK",
     "DockerSandboxProvider",
+    "EgressManager",
     "SandboxInfo",
     "SandboxProvider",
 ]

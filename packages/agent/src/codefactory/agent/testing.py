@@ -12,7 +12,15 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from codefactory.agent.types import AgentEvent, AgentOutcome, AgentWorkspace, CommandResult, OpenedAgent, OutcomeKind
+from codefactory.agent.types import (
+    AgentEvent,
+    AgentOutcome,
+    AgentWorkspace,
+    CommandResult,
+    ModelEndpoint,
+    OpenedAgent,
+    OutcomeKind,
+)
 from codefactory.contracts import AgentProfile, ErrorInfo, Limits, SandboxHandle
 
 
@@ -183,10 +191,19 @@ class ScriptedAgentEngine:
         self._workspace_factory = workspace_factory
         self.sessions: list[ScriptedSession] = []
         self.open_error: Exception | None = None
+        self.model_endpoints: list[ModelEndpoint | None] = []  # what each open() was given
 
     async def open(
-        self, *, sandbox: SandboxHandle, profile: AgentProfile, limits: Limits, task_id: str, workdir: str
+        self,
+        *,
+        sandbox: SandboxHandle,
+        profile: AgentProfile,
+        limits: Limits,
+        task_id: str,
+        workdir: str,
+        model_endpoint: ModelEndpoint | None = None,
     ) -> OpenedAgent:
+        self.model_endpoints.append(model_endpoint)
         if self.open_error is not None:
             raise self.open_error
         workspace = self._workspace_factory(workdir)
