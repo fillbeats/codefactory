@@ -1,0 +1,39 @@
+# Alternative to KEDA: a plain HorizontalPodAutoscaler on an external metric. Needs Prometheus scraping the API's
+# /metrics and prometheus-adapter (or another external-metrics provider) exposing the queue depth as
+# codefactory_jobs_pending. Use either this file or keda-scaledobject.yaml, never both.
+#   kubectl apply -f deploy/k8s/autoscaling/hpa.yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: codefactory-worker
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/part-of: codefactory
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: codefactory-worker
+  minReplicas: 1
+  maxReplicas: 10
+  metrics:
+    - type: External
+      external:
+        metric:
+          name: codefactory_jobs_pending
+        target:
+          type: AverageValue
+          averageValue: "4"
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 900
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 300

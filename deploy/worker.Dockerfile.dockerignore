@@ -1,0 +1,16 @@
+# Build context filter for deploy/*.Dockerfile (BuildKit reads <Dockerfile>.dockerignore). Only sources go in.
+**
+!pyproject.toml
+!uv.lock
+!.python-version
+!packages/*/pyproject.toml
+!packages/*/README.md
+!packages/*/src/**
+!apps/*/pyproject.toml
+!apps/*/README.md
+!apps/*/src/**
+!profiles/**
+**/__pycache__
+**/*.py[cod]
+**/.env
+**/.env.*

@@ -1,0 +1,65 @@
+# Autoscale workers with KEDA (https://keda.sh) on the job queue (D-13). Apply after installing KEDA:
+#   kubectl apply -f deploy/k8s/autoscaling/keda-scaledobject.yaml
+#
+# Metric: every row of the jobs table, i.e. jobs waiting to be claimed plus jobs a worker holds right now (a completed
+# job is removed from the table). Counting only waiting jobs would scale busy workers down to the minimum the moment
+# the queue empties and cut their running tasks short. Replicas = ceil(jobs / targetQueryValue), so set
+# targetQueryValue to CF_WORKER_SLOTS (config.yaml).
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: codefactory-postgres
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/part-of: codefactory
+spec:
+  secretTargetRef:
+    - parameter: connection
+      name: codefactory-secrets
+      key: KEDA_POSTGRES_CONNECTION
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: codefactory-worker
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/part-of: codefactory
+spec:
+  scaleTargetRef:
+    name: codefactory-worker
+  minReplicaCount: 1
+  maxReplicaCount: 10
+  pollingInterval: 15
+  cooldownPeriod: 600
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Pods
+              value: 4
+              periodSeconds: 60
+        scaleDown:
+          # Slowly: a removed worker gets terminationGracePeriodSeconds to finish or release its jobs.
+          stabilizationWindowSeconds: 600
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 300
+  triggers:
+    - type: postgresql
+      metadata:
+        query: "SELECT COUNT(*) FROM jobs"
+        targetQueryValue: "4"
+        activationTargetQueryValue: "0"
+      authenticationRef:
+        name: codefactory-postgres
+    # Alternative without database access: the API's Prometheus endpoint (pending jobs only, see note above).
+    # - type: metrics-api
+    #   metadata:
+    #     url: "http://codefactory-api.codefactory.svc/metrics"
+    #     format: prometheus
+    #     valueLocation: codefactory_jobs_pending
+    #     targetValue: "4"

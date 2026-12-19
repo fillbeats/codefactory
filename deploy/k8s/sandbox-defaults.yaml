@@ -1,0 +1,28 @@
+# Guard rails for the sandbox namespace, independent of the provider:
+# - default deny: a Pod without its own NetworkPolicy (e.g. in the moment before it gets one, or a leftover) can
+#   neither receive nor send traffic. Each sandbox's own policy then opens exactly what it needs.
+# - a quota: a hard ceiling on concurrent sandboxes and their resources, whatever the workers think.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: codefactory-sandboxes
+  labels:
+    app.kubernetes.io/part-of: codefactory
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: sandboxes
+  namespace: codefactory-sandboxes
+  labels:
+    app.kubernetes.io/part-of: codefactory
+spec:
+  hard:
+    pods: "40"
+    limits.cpu: "80"
+    limits.memory: 160Gi
+    requests.ephemeral-storage: 800Gi

@@ -1,0 +1,142 @@
+# Code Factory on one Docker host: Postgres, migrations, API, worker (sandboxes as sibling containers), and the egress
+# proxy for the allowlist network mode. See deploy/README.md.
+#
+#   docker compose -f deploy/docker-compose.yml up -d --build                       # open network mode
+#   docker compose -f deploy/docker-compose.yml --profile allowlist up -d --build   # with the egress proxy
+#
+# Secrets come from deploy/.env (copy deploy/.env.example); nothing secret is written here. The default Postgres
+# password below is a local-only placeholder: set POSTGRES_PASSWORD in deploy/.env for anything else.
+
+name: codefactory
+
+x-database-url: &database-url postgresql+asyncpg://codefactory:${POSTGRES_PASSWORD:-local-dev-only-change-me}@postgres:5432/codefactory
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:size=512m
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: codefactory
+      POSTGRES_USER: codefactory
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-only-change-me}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Published on 127.0.0.1 only: the worker runs with the host's network (see worker) and connects here.
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codefactory -d codefactory"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    image: codefactory-api:local
+    build:
+      context: ..
+      dockerfile: deploy/api.Dockerfile
+    command: ["python", "-m", "codefactory.store.migrate"]
+    environment:
+      CF_DATABASE_URL: *database-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    <<: *hardening
+
+  api:
+    image: codefactory-api:local
+    build:
+      context: ..
+      dockerfile: deploy/api.Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CF_DATABASE_URL: *database-url
+      CF_LOG_FORMAT: json
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped
+    <<: *hardening
+
+  worker:
+    image: codefactory-worker:local
+    build:
+      context: ..
+      dockerfile: deploy/worker.Dockerfile
+      secrets:
+        - github_token
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CF_DATABASE_URL: postgresql+asyncpg://codefactory:${POSTGRES_PASSWORD:-local-dev-only-change-me}@127.0.0.1:${POSTGRES_PORT:-5432}/codefactory
+      CF_SANDBOX_PROVIDER: docker
+      CF_SANDBOX_IMAGE: ${CF_SANDBOX_IMAGE:-codefactory-sandbox:local}
+      CF_SANDBOX_NETWORK: ${CF_SANDBOX_NETWORK:-open}
+      CF_WARM_POOL_SIZE: ${CF_WARM_POOL_SIZE:-0}
+      CF_ARTIFACTS_DIR: /data/runs
+      CF_LOG_FORMAT: json
+    # The Docker driver publishes each sandbox's port on the host's 127.0.0.1 and returns that URL, so the worker
+    # must share the host's network namespace to reach it. Linux hosts (or Docker Desktop with host networking).
+    network_mode: host
+    volumes:
+      # Full control of the host's Docker daemon: equivalent to root on this host. Run only on a dedicated host.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - artifacts:/data
+    # The socket is usually root:docker 660. Set DOCKER_GID to its group id: stat -c %g /var/run/docker.sock
+    group_add:
+      - "${DOCKER_GID:-0}"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    # Give running tasks time to release their jobs on shutdown.
+    stop_grace_period: 2m
+    restart: unless-stopped
+    <<: *hardening
+
+  # The allowlist network mode's egress proxy (owned by WS-P: sandbox-image/egress-proxy/). Only started with
+  # --profile allowlist. Sandboxes in allowlist mode join only the internal network below and reach the internet
+  # through this proxy.
+  egress-proxy:
+    profiles: [allowlist]
+    image: codefactory-egress-proxy:local
+    build:
+      context: ../sandbox-image/egress-proxy
+    env_file:
+      - path: .env
+        required: false
+    networks:
+      - default
+      - sandboxes
+    restart: unless-stopped
+    <<: *hardening
+
+networks:
+  sandboxes:
+    name: codefactory-sandboxes
+    internal: true
+
+volumes:
+  pgdata:
+  artifacts:
+
+secrets:
+  github_token:
+    environment: GITHUB_TOKEN

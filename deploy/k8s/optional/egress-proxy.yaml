@@ -1,0 +1,97 @@
+# Egress proxy for CF_SANDBOX_NETWORK=allowlist on Kubernetes. Sandboxes in allowlist mode may only reach DNS, their
+# worker's model proxy and this proxy (their NetworkPolicy), and get HTTP(S)_PROXY pointing here. The proxy image and
+# its configuration are WS-P's (sandbox-image/egress-proxy/); the env names below must match that README.
+# Configure the worker with:
+#   KubernetesOptions(egress_proxy=EgressProxy(url="http://codefactory-egress-proxy.codefactory.svc:3128",
+#                     pods=PeerSelector("codefactory", {"app.kubernetes.io/name": "codefactory-egress-proxy"})))
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: codefactory-egress-proxy
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/name: codefactory-egress-proxy
+    app.kubernetes.io/part-of: codefactory
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: codefactory-egress-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: codefactory-egress-proxy
+        app.kubernetes.io/part-of: codefactory
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: proxy
+          image: registry.example.com/codefactory-egress-proxy:0.1.0
+          ports:
+            - name: proxy
+              containerPort: 3128
+          envFrom:
+            - configMapRef:
+                name: codefactory-config
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: codefactory-egress-proxy
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/name: codefactory-egress-proxy
+    app.kubernetes.io/part-of: codefactory
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: codefactory-egress-proxy
+  ports:
+    - name: proxy
+      port: 3128
+      targetPort: proxy
+---
+# Only sandboxes may use the proxy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: codefactory-egress-proxy
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/part-of: codefactory
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: codefactory-egress-proxy
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: codefactory-sandboxes
+          podSelector:
+            matchLabels:
+              codefactory.managed: "true"
+      ports:
+        - protocol: TCP
+          port: 3128

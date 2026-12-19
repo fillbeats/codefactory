@@ -1,0 +1,42 @@
+# syntax=docker/dockerfile:1.7
+# Code Factory API image: FastAPI on uvicorn (D-14). Installs only codefactory-api and its dependencies (contracts,
+# core, store): no OpenHands, no Docker SDK, no git. Also runs the database migrations (deploy/k8s/migrations-job.yaml).
+#
+# Build from the repository root:
+#   docker build -f deploy/api.Dockerfile -t codefactory-api:local .
+# The build context is filtered by deploy/api.Dockerfile.dockerignore.
+
+ARG PYTHON_IMAGE=python:3.12-slim-bookworm
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13
+
+FROM ${UV_IMAGE} AS uv
+
+# ---------------------------------------------------------------------------------------------------------------- build
+FROM ${PYTHON_IMAGE} AS build
+COPY --from=uv /uv /usr/local/bin/uv
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON=/usr/local/bin/python3.12 \
+    UV_PROJECT_ENVIRONMENT=/app/.venv
+# The whole workspace is bind-mounted (uv needs every member's pyproject.toml); nothing of it stays in the image.
+# --no-editable installs the workspace packages into the venv, so the runtime stage needs only /app/.venv.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=.,target=/src,rw \
+    cd /src && uv sync --frozen --no-dev --no-editable --package codefactory-api
+
+# -------------------------------------------------------------------------------------------------------------- runtime
+FROM ${PYTHON_IMAGE}
+RUN groupadd --system --gid 10001 codefactory \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /home/codefactory --create-home codefactory
+# Root-owned and read-only for the service user.
+COPY --from=build /app/.venv /app/.venv
+ENV PATH=/app/.venv/bin:${PATH} \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    CF_LOG_FORMAT=json
+# Configuration comes from the environment only (D-12): the working directory holds no .env and no profiles.
+WORKDIR /home/codefactory
+USER 10001:10001
+EXPOSE 8080
+CMD ["python", "-m", "codefactory.api"]

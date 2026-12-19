@@ -7,6 +7,9 @@ dependencies = [
     "codefactory-contracts",
     "codefactory-core",
     "docker>=7.1,<8",
+    # Kubernetes driver: plain REST calls, kubeconfig parsing.
+    "httpx>=0.28",
+    "pyyaml>=6.0",
 ]
 
 [build-system]
