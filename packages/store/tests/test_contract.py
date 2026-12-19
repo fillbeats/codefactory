@@ -1,0 +1,510 @@
+"""The ``TaskStore`` contract (``codefactory.store.base``), run against every store: memory always, Postgres under
+``-m docker`` (see ``conftest.py``). A store that passes this file behaves the way the API and worker expect."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from codefactory.contracts import (
+    Delivery,
+    DeliveryResult,
+    ErrorInfo,
+    GitHubRepoSource,
+    LocalRepoSource,
+    RunMetrics,
+    RunResult,
+    TaskEvent,
+    TaskEventKind,
+    TaskSpec,
+    TaskStatus,
+)
+from codefactory.core import new_id
+from codefactory.core.testing import FakeClock
+from codefactory.store import TaskCounts, TaskStore
+
+
+def gh_spec(repository: str = "acme/web", *, user: str = "user-a") -> TaskSpec:
+    return TaskSpec(
+        id=new_id(),
+        prompt="Add a dark mode toggle",
+        repo=GitHubRepoSource(repository=repository, user_id=user, connection_id="conn-1"),
+        delivery=Delivery(mode="pull_request"),
+        checks=["npm test"],
+    )
+
+
+def local_spec() -> TaskSpec:
+    return TaskSpec(id=new_id(), prompt="Fix the bug", repo=LocalRepoSource(path="/tmp/repo"))  # noqa: S108
+
+
+def event(task_id: str, seq: int, summary: str = "step", **data: object) -> TaskEvent:
+    return TaskEvent(
+        task_id=task_id,
+        seq=seq,
+        at=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=seq),
+        kind=TaskEventKind.status,
+        summary=summary,
+        data=dict(data),
+    )
+
+
+def run_result(task_id: str, status: TaskStatus = TaskStatus.succeeded) -> RunResult:
+    return RunResult(
+        task_id=task_id,
+        status=status,
+        agent_finished=True,
+        summary="Added the toggle.",
+        diff_stats=None,
+        checks=[],
+        metrics=RunMetrics(
+            duration_s=12.5,
+            agent_duration_s=10.0,
+            iterations=7,
+            prompt_tokens=1000,
+            completion_tokens=200,
+            cost_usd=0.04,
+            model="test-model",
+        ),
+        error=None if status is TaskStatus.succeeded else ErrorInfo(code="checks_failed", message="Checks failed."),
+        artifacts_path="/tmp/artifacts",  # noqa: S108
+        delivery=DeliveryResult(
+            branch="codefactory/dark-mode-0123abcd",
+            base_branch="main",
+            base_sha="a" * 40,
+            commit_sha="b" * 40,
+            bundle_artifact="delivery.bundle",
+        ),
+    )
+
+
+async def create(store: TaskStore, spec: TaskSpec | None = None, *, owner: str = "user-a", **kw: str) -> str:
+    record = await store.create_task(spec or gh_spec(user=owner), owner=owner, title="Dark mode", **kw)
+    return record.id
+
+
+# ------------------------------------------------------------------------------------------------------------ tasks
+
+
+async def test_create_stores_a_queued_task_and_enqueues_its_run_job(store: TaskStore, clock: FakeClock) -> None:
+    spec = gh_spec()
+    record = await store.create_task(spec, owner="user-a", title="Dark mode", chat_id="chat-1", call_id="call-1")
+
+    assert record.id == spec.id
+    assert record.status is TaskStatus.queued
+    assert record.owner == "user-a"
+    assert record.title == "Dark mode"
+    assert record.spec == spec
+    assert record.created_at == record.updated_at == clock.now()
+    assert record.started_at is None and record.finished_at is None
+    assert record.result is None and record.delivery is None and record.error is None
+    assert record.cancel_requested is False and record.last_event_seq == 0
+    assert await store.get_task(spec.id) == record
+    assert await store.pending_jobs() == 1
+    job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert job is not None
+    assert (job.task_id, job.owner, job.kind, job.attempts) == (spec.id, "user-a", "run", 1)
+
+
+async def test_create_is_idempotent_on_owner_and_call_id(store: TaskStore) -> None:
+    first = await store.create_task(gh_spec(), owner="user-a", title="One", call_id="call-1")
+    again = await store.create_task(gh_spec(), owner="user-a", title="Two", call_id="call-1")
+    other_owner = await store.create_task(gh_spec(user="user-b"), owner="user-b", title="Three", call_id="call-1")
+    no_call_1 = await store.create_task(gh_spec(), owner="user-a", title="Four")
+    no_call_2 = await store.create_task(gh_spec(), owner="user-a", title="Five")
+
+    assert again == first
+    assert len({first.id, other_owner.id, no_call_1.id, no_call_2.id}) == 4
+    assert await store.pending_jobs() == 4  # the retried call enqueued nothing
+
+
+async def test_create_rejects_a_reused_task_id(store: TaskStore) -> None:
+    spec = gh_spec()
+    await store.create_task(spec, owner="user-a", title="One")
+    with pytest.raises(ValueError, match="already exists"):
+        await store.create_task(spec, owner="user-a", title="Again")
+    assert await store.pending_jobs() == 1
+
+
+async def test_get_unknown_task_is_none(store: TaskStore) -> None:
+    assert await store.get_task("no-such-task") is None
+
+
+async def test_list_tasks_newest_first_filtered_by_owner_and_repository(store: TaskStore, clock: FakeClock) -> None:
+    a1 = await create(store, gh_spec("acme/web"))
+    clock.advance(1)
+    a2 = await create(store, gh_spec("acme/api"))
+    clock.advance(1)
+    a3 = await create(store, local_spec())
+    clock.advance(1)
+    await create(store, gh_spec("acme/web", user="user-b"), owner="user-b")
+
+    assert [r.id for r in await store.list_tasks(owner="user-a")] == [a3, a2, a1]
+    assert [r.id for r in await store.list_tasks(owner="user-a", repository="acme/web")] == [a1]
+    assert [r.id for r in await store.list_tasks(owner="user-a", limit=2)] == [a3, a2]
+    assert await store.list_tasks(owner="nobody") == []
+
+
+async def test_list_tasks_breaks_time_ties_by_id(store: TaskStore) -> None:
+    ids = [await create(store) for _ in range(3)]  # same clock time; UUIDv7 ids sort in creation order
+    assert [r.id for r in await store.list_tasks(owner="user-a")] == list(reversed(ids))
+
+
+async def test_update_task_sets_started_once_and_finished_on_terminal(store: TaskStore, clock: FakeClock) -> None:
+    task_id = await create(store)
+    clock.advance(5)
+    started = await store.update_task(task_id, status=TaskStatus.provisioning)
+    assert started.status is TaskStatus.provisioning
+    assert started.started_at == clock.now() == started.updated_at
+    assert started.finished_at is None
+
+    clock.advance(5)
+    running = await store.update_task(task_id, status=TaskStatus.running_agent)
+    assert running.started_at == started.started_at
+    assert running.updated_at == clock.now()
+
+    clock.advance(5)
+    result = run_result(task_id, TaskStatus.failed)
+    failed = await store.update_task(
+        task_id, status=TaskStatus.failed, result=result, error=ErrorInfo(code="checks_failed", message="No.")
+    )
+    assert failed.finished_at == clock.now()
+    assert failed.result == result
+    assert failed.error == ErrorInfo(code="checks_failed", message="No.")
+    assert await store.get_task(task_id) == failed
+
+
+async def test_update_task_changes_only_given_fields(store: TaskStore) -> None:
+    task_id = await create(store)
+    result = run_result(task_id)
+    assert result.delivery is not None
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval, result=result, delivery=result.delivery)
+    error = ErrorInfo(code="broker_unavailable", message="Try again.")
+    with_error = await store.update_task(task_id, error=error)
+    assert with_error.status is TaskStatus.awaiting_approval
+    assert with_error.result == result
+    assert with_error.delivery == result.delivery
+    assert with_error.error == error
+
+    cleared = await store.update_task(task_id, clear_error=True)
+    assert cleared.error is None
+    assert cleared.result == result
+
+    pushed = result.delivery.model_copy(update={"pushed": True, "pr_url": "https://github.com/acme/web/pull/7"})
+    updated = await store.update_task(task_id, delivery=pushed)
+    assert updated.delivery == pushed
+
+
+async def test_update_unknown_task_raises_key_error(store: TaskStore) -> None:
+    with pytest.raises(KeyError):
+        await store.update_task("no-such-task", status=TaskStatus.failed)
+
+
+async def test_cancel_queued_task_cancels_at_once_and_drops_its_job(store: TaskStore, clock: FakeClock) -> None:
+    task_id = await create(store)
+    clock.advance(3)
+    record = await store.request_cancel(task_id)
+    assert record.status is TaskStatus.cancelled
+    assert record.finished_at == clock.now()
+    assert record.error is not None and record.error.code == "cancelled"
+    assert await store.pending_jobs() == 0
+    assert await store.claim_job(worker_id="w1", lease_s=30, per_user_running=5) is None
+
+
+async def test_cancel_awaiting_approval_cancels_at_once(store: TaskStore) -> None:
+    task_id = await create(store)
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval)
+    assert (await store.request_cancel(task_id)).status is TaskStatus.cancelled
+
+
+async def test_cancel_running_task_only_flags_it(store: TaskStore) -> None:
+    task_id = await create(store)
+    job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert job is not None
+    await store.update_task(task_id, status=TaskStatus.running_agent)
+    record = await store.request_cancel(task_id)
+    assert record.status is TaskStatus.running_agent
+    assert record.cancel_requested is True
+    assert await store.renew_lease(job.id, worker_id="w1", lease_s=30)  # the worker's job is untouched
+    assert (await store.request_cancel(task_id)).cancel_requested is True
+
+
+async def test_cancel_terminal_task_changes_nothing(store: TaskStore) -> None:
+    task_id = await create(store)
+    done = await store.update_task(task_id, status=TaskStatus.succeeded)
+    assert await store.request_cancel(task_id) == done
+
+
+async def test_cancel_unknown_task_raises_key_error(store: TaskStore) -> None:
+    with pytest.raises(KeyError):
+        await store.request_cancel("no-such-task")
+
+
+async def test_approve_moves_to_pushing_and_enqueues_deliver_once(store: TaskStore, clock: FakeClock) -> None:
+    task_id = await create(store)
+    run_job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert run_job is not None
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval)
+    await store.complete_job(run_job.id, worker_id="w1")
+    clock.advance(10)
+
+    approved = await store.approve(task_id)
+    assert approved.status is TaskStatus.pushing
+    assert approved.updated_at == clock.now()
+    again = await store.approve(task_id)
+    assert again.status is TaskStatus.pushing
+    assert await store.pending_jobs() == 1
+    job = await store.claim_job(worker_id="w2", lease_s=30, per_user_running=1)
+    assert job is not None and job.kind == "deliver" and job.task_id == task_id
+
+
+async def test_approve_in_other_status_changes_nothing(store: TaskStore) -> None:
+    task_id = await create(store)
+    queued = await store.get_task(task_id)
+    assert await store.approve(task_id) == queued
+    assert await store.pending_jobs() == 1
+
+
+async def test_approve_unknown_task_raises_key_error(store: TaskStore) -> None:
+    with pytest.raises(KeyError):
+        await store.approve("no-such-task")
+
+
+# ------------------------------------------------------------------------------------------------------------ events
+
+
+async def test_events_are_idempotent_ordered_and_track_last_seq(store: TaskStore) -> None:
+    task_id = await create(store)
+    await store.append_events(task_id, [event(task_id, 1, "one"), event(task_id, 2, "two", n=2, nested={"a": [1]})])
+    await store.append_events(task_id, [event(task_id, 2, "two again"), event(task_id, 3, "three")])
+    await store.append_events(task_id, [event(task_id, 1, "late duplicate")])
+
+    events = await store.list_events(task_id)
+    assert [(e.seq, e.summary) for e in events] == [(1, "one"), (2, "two"), (3, "three")]
+    assert events[1].data == {"n": 2, "nested": {"a": [1]}}
+    assert events[0] == event(task_id, 1, "one")
+    record = await store.get_task(task_id)
+    assert record is not None and record.last_event_seq == 3
+
+
+async def test_list_events_after_seq_and_limit(store: TaskStore) -> None:
+    task_id = await create(store)
+    await store.append_events(task_id, [event(task_id, seq) for seq in range(1, 11)])
+    assert [e.seq for e in await store.list_events(task_id, after_seq=7)] == [8, 9, 10]
+    assert [e.seq for e in await store.list_events(task_id, after_seq=2, limit=3)] == [3, 4, 5]
+    assert await store.list_events(task_id, after_seq=10) == []
+    assert await store.list_events("other-task") == []
+
+
+async def test_append_events_keeps_highest_seq_when_batches_arrive_out_of_order(store: TaskStore) -> None:
+    task_id = await create(store)
+    await store.append_events(task_id, [event(task_id, 5)])
+    await store.append_events(task_id, [event(task_id, 2)])
+    await store.append_events(task_id, [])
+    record = await store.get_task(task_id)
+    assert record is not None and record.last_event_seq == 5
+
+
+async def test_append_events_rejects_unknown_task_and_foreign_events(store: TaskStore) -> None:
+    task_id = await create(store)
+    with pytest.raises(KeyError):
+        await store.append_events("no-such-task", [event("no-such-task", 1)])
+    with pytest.raises(ValueError, match="another task"):
+        await store.append_events(task_id, [event("other-task", 1)])
+
+
+# ------------------------------------------------------------------------------------------------------------ queue
+
+
+async def test_claim_returns_none_when_empty(store: TaskStore) -> None:
+    assert await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1) is None
+
+
+async def test_claim_is_oldest_first_and_leased(store: TaskStore, clock: FakeClock) -> None:
+    first = await create(store, owner="user-a")
+    clock.advance(1)
+    second = await create(store, owner="user-b")
+    job1 = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    job2 = await store.claim_job(worker_id="w2", lease_s=60, per_user_running=1)
+    assert job1 is not None and job2 is not None
+    assert (job1.task_id, job2.task_id) == (first, second)
+    assert job1.lease_until == clock.now() + timedelta(seconds=30)
+    assert job2.lease_until == clock.now() + timedelta(seconds=60)
+    assert await store.claim_job(worker_id="w3", lease_s=30, per_user_running=1) is None
+    assert await store.pending_jobs() == 0
+
+
+async def test_claim_skips_owners_at_their_running_limit(store: TaskStore, clock: FakeClock) -> None:
+    a1 = await create(store, owner="user-a")
+    clock.advance(1)
+    a2 = await create(store, owner="user-a")
+    clock.advance(1)
+    b1 = await create(store, owner="user-b")
+
+    job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert job is not None and job.task_id == a1
+    # a1's job is held but its task is still queued: it already counts against user-a.
+    job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert job is not None and job.task_id == b1
+    assert await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1) is None
+    # With a higher limit user-a's second task may start.
+    job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=2)
+    assert job is not None and job.task_id == a2
+
+
+async def test_running_status_counts_against_the_owner_after_the_job_is_done(store: TaskStore) -> None:
+    first = await create(store, owner="user-a")
+    await create(store, owner="user-a")
+    job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert job is not None and job.task_id == first
+    await store.update_task(first, status=TaskStatus.pushing)
+    await store.complete_job(job.id, worker_id="w1")
+    assert await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1) is None
+    await store.update_task(first, status=TaskStatus.succeeded)
+    assert await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1) is not None
+
+
+async def test_deliver_jobs_ignore_the_running_limit(store: TaskStore) -> None:
+    task_id = await create(store, owner="user-a")
+    run_job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert run_job is not None
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval)
+    await store.complete_job(run_job.id, worker_id="w1")
+    await create(store, owner="user-a")  # a second running task for user-a
+    second = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert second is not None and second.kind == "run"
+
+    await store.approve(task_id)  # task is now pushing, user-a is over the limit
+    deliver = await store.claim_job(worker_id="w2", lease_s=30, per_user_running=1)
+    assert deliver is not None and deliver.kind == "deliver" and deliver.task_id == task_id
+
+
+async def test_renew_lease_only_for_the_holder_and_before_expiry(store: TaskStore, clock: FakeClock) -> None:
+    await create(store)
+    job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert job is not None
+    clock.advance(20)
+    assert await store.renew_lease(job.id, worker_id="w1", lease_s=30)
+    assert not await store.renew_lease(job.id, worker_id="w2", lease_s=30)
+    clock.advance(29)
+    assert await store.renew_lease(job.id, worker_id="w1", lease_s=30)  # renewed at t=20 until t=50, now until t=79
+    clock.advance(31)
+    assert not await store.renew_lease(job.id, worker_id="w1", lease_s=30)  # lost
+    assert not await store.renew_lease("no-such-job", worker_id="w1", lease_s=30)
+
+
+async def test_complete_job_removes_it_only_for_its_holder(store: TaskStore) -> None:
+    await create(store)
+    job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert job is not None
+    await store.complete_job(job.id, worker_id="w2")
+    assert await store.renew_lease(job.id, worker_id="w1", lease_s=30)
+    await store.complete_job(job.id, worker_id="w1")
+    assert not await store.renew_lease(job.id, worker_id="w1", lease_s=30)
+    assert await store.pending_jobs() == 0
+    await store.complete_job(job.id, worker_id="w1")  # twice is fine
+
+
+async def test_release_job_makes_it_claimable_after_the_delay(store: TaskStore, clock: FakeClock) -> None:
+    await create(store)
+    job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert job is not None
+    await store.release_job(job.id, worker_id="w2", retry_in_s=0)  # not the holder: ignored
+    assert await store.pending_jobs() == 0
+    await store.release_job(job.id, worker_id="w1", retry_in_s=10)
+    assert await store.pending_jobs() == 1
+    assert not await store.renew_lease(job.id, worker_id="w1", lease_s=30)
+    assert await store.claim_job(worker_id="w2", lease_s=30, per_user_running=1) is None
+    clock.advance(10)
+    again = await store.claim_job(worker_id="w2", lease_s=30, per_user_running=1)
+    assert again is not None and again.id == job.id and again.attempts == 2
+
+
+async def test_expired_jobs_requeue_and_drop(store: TaskStore, clock: FakeClock) -> None:
+    first = await create(store, owner="user-a")
+    second = await create(store, owner="user-b")
+    job1 = await store.claim_job(worker_id="w1", lease_s=10, per_user_running=1)
+    job2 = await store.claim_job(worker_id="w2", lease_s=20, per_user_running=1)
+    assert job1 is not None and job2 is not None
+    assert await store.expired_jobs() == []
+    clock.advance(15)
+    expired = await store.expired_jobs()
+    assert [j.id for j in expired] == [job1.id]
+    assert expired[0].task_id == first and expired[0].attempts == 1
+    clock.advance(10)
+    assert [j.id for j in await store.expired_jobs()] == [job1.id, job2.id]
+    assert [j.id for j in await store.expired_jobs(limit=1)] == [job1.id]
+
+    await store.requeue_job(job1.id, retry_in_s=5)
+    await store.drop_job(job2.id)
+    assert await store.expired_jobs() == []
+    assert await store.pending_jobs() == 1
+    assert await store.claim_job(worker_id="w3", lease_s=10, per_user_running=1) is None
+    clock.advance(5)
+    retried = await store.claim_job(worker_id="w3", lease_s=10, per_user_running=1)
+    assert retried is not None and retried.id == job1.id and retried.attempts == 2
+    assert await store.claim_job(worker_id="w3", lease_s=10, per_user_running=1) is None
+    record = await store.get_task(second)
+    assert record is not None and record.status is TaskStatus.queued  # dropping a job leaves the task alone
+
+
+async def test_pending_jobs_counts_unclaimed_jobs(store: TaskStore) -> None:
+    assert await store.pending_jobs() == 0
+    for owner in ("user-a", "user-b", "user-c"):
+        await create(store, owner=owner)
+    assert await store.pending_jobs() == 3
+    await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
+    assert await store.pending_jobs() == 2
+
+
+# ------------------------------------------------------------------------------------------------------------ approvals
+
+
+async def test_stale_approvals(store: TaskStore, clock: FakeClock) -> None:
+    old = await create(store)
+    await store.update_task(old, status=TaskStatus.awaiting_approval)
+    clock.advance(3600)
+    fresh = await create(store)
+    await store.update_task(fresh, status=TaskStatus.awaiting_approval)
+    running = await create(store)
+    await store.update_task(running, status=TaskStatus.running_agent)
+
+    cutoff = clock.now() - timedelta(seconds=60)
+    assert [r.id for r in await store.stale_approvals(older_than=cutoff)] == [old]
+    assert [r.id for r in await store.stale_approvals(older_than=clock.now() + timedelta(seconds=1))] == [old, fresh]
+    assert [r.id for r in await store.stale_approvals(older_than=clock.now() + timedelta(seconds=1), limit=1)] == [old]
+
+
+# ------------------------------------------------------------------------------------------------------------ secrets
+
+
+async def test_secrets_round_trip_per_workspace(store: TaskStore) -> None:
+    await store.put_secret(owner="user-a", repository="acme/web", name="NPM_TOKEN", ciphertext=b"\x00cipher-1")
+    await store.put_secret(owner="user-a", repository="acme/web", name="API_URL", ciphertext=b"cipher-2")
+    await store.put_secret(owner="user-a", repository="acme/api", name="NPM_TOKEN", ciphertext=b"cipher-3")
+    await store.put_secret(owner="user-b", repository="acme/web", name="NPM_TOKEN", ciphertext=b"cipher-4")
+    await store.put_secret(owner="user-a", repository="acme/web", name="NPM_TOKEN", ciphertext=b"cipher-5")
+
+    assert await store.list_secret_names(owner="user-a", repository="acme/web") == ["API_URL", "NPM_TOKEN"]
+    assert await store.get_secrets(owner="user-a", repository="acme/web") == {
+        "API_URL": b"cipher-2",
+        "NPM_TOKEN": b"cipher-5",
+    }
+    assert await store.get_secrets(owner="user-b", repository="acme/web") == {"NPM_TOKEN": b"cipher-4"}
+    assert await store.delete_secret(owner="user-a", repository="acme/web", name="NPM_TOKEN")
+    assert not await store.delete_secret(owner="user-a", repository="acme/web", name="NPM_TOKEN")
+    assert await store.list_secret_names(owner="user-a", repository="acme/web") == ["API_URL"]
+    assert await store.get_secrets(owner="nobody", repository="acme/web") == {}
+
+
+# ------------------------------------------------------------------------------------------------------------ extras
+
+
+async def test_count_tasks_by_status(store: TaskStore) -> None:
+    assert isinstance(store, TaskCounts)
+    assert await store.count_tasks_by_status() == {}
+    first = await create(store)
+    await create(store)
+    await store.update_task(first, status=TaskStatus.failed)
+    assert await store.count_tasks_by_status() == {TaskStatus.queued: 1, TaskStatus.failed: 1}
