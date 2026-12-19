@@ -37,6 +37,8 @@ jobs:
       - run: uv sync --frozen
       - name: Build and smoke-test the sandbox image
         run: sandbox-image/build.sh && sandbox-image/smoke.sh
+      - name: Build the egress proxy image (network allow-list tests)
+        run: sandbox-image/egress-proxy/build.sh
       - run: make test-docker
       - name: Verify the eval benchmark (fixtures, hidden checks, reference solutions)
         run: uv run --no-project --with pyyaml python evals/verify.py

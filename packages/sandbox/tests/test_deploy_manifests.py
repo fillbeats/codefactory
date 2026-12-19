@@ -198,6 +198,17 @@ def test_dockerfiles_run_as_non_root_and_start_the_apps() -> None:
     for app in ("api", "worker"):
         text = (DEPLOY / f"{app}.Dockerfile").read_text()
         assert "USER 10001:10001" in text
-        assert f'CMD ["python", "-m", "codefactory.{app}"]' in text
+        assert f'CMD ["python", "-m", "codefactory.{app}"' in text
         assert "--frozen" in text
         assert (DEPLOY / f"{app}.Dockerfile.dockerignore").is_file()
+
+
+def test_the_api_container_listens_where_compose_and_kubernetes_send_traffic() -> None:
+    """``python -m codefactory.api`` defaults to 127.0.0.1:8780 for local use; the image must override both."""
+    cmd = next(line for line in (DEPLOY / "api.Dockerfile").read_text().splitlines() if line.startswith("CMD"))
+    assert '"--host", "0.0.0.0"' in cmd and '"--port", "8080"' in cmd
+    api = next(d for d in documents(DEPLOY / "k8s" / "api.yaml") if d.get("kind") == "Deployment")
+    ports = api["spec"]["template"]["spec"]["containers"][0]["ports"]
+    assert [p["containerPort"] for p in ports] == [8080]
+    compose = yaml.safe_load((DEPLOY / "docker-compose.yml").read_text())
+    assert any(str(p).endswith(":8080") for p in compose["services"]["api"]["ports"])

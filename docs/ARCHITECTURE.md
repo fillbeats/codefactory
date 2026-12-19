@@ -214,12 +214,14 @@ on all stored events, and treating repository content as untrusted input (prompt
 
 ## 9. Roadmap
 
-| Step | Builds | Proves |
-|---|---|---|
-| 0 | Repo foundation: workspace, tooling, CI, contracts, core | Agents can work in the repo safely |
-| 1 | Agent runner: sandbox image, Docker driver, agent adapter, task runner, `cf run`, `cf eval` | The beats agent on a Vizhi model can finish real coding tasks; cost and time per task |
-| 2 | Git service and worker skeleton: clone from GitHub with a broker token, branch, commit, push | Task → branch on a real repo |
-| 3 | API, queue, Postgres, events | Tasks over HTTP, queued, watchable |
-| 4 | Superfill integration: signed requests, `code_factory__*` tools, task cards | Usable from chat on web and mobile |
-| 5 | Safety: checks gate, approval, secrets vault, reaper, network allow-list, model access proxy | Ready for real users |
-| 6 | Scale: Kubernetes provider, warm pool, autoscaling | Many users at once |
+| Step | Builds | Proves | Status (2026-12-20) |
+|---|---|---|---|
+| 0 | Repo foundation: workspace, tooling, CI, contracts, core | Agents can work in the repo safely | Done |
+| 1 | Agent runner: sandbox image, Docker driver, agent adapter, task runner, `cf run`, `cf eval` | The beats agent on a Vizhi model can finish real coding tasks; cost and time per task | Built; real-model evals wait for a Vizhi token |
+| 2 | Git service and worker skeleton: clone from GitHub with a broker token, branch, commit, push | Task → branch on a real repo | Built (brief 02, WS-G); tested against a local git server |
+| 3 | API, queue, Postgres, events | Tasks over HTTP, queued, watchable | Built (WS-S, lead: worker) |
+| 4 | Superfill integration: signed requests, `code_factory__*` tools, task cards | Usable from chat on web and mobile | Built (WS-U, Superfill branch `code-factory-step4`) |
+| 5 | Safety: checks gate, approval, secrets vault, reaper, network allow-list, model access proxy | Ready for real users | Built (WS-P, lead) |
+| 6 | Scale: Kubernetes provider, warm pool, autoscaling | Many users at once | Built (WS-K); not run on a real cluster |
+
+How to run all of it: [`RUNNING.md`](RUNNING.md). What is verified and what is not: its §6.

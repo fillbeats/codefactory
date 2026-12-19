@@ -15,6 +15,9 @@ is being built as described in [`docs/briefs/01-foundation-and-agent-runner.md`]
 | [`docs/handoffs/`](docs/handoffs/) | Status, decisions and requests from each workstream |
 | [`AGENTS.md`](AGENTS.md) | Rules for coding agents working in this repository |
 
+Turning on the whole product (API, worker, Superfill, GitHub App, Vizhi): [`docs/RUNNING.md`](docs/RUNNING.md).
+Deployment: [`deploy/README.md`](deploy/README.md).
+
 ## Setup
 
 You need:

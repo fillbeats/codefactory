@@ -1,0 +1,98 @@
+# Running Code Factory with Superfill
+
+This is the checklist for turning it on: what to create, where each value goes, and how to try it end to end.
+Deployment options (Compose, Kubernetes) are in [`deploy/README.md`](../deploy/README.md).
+
+## 1. What runs where
+
+```
+Superfill (web + mobile) ──signed POST /tools/<name>──► codefactory API ──► Postgres (tasks, events, jobs, secrets)
+        ▲                                                                       ▲
+        └── POST /api/internal/github/token ◄── codefactory worker ─────────────┘
+                (short-lived GitHub tokens)          │  runs one sandbox per task (Docker or Kubernetes)
+                                                     ├─► Vizhi (directly, or through the model proxy)
+                                                     └─► GitHub (clone in the sandbox; push and PR from the worker)
+```
+
+## 2. Credentials to create (once)
+
+| What | Where to get it | Put it in |
+|---|---|---|
+| **Dedicated Vizhi token** for Code Factory (never the production key) and 1–3 model names | Vizhi | Code Factory: `CF_VIZHI_BASE_URL`, `CF_VIZHI_API_KEY`; model name in `profiles/default.yaml` (`model:` and its prices) |
+| **GitHub App** (Contents, Pull requests, Workflows: read/write; Metadata, Checks, Commit statuses, Deployments: read), installed on a test repository | github.com → Settings → Developer settings → GitHub Apps | Superfill: `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_WEBHOOK_SECRET` |
+| **Service token** Code Factory uses to ask Superfill for GitHub tokens | `openssl rand -hex 32` | Superfill `INTERNAL_SERVICE_TOKEN` = Code Factory `CF_INTERNAL_SERVICE_TOKEN` |
+| **Tool-call signing secret** Superfill uses to sign calls to Code Factory | `openssl rand -hex 32` | Superfill `CODE_FACTORY_SECRET` = Code Factory `CF_SUPERFILL_SECRET` |
+| **Vault key** for workspace secrets (optional) | `uv run cf secrets keygen` | Code Factory `CF_VAULT_KEY` |
+
+Never commit these. Code Factory reads `.env` in this repository's root (git-ignored) or the environment; Superfill
+reads its `.env.local`.
+
+## 3. Code Factory settings
+
+```bash
+# codefactory/.env
+CF_VIZHI_BASE_URL=https://<vizhi host>
+CF_VIZHI_API_KEY=<dedicated Code Factory token>
+CF_DATABASE_URL=postgresql://codefactory:<password>@localhost:5432/codefactory
+CF_SUPERFILL_URL=http://localhost:3000            # where the worker reaches Superfill
+CF_INTERNAL_SERVICE_TOKEN=<same as Superfill INTERNAL_SERVICE_TOKEN>
+CF_SUPERFILL_SECRET=<same as Superfill CODE_FACTORY_SECRET>
+# optional
+CF_MODEL_PROXY=true                               # sandboxes get a per-task token, not the Vizhi key (D-16)
+CF_VAULT_KEY=<from cf secrets keygen>
+CF_WORKER_SLOTS=2                                 # tasks per worker; each sandbox reserves ~2 CPU / 4 GB
+CF_PER_USER_RUNNING=1
+```
+
+Then set the model in `profiles/default.yaml` (replace `SET-ME-coding-model-on-vizhi`, add
+`input_cost_per_mtok`/`output_cost_per_mtok` so the budget limit works) and check the machine:
+
+```bash
+uv run cf doctor                   # Docker, image, Vizhi tool calling, profile
+uv run cf run --repo ./evals/fixtures/node-api --task "Add GET /health that returns {\"ok\": true}, with a test"
+uv run cf eval --profile default   # the benchmark: success rate, time and cost per task
+```
+
+## 4. Superfill settings
+
+```bash
+# superfill/.env.local (branch code-factory-step4)
+CODE_FACTORY_URL=http://localhost:8780            # the Code Factory API (python -m codefactory.api; 8080 in containers)
+CODE_FACTORY_SECRET=<same as CF_SUPERFILL_SECRET>
+INTERNAL_SERVICE_TOKEN=<same as CF_INTERNAL_SERVICE_TOKEN>
+GITHUB_APP_ID=…  GITHUB_APP_SLUG=…  GITHUB_APP_CLIENT_ID=…  GITHUB_APP_CLIENT_SECRET=…
+GITHUB_APP_PRIVATE_KEY=…  GITHUB_APP_WEBHOOK_SECRET=…
+```
+
+The Code Factory plugin is offered only when `CODE_FACTORY_URL` and `CODE_FACTORY_SECRET` are set. It uses the
+user's GitHub connection (connect GitHub first in Plugins).
+
+## 5. Start it (one machine)
+
+```bash
+cd codefactory
+sandbox-image/build.sh                              # once: the sandbox image
+docker run -d --name cf-postgres -e POSTGRES_USER=codefactory -e POSTGRES_PASSWORD=<password> \
+  -e POSTGRES_DB=codefactory -p 127.0.0.1:5432:5432 postgres:16-alpine
+uv run python -m codefactory.store.migrate          # create the tables
+uv run python -m codefactory.api                    # the API on 127.0.0.1:8780
+uv run python -m codefactory.worker                 # a worker (another terminal)
+```
+
+In Superfill: install **Code Factory** in Plugins, then in a chat: *"@code-factory add a /health endpoint with a
+test to acme/web"*. Confirm the card; it shows progress, then *"Ready … Say 'approve' to push"*. Say *approve*; the
+card ends with the pull request link. *"cancel it"* stops a task; *"list my code factory tasks"* lists them.
+
+Workspace secrets for checks (for example an npm token):
+`printf '%s' "$NPM_TOKEN" | uv run cf secrets set NPM_TOKEN --owner <superfill user id> --repo acme/web`.
+
+## 6. What is verified and what is not
+
+Verified on this machine (macOS, Docker Desktop): every unit test, every Docker test (sandboxes, clone and
+delivery through a local git server, the model proxy, the network allow-list, Postgres), and the end-to-end test
+`apps/worker/tests/test_end_to_end_docker.py` (signed `create_task` → sandbox run → approval → push → pull request
+against a fake GitHub API), all with the scripted model.
+
+Not verified yet, needs the credentials above: a real Vizhi model (`cf doctor`, `cf eval`), real GitHub (https
+clone with the installation token, push, pull request), Superfill calling the real API, Linux CI, and the
+Kubernetes provider on a real cluster.

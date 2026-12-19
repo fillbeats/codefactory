@@ -39,4 +39,5 @@ ENV PATH=/app/.venv/bin:${PATH} \
 WORKDIR /home/codefactory
 USER 10001:10001
 EXPOSE 8080
-CMD ["python", "-m", "codefactory.api"]
+# Inside the container: every interface (the port is only published where compose/k8s says), port 8080.
+CMD ["python", "-m", "codefactory.api", "--host", "0.0.0.0", "--port", "8080"]
