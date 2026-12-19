@@ -1,0 +1,138 @@
+# Decisions
+
+Each entry records a decision, why it was made, what it costs, and when to look at it again. Add new entries at the
+end with the next number. To change a decision, add a new entry that replaces the old one and mark the old one
+"Replaced by D-n". Do not edit history.
+
+---
+
+## D-1. Python 3.12+, one `uv` workspace monorepo
+
+**Decision.** Code Factory is written in Python (3.12 minimum), as one repository managed with `uv` workspaces.
+Packages live under the `codefactory.*` namespace.
+
+**Why.**
+- The agent engine is the OpenHands SDK in Python. Its Python API is the reference implementation: building the
+  agent (tools, condenser, prompts), `RemoteConversation`, workspaces, events, cost tracking and limits all live
+  there. The TypeScript client in beats is built for the Canvas UI and passes the agent spec through as untyped JSON.
+  We would have to rebuild agent configuration by hand and track upstream changes ourselves.
+- The worker, the part closest to the agent, is the hardest part. It should be in the agent's language.
+- The team already runs Python services (Vizhi and Memora are FastAPI). beats uses `uv` too.
+- One language for the whole service keeps tooling, CI and agent instructions simple.
+
+**Costs.** Superfill is TypeScript, so contracts cross a language boundary. Handled by D-10 (JSON Schema export).
+
+**Revisit when.** Never for the worker. The API could in theory be another language later; it only depends on
+contracts.
+
+## D-2. The OpenHands agent-server (beats) is the agent engine, behind one adapter package
+
+**Decision.** The coding agent is the beats agent-server, running inside each sandbox and driven through the Python
+SDK's `RemoteWorkspace` and `RemoteConversation`. Only `codefactory.agent` may import `openhands.*`.
+
+**Why.** It is a mature coding agent (terminal, file editing, task tracking, context condensing, limits, cost
+tracking, a REST/WebSocket server built for sandboxes). Building our own loop would take months and be worse.
+Keeping it behind one package means an upstream API change, or a change of engine, touches one place.
+
+**Costs.** We follow upstream's release pace for the server and SDK.
+
+**Revisit when.** Upstream changes license or direction, or a far better engine appears. The `AgentSession` boundary
+makes that a contained change.
+
+## D-3. SDK version and agent-server image version are always the same, pinned to one beats commit
+
+**Decision.** `openhands-sdk`, `openhands-tools` and `openhands-workspace` are installed from `fillbeats/beats` at
+one pinned commit, and the sandbox image is built from the agent-server image of the same version. At runtime, the
+runner reads the server's version from `GET /server_info` and refuses to run on a mismatch unless explicitly
+overridden.
+
+**Why.** The SDK serializes the agent spec and reads events. A client and server from different versions fail in
+subtle ways: unknown fields, changed event shapes.
+
+**Costs.** Upgrading means bumping both together and running the evals.
+
+**Revisit when.** Our fork diverges from upstream (custom tools or server changes). Then the sandbox image must be
+built from the fork with beats' own image build instead of being based on the upstream image. The Dockerfile already
+takes the base image as a build argument.
+
+## D-4. Code Factory has its own event vocabulary
+
+**Decision.** OpenHands events are mapped to `TaskEvent` (`codefactory.contracts`) inside `codefactory.agent`.
+Nothing outside that package sees OpenHands event types. Raw events are still saved as an artifact for debugging.
+
+**Why.** Superfill, the mobile app and the database depend on events. They must not break when upstream renames an
+event class or field.
+
+**Costs.** A mapping layer to maintain. Unknown upstream events map to kind `other` and are not shown to users.
+
+## D-5. The orchestrator owns git; the agent never commits or pushes
+
+**Decision.** The agent is told to leave its changes in the working tree. The orchestrator records a baseline before
+the agent starts, then diffs, runs checks, and (from step 2) commits and pushes.
+
+**Why.** Approval before push, clean commit messages, branch policy and auditability all need one owner. It also
+means the agent never needs push credentials during its run (from step 2, tokens are used only by the orchestrator's
+git step).
+
+**Costs.** The agent cannot make several meaningful commits. Acceptable; one reviewed change per task is the
+product.
+
+## D-6. One sandbox per task, repo copied in, no host mounts
+
+**Decision.** Every task gets a fresh container from the sandbox image. The repository is copied into
+`/workspace/project` (step 1: from a local path; step 2: cloned inside the sandbox). No host directories are mounted.
+Containers run as the image's non-root user, with CPU, memory and process limits. The agent server's port is
+published on `127.0.0.1` only. Every container carries labels `codefactory.task_id`, `codefactory.owner` and
+`codefactory.expires_at`.
+
+**Why.** User code is untrusted. A shared or mounted sandbox lets one task affect another, or the host.
+
+**Costs.** Start-up time per task (image pull, copy, dependency install). Warm pools come in step 6.
+
+## D-7. Async interfaces; the synchronous SDK runs in worker threads
+
+**Decision.** Public interfaces (`SandboxProvider`, `RepoSource`, `AgentSession`, `TaskRunner`, sinks) are
+`async`. The OpenHands SDK and the Docker SDK are synchronous; their calls run through `asyncio.to_thread`, and SDK
+callbacks are bridged into an `asyncio.Queue`.
+
+**Why.** The worker and API (steps 2–3) are asyncio services that supervise many tasks at once. Designing async now
+avoids a rewrite.
+
+**Costs.** Care with thread safety at the bridge. Covered by tests with a fake session.
+
+## D-8. Step 1 passes a dedicated Vizhi token into the sandbox (accepted risk)
+
+**Decision.** The agent's model calls happen inside the agent-server, so the LLM settings, including the API key,
+travel in the agent spec to the sandbox. Step 1 uses a **dedicated Code Factory token on Vizhi with its own budget**,
+never Superfill's token, and never logs it.
+
+**Why.** It is how the agent-server works, and it is fine for local, trusted repositories.
+
+**Costs.** Code running in the sandbox could read the token. Not acceptable for user repositories.
+
+**Revisit when.** Step 5, before real users. Replace with a per-task token or a model-access proxy (`ModelAccess`
+interface) so the long-lived key never enters a sandbox.
+
+## D-9. Configuration: settings from the environment, agent profiles as YAML
+
+**Decision.** Process settings come from environment variables with the prefix `CF_`, loaded by pydantic-settings
+in `codefactory.core`. Agent behaviour (model, tools, limits, prompt additions) lives in YAML profiles under
+`profiles/`, validated by the `AgentProfile` contract. Secrets are referenced by environment variable name in
+profiles, never written into them.
+
+**Why.** Trying another model or limit is a profile change, not a code change. The evals compare profiles.
+
+## D-10. Contracts are Pydantic models, exported as JSON Schema for Superfill
+
+**Decision.** The models in `codefactory.contracts` are the single source of truth. From step 4, `cf contracts export`
+writes JSON Schema, and Superfill generates TypeScript types from it, with a test on each side.
+
+**Why.** Two hand-written copies in two languages drift.
+
+## D-11. Queue technology is decided in step 3
+
+**Decision.** No queue in steps 1–2. Step 3 introduces a `TaskQueue` interface and chooses the implementation
+(candidates: a Postgres-based queue, a Redis-based queue, or a durable workflow engine) based on what steps 1–2
+taught about task length, retries and cancellation.
+
+**Why.** Choosing before we know how long tasks run and how they fail would be guessing.

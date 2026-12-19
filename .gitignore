@@ -1,0 +1,19 @@
+# Owned by WS-1 after M1; extend as needed.
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+dist/
+build/
+*.egg-info/
+.DS_Store
+
+# Code Factory local runs and spikes
+.cf/
+scratch/
