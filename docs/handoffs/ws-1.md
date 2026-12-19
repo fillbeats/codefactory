@@ -34,6 +34,10 @@ Owner of: root `pyproject.toml`, `Makefile`, `.github/`, `.python-version`, `.gi
   `new_id()` (UUIDv7, ordered within a millisecond and across threads), `Clock` / `SystemClock`, and
   `codefactory.core.testing.FakeClock`.
 - 106 new unit tests. Contracts are now **frozen** (work plan §5): changes go through a request to WS-1.
+- **Contracts 1.1.0** (additive, on the same branch): `ModelRef.input_cost_per_mtok` / `output_cost_per_mtok`
+  (WS-3 request R1: LiteLLM does not know Vizhi's model names, so without prices cost reads $0 and the budget limit
+  never fires), and `TaskSpec.hidden_checks_dir` plus `HIDDEN_CHECKS_DIRNAME = ".cf-hidden"` (so `cf eval` can hand the
+  benchmark's hidden checks to the runner; see request WS1-R1).
 
 ### What WS-2 and WS-3 should know about M2
 
@@ -78,7 +82,15 @@ Owner of: root `pyproject.toml`, `Makefile`, `.github/`, `.python-version`, `.gi
 
 ## Requests to other workstreams
 
-None yet.
+| Id | To | Request | Why | State |
+|---|---|---|---|---|
+| WS1-R1 | WS-3 | In `TaskRunner`, when `spec.hidden_checks_dir` is set: after the diff is collected and before the checks, upload that directory to `<workdir>/.cf-hidden/` (the name is `HIDDEN_CHECKS_DIRNAME`). It must not appear in `diff.patch`. | WS-2's eval tasks run hidden checks from `.cf-hidden/` (`evals/verify.py` already stages them there); `cf eval` sets the field. | open |
+
+## Requests received
+
+| Id | From | Request | State |
+|---|---|---|---|
+| R1 | WS-3 | `ModelRef.input_cost_per_mtok` / `output_cost_per_mtok`, `CONTRACT_VERSION` minor bump, `cf doctor` warns on a budget without prices | contract done (1.1.0, `ws1-m2-contracts-core`); doctor warning in M6 |
 
 ## Unverified
 

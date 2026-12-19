@@ -3,6 +3,7 @@
 from codefactory.contracts.models import (
     CONTRACT_VERSION,
     DEFAULT_REPO_EXCLUDES,
+    HIDDEN_CHECKS_DIRNAME,
     SUMMARY_MAX_CHARS,
     TERMINAL_STATUSES,
     AgentProfile,
@@ -29,6 +30,7 @@ from codefactory.contracts.models import (
 __all__ = [
     "CONTRACT_VERSION",
     "DEFAULT_REPO_EXCLUDES",
+    "HIDDEN_CHECKS_DIRNAME",
     "SUMMARY_MAX_CHARS",
     "TERMINAL_STATUSES",
     "AgentProfile",

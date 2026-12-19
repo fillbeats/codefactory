@@ -17,10 +17,13 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
-CONTRACT_VERSION = "1.0.0"
+CONTRACT_VERSION = "1.1.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
+
+HIDDEN_CHECKS_DIRNAME = ".cf-hidden"
+"""Directory inside the workdir where ``TaskSpec.hidden_checks_dir`` is staged for the check stage."""
 
 
 class _Input(BaseModel):
@@ -100,6 +103,11 @@ class TaskSpec(_Input):
     checks: list[str] = Field(
         default_factory=list, description="Shell commands run in the repository after the agent finishes."
     )
+    hidden_checks_dir: str | None = Field(
+        default=None,
+        description=f"Absolute local directory copied into <workdir>/{HIDDEN_CHECKS_DIRNAME}/ after the diff is taken "
+        "and before the checks run, so the agent never sees it. Used by the benchmark's hidden checks.",
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -120,6 +128,15 @@ class ModelRef(_Input):
     )
     max_output_tokens: int | None = Field(
         default=None, ge=1, description="Output token cap per call; None uses the default."
+    )
+    input_cost_per_mtok: float | None = Field(
+        default=None,
+        ge=0,
+        description="USD per million input tokens. LiteLLM does not know Vizhi's model names, so without prices cost "
+        "reads as 0 and max_budget_usd can never trigger. None means unknown.",
+    )
+    output_cost_per_mtok: float | None = Field(
+        default=None, ge=0, description="USD per million output tokens. None means unknown."
     )
 
 

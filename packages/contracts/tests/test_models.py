@@ -67,6 +67,8 @@ EXAMPLES: list[BaseModel] = [
     LocalRepoSource(path="/repo"),
     TaskSpec(id=TASK_ID, prompt="Add /health", repo=LocalRepoSource(path="/repo"), checks=["npm test"]),
     ModelRef(model="code-model", temperature=0.2),
+    ModelRef(model="code-model", input_cost_per_mtok=3.0, output_cost_per_mtok=15.0),
+    TaskSpec(id=TASK_ID, prompt="p", repo=LocalRepoSource(path="/r"), hidden_checks_dir="/evals/hidden/x"),
     AgentProfile(name="default", model=ModelRef(model="code-model")),
     NetworkPolicy(),
     SandboxSpec(image="codefactory-sandbox:local", env={"A": "b"}, labels={"x": "y"}),
@@ -142,6 +144,8 @@ def test_models_are_frozen() -> None:
     [
         (Limits, {"max_iterations": 0}),
         (Limits, {"max_budget_usd": -1}),
+        (ModelRef, {"model": "m", "input_cost_per_mtok": -0.5}),
+        (ModelRef, {"model": "m", "output_cost_per_mtok": -1}),
         (TaskSpec, {"id": TASK_ID, "prompt": "", "repo": {"kind": "local", "path": "/r"}}),
         (AgentProfile, {"name": "n", "model": {"model": "m"}, "tools": ["browser"]}),
         (SandboxSpec, {"image": "i", "network": {"mode": "allowlist"}}),
@@ -267,3 +271,30 @@ def test_contracts_import_only_pydantic_and_stdlib() -> None:
             for module in modules:
                 ok = module.split(".")[0] in allowed_roots or module.startswith("codefactory.contracts")
                 assert ok, f"{path.name} imports {module}"
+
+
+# --- 1.1.0 additions (WS-3 R1, WS-1 hidden checks) ----------------------------------------------------------------
+
+
+def test_contract_version_is_1_1() -> None:
+    assert contracts.CONTRACT_VERSION == "1.1.0"
+
+
+def test_model_prices_default_to_unknown_and_accept_zero() -> None:
+    ref = ModelRef(model="m")
+    assert (ref.input_cost_per_mtok, ref.output_cost_per_mtok) == (None, None)
+    free = ModelRef(model="m", input_cost_per_mtok=0, output_cost_per_mtok=0)
+    assert (free.input_cost_per_mtok, free.output_cost_per_mtok) == (0, 0)
+
+
+def test_profile_yaml_shape_with_prices() -> None:
+    profile = AgentProfile.model_validate(
+        {"name": "default", "model": {"model": "m", "input_cost_per_mtok": 0.6, "output_cost_per_mtok": 2.4}}
+    )
+    assert profile.model.output_cost_per_mtok == 2.4
+
+
+def test_hidden_checks_dir_is_optional() -> None:
+    spec = TaskSpec(id=TASK_ID, prompt="p", repo=LocalRepoSource(path="/r"))
+    assert spec.hidden_checks_dir is None
+    assert contracts.HIDDEN_CHECKS_DIRNAME == ".cf-hidden"
