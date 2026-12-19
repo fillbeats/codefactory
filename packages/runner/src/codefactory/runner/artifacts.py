@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -20,6 +21,12 @@ class ArtifactStore(Protocol):
     async def write_json(self, task_id: str, name: str, value: dict[str, Any]) -> None: ...
 
     async def append_jsonl(self, task_id: str, name: str, record: dict[str, Any]) -> None: ...
+
+    async def write_bytes(self, task_id: str, name: str, data: bytes) -> None:
+        """Binary artifacts (the delivery bundle), stored as they are: not redacted, which would corrupt them."""
+        ...
+
+    async def read_bytes(self, task_id: str, name: str) -> bytes: ...
 
 
 class LocalArtifactStore:
@@ -52,6 +59,19 @@ class LocalArtifactStore:
     async def append_jsonl(self, task_id: str, name: str, record: dict[str, Any]) -> None:
         line = json.dumps(redact_record(record), sort_keys=True, default=str) + "\n"
         await asyncio.to_thread(self._write, self._path(task_id, name), line, "a")
+
+    async def write_bytes(self, task_id: str, name: str, data: bytes) -> None:
+        await asyncio.to_thread(self._write_bytes, self._path(task_id, name), data)
+
+    async def read_bytes(self, task_id: str, name: str) -> bytes:
+        return await asyncio.to_thread(self._path(task_id, name).read_bytes)
+
+    @staticmethod
+    def _write_bytes(path: Path, data: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
 
     @staticmethod
     def _write(path: Path, text: str, mode: str) -> None:

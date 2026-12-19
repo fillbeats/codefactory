@@ -2,7 +2,11 @@
 
 Guarantees, on every path (success, failure, limits, cancel, an exception, or the asyncio task itself being
 cancelled): the agent session is closed, the sandbox is destroyed (unless ``keep_sandbox``), ``result.json`` is
-written, and event ``seq`` numbers start at 1 with no gaps.
+written, and event ``seq`` numbers start at ``first_seq`` (1 by default) with no gaps.
+
+Delivery (step 2, D-15): when ``spec.delivery.mode`` is not ``none``, the agent's change is committed on a branch inside
+the sandbox right after the diff, and bundled to the ``delivery.bundle`` artifact once the run has succeeded. Pushing
+happens later, outside the runner (``codefactory.repo.push_bundle``).
 """
 
 from __future__ import annotations
@@ -14,10 +18,19 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, TypeVar
 
-from codefactory.agent import AgentEngine, AgentOutcome, AgentSession, OpenedAgent, OutcomeKind, render_task_prompt
+from codefactory.agent import (
+    AgentEngine,
+    AgentOutcome,
+    AgentSession,
+    AgentWorkspace,
+    OpenedAgent,
+    OutcomeKind,
+    render_task_prompt,
+)
 from codefactory.contracts import (
     AgentProfile,
     CheckResult,
+    DeliveryResult,
     DiffStats,
     ErrorInfo,
     Limits,
@@ -34,12 +47,14 @@ from codefactory.core import (
     REDACTED,
     Clock,
     CodeFactoryError,
+    RepoError,
     Settings,
     SystemClock,
     get_logger,
     log_context,
     redact_record,
 )
+from codefactory.repo import RepoBaseline, bundle_change, commit_change, default_branch, default_commit_message
 from codefactory.runner.artifacts import ArtifactStore
 from codefactory.runner.ports import RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
@@ -54,6 +69,7 @@ CANCEL_GRACE_S = 30.0
 # After the run, how long to wait for the last events to be forwarded.
 EVENT_DRAIN_S = 10.0
 SANDBOX_LOG_TAIL = 500
+BUNDLE_ARTIFACT = "delivery.bundle"
 
 T = TypeVar("T")
 
@@ -82,16 +98,21 @@ class _RunState:
     diff_stats: DiffStats | None = None
     checks: list[CheckResult] | None = None
     error: ErrorInfo | None = None
+    checks_must_pass: bool = True
+    commit: DeliveryResult | None = None
+    """The committed change (``pushed=False``), set right after the diff when delivery was asked for."""
+    delivery: DeliveryResult | None = None
+    """Set once the bundle is saved, only for a run that succeeded."""
 
 
 class _Emitter:
     """Assigns gapless ``seq`` numbers and fans events out to the sinks. A failing sink never fails the run."""
 
-    def __init__(self, task_id: str, sinks: Sequence[EventSink], clock: Clock) -> None:
+    def __init__(self, task_id: str, sinks: Sequence[EventSink], clock: Clock, first_seq: int = 1) -> None:
         self.task_id = task_id
         self._sinks = sinks
         self._clock = clock
-        self._seq = 0
+        self._seq = first_seq - 1
         self._lock = asyncio.Lock()
 
     async def emit(
@@ -157,17 +178,21 @@ class TaskRunner:
         cancel: asyncio.Event | None = None,
         check_files: Mapping[str, str | bytes] | None = None,
         keep_sandbox: bool | None = None,
+        first_seq: int = 1,
     ) -> RunResult:
         """Run one task. Never raises for task failures; they are in the result. Re-raises asyncio cancellation.
 
         ``check_files`` and ``spec.hidden_checks_dir`` are staged into the workdir after the diff, before the checks.
-        ``keep_sandbox`` (debug only) defaults to the runner's setting.
+        ``keep_sandbox`` (debug only) defaults to the runner's setting. ``first_seq`` is the ``seq`` of the first event,
+        so a retried run continues the task's numbering.
         """
+        if first_seq < 1:
+            raise ValueError("first_seq starts at 1")
         cancel = cancel or asyncio.Event()
         keep_sandbox = self._keep_sandbox if keep_sandbox is None else keep_sandbox
         started = self._clock.monotonic()
-        emitter = _Emitter(spec.id, self._sinks, self._clock)
-        state = _RunState()
+        emitter = _Emitter(spec.id, self._sinks, self._clock, first_seq)
+        state = _RunState(checks_must_pass=spec.delivery.mode == "none" or spec.delivery.require_checks_pass)
         files: dict[str, str | bytes] = dict(check_files or {})
         with log_context(task_id=spec.id):
             try:
@@ -241,7 +266,13 @@ class TaskRunner:
                 },
             )
 
-            if state.outcome is not None and state.outcome.agent_finished and not state.cancelled:
+            finished = state.outcome is not None and state.outcome.agent_finished and not state.cancelled
+            if finished and spec.delivery.mode != "none" and diff.stats.files_changed > 0:
+                # The index holds exactly the agent's change now; the checks run after this and must not add to it.
+                await emitter.emit(TaskEventKind.status, "Committing the change", {"stage": "committing"})
+                state.commit = await self._commit(spec, baseline, ws)
+
+            if finished:
                 await emitter.status(TaskStatus.checking, f"Running {len(spec.checks)} check(s)")
                 files = dict(check_files)
                 if spec.hidden_checks_dir:
@@ -261,6 +292,41 @@ class TaskRunner:
                         f"{command} · {verdict}",
                         {"command": command, "exit_code": result.exit_code, "passed": result.passed},
                     )
+
+            if state.commit is not None and self._verdict(state)[0] is TaskStatus.succeeded:
+                bundle = await bundle_change(
+                    ws, workdir=WORKDIR, base_sha=state.commit.base_sha, branch=state.commit.branch
+                )
+                await self._artifacts.write_bytes(spec.id, BUNDLE_ARTIFACT, bundle)
+                state.delivery = state.commit
+                await emitter.emit(
+                    TaskEventKind.status,
+                    f"Change committed on {state.commit.branch}",
+                    {"stage": "committed", "branch": state.commit.branch, "commit": state.commit.commit_sha},
+                )
+
+    async def _commit(self, spec: TaskSpec, baseline: RepoBaseline, ws: AgentWorkspace) -> DeliveryResult:
+        delivery = spec.delivery
+        base_branch = baseline.branch or getattr(spec.repo, "base_branch", None)
+        if not base_branch:
+            raise RepoError("delivery_failed", "The repository's base branch is not known.")
+        branch = delivery.branch or default_branch(spec.prompt, spec.id)
+        if branch == base_branch:
+            raise RepoError("bad_branch", "The delivery branch must not be the base branch.")
+        commit_sha = await commit_change(
+            ws,
+            workdir=WORKDIR,
+            branch=branch,
+            message=delivery.commit_message or default_commit_message(spec.prompt, spec.id),
+            base_sha=baseline.baseline_sha,
+        )
+        return DeliveryResult(
+            branch=branch,
+            base_branch=base_branch,
+            base_sha=baseline.baseline_sha,
+            commit_sha=commit_sha,
+            bundle_artifact=BUNDLE_ARTIFACT,
+        )
 
     async def _run_agent(
         self,
@@ -405,6 +471,7 @@ class TaskRunner:
             metrics=metrics,
             error=error,
             artifacts_path=self._artifacts.location(spec.id),
+            delivery=state.delivery if status is TaskStatus.succeeded else None,
         )
 
     @staticmethod
@@ -427,7 +494,7 @@ class TaskRunner:
                 code="no_changes", message="The agent finished without changing anything."
             )
         failed = [c for c in state.checks or [] if not c.passed]
-        if failed:
+        if failed and state.checks_must_pass:
             return TaskStatus.failed, ErrorInfo(
                 code="checks_failed", message=f"{len(failed)} check(s) failed: {failed[0].command}"
             )

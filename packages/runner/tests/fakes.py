@@ -68,20 +68,30 @@ class FakeSandboxProvider:
 
 
 class FakeRepoSource:
-    """Writes fixture files into the workspace and makes the baseline commit, as WS-2's LocalRepoSource does."""
+    """Writes fixture files into the workspace and makes the baseline commit, as WS-2's LocalRepoSource does.
 
-    def __init__(self, files: Mapping[str, str]) -> None:
+    With ``branch`` it behaves like a clone (the baseline knows its branch), as ``GitHubRepoSource`` does.
+    """
+
+    def __init__(self, files: Mapping[str, str], *, branch: str | None = None) -> None:
         self.files = files
+        self.branch = branch
 
     async def materialize(self, target: SandboxFiles, *, workdir: str) -> RepoBaseline:
         for rel, text in self.files.items():
             await target.upload(text.encode(), f"{workdir}/{rel}")
+        init = f"git init -q -b {self.branch}" if self.branch else "git init -q"
         r = await target.execute(
-            "git init -q && git add -A && git -c user.name=cf -c user.email=cf@localhost commit -q --allow-empty "
+            f"{init} && git add -A && git -c user.name=cf -c user.email=cf@localhost commit -q --allow-empty "
             "-m 'codefactory: baseline' --no-verify && git rev-parse HEAD"
         )
         assert r.exit_code == 0, r.stderr
-        return RepoBaseline(workdir=workdir, baseline_sha=r.stdout.strip().splitlines()[-1], had_git=False)
+        return RepoBaseline(
+            workdir=workdir,
+            baseline_sha=r.stdout.strip().splitlines()[-1],
+            had_git=self.branch is not None,
+            branch=self.branch,
+        )
 
 
 @dataclass
@@ -128,7 +138,12 @@ class Rig:
 
 
 def make_rig(
-    tmp_path: Path, script: Script, *, repo_files: Mapping[str, str] | None = None, extra_sinks: list[Any] | None = None
+    tmp_path: Path,
+    script: Script,
+    *,
+    repo_files: Mapping[str, str] | None = None,
+    extra_sinks: list[Any] | None = None,
+    branch: str | None = None,
 ) -> Rig:
     profiles = tmp_path / "profiles"
     profiles.mkdir(exist_ok=True)
@@ -144,7 +159,7 @@ def make_rig(
     )
 
     def repo_factory(spec: RepoSourceSpec) -> FakeRepoSource:
-        return FakeRepoSource(files)
+        return FakeRepoSource(files, branch=branch)
 
     artifacts = LocalArtifactStore(tmp_path / "runs")
     runner = TaskRunner(

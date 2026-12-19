@@ -16,7 +16,8 @@ from codefactory.contracts import SandboxSpec
 from codefactory.core import SandboxError, new_id
 from codefactory.repo import BASELINE_MESSAGE, LocalRepoSource
 from codefactory.sandbox import DockerSandboxProvider
-from codefactory.sandbox.testing import AgentServerFiles
+
+from .server_files import ServerFiles
 
 pytestmark = pytest.mark.docker
 
@@ -26,7 +27,7 @@ WORKDIR = "/workspace/project"
 
 
 @pytest.fixture
-async def files() -> AsyncIterator[AgentServerFiles]:
+async def files() -> AsyncIterator[ServerFiles]:
     provider = DockerSandboxProvider()
     try:
         labels = await provider.image_labels(IMAGE)
@@ -37,13 +38,13 @@ async def files() -> AsyncIterator[AgentServerFiles]:
     handle = await provider.create(SandboxSpec(image=IMAGE), owner="pytest-docker", task_id=new_id())
     try:
         await provider.wait_ready(handle)
-        yield AgentServerFiles(handle, workdir=WORKDIR)
+        yield ServerFiles(handle, workdir=WORKDIR)
     finally:
         await provider.destroy(handle.id)
         await provider.close()
 
 
-async def test_materialize_fixture_and_diff(files: AgentServerFiles) -> None:
+async def test_materialize_fixture_and_diff(files: ServerFiles) -> None:
     baseline = await LocalRepoSource(FIXTURE).materialize(files, workdir=WORKDIR)
     assert baseline.had_git is False
     assert len(baseline.baseline_sha) == 40

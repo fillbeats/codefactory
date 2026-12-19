@@ -43,6 +43,10 @@ class SandboxFiles(Protocol):
         """Run a shell command. ``cwd`` defaults to ``workdir``."""
         ...
 
+    async def download(self, path: str) -> bytes:
+        """Read a file at an absolute path in the sandbox (step 2: the delivery bundle)."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class RepoBaseline:
@@ -50,9 +54,12 @@ class RepoBaseline:
 
     workdir: str
     baseline_sha: str
-    """The ``codefactory: baseline`` commit. It exists only inside the sandbox."""
+    """The commit the diff is measured against: the ``codefactory: baseline`` commit for local sources (it exists only
+    inside the sandbox), the cloned ``HEAD`` for GitHub sources."""
     had_git: bool
     """Whether the source already was a git repository (otherwise one was initialised in the sandbox)."""
+    branch: str | None = None
+    """The branch checked out at the baseline, when the source knows it (GitHub: the base branch)."""
 
 
 class RepoSource(Protocol):
