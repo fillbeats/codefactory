@@ -1,0 +1,374 @@
+"""The OpenHands adapter: drives the beats agent-server inside a sandbox (D-2).
+
+Threading model (D-7). The SDK is synchronous and delivers events on its own WebSocket thread. Every blocking SDK
+call here runs through ``asyncio.to_thread``; the run itself runs on one dedicated thread. Events cross into asyncio
+with ``loop.call_soon_threadsafe``. Findings from the M5a spike that shape this file:
+
+- ``RemoteConversation.run()`` returns normally when the conversation is paused, and raises ``ConversationRunError``
+  carrying a ``ConversationErrorEvent`` (codes ``MaxBudgetReached``, ``MaxIterationsReached``) for run limits.
+- ``pause()`` only takes effect between steps (it waited 53 s for a ``sleep 60``). ``interrupt()`` stops at once and
+  kills the running command, so ``cancel()`` uses ``interrupt()``.
+- The SDK masks API keys in event dumps; we still pass every raw record through ``redact_record``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from importlib.metadata import version as package_version
+from pathlib import Path
+from typing import Any
+
+from openhands.sdk import Agent, Conversation
+from openhands.sdk.conversation.exceptions import ConversationRunError
+from openhands.sdk.workspace.remote.base import RemoteWorkspace
+
+from codefactory.agent.llm import build_agent, build_llm
+from codefactory.agent.mapping import finish_message, is_agent_step, map_record, slim_raw
+from codefactory.agent.types import AgentEvent, AgentOutcome, CommandResult, OpenedAgent, OutcomeKind
+from codefactory.contracts import AgentProfile, ErrorInfo, Limits, SandboxHandle
+from codefactory.core import (
+    AgentError,
+    Clock,
+    ConfigError,
+    SystemClock,
+    get_logger,
+    lookup_env,
+    lookup_secret,
+    redact_record,
+    redact_text,
+)
+
+log = get_logger(__name__)
+
+SDK_DIST = "openhands-sdk"
+# How long close() waits for the run thread after interrupting it, before giving up on it (it is a daemon thread
+# and its own timeout bounds it; the sandbox is destroyed by the runner either way).
+CLOSE_JOIN_SECONDS = 15.0
+# Extra time the SDK's own blocking wait gets beyond the task's wall limit. The runner enforces the wall limit; this
+# only guarantees the run thread ends even if the runner never cancels.
+RUN_TIMEOUT_MARGIN_SECONDS = 300.0
+
+_LIMIT_CODES = {
+    "MaxBudgetReached": OutcomeKind.budget_exceeded,
+    "MaxIterationsReached": OutcomeKind.max_iterations,
+}
+
+
+class OpenHandsEngine:
+    """``AgentEngine`` backed by the beats agent-server."""
+
+    def __init__(self, *, allow_version_mismatch: bool = False, clock: Clock | None = None) -> None:
+        self._allow_version_mismatch = allow_version_mismatch
+        self._clock = clock or SystemClock()
+
+    async def open(
+        self,
+        *,
+        sandbox: SandboxHandle,
+        profile: AgentProfile,
+        limits: Limits,
+        task_id: str,
+        workdir: str,
+    ) -> OpenedAgent:
+        base_url = lookup_env(profile.model.base_url_env)
+        api_key = lookup_secret(profile.model.api_key_env)
+        if not base_url or api_key is None:
+            raise ConfigError(
+                "model_not_configured",
+                f"Profile {profile.name!r} needs {profile.model.base_url_env} and {profile.model.api_key_env} "
+                "to be set.",
+            )
+        key = sandbox.session_key.get_secret_value()
+        try:
+            remote = await asyncio.to_thread(RemoteWorkspace, host=sandbox.url, api_key=key, working_dir=workdir)
+            info: dict[str, Any] = await asyncio.to_thread(remote.get_server_info)
+        except Exception as e:
+            raise AgentError(
+                "agent_server_unreachable", "Could not reach the agent server in the sandbox.", retryable=True
+            ) from e
+        self._check_version(info)
+        llm = build_llm(profile, task_id=task_id, base_url=base_url, api_key=api_key)
+        agent = build_agent(profile, llm)
+        session = OpenHandsSession(
+            workspace=remote,
+            agent=agent,
+            limits=limits,
+            model=profile.model.model,
+            clock=self._clock,
+        )
+        return OpenedAgent(session=session, workspace=RemoteAgentWorkspace(remote, workdir))
+
+    def _check_version(self, info: dict[str, Any]) -> None:
+        server = str(info.get("version") or "unknown")
+        client = package_version(SDK_DIST)
+        if server != client:
+            if self._allow_version_mismatch:
+                log.warning("agent_server_version_mismatch", server=server, sdk=client)
+                return
+            raise AgentError(
+                "version_mismatch",
+                f"The sandbox runs agent-server {server} but Code Factory uses SDK {client}. Rebuild the sandbox image "
+                "(see sandbox-image/README.md) or set CF_ALLOW_VERSION_MISMATCH=true.",
+            )
+
+
+class RemoteAgentWorkspace:
+    """``AgentWorkspace`` over the SDK's ``RemoteWorkspace``."""
+
+    def __init__(self, remote: RemoteWorkspace, workdir: str) -> None:
+        self._remote = remote
+        self._workdir = workdir
+
+    @property
+    def workdir(self) -> str:
+        return self._workdir
+
+    async def upload(self, source: Path | bytes, destination: str) -> None:
+        result = await asyncio.to_thread(self._remote.file_upload, source, destination)
+        if not result.success:
+            raise AgentError("upload_failed", f"Could not copy a file into the sandbox ({destination}).")
+
+    async def execute(self, command: str, *, cwd: str | None = None, timeout_s: float = 600) -> CommandResult:
+        r = await asyncio.to_thread(self._remote.execute_command, command, cwd or self._workdir, timeout_s)
+        return CommandResult(
+            exit_code=None if r.timeout_occurred else r.exit_code,
+            stdout=r.stdout,
+            stderr=r.stderr,
+            timed_out=bool(r.timeout_occurred),
+        )
+
+
+@dataclass(slots=True)
+class _RunEnd:
+    """What the run thread observed when ``run()`` returned or raised."""
+
+    error_code: str | None = None
+    error_detail: str | None = None
+    failed: bool = False
+
+
+class OpenHandsSession:
+    """``AgentSession`` for one RemoteConversation. Not reusable: one task, one session."""
+
+    def __init__(self, *, workspace: RemoteWorkspace, agent: Agent, limits: Limits, model: str, clock: Clock) -> None:
+        self._workspace = workspace
+        self._agent = agent
+        self._limits = limits
+        self._model = model
+        self._clock = clock
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
+        self._done: asyncio.Future[_RunEnd] | None = None
+        self._conv: Any = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._finish_summary: str | None = None
+        self._iterations = 0
+        self._cancel_requested = False
+        self._closed = False
+        self._ended = False  # the end-of-events marker was queued
+
+    # ------------------------------------------------------------------------------------------- lifecycle
+
+    async def start(self, *, prompt: str) -> None:
+        if self._loop is not None:
+            raise AgentError("session_reused", "An agent session can only be started once.")
+        self._loop = asyncio.get_running_loop()
+        self._done = self._loop.create_future()
+        try:
+            self._conv = await asyncio.to_thread(self._create_conversation, prompt)
+        except Exception as e:
+            self._end_events()
+            raise AgentError("agent_start_failed", "The agent could not start a conversation.", retryable=True) from e
+        self._thread = threading.Thread(target=self._run, name="codefactory-agent-run", daemon=True)
+        self._thread.start()
+
+    def _create_conversation(self, prompt: str) -> Any:
+        conv = Conversation(
+            agent=self._agent,
+            workspace=self._workspace,
+            callbacks=[self._on_sdk_event],
+            max_iteration_per_run=self._limits.max_iterations,
+            max_budget_per_run=self._limits.max_budget_usd,
+            visualizer=None,
+        )
+        conv.send_message(prompt)
+        return conv
+
+    def _run(self) -> None:
+        """The run thread. Always resolves ``_done`` and ends the event stream, whatever happens."""
+        end = _RunEnd()
+        try:
+            self._conv.run(blocking=True, timeout=self._limits.max_wall_seconds + RUN_TIMEOUT_MARGIN_SECONDS)
+        except ConversationRunError as e:
+            end.failed = True
+            ce = getattr(e, "conversation_error", None)
+            end.error_code = str(getattr(ce, "code", "") or "") or None
+            end.error_detail = str(getattr(ce, "detail", "") or "") or None
+        except Exception as e:
+            end.failed = True
+            end.error_code = type(e).__name__
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._resolve, end)
+
+    def _resolve(self, end: _RunEnd) -> None:
+        if self._done is not None and not self._done.done():
+            self._done.set_result(end)
+        self._end_events()
+
+    async def wait(self) -> AgentOutcome:
+        if self._done is None:
+            raise AgentError("session_not_started", "wait() called before start().")
+        end = await asyncio.shield(self._done)
+        metrics = await asyncio.to_thread(self._metrics)
+        status = await asyncio.to_thread(self._status)
+        kind, error = self._classify(end, status)
+        with self._lock:
+            summary = self._finish_summary
+            iterations = self._iterations
+        return AgentOutcome(
+            kind=kind, summary=summary, error=error, model=self._model, iterations=iterations, **metrics
+        )
+
+    async def cancel(self) -> None:
+        self._cancel_requested = True
+        conv = self._conv
+        if conv is None or (self._done is not None and self._done.done()):
+            return
+        try:
+            await asyncio.to_thread(conv.interrupt)
+        except Exception as e:
+            log.warning("agent_interrupt_failed", error=type(e).__name__)
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            await self.cancel()
+            await asyncio.to_thread(thread.join, CLOSE_JOIN_SECONDS)
+            if thread.is_alive():
+                # Bounded by the SDK's own run timeout; the runner destroys the sandbox either way. Resolve the
+                # outcome now so wait() can never hang on an unresponsive run.
+                log.warning("agent_run_thread_still_running")
+                self._resolve(_RunEnd(failed=True, error_code="run_thread_unresponsive"))
+        conv = self._conv
+        if conv is not None:
+            try:
+                await asyncio.to_thread(conv.close)
+            except Exception as e:
+                log.warning("agent_close_failed", error=type(e).__name__)
+        self._end_events()
+
+    # ------------------------------------------------------------------------------------------- events
+
+    def events(self) -> AsyncIterator[AgentEvent]:
+        return self._iter_events()
+
+    async def _iter_events(self) -> AsyncIterator[AgentEvent]:
+        while True:
+            item = await self._queue.get()
+            if item is None:
+                return
+            yield item
+
+    def _on_sdk_event(self, event: object) -> None:
+        """SDK callback, on the SDK's thread. Must never raise."""
+        try:
+            raw: dict[str, Any] = {"_class": type(event).__name__, **event.model_dump(mode="json")}  # type: ignore[attr-defined]
+        except Exception:
+            raw = {"_class": type(event).__name__, "_dump_failed": True}
+        try:
+            message = finish_message(raw)
+            with self._lock:
+                if is_agent_step(raw):
+                    self._iterations += 1
+                if message is not None:
+                    self._finish_summary = redact_text(message)
+            at = _parse_time(raw.get("timestamp")) or self._clock.now()
+            stored = redact_record(slim_raw(raw))
+            mapped = map_record(raw)
+            events = [AgentEvent(at=at, kind=m.kind, summary=m.summary, data=m.data, raw=None) for m in mapped]
+            # The raw record travels on the first event, or on its own when the record maps to nothing.
+            if events:
+                events[0] = AgentEvent(
+                    at=at, kind=events[0].kind, summary=events[0].summary, data=events[0].data, raw=stored
+                )
+            else:
+                events = [AgentEvent(at=at, kind=None, summary="", raw=stored)]
+        except Exception:
+            return
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        for ev in events:
+            loop.call_soon_threadsafe(self._put, ev)
+
+    def _put(self, ev: AgentEvent) -> None:
+        if not self._ended:
+            self._queue.put_nowait(ev)
+
+    def _end_events(self) -> None:
+        if not self._ended:
+            self._ended = True
+            self._queue.put_nowait(None)
+
+    # ------------------------------------------------------------------------------------------- outcome
+
+    def _classify(self, end: _RunEnd, status: str | None) -> tuple[OutcomeKind, ErrorInfo | None]:
+        if end.error_code in _LIMIT_CODES:
+            kind = _LIMIT_CODES[end.error_code]
+            message = (
+                "The cost budget for this task was reached."
+                if kind is OutcomeKind.budget_exceeded
+                else ("The step limit for this task was reached.")
+            )
+            return kind, ErrorInfo(code=kind.value, message=message)
+        if self._cancel_requested and (end.failed or status in ("paused", None)):
+            return OutcomeKind.cancelled, ErrorInfo(code="cancelled", message="The agent was stopped.")
+        if status == "stuck":
+            return OutcomeKind.stuck, ErrorInfo(code="agent_stuck", message="The agent got stuck repeating itself.")
+        if not end.failed and status == "finished":
+            return OutcomeKind.finished, None
+        code = end.error_code or (f"status_{status}" if status else "unknown")
+        detail = redact_text(end.error_detail or "")[:200]
+        message = "The agent stopped with an error." + (f" {detail}" if detail else "")
+        return OutcomeKind.error, ErrorInfo(code="agent_error", message=f"{message} ({code})")
+
+    def _status(self) -> str | None:
+        try:
+            st = self._conv.state.execution_status
+            return str(getattr(st, "value", st))
+        except Exception:
+            return None
+
+    def _metrics(self) -> dict[str, Any]:
+        try:
+            m = self._conv.conversation_stats.get_combined_metrics()
+            usage = m.accumulated_token_usage
+            return {
+                "prompt_tokens": int(usage.prompt_tokens) if usage is not None else None,
+                "completion_tokens": int(usage.completion_tokens) if usage is not None else None,
+                "cost_usd": float(m.accumulated_cost),
+            }
+        except Exception:
+            return {"prompt_tokens": None, "completion_tokens": None, "cost_usd": None}
+
+
+def _parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        t = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return t if t.tzinfo is not None else t.replace(tzinfo=UTC)
+
+
+__all__ = ["OpenHandsEngine", "OpenHandsSession", "RemoteAgentWorkspace"]

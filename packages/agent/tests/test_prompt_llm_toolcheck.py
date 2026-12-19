@@ -1,0 +1,127 @@
+import json
+
+import httpx
+from pydantic import SecretStr
+
+from codefactory.agent.llm import api_base, build_agent, build_llm, model_route, prices_per_token, vizhi_tags
+from codefactory.agent.prompt import load_template, render_task_prompt
+from codefactory.agent.toolcheck import check_tool_calling
+from codefactory.contracts import AgentProfile, ModelRef
+
+PROFILE = AgentProfile(name="default", model=ModelRef(model="huggingface/Qwen/Qwen3-Coder", temperature=0.2))
+
+
+# ------------------------------------------------------------------------------------------------ prompt
+
+
+def test_template_is_packaged() -> None:
+    assert "{prompt}" in load_template()
+
+
+def test_render_keeps_braces_and_adds_additions() -> None:
+    text = render_task_prompt(
+        prompt="Use {workdir} literally and {x}", workdir="/workspace/project", prompt_additions="Be brief."
+    )
+    assert "repository at /workspace/project" in text
+    assert "Use {workdir} literally and {x}" in text
+    assert text.rstrip().endswith("Be brief.")
+    assert "Do not commit, push" in text
+
+
+def test_render_without_additions_has_no_placeholder() -> None:
+    assert "{prompt_additions}" not in render_task_prompt(prompt="x", workdir="/w")
+
+
+# ------------------------------------------------------------------------------------------------ llm
+
+
+def test_model_route_always_uses_openai_compatible_provider() -> None:
+    assert (
+        model_route("huggingface/meta-llama/Llama-3.3-70B-Instruct")
+        == "openai/huggingface/meta-llama/Llama-3.3-70B-Instruct"
+    )
+
+
+def test_api_base() -> None:
+    assert api_base("https://api.vizhiops.gtools.in") == "https://api.vizhiops.gtools.in/v1"
+    assert api_base("https://h/v1/") == "https://h/v1"
+
+
+def test_prices_absent_until_the_contract_has_them() -> None:
+    assert prices_per_token(PROFILE.model) == (None, None)
+
+    class WithPrices:
+        input_cost_per_mtok = 0.5
+        output_cost_per_mtok = 2
+
+    assert prices_per_token(WithPrices()) == (0.5e-6, 2e-6)  # type: ignore[arg-type]
+
+
+def test_build_llm() -> None:
+    llm = build_llm(PROFILE, task_id="t1", base_url="https://vizhi.example", api_key=SecretStr("sk-unit-test-9f3a"))
+    assert llm.model == "openai/huggingface/Qwen/Qwen3-Coder"
+    assert llm.base_url == "https://vizhi.example/v1"
+    assert llm.native_tool_calling is True
+    assert llm.temperature == 0.2
+    assert llm.extra_headers == {"X-Vizhi-Tags": vizhi_tags(task_id="t1", profile="default")}
+    assert "sk-unit-test-9f3a" not in repr(llm)
+    assert "sk-unit-test-9f3a" not in llm.model_dump_json()
+
+
+def test_build_agent_uses_profile_tools_and_condenser() -> None:
+    llm = build_llm(PROFILE, task_id="t1", base_url="https://v", api_key=SecretStr("k"))
+    agent = build_agent(PROFILE, llm)
+    assert [t.name for t in agent.tools] == ["terminal", "file_editor", "task_tracker"]
+    assert agent.condenser is not None
+    lean = PROFILE.model_copy(update={"tools": ["terminal"], "condenser": False})
+    agent = build_agent(lean, llm)
+    assert [t.name for t in agent.tools] == ["terminal"]
+    assert agent.condenser is None
+
+
+# ------------------------------------------------------------------------------------------------ tool check
+
+
+def _reply(message: dict[str, object], status: int = 200) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["tools"][0]["function"]["name"] == "get_weather"
+        assert request.headers["authorization"] == "Bearer secret-key"
+        assert request.url.path == "/v1/chat/completions"
+        return httpx.Response(status, json={"choices": [{"message": message}]})
+
+    return httpx.MockTransport(handler)
+
+
+def check(transport: httpx.MockTransport):  # type: ignore[no-untyped-def]
+    return check_tool_calling(base_url="https://v", api_key=SecretStr("secret-key"), model="m", transport=transport)
+
+
+def test_native_tool_call_passes() -> None:
+    call = {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Chennai"}'}}
+    result = check(_reply({"role": "assistant", "content": None, "tool_calls": [call]}))
+    assert result.ok, result.detail
+
+
+def test_prose_answer_fails() -> None:
+    result = check(_reply({"role": "assistant", "content": "It is sunny."}))
+    assert not result.ok
+    assert "no tool_calls" in result.detail
+
+
+def test_tool_call_in_text_is_explained() -> None:
+    result = check(_reply({"role": "assistant", "content": '<tool_call>{"name": "get_weather"}</tool_call>'}))
+    assert not result.ok
+    assert "in the text" in result.detail
+
+
+def test_bad_arguments_fail() -> None:
+    call = {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{not json"}}
+    assert not check(_reply({"role": "assistant", "tool_calls": [call]})).ok
+
+
+def test_http_error_fails_without_leaking_the_key() -> None:
+    result = check(_reply({}, status=401))
+    assert not result.ok
+    assert "401" in result.detail
+    assert "secret-key" not in result.detail

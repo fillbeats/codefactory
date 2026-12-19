@@ -1,0 +1,158 @@
+"""The real OpenHandsEngine against the real agent-server image, with a scripted model (no Vizhi needed).
+
+Run with `make test-docker`. Starts its own container with the hardening the brief requires (WS-2 owns the real
+sandbox provider; this test only needs a reachable agent-server).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+import time
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from codefactory.agent.openhands_engine import OpenHandsEngine
+from codefactory.agent.types import AgentEvent, AgentSession, OpenedAgent, OutcomeKind
+from codefactory.contracts import AgentProfile, Limits, ModelRef, SandboxHandle, TaskEventKind
+
+from . import mock_llm
+
+pytestmark = pytest.mark.docker
+
+VERSION_FILE = Path(__file__).resolve().parents[3] / "sandbox-image" / "VERSION"
+
+
+def _image() -> str:
+    values = dict(
+        line.split("=", 1) for line in VERSION_FILE.read_text().splitlines() if "=" in line and not line.startswith("#")
+    )
+    return f"ghcr.io/openhands/agent-server:{values['AGENT_SERVER_VERSION'].strip()}-python"
+
+
+@pytest.fixture(scope="module")
+def mock_port() -> Iterator[int]:
+    server, port = mock_llm.start()
+    yield port
+    server.shutdown()
+
+
+@pytest.fixture
+def sandbox() -> Iterator[SandboxHandle]:
+    import docker  # only this test file needs it; the agent package itself never imports docker
+
+    client = docker.from_env()
+    key = secrets.token_urlsafe(32)
+    container = client.containers.run(
+        _image(),
+        command=["--host", "0.0.0.0", "--port", "8000"],  # noqa: S104 - inside the container
+        detach=True,
+        environment={"SESSION_API_KEY": key},
+        ports={"8000/tcp": ("127.0.0.1", 0)},  # 0 = Docker picks a free port
+        mem_limit="4g",
+        pids_limit=1024,
+        security_opt=["no-new-privileges"],
+        cap_drop=["ALL"],
+        labels={"codefactory.managed": "true", "codefactory.owner": "test-agent-engine"},
+        extra_hosts={"host.docker.internal": "host-gateway"},
+    )
+    try:
+        container.reload()
+        port = container.attrs["NetworkSettings"]["Ports"]["8000/tcp"][0]["HostPort"]
+        url = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            try:
+                if httpx.get(f"{url}/ready", timeout=2).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.5)
+        else:
+            pytest.fail("agent-server did not become ready:\n" + container.logs(tail=40).decode(errors="replace"))
+        now = datetime.now(UTC)
+        yield SandboxHandle(
+            id=str(container.id),
+            provider="test",
+            url=url,
+            session_key=SecretStr(key),
+            created_at=now,
+            expires_at=now + timedelta(hours=1),
+        )
+    finally:
+        container.remove(force=True)
+
+
+def profile(monkeypatch: pytest.MonkeyPatch, port: int) -> AgentProfile:
+    monkeypatch.setenv("CF_TEST_MOCK_URL", f"http://host.docker.internal:{port}")
+    monkeypatch.setenv("CF_TEST_MOCK_KEY", "mock-key")
+    return AgentProfile(
+        name="mock", model=ModelRef(model="mock-coder", base_url_env="CF_TEST_MOCK_URL", api_key_env="CF_TEST_MOCK_KEY")
+    )
+
+
+async def _open(sandbox: SandboxHandle, prof: AgentProfile, script: str) -> OpenedAgent:
+    opened = await OpenHandsEngine().open(
+        sandbox=sandbox,
+        profile=prof,
+        limits=Limits(max_iterations=10, max_wall_seconds=120),
+        task_id=script,
+        workdir="/workspace/project",
+    )
+    r = await opened.workspace.execute(
+        "git init -q && echo '# t' > README.md && git add -A && git -c user.name=t -c user.email=t@t commit -qm base"
+    )
+    assert r.exit_code == 0, r.stderr
+    return opened
+
+
+async def test_finishes_and_changes_files(
+    sandbox: SandboxHandle, mock_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = await _open(sandbox, profile(monkeypatch, mock_port), "basic")
+    s = opened.session
+    await s.start(prompt="Add HELLO.md")
+
+    async def events() -> list[AgentEvent]:
+        return [e async for e in s.events()]
+
+    evs, outcome = await asyncio.wait_for(asyncio.gather(events(), s.wait()), 120)
+    await s.close()
+    assert outcome.kind is OutcomeKind.finished, outcome
+    assert outcome.summary and "HELLO.md" in outcome.summary
+    assert outcome.iterations == 3
+    assert outcome.prompt_tokens and outcome.prompt_tokens > 0
+    assert [e.kind for e in evs].count(TaskEventKind.command) == 2
+    diff = await opened.workspace.execute("git status --short")
+    assert "HELLO.md" in diff.stdout
+    sent = [r for r in mock_llm.REQUESTS if r["tool_names"]]
+    assert sent and all("task-basic" in str(r["headers"].get("x-vizhi-tags", "")) for r in sent)  # type: ignore[union-attr]
+
+
+async def test_cancel_stops_a_running_command_quickly(
+    sandbox: SandboxHandle, mock_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = await _open(sandbox, profile(monkeypatch, mock_port), "slow")
+    s = opened.session
+    await s.start(prompt="run the slow thing")
+    drain = asyncio.create_task(_drain(s))
+    await asyncio.sleep(6)  # the scripted model has started `sleep 60`
+    started = time.monotonic()
+    await s.cancel()
+    outcome = await asyncio.wait_for(s.wait(), 30)
+    assert time.monotonic() - started < 10
+    assert outcome.kind is OutcomeKind.cancelled
+    await s.close()
+    await asyncio.wait_for(drain, 10)
+    ps = await opened.workspace.execute("ps aux | grep -c '[s]leep 60' || true")
+    assert ps.stdout.strip() == "0"
+
+
+async def _drain(s: AgentSession) -> None:
+    async for _ in s.events():
+        pass
