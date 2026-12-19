@@ -1,0 +1,461 @@
+"""``POST /tools/{tool_name}``: signatures, every tool, card mapping, ownership and idempotency (memory store)."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from codefactory.api.signing import sign
+from codefactory.api.tools import MAX_BODY_BYTES
+from codefactory.contracts import (
+    CheckResult,
+    DeliveryResult,
+    DiffStats,
+    ErrorInfo,
+    GitHubRepoSource,
+    RunMetrics,
+    RunResult,
+    TaskStatus,
+)
+from codefactory.contracts.tools import SIGNATURE_HEADER, TIMESTAMP_HEADER, ToolSuccess
+from codefactory.core.testing import FakeClock
+from codefactory.store import MemoryTaskStore
+
+from .conftest import WRONG_SECRET, Superfill
+
+CREATE = {"repository": "acme/web", "task": "Add a dark mode toggle to the settings page"}
+
+
+def delivery(**changes: Any) -> DeliveryResult:
+    base = DeliveryResult(
+        branch="codefactory/dark-mode-0123abcd",
+        base_branch="main",
+        base_sha="a" * 40,
+        commit_sha="b" * 40,
+        bundle_artifact="delivery.bundle",
+    )
+    return base.model_copy(update=changes)
+
+
+def result(task_id: str, *, files: int = 3, checks_pass: bool = True) -> RunResult:
+    return RunResult(
+        task_id=task_id,
+        status=TaskStatus.succeeded,
+        agent_finished=True,
+        summary="Added the toggle.",
+        diff_stats=DiffStats(files_changed=files, insertions=10, deletions=2, files=["a.ts"] * files),
+        checks=[CheckResult(command="npm test", exit_code=0 if checks_pass else 1, duration_s=1.0, output_tail="")],
+        metrics=RunMetrics(
+            duration_s=1, agent_duration_s=1, iterations=1, prompt_tokens=1, completion_tokens=1, cost_usd=0, model="m"
+        ),
+        error=None,
+        artifacts_path="/tmp/a",  # noqa: S108
+        delivery=delivery(),
+    )
+
+
+async def created(superfill: Superfill, **kw: Any) -> str:
+    response = await superfill.ok("create_task", {**CREATE, **kw.pop("payload", {})}, **kw)
+    task_id: str = response["data"]["task_id"]
+    return task_id
+
+
+# ------------------------------------------------------------------------------------------------- transport and auth
+
+
+async def test_unsigned_stale_tampered_or_wrongly_signed_calls_get_401(superfill: Superfill) -> None:
+    stale = await superfill.tool("get_task", {"task_id": "x"}, timestamp=superfill.now() - 301)
+    wrong_secret = await superfill.tool("get_task", {"task_id": "x"}, secret=WRONG_SECRET)
+    raw = json.dumps({"callId": "c", "user": {"id": "user-a"}, "connectionId": None, "chatId": "c", "input": {}})
+    stamp = superfill.now()
+    good = sign(superfill.secret, stamp, raw.encode())
+    tampered = await superfill.client.post(
+        "/tools/list_tasks",
+        content=raw.replace("user-a", "user-b"),
+        headers={TIMESTAMP_HEADER: str(stamp), SIGNATURE_HEADER: good},
+    )
+    unsigned = await superfill.client.post("/tools/list_tasks", content=raw)
+    for response in (stale, wrong_secret, tampered, unsigned):
+        assert response.status_code == 401
+        assert response.json() == {"detail": "invalid signature"}
+
+
+async def test_signature_at_the_edge_of_the_window_passes(superfill: Superfill) -> None:
+    await superfill.ok("list_tasks", timestamp=superfill.now() - 300)
+
+
+async def test_unknown_tool_is_404_after_the_signature_check(superfill: Superfill) -> None:
+    assert (await superfill.tool("delete_everything")).status_code == 404
+    assert (await superfill.tool("delete_everything", secret=WRONG_SECRET)).status_code == 401
+
+
+async def test_invalid_input_and_envelope_are_tool_failures(superfill: Superfill) -> None:
+    bad_repo = await superfill.fail("create_task", {"repository": "not a repo", "task": "x"})
+    assert bad_repo["code"] == "invalid_input"
+    assert "repository" in bad_repo["message"]
+    extra = await superfill.fail("get_task", {"task_id": "t", "sneaky": 1})
+    assert extra["code"] == "invalid_input"
+
+    raw = b'{"user": {"id": "user-a"}}'
+    stamp = superfill.now()
+    response = await superfill.client.post(
+        "/tools/get_task",
+        content=raw,
+        headers={TIMESTAMP_HEADER: str(stamp), SIGNATURE_HEADER: sign(superfill.secret, stamp, raw)},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": False,
+        "code": "invalid_request",
+        "message": "The request is not a valid tool call.",
+    }
+
+
+async def test_oversized_body_is_413(superfill: Superfill) -> None:
+    raw = b"x" * (MAX_BODY_BYTES + 1)
+    stamp = superfill.now()
+    response = await superfill.client.post(
+        "/tools/create_task",
+        content=raw,
+        headers={TIMESTAMP_HEADER: str(stamp), SIGNATURE_HEADER: sign(superfill.secret, stamp, raw)},
+    )
+    assert response.status_code == 413
+
+
+# ------------------------------------------------------------------------------------------------- create_task
+
+
+async def test_create_task_stores_a_github_task_and_returns_a_queued_card(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    response = await superfill.ok(
+        "create_task",
+        {**CREATE, "base_branch": "develop", "deliver": "branch", "require_approval": False, "checks": ["npm test"]},
+        call_id="call-create",
+        chat_id="chat-9",
+    )
+    ToolSuccess.model_validate(response)
+    task_id = response["data"]["task_id"]
+    assert response["card"] == {
+        "kind": "task",
+        "title": "Add a dark mode toggle to the settings page",
+        "status": "queued",
+        "detail": "Waiting for a free worker.",
+    }
+    assert task_id in response["summary"]
+    assert response["data"]["status"] == "queued"
+
+    record = await store.get_task(task_id)
+    assert record is not None
+    assert record.owner == "user-a"
+    assert record.status is TaskStatus.queued
+    assert record.spec.prompt == CREATE["task"]
+    assert record.spec.repo == GitHubRepoSource(
+        repository="acme/web", base_branch="develop", user_id="user-a", connection_id="conn-1"
+    )
+    assert record.spec.delivery.mode == "branch"
+    assert record.spec.delivery.require_approval is False
+    assert record.spec.checks == ["npm test"]
+    assert record.spec.profile == "default"
+    assert await store.pending_jobs() == 1
+
+
+async def test_create_task_defaults_to_a_pull_request_after_approval(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    record = await store.get_task(await created(superfill))
+    assert record is not None
+    assert record.spec.delivery.mode == "pull_request"
+    assert record.spec.delivery.require_approval is True
+    assert record.spec.repo.kind == "github" and record.spec.repo.base_branch is None
+
+
+async def test_create_task_title_is_the_first_line_cut_to_80_chars(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    text = "\n\n  " + "Refactor   the\tbilling module " * 10 + "\x1b[31m\nSecond line"
+    record = await store.get_task(await created(superfill, payload={"task": text}))
+    assert record is not None
+    assert len(record.title) == 80
+    assert record.title.startswith("Refactor the billing module Refactor")
+    assert record.title.endswith("…")
+    assert record.spec.prompt == text  # the prompt itself is the user's words, unchanged
+
+
+async def test_create_task_needs_a_github_connection(superfill: Superfill, store: MemoryTaskStore) -> None:
+    failure = await superfill.fail("create_task", CREATE, connection_id=None)
+    assert failure["code"] == "github_not_connected"
+    assert await store.pending_jobs() == 0
+
+
+async def test_create_task_is_idempotent_on_call_id(superfill: Superfill, store: MemoryTaskStore) -> None:
+    first = await superfill.ok("create_task", CREATE, call_id="call-1")
+    again = await superfill.ok("create_task", {**CREATE, "task": "something else"}, call_id="call-1")
+    other_user = await superfill.ok("create_task", CREATE, call_id="call-1", user="user-b")
+    assert again["data"]["task_id"] == first["data"]["task_id"]
+    assert other_user["data"]["task_id"] != first["data"]["task_id"]
+    assert await store.pending_jobs() == 2
+
+
+# ------------------------------------------------------------------------------------------------- Superfill's contract
+
+
+async def test_every_task_tool_returns_data_task_id_and_a_task_card(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    create = await superfill.ok("create_task", CREATE)
+    task_id = create["data"]["task_id"]
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval, result=result(task_id))
+    responses = {
+        "create_task": create,
+        "get_task": await superfill.ok("get_task", {"task_id": task_id}),
+        "approve_task": await superfill.ok("approve_task", {"task_id": task_id}),
+        "cancel_task": await superfill.ok("cancel_task", {"task_id": task_id}),
+    }
+    for name, response in responses.items():
+        assert response["data"]["task_id"] == task_id, name
+        assert response["card"]["kind"] == "task", name
+        assert None not in response["card"].values(), name  # Superfill's card fields are optional, not nullable
+
+
+async def test_get_task_with_a_new_call_id_every_refresh_sees_the_latest_status(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    task_id = await created(superfill, call_id="call-create")
+    seen: list[str] = []
+    for n, status in enumerate([TaskStatus.provisioning, TaskStatus.running_agent, TaskStatus.checking]):
+        await store.update_task(task_id, status=status)
+        response = await superfill.ok("get_task", {"task_id": task_id}, call_id=f"refresh-{n}")
+        seen.append(response["data"]["status"])
+    assert seen == ["provisioning", "running_agent", "checking"]
+    # Even reusing an earlier call id never replays an old answer: only create_task deduplicates.
+    await store.update_task(task_id, status=TaskStatus.failed, error=ErrorInfo(code="x", message="Broke."))
+    again = await superfill.ok("get_task", {"task_id": task_id}, call_id="refresh-0")
+    assert again["card"]["status"] == "failed"
+    same_as_create = await superfill.ok("get_task", {"task_id": task_id}, call_id="call-create")
+    assert same_as_create["data"]["status"] == "failed"
+
+
+async def test_approve_cancel_and_list_never_deduplicate_by_call_id(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    task_id = await created(superfill, call_id="shared")
+    listed = await superfill.ok("list_tasks", call_id="shared")
+    assert [t["task_id"] for t in listed["data"]["tasks"]] == [task_id]
+    early = await superfill.fail("approve_task", {"task_id": task_id}, call_id="shared")
+    assert early["code"] == "not_ready"
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval, result=result(task_id))
+    approved = await superfill.ok("approve_task", {"task_id": task_id}, call_id="shared")
+    assert approved["data"]["status"] == "pushing"
+    cancelled = await superfill.ok("cancel_task", {"task_id": task_id}, call_id="shared")
+    assert cancelled["data"]["cancel_requested"] is True
+
+
+# ------------------------------------------------------------------------------------------------- status mapping
+
+
+@pytest.mark.parametrize(
+    ("status", "card_status"),
+    [
+        (TaskStatus.queued, "queued"),
+        (TaskStatus.provisioning, "running"),
+        (TaskStatus.preparing_repo, "running"),
+        (TaskStatus.running_agent, "running"),
+        (TaskStatus.checking, "running"),
+        (TaskStatus.awaiting_approval, "running"),
+        (TaskStatus.pushing, "running"),
+        (TaskStatus.succeeded, "succeeded"),
+        (TaskStatus.failed, "failed"),
+        (TaskStatus.cancelled, "failed"),
+        (TaskStatus.timed_out, "failed"),
+        (TaskStatus.budget_exceeded, "failed"),
+    ],
+)
+async def test_status_maps_to_card_status(
+    superfill: Superfill, store: MemoryTaskStore, status: TaskStatus, card_status: str
+) -> None:
+    task_id = await created(superfill)
+    await store.update_task(task_id, status=status)
+    response = await superfill.ok("get_task", {"task_id": task_id})
+    assert response["card"]["status"] == card_status
+    assert response["card"]["detail"]
+
+
+async def test_awaiting_approval_card_says_what_is_ready(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill)
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval, result=result(task_id, files=3))
+    response = await superfill.ok("get_task", {"task_id": task_id})
+    assert response["card"]["detail"] == "Ready: 3 files changed, checks passed. Say 'approve' to push."
+    assert "approve_task" in response["summary"]
+
+    await store.update_task(task_id, result=result(task_id, files=1, checks_pass=False))
+    response = await superfill.ok("get_task", {"task_id": task_id})
+    assert response["card"]["detail"] == "Ready: 1 file changed, some checks failed. Say 'approve' to push."
+
+
+async def test_succeeded_card_links_the_pull_request(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill)
+    pr = delivery(pushed=True, pr_url="https://github.com/acme/web/pull/42", pr_number=42)
+    await store.update_task(task_id, status=TaskStatus.succeeded, delivery=pr)
+    response = await superfill.ok("get_task", {"task_id": task_id})
+    assert response["card"]["url"] == "https://github.com/acme/web/pull/42"
+    assert response["card"]["detail"] == "Pull request #42 opened from codefactory/dark-mode-0123abcd."
+    assert "https://github.com/acme/web/pull/42" in response["summary"]
+    assert response["data"]["pr_number"] == 42
+
+
+async def test_succeeded_branch_card_links_the_branch(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill, payload={"deliver": "branch"})
+    await store.update_task(task_id, status=TaskStatus.succeeded, delivery=delivery(pushed=True))
+    response = await superfill.ok("get_task", {"task_id": task_id})
+    assert response["card"]["url"] == "https://github.com/acme/web/tree/codefactory/dark-mode-0123abcd"
+
+
+async def test_non_https_links_are_dropped(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill)
+    bad = delivery(pushed=True, pr_url="javascript:alert(1)", pr_number=1)
+    await store.update_task(task_id, status=TaskStatus.succeeded, delivery=bad)
+    response = await superfill.ok("get_task", {"task_id": task_id})
+    assert "url" not in response["card"]
+    assert response["data"]["url"] is None
+
+
+async def test_failed_card_shows_the_error_message(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill)
+    error = ErrorInfo(code="checks_failed", message="npm test failed after the change.")
+    await store.update_task(task_id, status=TaskStatus.failed, error=error)
+    response = await superfill.ok("get_task", {"task_id": task_id})
+    assert response["card"] == {
+        "kind": "task",
+        "title": "Add a dark mode toggle to the settings page",
+        "status": "failed",
+        "detail": "npm test failed after the change.",
+    }
+    assert response["data"]["error"] == {"code": "checks_failed", "message": "npm test failed after the change."}
+
+
+# ------------------------------------------------------------------------------------------------- approve and cancel
+
+
+async def test_approve_moves_to_pushing_and_is_safe_to_repeat(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill)
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval, result=result(task_id))
+    first = await superfill.ok("approve_task", {"task_id": task_id})
+    assert first["card"]["status"] == "running"
+    assert first["card"]["detail"] == "Approved. Pushing the branch and opening the pull request."
+    again = await superfill.ok("approve_task", {"task_id": task_id})
+    assert again["data"]["status"] == "pushing"
+    assert await store.pending_jobs() == 2  # the run job (never claimed here) and one deliver job
+
+
+async def test_approve_a_finished_task_fails(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill)
+    await store.update_task(task_id, status=TaskStatus.failed)
+    failure = await superfill.fail("approve_task", {"task_id": task_id})
+    assert failure["code"] == "task_finished"
+
+
+async def test_cancel_a_queued_task(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill)
+    response = await superfill.ok("cancel_task", {"task_id": task_id})
+    assert response["card"]["status"] == "failed"
+    assert response["card"]["detail"] == "The task was cancelled."
+    assert await store.pending_jobs() == 0
+    again = await superfill.ok("cancel_task", {"task_id": task_id})
+    assert again["data"]["status"] == "cancelled"
+
+
+async def test_cancel_a_running_task_asks_the_worker(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill)
+    await store.update_task(task_id, status=TaskStatus.running_agent)
+    response = await superfill.ok("cancel_task", {"task_id": task_id})
+    assert response["card"] == {
+        "kind": "task",
+        "title": "Add a dark mode toggle to the settings page",
+        "status": "running",
+        "detail": "Cancelling…",
+    }
+    record = await store.get_task(task_id)
+    assert record is not None and record.cancel_requested
+
+
+async def test_cancel_a_succeeded_task_fails(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill)
+    await store.update_task(task_id, status=TaskStatus.succeeded)
+    assert (await superfill.fail("cancel_task", {"task_id": task_id}))["code"] == "task_finished"
+
+
+# ------------------------------------------------------------------------------------------------- ownership
+
+
+async def test_other_users_tasks_are_invisible(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill, user="user-a")
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval, result=result(task_id))
+    for tool in ("get_task", "approve_task", "cancel_task"):
+        failure = await superfill.fail(tool, {"task_id": task_id}, user="user-b")
+        assert failure["code"] == "task_not_found"
+        assert failure == await superfill.fail(tool, {"task_id": "no-such-task"}, user="user-b")
+    listed = await superfill.ok("list_tasks", user="user-b")
+    assert listed["data"]["tasks"] == []
+    record = await store.get_task(task_id)
+    assert record is not None
+    assert record.status is TaskStatus.awaiting_approval and not record.cancel_requested
+
+
+# ------------------------------------------------------------------------------------------------- list_tasks
+
+
+async def test_list_tasks_newest_first_with_filter_and_limit(
+    superfill: Superfill, store: MemoryTaskStore, clock: FakeClock
+) -> None:
+    ids: list[str] = []
+    for n, repo in enumerate(["acme/web", "acme/api", "acme/web"]):
+        ids.append(await created(superfill, payload={"repository": repo, "task": f"Task number {n}"}))
+        clock.advance(1)
+    pr = delivery(pushed=True, pr_url="https://github.com/acme/web/pull/3", pr_number=3)
+    await store.update_task(ids[2], status=TaskStatus.succeeded, delivery=pr)
+
+    everything = await superfill.ok("list_tasks")
+    card = everything["card"]
+    assert card["kind"] == "list" and card["title"] == "Code Factory tasks"
+    assert [item["title"] for item in card["items"]] == ["Task number 2", "Task number 1", "Task number 0"]
+    assert card["items"][0] == {
+        "title": "Task number 2",
+        "subtitle": "acme/web · Done",
+        "url": "https://github.com/acme/web/pull/3",
+        "badge": "succeeded",
+    }
+    assert "url" not in card["items"][1]
+    assert ids[2] in everything["summary"]
+
+    web = await superfill.ok("list_tasks", {"repository": "acme/web", "limit": 1})
+    assert [t["task_id"] for t in web["data"]["tasks"]] == [ids[2]]
+    assert web["card"]["title"] == "Code Factory tasks on acme/web"
+
+
+async def test_list_tasks_caps_at_twenty(superfill: Superfill) -> None:
+    for n in range(21):
+        await created(superfill, payload={"task": f"Task {n}"})
+    assert (await superfill.fail("list_tasks", {"limit": 21}))["code"] == "invalid_input"
+    response = await superfill.ok("list_tasks", {"limit": 20})
+    assert len(response["card"]["items"]) == 20
+
+
+async def test_list_tasks_empty(superfill: Superfill) -> None:
+    response = await superfill.ok("list_tasks")
+    assert response["card"]["items"] == []
+    assert response["summary"] == "The user has no Code Factory tasks."
+
+
+async def test_cards_are_plain_printable_text(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await created(superfill)
+    hostile = ErrorInfo(code="x", message="bad \x1b]52;c;ZXZpbA==\x07 thing\u202e" + "y" * 2000)
+    await store.update_task(task_id, status=TaskStatus.failed, error=hostile)
+    response = await superfill.ok("get_task", {"task_id": task_id})
+    detail = response["card"]["detail"]
+    assert "\x1b" not in detail and "\x07" not in detail and "\u202e" not in detail
+    assert len(detail) <= 1000 and detail.endswith("…")
+    assert datetime.fromisoformat(response["data"]["created_at"]) == datetime(2026, 1, 1, tzinfo=UTC)

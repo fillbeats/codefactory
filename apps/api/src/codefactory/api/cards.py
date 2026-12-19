@@ -1,0 +1,235 @@
+"""How a ``TaskRecord`` looks in Superfill: task cards, list cards, one-line summaries for the model, and ``data``.
+
+Superfill renders every card string as plain text, keeps only https links and at most 20 list items
+(``src/lib/tools/router/cards.ts``). Text that came from the agent or the user is untrusted: control and format
+characters are removed and every string is cut to the card's limit here, before Superfill sees it.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import quote, urlsplit
+
+from codefactory.contracts import TaskRecord, TaskStatus
+from codefactory.contracts.tools import CARD_LIST_MAX_ITEMS, CardTaskStatus, ListCard, ListCardItem, TaskCard
+from codefactory.core import printable
+
+TITLE_MAX = 80
+"""Task titles derived from the user's text (``create_task``)."""
+
+CARD_STATUS: dict[TaskStatus, CardTaskStatus] = {
+    TaskStatus.queued: "queued",
+    TaskStatus.provisioning: "running",
+    TaskStatus.preparing_repo: "running",
+    TaskStatus.running_agent: "running",
+    TaskStatus.checking: "running",
+    TaskStatus.awaiting_approval: "running",
+    TaskStatus.pushing: "running",
+    TaskStatus.succeeded: "succeeded",
+    TaskStatus.failed: "failed",
+    TaskStatus.cancelled: "failed",
+    TaskStatus.timed_out: "failed",
+    TaskStatus.budget_exceeded: "failed",
+}
+
+STATUS_LABEL: dict[TaskStatus, str] = {
+    TaskStatus.queued: "Queued",
+    TaskStatus.provisioning: "Starting a sandbox",
+    TaskStatus.preparing_repo: "Cloning the repository",
+    TaskStatus.running_agent: "Agent working",
+    TaskStatus.checking: "Running checks",
+    TaskStatus.awaiting_approval: "Waiting for your approval",
+    TaskStatus.pushing: "Pushing",
+    TaskStatus.succeeded: "Done",
+    TaskStatus.failed: "Failed",
+    TaskStatus.cancelled: "Cancelled",
+    TaskStatus.timed_out: "Timed out",
+    TaskStatus.budget_exceeded: "Budget exceeded",
+}
+
+_RUNNING_DETAIL: dict[TaskStatus, str] = {
+    TaskStatus.queued: "Waiting for a free worker.",
+    TaskStatus.provisioning: "Starting a sandbox.",
+    TaskStatus.preparing_repo: "Cloning the repository.",
+    TaskStatus.running_agent: "The agent is working on the change.",
+    TaskStatus.checking: "Running the checks.",
+}
+
+_FAILED_DEFAULT: dict[TaskStatus, str] = {
+    TaskStatus.failed: "The task failed.",
+    TaskStatus.cancelled: "The task was cancelled.",
+    TaskStatus.timed_out: "The task ran out of time.",
+    TaskStatus.budget_exceeded: "The task reached its cost limit.",
+}
+
+
+def clip(text: str, limit: int) -> str:
+    """Plain, printable text of at most ``limit`` characters (an ellipsis marks a cut)."""
+    clean = printable(text).strip()
+    return clean if len(clean) <= limit else clean[: limit - 1].rstrip() + "…"
+
+
+def title_from_task(task: str) -> str:
+    """A short title from the user's request: its first non-empty line, whitespace collapsed, at most 80 characters."""
+    first = next((line for line in task.splitlines() if line.strip()), task)
+    return clip(" ".join(printable(first).split()), TITLE_MAX) or "Coding task"
+
+
+def https_only(url: str | None) -> str | None:
+    """``url`` if it is an absolute https URL, else None (Superfill drops every other link)."""
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    return url if parts.scheme == "https" and parts.netloc and len(url) <= 2000 else None
+
+
+def repository(record: TaskRecord) -> str | None:
+    return record.spec.repo.repository if record.spec.repo.kind == "github" else None
+
+
+def task_url(record: TaskRecord, *, git_url: str) -> str | None:
+    """The pull request, or the pushed branch on GitHub; None until something was pushed. https only."""
+    delivery = record.delivery
+    if delivery is None or not delivery.pushed:
+        return None
+    if delivery.pr_url:
+        return https_only(delivery.pr_url)
+    repo = repository(record)
+    if repo is None:
+        return None
+    return https_only(f"{git_url.rstrip('/')}/{repo}/tree/{quote(delivery.branch, safe='/')}")
+
+
+def _ready_state(record: TaskRecord) -> str:
+    """``"3 files changed, checks passed"`` for a task waiting for approval."""
+    result = record.result
+    files = result.diff_stats.files_changed if result and result.diff_stats else None
+    checks = result.checks if result else []
+    if not checks:
+        state = "no checks configured"
+    elif all(check.passed for check in checks):
+        state = "checks passed"
+    else:
+        state = "some checks failed"
+    return state if files is None else f"{files} file{'s' if files != 1 else ''} changed, {state}"
+
+
+def _pushing_detail(record: TaskRecord) -> str:
+    if record.spec.delivery.mode == "pull_request":
+        return "Approved. Pushing the branch and opening the pull request."
+    return "Approved. Pushing the branch."
+
+
+def _succeeded_detail(record: TaskRecord) -> str:
+    delivery = record.delivery
+    if delivery and delivery.pushed:
+        if delivery.pr_number is not None:
+            return f"Pull request #{delivery.pr_number} opened from {delivery.branch}."
+        if delivery.pr_url:
+            return f"Pull request opened from {delivery.branch}."
+        return f"Branch {delivery.branch} pushed."
+    summary = record.result.summary if record.result else None
+    return summary or "The task finished."
+
+
+def failure_message(record: TaskRecord) -> str:
+    return record.error.message if record.error else _FAILED_DEFAULT.get(record.status, "The task did not succeed.")
+
+
+def detail(record: TaskRecord) -> str:
+    status = record.status
+    if status.is_terminal:
+        text = _succeeded_detail(record) if status is TaskStatus.succeeded else failure_message(record)
+    elif record.cancel_requested:
+        text = "Cancelling…"
+    elif status is TaskStatus.awaiting_approval:
+        text = f"Ready: {_ready_state(record)}. Say 'approve' to push."
+    elif status is TaskStatus.pushing:
+        text = _pushing_detail(record)
+    else:
+        text = _RUNNING_DETAIL.get(status, STATUS_LABEL[status])
+    return clip(text, 1000)
+
+
+def task_card(record: TaskRecord, *, git_url: str) -> TaskCard:
+    return TaskCard(
+        title=clip(record.title, 200) or "Coding task",
+        status=CARD_STATUS[record.status],
+        url=task_url(record, git_url=git_url),
+        detail=detail(record),
+    )
+
+
+def summary(record: TaskRecord, *, git_url: str) -> str:
+    """One or two sentences for Superfill's model. Names the task id so the model can ask about it later."""
+    where = f" on {repository(record)}" if repository(record) else ""
+    head = f'Task {record.id} "{clip(record.title, 120)}"{where}'
+    status = record.status
+    url = task_url(record, git_url=git_url)
+    if status is TaskStatus.queued:
+        text = f"{head} is queued and starts when a worker is free."
+    elif status is TaskStatus.awaiting_approval:
+        text = (
+            f"{head} is ready for review ({_ready_state(record)}). "
+            "Nothing is pushed until the user approves; call approve_task only after they agree."
+        )
+    elif record.cancel_requested and not status.is_terminal:
+        text = f"{head} is being cancelled."
+    elif status is TaskStatus.pushing:
+        text = f"{head} was approved and is being pushed."
+    elif not status.is_terminal:
+        text = f"{head} is running: {STATUS_LABEL[status].lower()}."
+    elif status is TaskStatus.succeeded:
+        text = f"{head} succeeded. {detail(record)}" + (f" Link: {url}" if url else "")
+    else:
+        text = f"{head} ended ({STATUS_LABEL[status].lower()}): {failure_message(record)}"
+    return clip(text, 2000)
+
+
+def task_data(record: TaskRecord, *, git_url: str) -> dict[str, Any]:
+    """The machine-readable part of a tool result: small, no secrets, no connection ids."""
+    result = record.result
+    data: dict[str, Any] = {
+        "task_id": record.id,
+        "title": record.title,
+        "status": record.status.value,
+        "card_status": CARD_STATUS[record.status],
+        "repository": repository(record),
+        "created_at": record.created_at.isoformat(),
+        "updated_at": record.updated_at.isoformat(),
+        "cancel_requested": record.cancel_requested,
+        "url": task_url(record, git_url=git_url),
+    }
+    if result and result.diff_stats:
+        data["files_changed"] = result.diff_stats.files_changed
+    if record.delivery:
+        data["branch"] = record.delivery.branch
+        data["pr_number"] = record.delivery.pr_number
+    if record.error:
+        data["error"] = {"code": record.error.code, "message": record.error.message}
+    return data
+
+
+def list_card(records: list[TaskRecord], *, repository_filter: str | None, git_url: str) -> ListCard:
+    items = [
+        ListCardItem(
+            title=clip(record.title, 300) or "Coding task",
+            subtitle=clip(" · ".join(filter(None, [repository(record), STATUS_LABEL[record.status]])), 300),
+            url=task_url(record, git_url=git_url),
+            badge=CARD_STATUS[record.status],
+        )
+        for record in records[:CARD_LIST_MAX_ITEMS]
+    ]
+    title = f"Code Factory tasks on {repository_filter}" if repository_filter else "Code Factory tasks"
+    return ListCard(title=clip(title, 200), items=items)
+
+
+def list_summary(records: list[TaskRecord], *, repository_filter: str | None) -> str:
+    where = f" on {repository_filter}" if repository_filter else ""
+    if not records:
+        return f"The user has no Code Factory tasks{where}."
+    lines = "; ".join(f'{r.id} "{clip(r.title, 60)}" ({STATUS_LABEL[r.status].lower()})' for r in records)
+    return clip(f"{len(records)} most recent task{'s' if len(records) != 1 else ''}{where}: {lines}.", 2000)
