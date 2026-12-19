@@ -108,7 +108,9 @@ async def test_image_version_problems(env: None, labels: dict[str, str], detail:
     assert detail in line.detail
 
 
-@pytest.mark.parametrize("model", ["CHANGE_ME", "<set MODEL_CODE>", "placeholder-model", "TODO"])
+@pytest.mark.parametrize(
+    "model", ["CHANGE_ME", "<set MODEL_CODE>", "placeholder-model", "TODO", "SET-ME-coding-model-on-vizhi"]
+)
 async def test_placeholder_model_fails_and_skips_model_checks(env: None, model: str) -> None:
     services = FakeServices(profiles_=FakeProfiles([priced(model)]), diagnostics_=FakeDiagnostics(labels=GOOD_LABELS))
     lines = await doctor(services)
@@ -118,7 +120,13 @@ async def test_placeholder_model_fails_and_skips_model_checks(env: None, model: 
 
 
 def test_real_model_names_are_not_placeholders() -> None:
-    for name in ["huggingface/meta-llama/Llama-3.3-70B-Instruct", "qwen3-coder-480b", "deepseek-r1"]:
+    for name in [
+        "huggingface/meta-llama/Llama-3.3-70B-Instruct",
+        "qwen3-coder-480b",
+        "deepseek-r1",
+        "offset-model-7b",
+        "asset-me-v2",
+    ]:
         assert not is_placeholder_model(name)
 
 
