@@ -50,9 +50,49 @@ make check     # should pass on a fresh checkout
 | `make test` | Unit tests. No Docker, no model |
 | `make test-docker` | Tests marked `docker` |
 | `make check` | lint, typecheck, arch and unit tests. Must pass before a hand-off or pull request |
-| `uv run cf --version` | The `cf` command. Its commands (`run`, `eval`, `doctor`, `sandbox`, `profiles`) arrive with brief 01 |
 
 Tests marked `llm` need a real model and run only by hand: `uv run pytest -m llm`.
+
+## The `cf` command
+
+```bash
+uv run cf doctor                       # is this machine ready? one line per check, with a fix hint
+uv run cf profiles                     # agent profiles: model, prices, limits
+uv run cf run --repo ./evals/fixtures/node-api --task "Add GET /health that returns {\"ok\": true}, with a test"
+uv run cf eval --profile default --repeat 3
+uv run cf sandbox ls                   # Code Factory containers (found by label)
+uv run cf sandbox rm --expired         # or: rm ID…, rm --all
+```
+
+| Command | Notes |
+|---|---|
+| `cf run --repo PATH --task TEXT` | Also `--task-file F`, `--profile NAME`, `--check CMD` (repeatable), `--max-minutes N`, `--max-usd X`, `--keep-sandbox` (debug), `--json` (print only the `RunResult`). Exit 0 succeeded, 1 failed, 2 configuration error, 130 Ctrl-C. Artifacts go to `.cf/runs/<task-id>/`. |
+| Ctrl-C during `run` or `eval` | First press: stop the agent and clean up. Second press: exit now, still removing the task's sandbox. Third press: exit immediately; check `cf sandbox ls`. |
+| `cf eval` | `--profile NAME`, `--only ID` (repeatable), `--parallel N`, `--repeat K`, `--evals-dir`. Writes `evals/results/<date>-<profile>.md` (never overwrites). An `expect: explanation` task succeeds when the agent finishes without changes and the checks pass. |
+| `cf doctor` | Docker, sandbox image, image version = SDK version, profile (placeholder model, budget without prices), Vizhi reachable with the key, the model answers, a native tool call round-trips. Exit 1 if any check fails; warnings do not fail. |
+
+Progress and errors go to stderr; results go to stdout.
+
+### Adding a profile
+
+Add `profiles/<name>.yaml` (validated by `AgentProfile`; secrets are referenced by environment variable name, never
+written). Give the model's prices in USD per million tokens, or cost reads $0 and `max_budget_usd` cannot stop the
+agent (`cf doctor` warns):
+
+```yaml
+name: default
+model:
+  model: <model name as Vizhi names it>
+  input_cost_per_mtok: 0.60
+  output_cost_per_mtok: 2.40
+limits: {max_iterations: 200, max_budget_usd: 2.0, max_wall_seconds: 1800}
+```
+
+### Adding a benchmark task
+
+Add `evals/tasks/<id>.yaml` (`id`, `fixture`, `kind`, `expect`, `max_minutes`, `prompt`, `checks`, optional `notes`),
+hidden checks in `evals/hidden/<id>/` (copied to `.cf-hidden/` only for the check stage), and a reference solution
+in `evals/solutions/<id>.patch`. Verify it without a model with `evals/verify.py` (see that file).
 
 ## Repository layout
 

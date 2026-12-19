@@ -10,7 +10,7 @@ Owner of: root `pyproject.toml`, `Makefile`, `.github/`, `.python-version`, `.gi
 | Setup (§2): initial commit `91cb98b` on `main`, worktrees `codefactory-ws1/2/3` | done |
 | **M1** skeleton | done on `ws1-foundation` (`f79f9fb`), waiting for review and merge |
 | **M2** contracts + core | done on `ws1-m2-contracts-core` (stacked on M1), waiting for review and merge |
-| **M6** cli | next; builds against the interfaces with fakes until WS-3 M5c lands |
+| **M6** cli | done on `ws1-m6-cli` (stacked on M2), against fakes; lights up as WS-2/WS-3 merge (see WS1-R2, R3) |
 
 ### M1 contents
 
@@ -56,6 +56,25 @@ Owner of: root `pyproject.toml`, `Makefile`, `.github/`, `.python-version`, `.gi
 - **Not in contracts, by design:** `SandboxInfo`, `AgentOutcome`, `RepoBaseline` and `SandboxFiles` belong to their
   owning packages (sandbox, agent, repo). Ask if one of them needs to cross a package boundary as data.
 
+### M6 contents
+
+- `cf run`, `cf eval`, `cf doctor`, `cf profiles`, `cf sandbox ls` / `rm ID…` / `rm --expired` / `rm --all`, with the
+  options and exit codes of brief §4.7. README documents them, plus how to add a profile or a benchmark task.
+- The CLI depends only on its own small interfaces (`apps/cli/.../ports.py`). `services.py` finds the real classes
+  by name at run time, so nothing breaks before they are merged: each command that needs a missing component exits 2
+  naming it and its owner, and `cf doctor` shows it as a failed line.
+- Ctrl-C (`interrupts.py`): 1st press sets the runner's cancel event; 2nd press cancels the run and, within 15 s,
+  lets the runner's own clean-up and a fallback (destroy every sandbox labelled with the task id) both try; 3rd press
+  exits at once and says how to find leftovers. Tested with simulated presses and with real SIGINTs against a `cf run`
+  subprocess.
+- `cf doctor` includes R1's warning (budget set, model prices missing) and fails on a placeholder model name
+  (`CHANGE_ME`, `placeholder`, `TODO`, `<…>`, `set_model`).
+- `cf eval` reads WS-2's task format (a verbatim copy of `node-api-health.yaml` is in the tests), runs tasks ×
+  repeats with at most `--parallel` at once, stops starting new runs after Ctrl-C, and writes
+  `evals/results/<date>-<profile>.md` (rows per run; success rate, median and p90 time, median cost). It never
+  overwrites a results file.
+- 81 new tests (212 in total).
+
 ## Decisions and deviations from the brief
 
 1. **`openhands-agent-server` is a direct, git-pinned dependency of `codefactory-agent`.** `openhands-workspace`
@@ -79,22 +98,36 @@ Owner of: root `pyproject.toml`, `Makefile`, `.github/`, `.python-version`, `.gi
    `Settings.allow_version_mismatch` (§4.4 needs a setting), `Settings.require_vizhi()`, `lookup_env` / `lookup_secret`,
    `FakeClock`. Timestamps are `AwareDatetime` (naive times rejected).
 9. **Redaction extends "bearer-shaped"** to well-known key shapes: `sk-…`, `ghp_…` / `gho_…`, `github_pat_…`, JWTs.
+10. **`cf doctor` reads the profile's own env var names** (`ModelRef.base_url_env`, `api_key_env`) through
+    `lookup_env`, not `Settings.vizhi_*`, so it checks exactly what the agent will use.
+11. **`cf run` resolves the profile before building the runner**, so an unknown profile fails (exit 2) before any
+    sandbox exists.
+12. **`cf eval` success for `expect: explanation`** (WS-2's ambiguous task): agent finished, no files changed, every
+    check passed. For `expect: changes`: status `succeeded`.
+13. **`CF_CLI_SERVICES=module:factory`** swaps every component for a factory's. It is a test and development hook,
+    used by the subprocess signal tests (`codefactory.cli.testing:services_from_env`).
+14. **Results tables say when prices are missing**, since then costs (and the median cost) read $0.
 
 ## Requests to other workstreams
 
 | Id | To | Request | Why | State |
 |---|---|---|---|---|
 | WS1-R1 | WS-3 | In `TaskRunner`, when `spec.hidden_checks_dir` is set: after the diff is collected and before the checks, upload that directory to `<workdir>/.cf-hidden/` (the name is `HIDDEN_CHECKS_DIRNAME`). It must not appear in `diff.patch`. | WS-2's eval tasks run hidden checks from `.cf-hidden/` (`evals/verify.py` already stages them there); `cf eval` sets the field. | open |
+| WS1-R2 | WS-3 | In `codefactory.runner`: (a) `ProfileStore(profiles_dir: Path)` with `get(name) -> AgentProfile` (unknown → `ConfigError` listing the available ones) and `list() -> list[AgentProfile]`; (b) a composition root `build_task_runner(settings: Settings, *, console: bool, keep_sandbox: bool) -> TaskRunner` that wires the Docker provider, `OpenHandsEngine`, repo sources, `ProfileStore`, sinks (`ConsoleSink` only when `console`; always `JsonlSink`) and `LocalArtifactStore(settings.artifacts_dir)`. `TaskRunner.run(spec, *, cancel)` as in brief §4.6. | `cf` looks these up by name (`apps/cli/.../services.py`); with them merged, `cf run`, `cf eval` and `cf profiles` work with no CLI change. `console=False` is used for `--json` and `cf eval`. | open |
+| WS1-R3 | WS-2 | In `codefactory.sandbox`: `DockerSandboxProvider()` constructible with no arguments; `SandboxInfo` with attributes `id`, `task_id: str \| None`, `owner: str \| None`, `status: str`, `expires_at: datetime \| None` (aware); `list(*, owner=None)` and idempotent `destroy(id)` as in brief §4.2; plus two async methods for `cf doctor`: `docker_version() -> str` (raises `SandboxError(code="docker_unavailable")`) and `image_labels(image) -> dict[str, str] \| None` (None when the image is absent). | `cf sandbox`, the doctor's Docker lines, and the second Ctrl-C's fallback clean-up (destroy by `task_id`) use these. Only `sandbox` may import `docker`. The doctor already reads your `codefactory.agent_server_version` label. | open |
 
 ## Requests received
 
 | Id | From | Request | State |
 |---|---|---|---|
-| R1 | WS-3 | `ModelRef.input_cost_per_mtok` / `output_cost_per_mtok`, `CONTRACT_VERSION` minor bump, `cf doctor` warns on a budget without prices | contract done (1.1.0, `ws1-m2-contracts-core`); doctor warning in M6 |
+| R1 | WS-3 | `ModelRef.input_cost_per_mtok` / `output_cost_per_mtok`, `CONTRACT_VERSION` minor bump, `cf doctor` warns on a budget without prices | done: contract 1.1.0 on `ws1-m2-contracts-core`, doctor warning on `ws1-m6-cli` |
 
 ## Unverified
 
 - CI has not run yet: `origin` (`fillbeats/codefactory`) is empty, so `ci.yml` is untested on GitHub.
+- The CLI has run only against fakes. Real `cf run` / `cf eval` / `cf doctor` runs wait on WS1-R2 and WS1-R3; the
+  names `services.py` looks up must match what WS-2 and WS-3 build (or tell WS-1 and the lookup changes).
+- `check_tool_calling` is called with `base_url`, `api_key`, `model` only (it is in WS-3's worktree, not yet merged).
 - `gh` is not installed on this machine; pull requests have to be opened by hand (or after `brew install gh`).
 
 ## Open questions for the user
