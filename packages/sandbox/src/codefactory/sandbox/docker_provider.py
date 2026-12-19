@@ -1,0 +1,376 @@
+"""``DockerSandboxProvider``: one container per task on the local Docker daemon (brief §4.2, D-6).
+
+The Docker SDK is synchronous, so every call runs in a worker thread (D-7). The client connects on first use, so
+building the provider never fails; an unreachable daemon surfaces as ``SandboxError(code="docker_unavailable")`` from
+the first call that needs it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import datetime, timedelta
+from typing import Any
+
+import docker
+import docker.errors
+from docker.models.containers import Container
+from docker.types import Ulimit
+from pydantic import SecretStr
+
+from codefactory.contracts import SandboxHandle, SandboxSpec
+from codefactory.core import Clock, SandboxError, SystemClock, get_logger, redact_text
+from codefactory.sandbox.base import (
+    LABEL_CREATED_AT,
+    LABEL_EXPIRES_AT,
+    LABEL_MANAGED,
+    LABEL_OWNER,
+    LABEL_TASK_ID,
+    SandboxInfo,
+)
+from codefactory.sandbox.connection import connect
+
+log = get_logger(__name__)
+
+PROVIDER_NAME = "docker"
+AGENT_SERVER_PORT = "8000/tcp"
+BIND_HOST = "127.0.0.1"
+NOFILE_LIMIT = 65536
+READY_LOG_LINES = 50
+PROBE_TIMEOUT_S = 2.0
+PORT_POLL_S = 0.1
+
+DEFAULT_ENV: dict[str, str] = {
+    # The base image starts a VS Code server Code Factory never uses: about 70 MB and 30 processes per sandbox.
+    "OH_ENABLE_VSCODE": "false",
+}
+
+Probe = Callable[[str], int | None]
+"""GET a URL and return the HTTP status, or None when nothing answers. Synchronous; runs in a thread."""
+
+
+def http_status(url: str) -> int | None:
+    """The default ``Probe``: a plain GET with a short timeout. Only used on the sandbox's 127.0.0.1 URL."""
+    try:
+        with urllib.request.urlopen(url, timeout=PROBE_TIMEOUT_S) as response:  # noqa: S310 - http://127.0.0.1 only
+            return int(response.status)
+    except urllib.error.HTTPError as error:
+        return int(error.code)
+    except (OSError, ValueError):
+        return None
+
+
+def build_labels(
+    spec: SandboxSpec, *, owner: str, task_id: str, created_at: datetime, expires_at: datetime
+) -> dict[str, str]:
+    """The spec's labels plus ours. Ours win, so a spec cannot hide a sandbox from the reaper."""
+    return {
+        **spec.labels,
+        LABEL_MANAGED: "true",
+        LABEL_OWNER: owner,
+        LABEL_TASK_ID: task_id,
+        LABEL_CREATED_AT: created_at.isoformat(),
+        LABEL_EXPIRES_AT: expires_at.isoformat(),
+    }
+
+
+def build_run_kwargs(spec: SandboxSpec, *, labels: Mapping[str, str], session_key: str, name: str) -> dict[str, Any]:
+    """Arguments for ``containers.run``: resource limits and hardening from brief §4.2.
+
+    The session key goes into the environment, never onto a command line. ``SandboxSpec.env`` may override the
+    defaults but never ``SESSION_API_KEY``.
+    """
+    memory = f"{spec.memory_mb}m"
+    return {
+        "image": spec.image,
+        "name": name,
+        "detach": True,
+        "auto_remove": True,
+        "environment": {**DEFAULT_ENV, **spec.env, "SESSION_API_KEY": session_key},
+        "labels": dict(labels),
+        "nano_cpus": int(spec.cpus * 1_000_000_000),
+        "mem_limit": memory,
+        "memswap_limit": memory,  # equal to mem_limit: no swap
+        "pids_limit": spec.pids_limit,
+        "ulimits": [Ulimit(name="nofile", soft=NOFILE_LIMIT, hard=NOFILE_LIMIT)],
+        "security_opt": ["no-new-privileges"],
+        "cap_drop": ["ALL"],
+        # Port 0: Docker picks a free port, which is read back afterwards (no race with other processes).
+        "ports": {AGENT_SERVER_PORT: (BIND_HOST, 0)},
+    }
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def published_url(attrs: Mapping[str, Any]) -> str | None:
+    """``http://127.0.0.1:<port>`` from a container's inspect data, when port 8000 is published on 127.0.0.1."""
+    ports = (attrs.get("NetworkSettings") or {}).get("Ports") or {}
+    for binding in ports.get(AGENT_SERVER_PORT) or []:
+        if binding.get("HostIp") == BIND_HOST and binding.get("HostPort"):
+            return f"http://{BIND_HOST}:{binding['HostPort']}"
+    return None
+
+
+def info_from_attrs(attrs: Mapping[str, Any]) -> SandboxInfo:
+    """A ``SandboxInfo`` from a container's inspect data."""
+    config = attrs.get("Config") or {}
+    labels: dict[str, str] = dict(config.get("Labels") or {})
+    status = str((attrs.get("State") or {}).get("Status") or "unknown")
+    return SandboxInfo(
+        id=str(attrs.get("Id", "")),
+        provider=PROVIDER_NAME,
+        status=status,
+        image=str(config.get("Image") or ""),
+        owner=labels.get(LABEL_OWNER),
+        task_id=labels.get(LABEL_TASK_ID),
+        url=published_url(attrs) if status == "running" else None,
+        created_at=_parse_time(labels.get(LABEL_CREATED_AT)),
+        expires_at=_parse_time(labels.get(LABEL_EXPIRES_AT)),
+        labels=labels,
+    )
+
+
+def _container_name(task_id: str) -> str:
+    safe = "".join(ch for ch in task_id if ch.isalnum() or ch in "-_")[:36] or "task"
+    return f"cf-{safe}-{uuid.uuid4().hex[:6]}"
+
+
+class DockerSandboxProvider:
+    """``SandboxProvider`` on the local Docker daemon. Also answers ``cf doctor``'s Docker questions."""
+
+    name = PROVIDER_NAME
+
+    def __init__(
+        self,
+        *,
+        client_factory: Callable[[], docker.DockerClient] = connect,
+        clock: Clock | None = None,
+        probe: Probe = http_status,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._client_factory = client_factory
+        self._clock: Clock = clock or SystemClock()
+        self._probe = probe
+        self._sleep = sleep
+        self._client: docker.DockerClient | None = None
+        self._client_lock = threading.Lock()
+
+    # ------------------------------------------------------------------------------------------------ plumbing
+
+    def _docker(self) -> docker.DockerClient:
+        """The client, connected on first use. Thread-safe; called from worker threads."""
+        with self._client_lock:
+            if self._client is None:
+                self._client = self._client_factory()
+            return self._client
+
+    async def _run[T](self, fn: Callable[[], T], *, code: str = "docker_error", doing: str = "talk to Docker") -> T:
+        """Run a Docker call in a thread. Every failure leaves as a ``SandboxError``.
+
+        ``SandboxError`` raised inside ``fn`` passes through. A Docker API error becomes ``code``; a lost connection
+        (the SDK raises ``requests`` errors, which are ``OSError``) becomes ``docker_unavailable``.
+        """
+        try:
+            return await asyncio.to_thread(fn)
+        except SandboxError:
+            raise
+        except docker.errors.APIError as error:
+            raise SandboxError(code, f"Docker could not {doing}: {error.explanation or error}") from error
+        except (docker.errors.DockerException, OSError) as error:
+            raise SandboxError(
+                "docker_unavailable", "Lost the connection to Docker. Check that Docker is running.", retryable=True
+            ) from error
+
+    def _managed(self, sandbox_id: str) -> Container | None:
+        """The container, if it exists and is a Code Factory sandbox. Never touches other containers."""
+        try:
+            container = self._docker().containers.get(sandbox_id)
+        except docker.errors.NotFound:
+            return None
+        if (container.labels or {}).get(LABEL_MANAGED) != "true":
+            return None
+        return container
+
+    async def close(self) -> None:
+        """Close the Docker connection. The provider reconnects if used again."""
+        with self._client_lock:
+            client, self._client = self._client, None
+        if client is not None:
+            await asyncio.to_thread(client.close)
+
+    # ------------------------------------------------------------------------------------------------ provider
+
+    async def create(self, spec: SandboxSpec, *, owner: str, task_id: str) -> SandboxHandle:
+        session_key = secrets.token_urlsafe(32)
+        created_at = self._clock.now()
+        expires_at = created_at + timedelta(seconds=spec.ttl_seconds)
+        labels = build_labels(spec, owner=owner, task_id=task_id, created_at=created_at, expires_at=expires_at)
+        kwargs = build_run_kwargs(spec, labels=labels, session_key=session_key, name=_container_name(task_id))
+
+        work = asyncio.ensure_future(
+            self._run(lambda: self._create_sync(kwargs), code="sandbox_create_failed", doing="start the sandbox")
+        )
+        try:
+            container_id, url = await asyncio.shield(work)
+        except asyncio.CancelledError:
+            # The thread cannot be stopped. If it still creates the container, remove it when it does.
+            work.add_done_callback(self._remove_abandoned)
+            raise
+        log.info("sandbox_created", sandbox_id=container_id[:12], url=url, image=spec.image)
+        return SandboxHandle(
+            id=container_id,
+            provider=PROVIDER_NAME,
+            url=url,
+            session_key=SecretStr(session_key),
+            created_at=created_at,
+            expires_at=expires_at,
+        )
+
+    def _create_sync(self, kwargs: dict[str, Any]) -> tuple[str, str]:
+        client = self._docker()
+        image = str(kwargs["image"])
+        try:
+            container: Container = client.containers.run(**kwargs)
+        except docker.errors.ImageNotFound as error:
+            raise SandboxError(
+                "image_not_found", f"The sandbox image {image} is not on this machine. Build it: sandbox-image/build.sh"
+            ) from error
+        try:
+            return container.id or "", self._read_url(container)
+        except BaseException:
+            self._remove_sync(container.id or "")
+            raise
+
+    def _read_url(self, container: Container, attempts: int = 20) -> str:
+        """The published 127.0.0.1 port, read back from Docker (it can lag the start by a moment)."""
+        for attempt in range(attempts):
+            try:
+                container.reload()
+            except docker.errors.NotFound:
+                raise SandboxError(
+                    "sandbox_exited", "The sandbox stopped right after starting. Run sandbox-image/smoke.sh."
+                ) from None
+            url = published_url(container.attrs)
+            if url:
+                return url
+            if attempt < attempts - 1:
+                time.sleep(PORT_POLL_S)
+        raise SandboxError("sandbox_create_failed", "Docker did not publish the sandbox's port on 127.0.0.1.")
+
+    def _remove_abandoned(self, work: asyncio.Future[tuple[str, str]]) -> None:
+        if work.cancelled() or work.exception() is not None:
+            return
+        container_id, _ = work.result()
+        log.warning("sandbox_abandoned", sandbox_id=container_id[:12])
+        threading.Thread(target=self._remove_sync, args=(container_id,), daemon=True).start()
+
+    def _remove_sync(self, sandbox_id: str) -> None:
+        container = self._managed(sandbox_id)
+        if container is None:
+            return
+        try:
+            container.remove(force=True)
+        except docker.errors.NotFound:
+            pass
+        except docker.errors.APIError as error:
+            if error.status_code != 409:  # 409: removal already in progress (auto_remove)
+                raise
+
+    async def wait_ready(self, handle: SandboxHandle, *, timeout_s: float = 120) -> None:
+        deadline = self._clock.monotonic() + timeout_s
+        delay = 0.2
+        ready_url = f"{handle.url}/ready"
+        while True:
+            if await asyncio.to_thread(self._probe, ready_url) == 200:
+                break
+            if not await self._run(lambda: self._is_running(handle.id), doing="inspect the sandbox"):
+                await self._fail_not_ready(handle, "The sandbox stopped before the agent-server was ready.")
+            if self._clock.monotonic() >= deadline:
+                await self._fail_not_ready(handle, f"The agent-server was not ready after {timeout_s:.0f}s.")
+            await self._sleep(delay)
+            delay = min(delay * 2, 2.0)
+        # /server_info is public; it answering proves the API (not only the health route) is up.
+        if await asyncio.to_thread(self._probe, f"{handle.url}/server_info") != 200:
+            await self._fail_not_ready(handle, "The agent-server is up but /server_info does not answer.")
+        log.info("sandbox_ready", sandbox_id=handle.id[:12])
+
+    def _is_running(self, sandbox_id: str) -> bool:
+        container = self._managed(sandbox_id)
+        if container is None:
+            return False
+        container.reload()
+        return container.status in {"created", "running"}
+
+    async def _fail_not_ready(self, handle: SandboxHandle, reason: str) -> None:
+        try:
+            tail = await self.logs(handle.id, tail=READY_LOG_LINES)
+        except SandboxError:
+            tail = ""
+        tail = tail.replace(handle.session_key.get_secret_value(), "[REDACTED]")
+        try:
+            await self.destroy(handle.id)
+        except SandboxError:
+            log.warning("sandbox_destroy_failed", sandbox_id=handle.id[:12])
+        message = reason if not tail.strip() else f"{reason} Last log lines:\n{tail.rstrip()}"
+        raise SandboxError("sandbox_not_ready", message)
+
+    async def destroy(self, sandbox_id: str) -> None:
+        await self._run(
+            lambda: self._remove_sync(sandbox_id), code="sandbox_destroy_failed", doing="remove the sandbox"
+        )
+        log.info("sandbox_destroyed", sandbox_id=sandbox_id[:12])
+
+    async def list(self, *, owner: str | None = None) -> list[SandboxInfo]:
+        filters = [f"{LABEL_MANAGED}=true"]
+        if owner is not None:
+            filters.append(f"{LABEL_OWNER}={owner}")
+
+        def query() -> list[SandboxInfo]:
+            containers = self._docker().containers.list(all=True, filters={"label": filters})
+            return [info_from_attrs(container.attrs) for container in containers]
+
+        infos = await self._run(query, doing="list sandboxes")
+        return sorted(infos, key=lambda info: (info.created_at is None, info.created_at or self._clock.now(), info.id))
+
+    async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
+        def read() -> str:
+            container = self._managed(sandbox_id)
+            if container is None:
+                raise SandboxError("sandbox_not_found", "That sandbox does not exist (any more).")
+            raw = container.logs(stdout=True, stderr=True, tail=tail)
+            return raw.decode("utf-8", errors="replace")
+
+        return redact_text(await self._run(read, code="sandbox_logs_failed", doing="read the sandbox's logs"))
+
+    # ------------------------------------------------------------------------------------------------ doctor
+
+    async def docker_version(self) -> str:
+        """The Docker server version. Raises ``SandboxError(code="docker_unavailable")`` when unreachable."""
+        version = await self._run(lambda: self._docker().version(), doing="report its version")
+        return str(version.get("Version", "unknown"))
+
+    async def image_labels(self, image: str) -> dict[str, str] | None:
+        """The image's labels, or None when it is not on this machine."""
+
+        def read() -> dict[str, str] | None:
+            try:
+                found = self._docker().images.get(image)
+            except docker.errors.ImageNotFound:
+                return None
+            return dict(found.labels or {})
+
+        return await self._run(read, doing="inspect the image")

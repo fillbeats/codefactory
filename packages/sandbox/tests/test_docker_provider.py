@@ -1,0 +1,307 @@
+"""DockerSandboxProvider against a fake Docker client: no daemon needed."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import cast
+
+import docker
+import docker.errors
+import pytest
+import requests
+
+from codefactory.contracts import SandboxSpec
+from codefactory.core import SandboxError
+from codefactory.core.testing import FakeClock
+from codefactory.sandbox import (
+    LABEL_EXPIRES_AT,
+    LABEL_MANAGED,
+    LABEL_OWNER,
+    LABEL_TASK_ID,
+    DockerSandboxProvider,
+)
+from codefactory.sandbox.docker_provider import build_run_kwargs, info_from_attrs
+
+from .fake_docker import FakeClient, FakeContainer, api_error
+
+START = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+
+
+class Probe:
+    """Answers /ready with the given statuses in turn (the last one repeats); /server_info with 200."""
+
+    def __init__(self, *ready: int | None, server_info: int | None = 200) -> None:
+        self.ready = list(ready) or [200]
+        self.server_info = server_info
+        self.urls: list[str] = []
+
+    def __call__(self, url: str) -> int | None:
+        self.urls.append(url)
+        if url.endswith("/server_info"):
+            return self.server_info
+        return self.ready.pop(0) if len(self.ready) > 1 else self.ready[0]
+
+
+def make(probe: Probe | None = None) -> tuple[DockerSandboxProvider, FakeClient, FakeClock]:
+    client = FakeClient()
+    clock = FakeClock(START)
+
+    async def sleep(seconds: float) -> None:
+        clock.advance(seconds)
+
+    provider = DockerSandboxProvider(
+        client_factory=lambda: cast(docker.DockerClient, client), clock=clock, probe=probe or Probe(), sleep=sleep
+    )
+    return provider, client, clock
+
+
+def spec(**changes: object) -> SandboxSpec:
+    return SandboxSpec.model_validate({"image": "codefactory-sandbox:local", **changes})
+
+
+# ------------------------------------------------------------------------------------------------------------ create
+
+
+async def test_create_hardens_the_container_and_returns_a_handle() -> None:
+    provider, client, _ = make()
+    handle = await provider.create(spec(ttl_seconds=600), owner="alice", task_id="task-1")
+
+    container = client.containers.by_id[handle.id]
+    kwargs = container.run_kwargs
+    assert kwargs["auto_remove"] is True
+    assert kwargs["cap_drop"] == ["ALL"]
+    assert kwargs["security_opt"] == ["no-new-privileges"]
+    assert kwargs["mem_limit"] == kwargs["memswap_limit"] == "4096m"
+    assert kwargs["nano_cpus"] == 2_000_000_000
+    assert kwargs["pids_limit"] == 1024
+    assert kwargs["ports"] == {"8000/tcp": ("127.0.0.1", 0)}
+    assert kwargs["ulimits"][0]["Name"] == "nofile"
+    assert kwargs["ulimits"][0]["Soft"] == kwargs["ulimits"][0]["Hard"] == 65536
+
+    assert handle.provider == "docker"
+    assert handle.url == "http://127.0.0.1:49999"
+    assert handle.created_at == START
+    assert handle.expires_at == START + timedelta(seconds=600)
+    assert kwargs["environment"]["SESSION_API_KEY"] == handle.session_key.get_secret_value()
+    assert len(handle.session_key.get_secret_value()) >= 40
+    assert handle.session_key.get_secret_value() not in repr(handle)
+
+
+async def test_labels_are_set_and_cannot_be_overridden_by_the_spec() -> None:
+    provider, client, _ = make()
+    handle = await provider.create(
+        spec(labels={"team": "x", LABEL_MANAGED: "false", LABEL_OWNER: "mallory"}), owner="alice", task_id="t-1"
+    )
+    labels = client.containers.by_id[handle.id].labels
+    assert labels["team"] == "x"
+    assert labels[LABEL_MANAGED] == "true"
+    assert labels[LABEL_OWNER] == "alice"
+    assert labels[LABEL_TASK_ID] == "t-1"
+    assert datetime.fromisoformat(labels[LABEL_EXPIRES_AT]) == START + timedelta(seconds=3600)
+
+
+def test_environment_defaults_and_overrides() -> None:
+    kwargs = build_run_kwargs(spec(env={"FOO": "1"}), labels={}, session_key="k", name="n")
+    assert kwargs["environment"] == {"OH_ENABLE_VSCODE": "false", "FOO": "1", "SESSION_API_KEY": "k"}
+    kwargs = build_run_kwargs(
+        spec(env={"OH_ENABLE_VSCODE": "true", "SESSION_API_KEY": "x"}), labels={}, session_key="k", name="n"
+    )
+    assert kwargs["environment"]["OH_ENABLE_VSCODE"] == "true"
+    assert kwargs["environment"]["SESSION_API_KEY"] == "k"
+
+
+async def test_missing_image_is_a_clear_error() -> None:
+    provider, client, _ = make()
+    client.containers.run_error = docker.errors.ImageNotFound("nope")
+    with pytest.raises(SandboxError) as caught:
+        await provider.create(spec(), owner="a", task_id="t")
+    assert caught.value.code == "image_not_found"
+    assert "sandbox-image/build.sh" in caught.value.message
+
+
+async def test_api_error_on_create() -> None:
+    provider, client, _ = make()
+    client.containers.run_error = api_error(500, "no space left")
+    with pytest.raises(SandboxError) as caught:
+        await provider.create(spec(), owner="a", task_id="t")
+    assert caught.value.code == "sandbox_create_failed"
+    assert "no space left" in caught.value.message
+
+
+async def test_unpublished_port_removes_the_container(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, client, _ = make()
+    original_run = client.containers.run
+
+    def run_without_port(**kwargs: object) -> FakeContainer:
+        container = original_run(**kwargs)
+        container.host_port = None
+        return container
+
+    client.containers.run = run_without_port  # type: ignore[method-assign]
+    monkeypatch.setattr("codefactory.sandbox.docker_provider.PORT_POLL_S", 0)
+    with pytest.raises(SandboxError) as caught:
+        await provider.create(spec(), owner="a", task_id="t")
+    assert caught.value.code == "sandbox_create_failed"
+    assert all(c.removed for c in client.containers.by_id.values())
+
+
+# ------------------------------------------------------------------------------------------------------------ ready
+
+
+async def test_wait_ready_polls_until_ready() -> None:
+    probe = Probe(503, None, 200)
+    provider, _, _ = make(probe)
+    handle = await provider.create(spec(), owner="a", task_id="t")
+    await provider.wait_ready(handle, timeout_s=30)
+    assert [u.rsplit("/", 1)[1] for u in probe.urls] == ["ready", "ready", "ready", "server_info"]
+
+
+async def test_wait_ready_timeout_destroys_and_reports_redacted_logs() -> None:
+    probe = Probe(503)
+    provider, client, _ = make(probe)
+    handle = await provider.create(spec(), owner="a", task_id="t")
+    container = client.containers.by_id[handle.id]
+    key = handle.session_key.get_secret_value()
+    container.log_bytes = (
+        f"booting\nkey is {key}\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz123456\nstill booting".encode()
+    )
+    with pytest.raises(SandboxError) as caught:
+        await provider.wait_ready(handle, timeout_s=30)
+    error = caught.value
+    assert error.code == "sandbox_not_ready"
+    assert "still booting" in error.message
+    assert key not in error.message
+    assert "abcdefghijklmnopqrstuvwxyz123456" not in error.message
+    assert container.removed
+
+
+async def test_wait_ready_fails_fast_when_the_container_stopped() -> None:
+    provider, client, _ = make(Probe(None))
+    handle = await provider.create(spec(), owner="a", task_id="t")
+    client.containers.by_id[handle.id].status = "exited"
+    with pytest.raises(SandboxError, match="stopped"):
+        await provider.wait_ready(handle, timeout_s=600)
+
+
+async def test_wait_ready_needs_server_info() -> None:
+    provider, client, _ = make(Probe(200, server_info=None))
+    handle = await provider.create(spec(), owner="a", task_id="t")
+    with pytest.raises(SandboxError) as caught:
+        await provider.wait_ready(handle)
+    assert caught.value.code == "sandbox_not_ready"
+    assert client.containers.by_id[handle.id].removed
+
+
+# ------------------------------------------------------------------------------------------------------------ destroy
+
+
+async def test_destroy_is_idempotent() -> None:
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="a", task_id="t")
+    await provider.destroy(handle.id)
+    assert client.containers.by_id[handle.id].removed
+    await provider.destroy(handle.id)
+    await provider.destroy("never-existed")
+
+
+async def test_destroy_ignores_removal_in_progress() -> None:
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="a", task_id="t")
+    client.containers.by_id[handle.id].remove_error = api_error(409, "removal in progress")
+    await provider.destroy(handle.id)
+
+
+async def test_destroy_reports_other_api_errors() -> None:
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="a", task_id="t")
+    client.containers.by_id[handle.id].remove_error = api_error(500)
+    with pytest.raises(SandboxError) as caught:
+        await provider.destroy(handle.id)
+    assert caught.value.code == "sandbox_destroy_failed"
+
+
+async def test_destroy_never_touches_other_containers() -> None:
+    provider, client, _ = make()
+    stranger = FakeContainer(id="stranger", labels={"app": "db"})
+    client.containers.by_id["stranger"] = stranger
+    await provider.destroy("stranger")
+    assert not stranger.removed
+    with pytest.raises(SandboxError, match="does not exist"):
+        await provider.logs("stranger")
+
+
+# ------------------------------------------------------------------------------------------------------------ list
+
+
+async def test_list_filters_by_owner_and_parses_labels() -> None:
+    provider, client, clock = make()
+    first = await provider.create(spec(ttl_seconds=60), owner="alice", task_id="t-1")
+    clock.advance(5)
+    await provider.create(spec(), owner="bob", task_id="t-2")
+    client.containers.by_id["stranger"] = FakeContainer(id="stranger", labels={"app": "db"})
+
+    everything = await provider.list()
+    assert [i.task_id for i in everything] == ["t-1", "t-2"]
+    mine = await provider.list(owner="alice")
+    assert [i.id for i in mine] == [first.id]
+    info = mine[0]
+    assert info.url == "http://127.0.0.1:49999"
+    assert info.expires_at == START + timedelta(seconds=60)
+    assert not info.is_expired(START)
+    assert info.is_expired(START + timedelta(seconds=61))
+
+
+def test_info_from_attrs_tolerates_missing_and_bad_labels() -> None:
+    info = info_from_attrs({"Id": "x", "Config": {"Labels": {LABEL_EXPIRES_AT: "soon"}}, "State": {"Status": "exited"}})
+    assert info.expires_at is None
+    assert info.owner is None
+    assert info.url is None
+    assert not info.is_expired(START)
+
+
+# ------------------------------------------------------------------------------------------------- logs, doctor
+
+
+async def test_logs_are_tailed_and_redacted() -> None:
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="a", task_id="t")
+    client.containers.by_id[handle.id].log_bytes = b"one\ntwo\nusing sk-supersecretvalue1234567890\nfour"
+    text = await provider.logs(handle.id, tail=2)
+    assert "two" not in text
+    assert "supersecretvalue1234567890" not in text
+    assert "four" in text
+
+
+async def test_doctor_helpers() -> None:
+    provider, client, _ = make()
+    assert await provider.docker_version() == "29.9.3"
+    client.images.labels["codefactory-sandbox:local"] = {"codefactory.agent_server_version": "1.73.1"}
+    assert await provider.image_labels("codefactory-sandbox:local") == {"codefactory.agent_server_version": "1.73.1"}
+    assert await provider.image_labels("missing:tag") is None
+
+
+async def test_lost_connection_is_docker_unavailable() -> None:
+    provider, client, _ = make()
+    client.version_error = requests.exceptions.ConnectionError("refused")
+    with pytest.raises(SandboxError) as caught:
+        await provider.docker_version()
+    assert caught.value.code == "docker_unavailable"
+    assert caught.value.retryable
+
+
+async def test_unreachable_daemon_surfaces_from_the_first_call_not_the_constructor() -> None:
+    def no_docker() -> docker.DockerClient:
+        raise SandboxError("docker_unavailable", "Docker is not reachable.")
+
+    provider = DockerSandboxProvider(client_factory=no_docker)
+    with pytest.raises(SandboxError) as caught:
+        await provider.list()
+    assert caught.value.code == "docker_unavailable"
+
+
+async def test_close_reconnects_on_next_use() -> None:
+    provider, client, _ = make()
+    await provider.docker_version()
+    await provider.close()
+    assert client.closed
+    assert await provider.docker_version() == "29.9.3"

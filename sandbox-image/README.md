@@ -60,4 +60,4 @@ about 5 s, idle at about 420 MB of memory and 35 processes.
   `X-Session-API-Key` header.
 - The base image sets `OH_ENABLE_VSCODE=true`, which starts a VS Code server (code-server and a proxy) that Code
   Factory does not use. With `OH_ENABLE_VSCODE=false` an idle sandbox drops from about 420 MB and 35 processes to
-  about 350 MB and 5 processes. The Docker driver (M3b) will default it to `false`; `SandboxSpec.env` can override it.
+  about 350 MB and 5 processes. The Docker driver defaults it to `false`; `SandboxSpec.env` can override it.
