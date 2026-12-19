@@ -1,97 +1,125 @@
 # WS-2 hand-off: sandbox, repo and evals
 
 Owner paths: `sandbox-image/` (except creating `VERSION`, which is WS-1's M1), `packages/sandbox/`, `packages/repo/`,
-`evals/`. Branch `ws2-sandbox-repo-evals`, folder `codefactory-ws2`.
+`evals/`. Branch `ws2-sandbox-repo-evals`, folder `codefactory-ws2`, currently rebased on `ws1-m2-contracts-core`.
 
 ## Status
 
 | Milestone | State |
 |---|---|
-| **M3a** image + evals | **Done**, on the branch. Verified locally (below). Waiting for M1 so it can go to `main` with CI. |
-| M3b sandbox | Not started: needs M2 (`contracts`, `core`) merged. |
-| M4 repo | Not started: needs M2 merged. |
+| **M3a** image + evals | **Done.** PR "WS-2 M3a: image and evals" once M1 and M2 are on `main`. |
+| **M3b** sandbox | **Done**, on the branch. `make check` and `make test-docker` pass. |
+| **M4** repo | **Done**, on the branch. `make check` and `make test-docker` pass. |
 
-### M3a: what was built
+Verified on 2026-12-20 (Apple Silicon, Docker Desktop 29.9.3) on top of `ws1-m2-contracts-core`:
+`make check` (176 unit tests, pyright strict, import-linter 3/3 kept), `make test-docker` (4 tests, real sandboxes),
+`evals/verify.py` (benchmark OK), and no containers left behind. A pyright check confirmed that WS-3's
+`AgentWorkspace` (branch `ws3-agent-runner`) is accepted as `SandboxFiles` with no adapter, and that
+`DockerSandboxProvider` and `FakeSandboxProvider` both satisfy `SandboxProvider`.
 
-- `sandbox-image/Dockerfile`: brief §4.1, based on `ghcr.io/openhands/agent-server:${AGENT_SERVER_VERSION}-python`
-  (base image is a build argument). Adds ripgrep, unzip, build-essential, jq, curl, pnpm and yarn through corepack,
-  system git defaults, and labels `codefactory.agent_server_version` and `codefactory.beats_commit`. Entrypoint and
-  user unchanged.
-- `sandbox-image/build.sh`: reads `VERSION` without sourcing it, validates both values, tags
-  `codefactory-sandbox:<version>-<8-char commit>` and `:local`.
-- `sandbox-image/smoke.sh` (addition): checks tools, git defaults, labels and user, then boots the agent-server under
-  the brief §4.2 hardening and waits for `/ready`.
-- `sandbox-image/README.md`.
-- `evals/`: 3 fixtures, 9 tasks covering every kind in brief §5, hidden checks for the 8 tasks that change code,
-  reference solutions, `verify.py`, `README.md`, an empty `results/`.
+## What is where
 
-### How it was verified (2026-12-20, Apple Silicon, Docker Desktop 29.9.3)
+### M3a: `sandbox-image/` and `evals/`
 
-- `build.sh` built `codefactory-sandbox:1.73.1-e677905b` from WS-1's `VERSION` (`VERSION_FILE=…/codefactory-ws1/sandbox-image/VERSION`).
-- `smoke.sh`: all checks pass.
-- `uv run --no-project --with pyyaml python evals/verify.py`: "benchmark OK". For each of the 8 change tasks, the
-  fixture's own tests pass, at least one check fails before any change, and every check passes with the reference
-  solution. The ambiguous task passes all checks with no change. Everything ran in the image with `--network none`.
-- `verify.py` passes ruff check and format with WS-1's root configuration.
+- `sandbox-image/Dockerfile`, `build.sh`, `smoke.sh`, `README.md` (brief §4.1). Labels
+  `codefactory.agent_server_version` and `codefactory.beats_commit` on the image.
+- `evals/`: 3 fixtures, 9 tasks covering every kind in brief §5, hidden checks staged as `.cf-hidden/`
+  (= `contracts.HIDDEN_CHECKS_DIRNAME`), reference solutions, `verify.py`, `README.md`, empty `results/`.
+
+### M3b: `codefactory.sandbox`
+
+| Name | What |
+|---|---|
+| `SandboxProvider` | Protocol: `create(spec, *, owner, task_id)`, `wait_ready(handle, *, timeout_s=120)`, `destroy(id)` (idempotent), `list(*, owner=None)`, `logs(id, *, tail=200)` |
+| `SandboxInfo` | Frozen dataclass for `list`: `id, provider, status, image, owner, task_id, url, created_at, expires_at, labels`, `is_expired(now)` |
+| `DockerSandboxProvider()` | The driver. No required arguments; connects to Docker on first use. Also `docker_version()` and `image_labels(image)` for `cf doctor`, and `close()` |
+| `LABEL_*` | `codefactory.managed`, `.owner`, `.task_id`, `.created_at`, `.expires_at` |
+| `codefactory.sandbox.testing` | `FakeSandboxProvider` (in-memory, records `created`/`destroyed`, `fail_create`/`fail_ready`); `AgentServerFiles` (files and commands over a real sandbox's REST API, for docker tests) |
+
+Driver behaviour (brief §4.2): session key from `secrets.token_urlsafe(32)` passed only as `SESSION_API_KEY` in the
+environment; `auto_remove`, CPU, memory = swap, pids, `nofile=65536`, `no-new-privileges`, `cap_drop=["ALL"]`;
+port 8000 published as `("127.0.0.1", 0)` and read back from Docker; labels (ours override `spec.labels`);
+`OH_ENABLE_VSCODE=false` by default (`spec.env` may override it, never `SESSION_API_KEY`). `wait_ready` polls
+`/ready` with backoff, fails fast if the container stops, then requires `/server_info`; on failure it destroys the
+container and puts the last 50 log lines (redacted, session key removed) in the error. `destroy` and `logs` only touch
+containers labelled `codefactory.managed=true`. Every Docker failure leaves as `SandboxError`: `docker_unavailable`
+(retryable), `image_not_found`, `sandbox_create_failed`, `sandbox_not_ready`, `sandbox_destroy_failed`,
+`sandbox_not_found`, `sandbox_logs_failed`, `docker_error`.
+
+Connecting: `DOCKER_HOST` if set (no fallback, so a wrong value is reported, not hidden); otherwise the default, then
+the active Docker context's endpoint. The `docker_unavailable` message says what was tried and how to fix it.
+
+### M4: `codefactory.repo`
+
+| Name | What |
+|---|---|
+| `SandboxFiles` | Protocol: `workdir` property, `async upload(source: Path \| bytes, destination)`, `async execute(command, *, cwd=None, timeout_s=600) -> CommandOutcome` (WS-3 R2: same shape as `AgentWorkspace`) |
+| `CommandOutcome` | Protocol: `exit_code`, `stdout`, `stderr`, `timed_out` |
+| `RepoSource` | Protocol: `async materialize(target, *, workdir) -> RepoBaseline` |
+| `RepoBaseline` | Frozen dataclass: `workdir`, `baseline_sha`, `had_git` |
+| `LocalRepoSource(path, *, exclude=…, max_bytes=200 MB)` | The local source; `LocalRepoSource.from_spec(contracts.LocalRepoSource)` |
+| `repo_source_for(spec)` | The `RepoSourceFactory` for the runner: `TaskSpec.repo` → `RepoSource` |
+| `record_baseline(target, *, workdir, had_git)` | The baseline step on its own |
+
+Behaviour (brief §4.3): refuses missing, non-directory and relative paths and anything over 200 MB after exclusions
+(`repo_too_large`, checked before anything is uploaded); builds the tar.gz in a temporary file (always deleted);
+includes `.git`; skips `exclude` names (glob patterns, at any depth) and symlinks that point outside the repository;
+never follows directory symlinks; uploads to `/tmp/cf-repo-<id>.tar.gz`, extracts into the workdir, deletes the archive
+even if extraction fails. Baseline: `git init` when there was no `.git` directory, then
+`git add -A && git commit --allow-empty --no-verify -m "codefactory: baseline"`, SHA from `git rev-parse HEAD`.
 
 ## Decisions and deviations from the brief
 
-1. **Hidden checks are staged as `.cf-hidden/` in the workdir**, after diff collection and before the checks. Checks
-   refer to them by that path (`node --test ".cf-hidden/*.test.js"`, `python -m unittest discover -s .cf-hidden`).
-   The brief says "copied in only for the check stage" but does not say where or by whom; see request R-1.
-2. **Task files carry two fields beyond the brief's list:** `kind` (to prove coverage) and `expect` (`changes` or
-   `explanation`), plus optional `notes`. `expect` exists because the right outcome of the ambiguous task is no
-   change, which the runner reports as `failed`/`no_changes`; the eval harness must score it differently (R-2).
-3. **Seeded bugs ship with green visible tests.** The brief says "a seeded bug with a failing test". Here the failing
-   test is the hidden check, and the visible suite only covers the case that works (like a real untested bug). A
-   fixture with a red suite would make every other task on it start red.
-4. **Reference solutions** (`evals/solutions/*.patch`) are an addition. They prove each task is solvable and that
-   its hidden checks agree with its prompt. The agent never sees them: only the fixture directory is copied in.
-5. **`smoke.sh`** is an addition, so CI can check a built image without Python (R-3).
-6. pnpm 12.30.1 and yarn 1.22.22 (latest on npm today) are pinned as build arguments in the Dockerfile.
+1. **Hidden checks** live in `evals/hidden/<id>/` and are staged as `.cf-hidden/` (WS-1 added
+   `TaskSpec.hidden_checks_dir`; WS-3's runner uploads it after the diff and before the checks).
+2. **Task files** carry `kind`, `expect` (`changes` | `explanation`) and optional `notes` beyond the brief's fields.
+3. **Seeded bugs ship with green visible tests**; the failing test is the hidden check (see `evals/README.md`).
+4. **Reference solutions** and **`smoke.sh`** are additions.
+5. **The baseline commit ignores the repository's own hooks and signing config** (`core.hooksPath=/dev/null`,
+   `commit.gpgsign=false`) and uses a fixed identity. The brief's `--no-verify` alone still runs `post-commit` hooks
+   and fails on `commit.gpgsign=true`.
+6. **A `.git` *file*** (a worktree or submodule pointer to a path on the host) is not copied and counts as "no git":
+   it would point nowhere inside the sandbox.
+7. **`SandboxInfo` has more fields** than the CLI uses (`provider`, `image`, `url`, `created_at`, `labels`).
+8. **Cancelling `create`** cannot stop the Docker call already in its thread. If the container still appears, the
+   provider removes it in the background, and the CLI's label-based clean-up (second Ctrl-C) remains the backstop.
+9. **`logs` on a missing sandbox raises `sandbox_not_found`** rather than returning "". The runner already catches
+   errors from `logs`.
 
 ## Requests to other workstreams
 
-- **R-1 → WS-1 and WS-3: a way to add files for the check stage.** `TaskSpec` has no field for it, and the runner
-  goes straight from collecting to checking. Proposal, additive: `TaskSpec.check_files: dict[str, str] = {}`
-  (path relative to the workdir → text content). The runner uploads them after `collecting` and before `checking`,
-  and they are not part of the diff. `cf eval` fills it from `evals/hidden/<id>/`, prefixing each path with
-  `.cf-hidden/`. (Without it, `cf eval` could prepend a check that writes the files from base64, but every check
-  result and log would then carry the file contents.)
-- **R-2 → WS-1 (`cf eval`): load and score tasks as in `evals/README.md`.** Read `evals/tasks/*.yaml` (fields
-  above); `TaskSpec.limits.max_wall_seconds = 60 × max_minutes`; repo = `LocalRepoSource(path=evals/fixtures/<fixture>)`.
-  Scoring: `expect: changes` passes on `succeeded`; `expect: explanation` passes when the error code is `no_changes`
-  and every check passed, with the agent's summary shown in the results file for a person to judge.
-- **R-3 → WS-1 (CI, docker job):** after the docker tests, run `sandbox-image/build.sh && sandbox-image/smoke.sh`,
-  then `uv run --no-project --with pyyaml python evals/verify.py`. Together they take a few minutes after the base
-  image pull (5.7 GB).
-- **R-4 → WS-1 (`cf doctor`):** "image version equals SDK version" can read the image label
-  `codefactory.agent_server_version` (`docker image inspect`), with no container start.
-- **R-5 → WS-3 (FYI for the prompt and profiles):** inside the sandbox the agent has no root (`sudo` is blocked by
-  `no-new-privileges`), so it cannot `apt-get install`. Node 24, Python 3.13, npm, pnpm, yarn, git, rg, jq and gcc are
-  there.
+- **R-1 (check files)**: resolved as `TaskSpec.hidden_checks_dir` (WS-1) and the runner's upload step (WS-3).
+- **R-2 → WS-1 (`cf eval`): load and score tasks as in `evals/README.md`.** `TaskSpec.limits.max_wall_seconds =
+  60 × max_minutes`; repo = `LocalRepoSource(path=evals/fixtures/<fixture>)`; `hidden_checks_dir =
+  evals/hidden/<id>` when it exists. Scoring: `expect: changes` passes on `succeeded`; `expect: explanation` passes
+  when the error code is `no_changes` and every check passed, with the agent's summary shown in the results file.
+- **R-3 → WS-1 (CI, docker job):** `sandbox-image/build.sh && sandbox-image/smoke.sh`, then `make test-docker`, then
+  `uv run --no-project --with pyyaml python evals/verify.py`.
+- **R-4 → WS-1 (`cf doctor`):** "image version equals SDK version" can use `DockerSandboxProvider.image_labels()` and
+  the `codefactory.agent_server_version` label.
+- **R-5 (no root)**: done by WS-3.
+- **R-6 → WS-1 (not blocking): `redact_text` does not catch `key=value` text.** It matches token shapes (bearer,
+  `sk-…`, `ghp_…`, JWT) only, so a sandbox log line such as `SESSION_API_KEY=abc…` or `api_key=abc…` passes
+  through. Proposal: also redact the value after `<name matching key|token|secret|password>=` or `: `. The sandbox
+  driver already removes the session key itself from `wait_ready` errors.
+- **To WS-3 (FYI):** use `repo_source_for` as the runner's `RepoSourceFactory`, and `DockerSandboxProvider()` as the
+  provider. `FakeSandboxProvider` is in `codefactory.sandbox.testing` if the runner tests want it.
 
-## Findings for M3b (sandbox driver)
+## Findings
 
-- The agent-server boots in about 5 s with `cap_drop=["ALL"]` and `no-new-privileges`; **no capability needs adding
-  back**.
-- Idle sandbox: about 420 MB and 35 processes; with `OH_ENABLE_VSCODE=false`, about 350 MB and 5. Plan: the driver
-  defaults it to `false`.
-- `/server_info`, `/ready`, `/alive`, `/health` are public; `/api/*` needs `X-Session-API-Key` (401 without it).
-  `wait_ready` can poll `/ready` without the key.
-- **macOS: `/var/run/docker.sock` does not exist** with Docker Desktop. The socket is
-  `~/.docker/run/docker.sock` (context `desktop-linux`), so `docker.from_env()` fails unless `DOCKER_HOST` is set. The
-  driver should honour `DOCKER_HOST` and otherwise resolve the current Docker context's endpoint, and give the
-  `docker_unavailable` error a hint about it.
-- The base image's `/server_info` reports upstream's build (`OPENHANDS_BUILD_GIT_SHA` is upstream's `v1.73.1` tag,
-  not the beats commit). The version check must compare versions, not commits.
+- The agent-server boots in about 5 s with `cap_drop=["ALL"]` and `no-new-privileges`; no capability is added back.
+- Idle sandbox: about 420 MB and 35 processes with VS Code on; about 350 MB and 5 with it off (the default now).
+- `/server_info`, `/ready`, `/alive`, `/health` are public; `/api/*` needs `X-Session-API-Key`.
+- The agent-server reports a command timeout as exit code -1.
+- Correction to my earlier note: `docker.from_env()` does work on this Mac without `DOCKER_HOST`; docker SDK 7.1
+  follows the active context. The explicit fallback stays as a safety net.
+- The base image's `/server_info` build SHA is upstream's `v1.73.1` tag, not the beats commit: compare versions.
 
 ## Unverified
 
-- The amd64 build. The base image exists for amd64; the build is expected to work the same on GitHub's runners but
-  has only been run on arm64.
-- How agents actually do on the tasks: that is M8, with WS-3.
+- The amd64 image build and the docker tests on GitHub's Linux runners (only run on arm64 macOS so far).
+- How agents do on the benchmark: M8, with WS-3.
 
 ## Open questions for the user
 
-- None blocking. R-1 needs a decision from WS-1 (contract) and WS-3 (runner).
+- None.
