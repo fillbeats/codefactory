@@ -197,7 +197,12 @@ class Worker:
             )
             await self._store.release_job(job.id, worker_id=self._config.worker_id)
             return
-        await self._finish_run(record, result, events)
+        latest = await self._store.get_task(record.id)
+        if latest is not None and latest.status.is_terminal:
+            # Cancelled (or finished elsewhere) while running: keep that outcome, store only the run's result.
+            await self._store.update_task(record.id, result=result)
+        else:
+            await self._finish_run(record, result, events)
         await self._complete(job)
 
     async def _watch(
@@ -213,8 +218,8 @@ class Worker:
             except Exception as error:
                 log.warning("cancel_poll_failed", error=type(error).__name__)
                 record = None
-            if record is not None and record.cancel_requested:
-                user_cancel.set()
+            if record is not None and (record.cancel_requested or record.status.is_terminal):
+                user_cancel.set()  # cancelled by the user (a queued task is cancelled at once, without the flag)
                 cancel.set()
                 return
             with contextlib.suppress(TimeoutError):

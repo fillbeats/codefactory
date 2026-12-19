@@ -19,9 +19,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 
-from codefactory.contracts.tools import SIGNATURE_MAX_AGE_S
+from codefactory.contracts.tools import SIGNATURE_MAX_AGE_S, USER_HEADER
 
-USER_HEADER = "X-Superfill-User"
+__all__ = ["USER_HEADER", "SignatureError", "request_message", "verify"]
 _PREFIX = "sha256="
 
 

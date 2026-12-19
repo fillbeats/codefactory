@@ -28,7 +28,10 @@ class StoreEventSink:
             if isinstance(raw, str) and raw in TaskStatus.__members__:
                 status = TaskStatus(raw)
                 if status in RUNNING_STATUSES:
-                    await self._store.update_task(event.task_id, status=status)
+                    current = await self._store.get_task(event.task_id)
+                    # A cancel can land while the run starts; never bring a finished task back to life.
+                    if current is not None and not current.status.is_terminal:
+                        await self._store.update_task(event.task_id, status=status)
 
     async def raw(self, task_id: str, record: dict[str, Any]) -> None:
         return None  # raw agent events stay in the artifacts (JsonlSink), not in the database

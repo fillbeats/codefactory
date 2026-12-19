@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from codefactory.contracts import TaskStatus
 from codefactory.core import get_logger
-from codefactory.store import TaskCounts, TaskStore
+from codefactory.store import TaskStore
 
 READY_TIMEOUT_S = 5.0
 _log = get_logger("codefactory.api.ops")
@@ -49,7 +49,7 @@ def ops_router(*, store: TaskStore) -> APIRouter:
 
     @router.get("/metrics", response_class=PlainTextResponse)
     async def metrics() -> PlainTextResponse:  # pyright: ignore[reportUnusedFunction]
-        counts = await store.count_tasks_by_status() if isinstance(store, TaskCounts) else None
+        counts = await store.count_tasks_by_status()
         body = render_metrics(pending_jobs=await store.pending_jobs(), tasks_by_status=counts)
         return PlainTextResponse(body, media_type="text/plain; version=0.0.4; charset=utf-8")
 

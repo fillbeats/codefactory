@@ -138,6 +138,10 @@ class TaskStore(Protocol):
         """Jobs waiting to be claimed (for autoscaling and ``/metrics``)."""
         ...
 
+    async def count_tasks_by_status(self) -> dict[TaskStatus, int]:
+        """Number of tasks per status, for ``/metrics``; statuses without tasks are left out."""
+        ...
+
     # ------------------------------------------------------------------------------------------------ approvals
 
     async def stale_approvals(self, *, older_than: datetime, limit: int = 50) -> list[TaskRecord]:

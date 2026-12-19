@@ -24,6 +24,10 @@ PLUGIN_ID = "code-factory"
 SIGNATURE_MAX_AGE_S = 300
 TIMESTAMP_HEADER = "X-Superfill-Timestamp"
 SIGNATURE_HEADER = "X-Superfill-Signature"
+USER_HEADER = "X-Superfill-User"
+"""The ``/v1`` REST API (not used by Superfill's tool router) is signed over
+``"<timestamp>.<METHOD> <path>[?<raw query>]\n<user id>"`` with the same secret, so a captured signature cannot be
+replayed for another user or another query."""
 CARD_LIST_MAX_ITEMS = 20
 
 
