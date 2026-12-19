@@ -152,3 +152,32 @@ key". Rule 1 is a tightening of 1.1.0: accepted as a minor bump because no profi
 
 **Later.** From step 2 (worker), configuration comes from a Code Factory home directory or the deployment, never the
 current directory; D-9's local `.env` stays a developer convenience only.
+
+## D-13. The queue is Postgres (resolves D-11)
+
+**Decision.** A `jobs` table, claimed with `SELECT … FOR UPDATE SKIP LOCKED` and leases that workers renew. Fairness
+(oldest first, at most `per_user_running` running tasks per user) is part of the claim query.
+
+**Why.** Step 1 showed tasks run for minutes and fail in ways that need a retry or a clean failure; leases cover
+both. Postgres is already required for tasks and events, so this adds no infrastructure. Throughput needs are tiny
+(tasks per minute, not per millisecond).
+
+## D-14. The API is FastAPI, and it only stores and enqueues
+
+**Decision.** `apps/api` is FastAPI on uvicorn. It never imports the runner, agent, sandbox or repo packages
+(import-linter contract), so it deploys small and its latency never depends on Docker or the agent.
+
+## D-15. Delivery goes through a git bundle
+
+**Decision.** The runner commits the change inside the sandbox and keeps `git bundle <base>..<branch>` as an artifact;
+the sandbox is destroyed. After approval, the worker pushes from a temporary bare repository on its own host
+(fetch the base commit, fetch the bundle, push the branch), then opens the pull request.
+
+**Why.** Approval can take hours; keeping a 4 GB sandbox alive for it is waste. No checkout happens on the host, so
+repository hooks and filters never run outside the sandbox.
+
+## D-16. Credentials never stay in a sandbox
+
+**Decision.** The clone token reaches the sandbox only as a 0600 file read by a `GIT_ASKPASS` helper, used before the
+agent starts and deleted; remotes carry no credentials; pushes happen on the worker host (D-15). From step 5 the
+model key is replaced by a per-task token for Code Factory's model proxy, which closes D-8's accepted risk.

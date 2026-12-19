@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from codefactory.contracts import DEFAULT_REPO_EXCLUDES, RepoSourceSpec
+from codefactory.contracts import GitHubRepoSource as GitHubRepoSourceSpec
 from codefactory.contracts import LocalRepoSource as LocalRepoSourceSpec
 from codefactory.core import RepoError, get_logger
 from codefactory.repo.base import CommandOutcome, RepoBaseline, RepoSource, SandboxFiles
@@ -242,3 +243,7 @@ def repo_source_for(spec: RepoSourceSpec) -> RepoSource:
     match spec:
         case LocalRepoSourceSpec():
             return LocalRepoSource.from_spec(spec)
+        case GitHubRepoSourceSpec():
+            raise RepoError(
+                "github_needs_broker", "GitHub repositories need a GitTokenProvider: use a factory that has one."
+            )

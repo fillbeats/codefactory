@@ -129,7 +129,8 @@ async def run_command(
     services.profiles().get(spec.profile)  # fail fast with the list of profiles, before any sandbox exists
     runner = services.runner(RunnerOptions(console=not request.json, keep_sandbox=request.keep_sandbox))
     if not request.json:
-        out.notice(f"Task {spec.id} · profile {spec.profile} · repo {spec.repo.path}")
+        where = spec.repo.path if isinstance(spec.repo, LocalRepoSource) else spec.repo.repository
+        out.notice(f"Task {spec.id} · profile {spec.profile} · repo {where}")
 
     supervised = await supervise(
         lambda cancel: runner.run(spec, cancel=cancel),

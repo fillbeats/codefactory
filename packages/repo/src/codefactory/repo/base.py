@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
+
+from pydantic import SecretStr
 
 
 class CommandOutcome(Protocol):
@@ -56,3 +59,24 @@ class RepoSource(Protocol):
     """Puts a repository into a sandbox and records the baseline."""
 
     async def materialize(self, target: SandboxFiles, *, workdir: str) -> RepoBaseline: ...
+
+
+@dataclass(frozen=True, slots=True)
+class GitToken:
+    """A short-lived GitHub installation token for one repository (step 2). Never log or store it."""
+
+    token: SecretStr
+    expires_at: datetime
+
+
+class GitTokenProvider(Protocol):
+    """Issues GitHub tokens for a user's repository. The real one asks Superfill's broker
+    (``POST /api/internal/github/token``), which checks the user's own access to the repository first.
+
+    Raises ``RepoError``: ``broker_unavailable`` (retryable), ``repo_forbidden``, ``not_connected``,
+    ``repo_not_installed``, ``github_not_configured``.
+    """
+
+    async def repo_token(
+        self, *, user_id: str, connection_id: str, repository: str, access: Literal["pull", "push"]
+    ) -> GitToken: ...

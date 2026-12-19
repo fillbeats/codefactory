@@ -1,0 +1,163 @@
+"""The ``TaskStore`` protocol: tasks, their events, the job queue and workspace secrets (step 3, brief 02 §3).
+
+One protocol, two implementations: ``MemoryTaskStore`` (tests, ``cf`` without a database) and ``PostgresTaskStore``.
+The API uses the task and event methods; the worker uses everything. Every method is async (D-7).
+
+Rules every implementation keeps:
+
+- ``create_task`` stores the task as ``queued`` and enqueues its ``run`` job in one transaction. It is idempotent on
+  ``(owner, call_id)``: Superfill retrying the same tool call gets the same task back.
+- Only the worker moves a task out of ``queued``; ``request_cancel`` and ``approve`` are the API's only writes after
+  creation.
+- ``append_events`` is idempotent on ``(task_id, seq)`` and keeps ``TaskRecord.last_event_seq`` at the highest seq.
+- A job is claimed with a lease. A worker renews the lease while it works; a job whose lease ran out is offered to
+  ``expired_jobs`` so another worker can fail or retry its task (crash recovery).
+- ``claim_job`` is fair: oldest first, but it skips ``run`` jobs whose owner already has ``per_user_running`` tasks
+  in a running status (provisioning … checking, pushing). In Postgres it uses ``FOR UPDATE SKIP LOCKED``.
+- Secrets arrive and leave encrypted (the worker encrypts with ``Settings.vault_key``); the store never sees plain
+  text.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal, Protocol
+
+from codefactory.contracts import DeliveryResult, ErrorInfo, RunResult, TaskEvent, TaskRecord, TaskSpec, TaskStatus
+
+JobKind = Literal["run", "deliver"]
+"""run: provision, run the agent, check, commit (TaskRunner). deliver: push the approved bundle and open the PR."""
+
+RUNNING_STATUSES: frozenset[TaskStatus] = frozenset(
+    {
+        TaskStatus.provisioning,
+        TaskStatus.preparing_repo,
+        TaskStatus.running_agent,
+        TaskStatus.checking,
+        TaskStatus.pushing,
+    }
+)
+"""Statuses that count against ``per_user_running``."""
+
+
+@dataclass(frozen=True, slots=True)
+class Job:
+    """One unit of work for a worker."""
+
+    id: str
+    task_id: str
+    owner: str
+    kind: JobKind
+    attempts: int
+    """How many times it has been claimed, this claim included."""
+    lease_until: datetime
+
+
+class TaskStore(Protocol):
+    # ------------------------------------------------------------------------------------------------ tasks
+
+    async def create_task(
+        self, spec: TaskSpec, *, owner: str, title: str, chat_id: str | None = None, call_id: str | None = None
+    ) -> TaskRecord:
+        """Store a new ``queued`` task and enqueue its ``run`` job. Same ``(owner, call_id)`` → the same task."""
+        ...
+
+    async def get_task(self, task_id: str) -> TaskRecord | None: ...
+
+    async def list_tasks(self, *, owner: str, repository: str | None = None, limit: int = 20) -> list[TaskRecord]:
+        """The owner's tasks, newest first; ``repository`` (owner/name) filters GitHub tasks."""
+        ...
+
+    async def update_task(
+        self,
+        task_id: str,
+        *,
+        status: TaskStatus | None = None,
+        result: RunResult | None = None,
+        delivery: DeliveryResult | None = None,
+        error: ErrorInfo | None = None,
+        clear_error: bool = False,
+    ) -> TaskRecord:
+        """Change the given fields. Sets ``started_at`` on the first move out of ``queued`` and ``finished_at`` when the
+        status becomes terminal. Raises ``KeyError`` for an unknown task."""
+        ...
+
+    async def request_cancel(self, task_id: str) -> TaskRecord:
+        """Ask for a cancel. A ``queued`` or ``awaiting_approval`` task becomes ``cancelled`` at once (its pending jobs
+        are dropped); a running one gets ``cancel_requested`` for its worker to act on. Terminal tasks are unchanged."""
+        ...
+
+    async def approve(self, task_id: str) -> TaskRecord:
+        """``awaiting_approval`` → ``pushing``, enqueueing a ``deliver`` job. Any other status: unchanged (the caller
+        reports why). Approving twice enqueues once."""
+        ...
+
+    # ------------------------------------------------------------------------------------------------ events
+
+    async def append_events(self, task_id: str, events: Sequence[TaskEvent]) -> None:
+        """Store events; a ``(task_id, seq)`` already stored is ignored."""
+        ...
+
+    async def list_events(self, task_id: str, *, after_seq: int = 0, limit: int = 500) -> list[TaskEvent]:
+        """Events with ``seq > after_seq``, in order."""
+        ...
+
+    # ------------------------------------------------------------------------------------------------ queue
+
+    async def claim_job(self, *, worker_id: str, lease_s: float, per_user_running: int) -> Job | None:
+        """The next job this worker may take, leased to it, or None."""
+        ...
+
+    async def renew_lease(self, job_id: str, *, worker_id: str, lease_s: float) -> bool:
+        """Extend the lease. False when the job is no longer this worker's (lease lost): stop working on it."""
+        ...
+
+    async def complete_job(self, job_id: str, *, worker_id: str) -> None:
+        """The job is done (whatever the task's outcome). Removes it from the queue."""
+        ...
+
+    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0) -> None:
+        """Give the job back, available again after ``retry_in_s`` (graceful shutdown, retryable errors)."""
+        ...
+
+    async def expired_jobs(self, *, limit: int = 50) -> list[Job]:
+        """Jobs whose lease ran out (their worker died). The caller fails or re-enqueues them."""
+        ...
+
+    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> None:
+        """Make an expired job claimable again."""
+        ...
+
+    async def drop_job(self, job_id: str) -> None:
+        """Remove a job without running it."""
+        ...
+
+    async def pending_jobs(self) -> int:
+        """Jobs waiting to be claimed (for autoscaling and ``/metrics``)."""
+        ...
+
+    # ------------------------------------------------------------------------------------------------ approvals
+
+    async def stale_approvals(self, *, older_than: datetime, limit: int = 50) -> list[TaskRecord]:
+        """Tasks in ``awaiting_approval`` whose last update is older than ``older_than``."""
+        ...
+
+    # ------------------------------------------------------------------------------------------------ secrets
+
+    async def put_secret(self, *, owner: str, repository: str, name: str, ciphertext: bytes) -> None:
+        """Create or replace one workspace secret (a workspace is ``(owner, repository)``)."""
+        ...
+
+    async def delete_secret(self, *, owner: str, repository: str, name: str) -> bool: ...
+
+    async def list_secret_names(self, *, owner: str, repository: str) -> list[str]: ...
+
+    async def get_secrets(self, *, owner: str, repository: str) -> dict[str, bytes]:
+        """Every secret of the workspace, still encrypted."""
+        ...
+
+    # ------------------------------------------------------------------------------------------------ lifecycle
+
+    async def close(self) -> None: ...

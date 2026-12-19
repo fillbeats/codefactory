@@ -1,0 +1,173 @@
+"""The Superfill plugin interface: the tools Superfill's tool router calls on Code Factory (step 4, contracts 1.3.0).
+
+Transport (Superfill ``src/lib/tools/router/remote.ts``)::
+
+    POST {CODE_FACTORY_URL}/tools/{tool_name}
+    X-Superfill-Timestamp: <unix seconds>
+    X-Superfill-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>" with CODE_FACTORY_SECRET>
+    body: ToolRequest  →  200 ToolSuccess | ToolFailure
+
+Code Factory rejects signatures older than 300 seconds. Superfill exposes the tools to its model as
+``code_factory__<tool_name>``. Cards follow Superfill's generic ``ToolCard`` (``src/lib/tools/router/cards.ts``):
+plain text only, https links only, at most 20 list items.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from codefactory.contracts.models import REPOSITORY_PATTERN, BranchName
+
+PLUGIN_ID = "code-factory"
+SIGNATURE_MAX_AGE_S = 300
+TIMESTAMP_HEADER = "X-Superfill-Timestamp"
+SIGNATURE_HEADER = "X-Superfill-Signature"
+CARD_LIST_MAX_ITEMS = 20
+
+
+class _In(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class _Out(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Envelope
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class ToolUser(_In):
+    id: str = Field(min_length=1, max_length=100, description="Superfill user id.")
+
+
+class ToolRequest(BaseModel):
+    """What Superfill sends. ``input`` is validated against the tool's own input model."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore", populate_by_name=True)
+
+    call_id: str = Field(alias="callId", min_length=1, max_length=100)
+    user: ToolUser
+    connection_id: str | None = Field(
+        alias="connectionId", default=None, max_length=100, description="The user's GitHub connection, if any."
+    )
+    chat_id: str = Field(alias="chatId", min_length=1, max_length=100)
+    input: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Cards (Superfill's ToolCard)
+# ---------------------------------------------------------------------------------------------------------------
+
+CardTaskStatus = Literal["queued", "running", "succeeded", "failed"]
+
+
+class ListCardItem(_Out):
+    title: str = Field(max_length=300)
+    subtitle: str | None = Field(default=None, max_length=300)
+    url: str | None = Field(default=None, description="https only.")
+    badge: str | None = Field(default=None, max_length=40)
+
+
+class ListCard(_Out):
+    kind: Literal["list"] = "list"
+    title: str = Field(max_length=200)
+    items: list[ListCardItem] = Field(max_length=CARD_LIST_MAX_ITEMS)
+    more: int | None = Field(default=None, ge=0)
+
+
+class RecordField(_Out):
+    label: str = Field(max_length=60)
+    value: str = Field(max_length=1000)
+
+
+class RecordCard(_Out):
+    kind: Literal["record"] = "record"
+    title: str = Field(max_length=200)
+    url: str | None = None
+    fields: list[RecordField] = Field(max_length=30)
+
+
+class TaskCard(_Out):
+    kind: Literal["task"] = "task"
+    title: str = Field(max_length=200)
+    status: CardTaskStatus
+    url: str | None = Field(default=None, description="https only: the pull request or branch, once pushed.")
+    detail: str | None = Field(default=None, max_length=1000)
+
+
+class TextCard(_Out):
+    kind: Literal["text"] = "text"
+    title: str = Field(max_length=200)
+    body: str = Field(max_length=4000)
+
+
+ToolCard = Annotated[ListCard | RecordCard | TaskCard | TextCard, Field(discriminator="kind")]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Responses
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class ToolSuccess(_Out):
+    ok: Literal[True] = True
+    data: dict[str, Any] = Field(default_factory=dict)
+    summary: str = Field(max_length=2000, description="One or two sentences for the model; safe to show the user.")
+    card: ToolCard | None = None
+
+
+class ToolFailure(_Out):
+    ok: Literal[False] = False
+    code: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    message: str = Field(max_length=2000, description="Safe to show the user.")
+
+
+ToolResponse = Annotated[ToolSuccess | ToolFailure, Field(discriminator="ok")]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Tool inputs. Names and risks must match Superfill's code-factory manifest.
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class CreateTaskInput(_In):
+    """``create_task`` (risk: write, confirm, long-running): queue a coding task on a repository."""
+
+    repository: str = Field(pattern=REPOSITORY_PATTERN, description="owner/name of a repository the user can push to.")
+    task: str = Field(min_length=1, max_length=8000, description="What to change, in the user's words.")
+    base_branch: BranchName | None = Field(default=None, description="Default: the default branch.")
+    deliver: Literal["pull_request", "branch"] = Field(
+        default="pull_request", description="Open a pull request (default) or only push a branch."
+    )
+    require_approval: bool = Field(default=True, description="Wait for the user's approval before pushing.")
+    checks: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(
+        default_factory=list, max_length=10, description="Shell commands that must pass, e.g. 'npm test'."
+    )
+
+
+class TaskRefInput(_In):
+    """``get_task`` (read), ``approve_task`` (write, confirm), ``cancel_task`` (write, confirm)."""
+
+    task_id: str = Field(min_length=1, max_length=100)
+
+
+class ListTasksInput(_In):
+    """``list_tasks`` (read): the user's recent tasks, newest first."""
+
+    repository: str | None = Field(default=None, pattern=REPOSITORY_PATTERN)
+    limit: int = Field(default=10, ge=1, le=CARD_LIST_MAX_ITEMS)
+
+
+ToolName = Literal["create_task", "get_task", "list_tasks", "approve_task", "cancel_task"]
+
+TOOL_INPUTS: dict[str, type[BaseModel]] = {
+    "create_task": CreateTaskInput,
+    "get_task": TaskRefInput,
+    "list_tasks": ListTasksInput,
+    "approve_task": TaskRefInput,
+    "cancel_task": TaskRefInput,
+}

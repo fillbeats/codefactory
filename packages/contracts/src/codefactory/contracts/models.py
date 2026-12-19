@@ -15,9 +15,18 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 
-CONTRACT_VERSION = "1.2.0"
+CONTRACT_VERSION = "1.3.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
@@ -96,8 +105,72 @@ class LocalRepoSource(_Input):
     )
 
 
-RepoSourceSpec = Annotated[LocalRepoSource, Field(discriminator="kind")]
-"""Where the repository comes from. A GitHub variant is added in step 2; JSON input must always carry ``kind``."""
+REPOSITORY_PATTERN = r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$"
+"""``owner/name`` as GitHub allows it (the same rule Superfill's broker applies)."""
+
+BRANCH_PATTERN = r"^[A-Za-z0-9._/-]{1,200}$"
+"""Characters allowed in branch names. ``BranchName`` adds the rest of git's rules that matter here."""
+
+
+def _check_branch(value: str) -> str:
+    if ".." in value or "//" in value or value.startswith(("/", "-", ".")) or value.endswith(("/", ".", ".lock")):
+        raise ValueError("not a valid branch name")
+    return value
+
+
+BranchName = Annotated[str, Field(pattern=BRANCH_PATTERN), AfterValidator(_check_branch)]
+"""A conservative subset of git's branch-name rules: no ``..`` or ``//``, no leading ``/ - .``, no trailing
+``/ .`` or ``.lock``."""
+
+
+class GitHubRepoSource(_Input):
+    """A GitHub repository, cloned inside the sandbox with a short-lived token from Superfill's broker (step 2).
+
+    The broker issues the token for ``user_id``'s GitHub connection ``connection_id`` after checking, with the user's
+    own GitHub identity, that the user may access ``repository`` (``POST /api/internal/github/token``).
+    """
+
+    kind: Literal["github"] = Field(default="github", description="Discriminator. Required in JSON input.")
+    repository: str = Field(pattern=REPOSITORY_PATTERN, description="owner/name on GitHub.")
+    base_branch: BranchName | None = Field(
+        default=None, description="Branch to start from; None means the default branch."
+    )
+    user_id: str = Field(min_length=1, max_length=100, description="Superfill user the task acts for.")
+    connection_id: str = Field(
+        min_length=1, max_length=100, description="That user's Superfill GitHub connection (a UUID)."
+    )
+
+
+RepoSourceSpec = Annotated[LocalRepoSource | GitHubRepoSource, Field(discriminator="kind")]
+"""Where the repository comes from. JSON input must always carry ``kind``."""
+
+
+DeliveryMode = Literal["none", "branch", "pull_request"]
+
+
+class Delivery(_Input):
+    """What happens to the change once the run succeeded (step 2; ARCHITECTURE.md §4).
+
+    The agent never commits or pushes. The runner commits the agent's changes on ``branch`` inside the sandbox and
+    keeps them as a git bundle; the worker pushes that bundle (and opens the pull request) after approval.
+    """
+
+    mode: DeliveryMode = Field(
+        default="none", description="none: keep the diff only; branch: push a branch; pull_request: push and open a PR."
+    )
+    branch: BranchName | None = Field(
+        default=None,
+        description='Branch to push. None means "codefactory/<slug>-<task id prefix>". Never the base branch.',
+    )
+    require_approval: bool = Field(
+        default=True, description="Wait in awaiting_approval for the user to approve before pushing."
+    )
+    require_checks_pass: bool = Field(default=True, description="Deliver only when every check passed.")
+    commit_message: str | None = Field(
+        default=None, max_length=2000, description="Commit message; None derives one from the prompt."
+    )
+    pr_title: str | None = Field(default=None, max_length=200, description="Pull request title; None derives one.")
+    draft: bool = Field(default=False, description="Open the pull request as a draft.")
 
 
 class TaskSpec(_Input):
@@ -118,6 +191,13 @@ class TaskSpec(_Input):
         description=f"Absolute local directory copied into <workdir>/{HIDDEN_CHECKS_DIRNAME}/ after the diff is taken "
         "and before the checks run, so the agent never sees it. Used by the benchmark's hidden checks.",
     )
+    delivery: Delivery = Field(default_factory=Delivery, description="What happens to a successful change (1.3.0).")
+
+    @model_validator(mode="after")
+    def _delivery_needs_github(self) -> TaskSpec:
+        if self.delivery.mode != "none" and self.repo.kind != "github":
+            raise ValueError("delivery.mode other than 'none' needs a GitHub repository source")
+        return self
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -179,9 +259,15 @@ class AgentProfile(_Input):
 
 
 class NetworkPolicy(_Input):
-    """Outbound network rules for a sandbox."""
+    """Outbound network rules for a sandbox (step 5: ``allowlist``)."""
 
-    mode: Literal["open"] = Field(default="open", description='Only "open" in step 1; "allowlist" arrives in step 5.')
+    mode: Literal["open", "allowlist"] = Field(
+        default="open", description="open: unrestricted; allowlist: only ``allow`` hosts, through the egress proxy."
+    )
+    allow: list[str] = Field(
+        default_factory=list,
+        description='Host names (exact, or "*.example.com" for subdomains) reachable in allowlist mode.',
+    )
 
 
 class SandboxSpec(_Input):
@@ -257,12 +343,19 @@ class TaskEvent(_Value):
 
 
 class TaskStatus(StrEnum):
-    """Where a task is in its lifecycle (ARCHITECTURE.md §4). Step 1 uses the values below."""
+    """Where a task is in its lifecycle (ARCHITECTURE.md §4).
 
+    A ``RunResult`` (one sandbox run) always ends in a terminal status. ``queued``, ``awaiting_approval`` and
+    ``pushing`` belong to the task as a whole (``TaskRecord``), driven by the worker (1.3.0).
+    """
+
+    queued = "queued"
     provisioning = "provisioning"
     preparing_repo = "preparing_repo"
     running_agent = "running_agent"
     checking = "checking"
+    awaiting_approval = "awaiting_approval"
+    pushing = "pushing"
     succeeded = "succeeded"
     failed = "failed"
     cancelled = "cancelled"
@@ -321,6 +414,19 @@ class RunMetrics(_Value):
     model: str = Field(description="The model the run used, as Vizhi names it.")
 
 
+class DeliveryResult(_Value):
+    """The change as a commit, and where it went (1.3.0)."""
+
+    branch: str = Field(description="The branch the change is committed on.")
+    base_branch: str = Field(description="The branch it starts from.")
+    base_sha: str = Field(description="The commit it starts from.")
+    commit_sha: str = Field(description="The commit holding the change.")
+    bundle_artifact: str = Field(description="Artifact name of the git bundle (base_sha..branch) kept for pushing.")
+    pushed: bool = Field(default=False, description="Whether the branch is on GitHub.")
+    pr_url: str | None = Field(default=None, description="The pull request, once opened.")
+    pr_number: int | None = Field(default=None, description="The pull request number, once opened.")
+
+
 class RunResult(_Value):
     """The outcome of one task run."""
 
@@ -333,6 +439,9 @@ class RunResult(_Value):
     metrics: RunMetrics = Field(description="Time, effort and cost.")
     error: ErrorInfo | None = Field(description="Why it did not succeed; None on success.")
     artifacts_path: str = Field(description="Where the run's artifacts are stored.")
+    delivery: DeliveryResult | None = Field(
+        default=None, description="The committed change, when the task asked for delivery and the run succeeded."
+    )
 
     @model_validator(mode="after")
     def _terminal_and_consistent(self) -> RunResult:
@@ -341,3 +450,27 @@ class RunResult(_Value):
         if self.status is TaskStatus.succeeded and self.error is not None:
             raise ValueError("a succeeded RunResult cannot carry an error")
         return self
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Tasks as a whole (worker, API, Superfill)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class TaskRecord(_Value):
+    """A task across its whole lifecycle: what the API returns and the worker updates (1.3.0)."""
+
+    id: str = Field(description="The task id (TaskSpec.id).")
+    owner: str = Field(description="Superfill user id the task belongs to.")
+    title: str = Field(description="A short title derived from the prompt, for cards and lists.")
+    status: TaskStatus = Field(description="Where the task is.")
+    spec: TaskSpec = Field(description="What was asked.")
+    created_at: AwareDatetime = Field(description="When the task was created.")
+    updated_at: AwareDatetime = Field(description="Last status change.")
+    started_at: AwareDatetime | None = Field(default=None, description="When a worker started it.")
+    finished_at: AwareDatetime | None = Field(default=None, description="When it reached a terminal status.")
+    result: RunResult | None = Field(default=None, description="The sandbox run's outcome, once it finished.")
+    delivery: DeliveryResult | None = Field(default=None, description="The committed change and where it went.")
+    error: ErrorInfo | None = Field(default=None, description="Why the task did not succeed.")
+    cancel_requested: bool = Field(default=False, description="A cancel was asked for and not yet acted on.")
+    last_event_seq: int = Field(default=0, ge=0, description="Sequence number of the newest stored TaskEvent.")

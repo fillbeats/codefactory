@@ -148,7 +148,7 @@ def test_models_are_frozen() -> None:
         (ModelRef, {"model": "m", "output_cost_per_mtok": -1}),
         (TaskSpec, {"id": TASK_ID, "prompt": "", "repo": {"kind": "local", "path": "/r"}}),
         (AgentProfile, {"name": "n", "model": {"model": "m"}, "tools": ["browser"]}),
-        (SandboxSpec, {"image": "i", "network": {"mode": "allowlist"}}),
+        (SandboxSpec, {"image": "i", "network": {"mode": "closed"}}),
         (TaskEvent, {"task_id": "t", "seq": 0, "at": NOW.isoformat(), "kind": "status", "summary": "s"}),
         (TaskEvent, {"task_id": "t", "seq": 1, "at": "2026-12-20T12:00:00", "kind": "status", "summary": "s"}),
         (TaskEvent, {"task_id": "t", "seq": 1, "at": NOW.isoformat(), "kind": "nope", "summary": "s"}),
@@ -276,8 +276,8 @@ def test_contracts_import_only_pydantic_and_stdlib() -> None:
 # --- 1.1.0 additions (WS-3 R1, WS-1 hidden checks) ----------------------------------------------------------------
 
 
-def test_contract_version_is_1_2() -> None:
-    assert contracts.CONTRACT_VERSION == "1.2.0"
+def test_contract_version_is_1_3() -> None:
+    assert contracts.CONTRACT_VERSION == "1.3.0"
 
 
 # --- 1.2.0: profiles may only name CF_ variables; .env files are not copied into the sandbox ------------------------
@@ -313,3 +313,69 @@ def test_hidden_checks_dir_is_optional() -> None:
     spec = TaskSpec(id=TASK_ID, prompt="p", repo=LocalRepoSource(path="/r"))
     assert spec.hidden_checks_dir is None
     assert contracts.HIDDEN_CHECKS_DIRNAME == ".cf-hidden"
+
+
+# --- 1.3.0: GitHub sources, delivery, task records, network allowlist, the Superfill tool interface ---------------
+
+
+def _github(**changes: object) -> dict[str, object]:
+    return {"kind": "github", "repository": "acme/web", "user_id": "u1", "connection_id": "c1", **changes}
+
+
+def test_github_task_with_pull_request_delivery_round_trips() -> None:
+    spec = TaskSpec.model_validate(
+        {"id": TASK_ID, "prompt": "p", "repo": _github(base_branch="main"), "delivery": {"mode": "pull_request"}}
+    )
+    assert spec.delivery.require_approval and spec.delivery.require_checks_pass
+    assert TaskSpec.model_validate_json(spec.model_dump_json()) == spec
+
+
+def test_delivery_needs_a_github_source() -> None:
+    with pytest.raises(ValidationError, match="GitHub"):
+        TaskSpec.model_validate(
+            {"id": TASK_ID, "prompt": "p", "repo": {"kind": "local", "path": "/r"}, "delivery": {"mode": "branch"}}
+        )
+
+
+@pytest.mark.parametrize("branch", ["a..b", "/x", "x/", "x.lock", "-x", ".x", "a//b", "with space", "a~1"])
+def test_bad_branch_names_are_rejected(branch: str) -> None:
+    with pytest.raises(ValidationError):
+        contracts.GitHubRepoSource.model_validate(_github(base_branch=branch))
+
+
+@pytest.mark.parametrize("repository", ["acme", "acme/web/x", "-acme/web", "acme/we b", "a" * 40 + "/web"])
+def test_bad_repositories_are_rejected(repository: str) -> None:
+    with pytest.raises(ValidationError):
+        contracts.GitHubRepoSource.model_validate(_github(repository=repository))
+
+
+def test_lifecycle_statuses_are_not_terminal() -> None:
+    for status in ("queued", "awaiting_approval", "pushing"):
+        assert not TaskStatus(status).is_terminal
+
+
+def test_network_allowlist() -> None:
+    policy = SandboxSpec.model_validate({"image": "i", "network": {"mode": "allowlist", "allow": ["github.com"]}})
+    assert policy.network.allow == ["github.com"]
+
+
+def test_tool_request_and_inputs() -> None:
+    from codefactory.contracts import tools
+
+    request = tools.ToolRequest.model_validate(
+        {"callId": "c", "user": {"id": "u"}, "connectionId": "k", "chatId": "h", "input": {"task_id": "t"}}
+    )
+    assert (request.call_id, request.connection_id, request.chat_id) == ("c", "k", "h")
+    created = tools.CreateTaskInput.model_validate({"repository": "acme/web", "task": "Add dark mode"})
+    assert created.deliver == "pull_request" and created.require_approval
+    with pytest.raises(ValidationError):
+        tools.CreateTaskInput.model_validate({"repository": "acme/web", "task": "x", "checks": ["c"] * 11})
+    assert set(tools.TOOL_INPUTS) == {"create_task", "get_task", "list_tasks", "approve_task", "cancel_task"}
+    ok = tools.ToolSuccess(summary="Queued.", card=tools.TaskCard(title="Add dark mode", status="queued"))
+    assert ok.model_dump(mode="json", exclude_none=True)["card"] == {
+        "kind": "task",
+        "title": "Add dark mode",
+        "status": "queued",
+    }
+    with pytest.raises(ValidationError):
+        tools.ToolFailure(code="Bad Code", message="m")

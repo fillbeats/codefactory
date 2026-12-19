@@ -1,0 +1,31 @@
+[project]
+name = "codefactory-worker"
+version = "0.1.0"
+description = "Code Factory worker: claims queued tasks and runs, delivers and cleans them up."
+requires-python = ">=3.12"
+dependencies = [
+    "codefactory-contracts",
+    "codefactory-core",
+    "codefactory-store",
+    "codefactory-runner",
+    "codefactory-sandbox",
+    "codefactory-repo",
+    "codefactory-modelproxy",
+    "pydantic>=2.11",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "codefactory.worker"
+
+[tool.uv.sources]
+codefactory-contracts = { workspace = true }
+codefactory-core = { workspace = true }
+codefactory-store = { workspace = true }
+codefactory-runner = { workspace = true }
+codefactory-sandbox = { workspace = true }
+codefactory-repo = { workspace = true }
+codefactory-modelproxy = { workspace = true }

@@ -4,13 +4,15 @@
 agent's workspace.
 """
 
-from codefactory.repo.base import CommandOutcome, RepoBaseline, RepoSource, SandboxFiles
+from codefactory.repo.base import CommandOutcome, GitToken, GitTokenProvider, RepoBaseline, RepoSource, SandboxFiles
 from codefactory.repo.local import BASELINE_MESSAGE, MAX_REPO_BYTES, LocalRepoSource, record_baseline, repo_source_for
 
 __all__ = [
     "BASELINE_MESSAGE",
     "MAX_REPO_BYTES",
     "CommandOutcome",
+    "GitToken",
+    "GitTokenProvider",
     "LocalRepoSource",
     "RepoBaseline",
     "RepoSource",

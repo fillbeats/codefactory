@@ -34,6 +34,10 @@ dev = [
     "codefactory-agent",
     "codefactory-runner",
     "codefactory-cli",
+    "codefactory-store",
+    "codefactory-modelproxy",
+    "codefactory-api",
+    "codefactory-worker",
     "ruff>=0.14",
     "pyright[nodejs]>=1.1.400",
     "pytest>=8.4",
@@ -50,6 +54,10 @@ codefactory-repo = { workspace = true }
 codefactory-agent = { workspace = true }
 codefactory-runner = { workspace = true }
 codefactory-cli = { workspace = true }
+codefactory-store = { workspace = true }
+codefactory-modelproxy = { workspace = true }
+codefactory-api = { workspace = true }
+codefactory-worker = { workspace = true }
 
 # ---------------------------------------------------------------------------------------------------------------
 # ruff
@@ -113,14 +121,27 @@ root_packages = ["codefactory"]
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: cli > runner > (agent | sandbox | repo, independent) > core > contracts"
+name = "Layers: (cli | worker | api) > runner > (agent | sandbox | repo | store | modelproxy) > core > contracts"
 type = "layers"
 layers = [
-    "codefactory.cli",
+    "codefactory.cli | codefactory.worker | codefactory.api",
     "codefactory.runner",
-    "codefactory.agent | codefactory.sandbox | codefactory.repo",
+    "codefactory.agent | codefactory.sandbox | codefactory.repo | codefactory.store | codefactory.modelproxy",
     "codefactory.core",
     "codefactory.contracts",
+]
+
+[[tool.importlinter.contracts]]
+name = "The API stays small: it only stores and enqueues (no runner, agent, sandbox, repo)"
+type = "forbidden"
+source_modules = ["codefactory.api"]
+forbidden_modules = [
+    "codefactory.runner",
+    "codefactory.agent",
+    "codefactory.sandbox",
+    "codefactory.repo",
+    "codefactory.worker",
+    "codefactory.cli",
 ]
 
 [[tool.importlinter.contracts]]
@@ -133,6 +154,10 @@ source_modules = [
     "codefactory.repo",
     "codefactory.runner",
     "codefactory.cli",
+    "codefactory.store",
+    "codefactory.modelproxy",
+    "codefactory.api",
+    "codefactory.worker",
 ]
 forbidden_modules = ["openhands"]
 allow_indirect_imports = true
@@ -147,6 +172,10 @@ source_modules = [
     "codefactory.agent",
     "codefactory.runner",
     "codefactory.cli",
+    "codefactory.store",
+    "codefactory.modelproxy",
+    "codefactory.api",
+    "codefactory.worker",
 ]
 forbidden_modules = ["docker"]
 allow_indirect_imports = true

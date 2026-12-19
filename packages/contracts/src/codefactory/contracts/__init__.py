@@ -1,16 +1,26 @@
-"""Code Factory contracts: the Pydantic models every component agrees on."""
+"""Code Factory contracts: the Pydantic models every component agrees on.
+
+The Superfill plugin interface (tool inputs, cards, responses) is in ``codefactory.contracts.tools``.
+"""
 
 from codefactory.contracts.models import (
+    BRANCH_PATTERN,
     CONTRACT_VERSION,
     DEFAULT_REPO_EXCLUDES,
     HIDDEN_CHECKS_DIRNAME,
+    REPOSITORY_PATTERN,
     SUMMARY_MAX_CHARS,
     TERMINAL_STATUSES,
     AgentProfile,
     AgentTool,
+    BranchName,
     CheckResult,
+    Delivery,
+    DeliveryMode,
+    DeliveryResult,
     DiffStats,
     ErrorInfo,
+    GitHubRepoSource,
     LimitOverrides,
     Limits,
     LocalRepoSource,
@@ -23,21 +33,29 @@ from codefactory.contracts.models import (
     SandboxSpec,
     TaskEvent,
     TaskEventKind,
+    TaskRecord,
     TaskSpec,
     TaskStatus,
 )
 
 __all__ = [
+    "BRANCH_PATTERN",
     "CONTRACT_VERSION",
     "DEFAULT_REPO_EXCLUDES",
     "HIDDEN_CHECKS_DIRNAME",
+    "REPOSITORY_PATTERN",
     "SUMMARY_MAX_CHARS",
     "TERMINAL_STATUSES",
     "AgentProfile",
     "AgentTool",
+    "BranchName",
     "CheckResult",
+    "Delivery",
+    "DeliveryMode",
+    "DeliveryResult",
     "DiffStats",
     "ErrorInfo",
+    "GitHubRepoSource",
     "LimitOverrides",
     "Limits",
     "LocalRepoSource",
@@ -50,6 +68,7 @@ __all__ = [
     "SandboxSpec",
     "TaskEvent",
     "TaskEventKind",
+    "TaskRecord",
     "TaskSpec",
     "TaskStatus",
 ]

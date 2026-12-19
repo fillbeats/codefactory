@@ -11,7 +11,7 @@ from codefactory.cli import main as cli_main
 from codefactory.cli.interrupts import EXIT_INTERRUPTED, InterruptOptions
 from codefactory.cli.run_cmd import RunRequest, build_spec, run_command
 from codefactory.cli.testing import Captured, FakeRunner, FakeServices, make_result
-from codefactory.contracts import LimitOverrides, TaskSpec, TaskStatus
+from codefactory.contracts import LimitOverrides, LocalRepoSource, TaskSpec, TaskStatus
 from codefactory.core import ConfigError
 
 
@@ -37,7 +37,7 @@ def request(repo: Path, **changes: object) -> RunRequest:
 def test_build_spec(isolated: Path) -> None:
     spec = build_spec(request(isolated, max_minutes=1.5, max_usd=0.5))
     assert spec.prompt == "Add GET /health"
-    assert spec.repo.path == str(isolated.resolve())
+    assert isinstance(spec.repo, LocalRepoSource) and spec.repo.path == str(isolated.resolve())
     assert spec.limits == LimitOverrides(max_wall_seconds=90, max_budget_usd=0.5)
     assert spec.checks == ["npm test"]
     assert spec.hidden_checks_dir is None

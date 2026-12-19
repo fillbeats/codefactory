@@ -1,0 +1,25 @@
+[project]
+name = "codefactory-api"
+version = "0.1.0"
+description = "Code Factory HTTP API: Superfill's signed tool calls, tasks and events."
+requires-python = ">=3.12"
+dependencies = [
+    "codefactory-contracts",
+    "codefactory-core",
+    "codefactory-store",
+    "fastapi>=0.115",
+    "uvicorn>=0.34",
+    "pydantic>=2.11",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "codefactory.api"
+
+[tool.uv.sources]
+codefactory-contracts = { workspace = true }
+codefactory-core = { workspace = true }
+codefactory-store = { workspace = true }

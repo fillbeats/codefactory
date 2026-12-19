@@ -33,7 +33,65 @@ class Settings(BaseSettings):
         default=False, description="Run even if the agent-server version differs from the SDK (D-3). Debugging only."
     )
 
-    @field_validator("vizhi_base_url")
+    # --- step 2: GitHub through Superfill's broker ----------------------------------------------------------------
+    superfill_url: str | None = Field(default=None, description="Superfill base URL, e.g. https://superfill.example.")
+    internal_service_token: SecretStr | None = Field(
+        default=None, description="Superfill's INTERNAL_SERVICE_TOKEN, for POST /api/internal/github/token."
+    )
+    github_api_url: str = Field(default="https://api.github.com", description="GitHub REST API base URL.")
+    github_git_url: str = Field(default="https://github.com", description="Base URL repositories are cloned from.")
+
+    # --- step 3: API, store, queue, worker ---------------------------------------------------------------------------
+    database_url: SecretStr | None = Field(
+        default=None, description="Postgres URL, e.g. postgresql+asyncpg://user:pass@host:5432/codefactory."
+    )
+    superfill_secret: SecretStr | None = Field(
+        default=None,
+        description="Shared HMAC secret for Superfill's signed tool calls (Superfill: CODE_FACTORY_SECRET).",
+    )
+    worker_slots: int = Field(default=2, ge=1, le=64, description="Tasks one worker runs at the same time.")
+    per_user_running: int = Field(default=1, ge=1, le=64, description="Running tasks per user across all workers.")
+    approval_ttl_hours: int = Field(
+        default=72,
+        ge=1,
+        description="A task waiting for approval longer than this is cancelled and its bundle dropped.",
+    )
+
+    # --- step 5: safety ------------------------------------------------------------------------------------------
+    model_proxy: bool = Field(
+        default=False, description="Give sandboxes a per-task model token through Code Factory's model proxy (D-8)."
+    )
+    model_proxy_bind: str = Field(default="0.0.0.0:8790", description="host:port the model proxy listens on.")
+    model_proxy_url: str = Field(
+        default="http://host.docker.internal:8790", description="The model proxy's base URL as sandboxes reach it."
+    )
+    sandbox_network: Literal["open", "allowlist"] = Field(
+        default="open", description="open, or allowlist: sandboxes reach only network_allowlist via the egress proxy."
+    )
+    network_allowlist: list[str] = Field(
+        default_factory=lambda: [
+            "github.com",
+            "*.github.com",
+            "*.githubusercontent.com",
+            "registry.npmjs.org",
+            "pypi.org",
+            "files.pythonhosted.org",
+        ],
+        description="Hosts sandboxes may reach in allowlist mode (plus the model proxy).",
+    )
+    vault_key: SecretStr | None = Field(
+        default=None, description="Key that encrypts workspace secrets at rest (Fernet, urlsafe base64, 32 bytes)."
+    )
+
+    # --- step 6: scale -------------------------------------------------------------------------------------------
+    sandbox_provider: Literal["docker", "kubernetes"] = Field(default="docker", description="Where sandboxes run.")
+    k8s_namespace: str = Field(default="codefactory-sandboxes", description="Namespace sandbox pods are created in.")
+    k8s_runtime_class: str | None = Field(
+        default=None, description="Pod runtimeClassName, e.g. gvisor; None uses the cluster default."
+    )
+    warm_pool_size: int = Field(default=0, ge=0, le=100, description="Ready sandboxes kept waiting for tasks.")
+
+    @field_validator("vizhi_base_url", "superfill_url")
     @classmethod
     def _strip_trailing_slash(cls, value: str | None) -> str | None:
         return value.rstrip("/") if value else None
