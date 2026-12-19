@@ -1,0 +1,26 @@
+[project]
+name = "codefactory-cli"
+version = "0.1.0"
+description = "Code Factory command line: the cf command."
+requires-python = ">=3.12"
+dependencies = [
+    "codefactory-contracts",
+    "codefactory-core",
+    "codefactory-runner",
+    "typer>=0.16",
+]
+
+[project.scripts]
+cf = "codefactory.cli.main:app"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "codefactory.cli"
+
+[tool.uv.sources]
+codefactory-contracts = { workspace = true }
+codefactory-core = { workspace = true }
+codefactory-runner = { workspace = true }

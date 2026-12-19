@@ -1,0 +1,30 @@
+[project]
+name = "codefactory-agent"
+version = "0.1.0"
+description = "Code Factory agent adapter: the only package that talks to the OpenHands SDK."
+requires-python = ">=3.12"
+dependencies = [
+    "codefactory-contracts",
+    "codefactory-core",
+    "openhands-sdk==1.73.1",
+    "openhands-tools==1.73.1",
+    "openhands-workspace==1.73.1",
+    # Direct pin so the transitive dependency of openhands-workspace also comes from the pinned commit.
+    "openhands-agent-server==1.73.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "codefactory.agent"
+
+[tool.uv.sources]
+codefactory-contracts = { workspace = true }
+codefactory-core = { workspace = true }
+# beats pin (D-3). Keep rev equal to BEATS_COMMIT in sandbox-image/VERSION; tests/test_beats_pin.py checks it.
+openhands-sdk          = { git = "https://github.com/fillbeats/beats", subdirectory = "openhands-sdk", rev = "e677905b39d15d3a112caa5f046aa98a39c72a1a" }
+openhands-tools        = { git = "https://github.com/fillbeats/beats", subdirectory = "openhands-tools", rev = "e677905b39d15d3a112caa5f046aa98a39c72a1a" }
+openhands-workspace    = { git = "https://github.com/fillbeats/beats", subdirectory = "openhands-workspace", rev = "e677905b39d15d3a112caa5f046aa98a39c72a1a" }
+openhands-agent-server = { git = "https://github.com/fillbeats/beats", subdirectory = "openhands-agent-server", rev = "e677905b39d15d3a112caa5f046aa98a39c72a1a" }

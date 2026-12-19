@@ -1,0 +1,149 @@
+# Code Factory workspace root. Shared tool configuration lives here; each package has its own pyproject.toml.
+# Owned by WS-1 (see docs/briefs/01-WORKPLAN.md §3).
+
+[tool.uv.workspace]
+members = ["packages/*", "apps/*"]
+
+[tool.uv]
+# Supply-chain guardrail, same as beats: ignore registry releases younger than 7 days.
+exclude-newer = "7 days"
+# Mirrors beats' root constraint-dependencies at the pinned commit (sandbox-image/VERSION). Constraints in a git
+# dependency's workspace do not apply to us, so we repeat the ones that matter. Update together with the beats pin.
+constraint-dependencies = [
+    "nodejs-wheel-binaries>=24,<25",
+    "starlette>=0.49.1",
+    "aiohttp>=3.13.3",
+    "urllib3>=2.8.0",
+    "protobuf>=6.33.5",
+    "pillow>=13.0.0",
+    "orjson>=3.11.7",
+    "rich>=14.3.3",
+    "lupa>=2.8",
+    "litellm==1.108.3",
+    "anyio>=4.14.2",
+    "pyjwt>=2.14.0",
+]
+
+# Installing the root dev group installs every workspace member, so a plain `uv sync` sets up everything.
+[dependency-groups]
+dev = [
+    "codefactory-contracts",
+    "codefactory-core",
+    "codefactory-sandbox",
+    "codefactory-repo",
+    "codefactory-agent",
+    "codefactory-runner",
+    "codefactory-cli",
+    "ruff>=0.14",
+    "pyright[nodejs]>=1.1.400",
+    "pytest>=8.4",
+    "pytest-asyncio>=1.1",
+    "import-linter>=2.3",
+]
+
+[tool.uv.sources]
+codefactory-contracts = { workspace = true }
+codefactory-core = { workspace = true }
+codefactory-sandbox = { workspace = true }
+codefactory-repo = { workspace = true }
+codefactory-agent = { workspace = true }
+codefactory-runner = { workspace = true }
+codefactory-cli = { workspace = true }
+
+# ---------------------------------------------------------------------------------------------------------------
+# ruff
+# ---------------------------------------------------------------------------------------------------------------
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["packages/*/src", "apps/*/src"]
+extend-exclude = ["evals/fixtures", "evals/hidden", "scratch"]
+
+[tool.ruff.format]
+# Docs are frozen (work plan §3); do not let the formatter rewrite code blocks in Markdown.
+exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "ASYNC", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["codefactory"]
+
+# ---------------------------------------------------------------------------------------------------------------
+# pyright: strict everywhere; untyped third-party imports tolerated only in the two adapter packages.
+# ---------------------------------------------------------------------------------------------------------------
+[tool.pyright]
+include = ["packages", "apps"]
+exclude = ["**/__pycache__", "**/.venv", "**/node_modules"]
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+typeCheckingMode = "strict"
+executionEnvironments = [
+    { root = "packages/agent", reportMissingTypeStubs = false, reportUnknownMemberType = false, reportUnknownVariableType = false, reportUnknownArgumentType = false, reportUntypedFunctionDecorator = false },
+    { root = "packages/sandbox", reportMissingTypeStubs = false, reportUnknownMemberType = false, reportUnknownVariableType = false, reportUnknownArgumentType = false, reportUntypedFunctionDecorator = false },
+    { root = "packages" },
+    { root = "apps" },
+]
+
+# ---------------------------------------------------------------------------------------------------------------
+# pytest: `docker` and `llm` tests are skipped unless selected with -m (see Makefile).
+# ---------------------------------------------------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["packages", "apps"]
+addopts = ["--import-mode=importlib", "-m", "not docker and not llm", "--strict-markers"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "docker: needs a running Docker daemon (make test-docker)",
+    "llm: needs a real model through Vizhi; manual only, never in CI",
+]
+
+# ---------------------------------------------------------------------------------------------------------------
+# import-linter: the dependency rules in docs/ARCHITECTURE.md §3. Never silence these; change the design or ask.
+# ---------------------------------------------------------------------------------------------------------------
+[tool.importlinter]
+root_packages = ["codefactory"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Layers: cli > runner > (agent | sandbox | repo, independent) > core > contracts"
+type = "layers"
+layers = [
+    "codefactory.cli",
+    "codefactory.runner",
+    "codefactory.agent | codefactory.sandbox | codefactory.repo",
+    "codefactory.core",
+    "codefactory.contracts",
+]
+
+[[tool.importlinter.contracts]]
+name = "Only codefactory.agent imports openhands"
+type = "forbidden"
+source_modules = [
+    "codefactory.contracts",
+    "codefactory.core",
+    "codefactory.sandbox",
+    "codefactory.repo",
+    "codefactory.runner",
+    "codefactory.cli",
+]
+forbidden_modules = ["openhands"]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Only codefactory.sandbox imports docker"
+type = "forbidden"
+source_modules = [
+    "codefactory.contracts",
+    "codefactory.core",
+    "codefactory.repo",
+    "codefactory.agent",
+    "codefactory.runner",
+    "codefactory.cli",
+]
+forbidden_modules = ["docker"]
+allow_indirect_imports = true

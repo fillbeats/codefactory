@@ -1,0 +1,15 @@
+[project]
+name = "codefactory-contracts"
+version = "0.1.0"
+description = "Code Factory contracts: the Pydantic models every component agrees on."
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.11",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "codefactory.contracts"

@@ -1,0 +1,4 @@
+# The one place the beats pin lives (D-3). The SDK packages in packages/agent/pyproject.toml and the sandbox image
+# must both come from this commit and version. A unit test checks that they agree.
+BEATS_COMMIT=e677905b39d15d3a112caa5f046aa98a39c72a1a
+AGENT_SERVER_VERSION=1.73.1

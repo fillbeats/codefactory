@@ -1,4 +1,4 @@
-# Owned by WS-1 after M1; extend as needed.
+# Owned by WS-1. Request changes through your hand-off file.
 .env
 .env.*
 !.env.example
@@ -17,3 +17,7 @@ build/
 # Code Factory local runs and spikes
 .cf/
 scratch/
+.venv-*/
+node_modules/
+.coverage
+htmlcov/
