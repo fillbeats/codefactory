@@ -28,7 +28,7 @@ from codefactory.core.text import parse_json
 IMAGE_VERSION_LABEL = "codefactory.agent_server_version"
 SDK_PACKAGE = "openhands-sdk"
 HTTP_TIMEOUT_S = 30.0
-_PLACEHOLDER = re.compile(r"change[_-]?me|placeholder|^<.*>$|^todo$|set[_-]?model", re.IGNORECASE)
+_PLACEHOLDER = re.compile(r"change[_-]?me|placeholder|^<.*>$|^todo$|\bset[_-]?(me|model)\b", re.IGNORECASE)
 
 
 class Status(StrEnum):
