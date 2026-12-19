@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import re
+import shlex
 import time
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from codefactory.agent import AgentWorkspace
 from codefactory.contracts import HIDDEN_CHECKS_DIRNAME, CheckResult, DiffStats
-from codefactory.core import RepoError, redact_text
+from codefactory.core import REDACTED, RepoError, redact_text
 
 DIFF_MAX_BYTES = 5 * 1024 * 1024
 CHECK_TIMEOUT_S = 600.0
@@ -86,12 +88,48 @@ def read_hidden_checks(directory: str, *, max_bytes: int = HIDDEN_CHECKS_MAX_BYT
     return files
 
 
-async def run_check(ws: AgentWorkspace, command: str, *, timeout_s: float = CHECK_TIMEOUT_S) -> tuple[CheckResult, str]:
-    """Run one check command in the workdir. Returns the result and the full (redacted) output for the log."""
+async def write_check_env(ws: AgentWorkspace, env: Mapping[str, str]) -> str:
+    """Put workspace secrets for the checks into a private file in the sandbox; returns its path.
+
+    The checks source it (``run_check(env_file=...)``); the agent has finished by then and never sees the values.
+    Remove it with ``remove_check_env`` once the checks are done."""
+    path = f"/tmp/cf-check-env-{uuid.uuid4().hex}"  # noqa: S108 - inside the sandbox
+    body = "".join(f"export {name}={shlex.quote(value)}\n" for name, value in sorted(env.items()))
+    created = await ws.execute(f"umask 077 && : > {shlex.quote(path)}", timeout_s=30)
+    if created.exit_code != 0:
+        raise RepoError("check_env_failed", "Could not prepare the check environment.")
+    await ws.upload(body.encode(), path)
+    return path
+
+
+async def remove_check_env(ws: AgentWorkspace, path: str) -> None:
+    await ws.execute(f"rm -f {shlex.quote(path)}", timeout_s=30)
+
+
+def _scrub(text: str, secrets: tuple[str, ...]) -> str:
+    for value in secrets:
+        if len(value) >= 4:
+            text = text.replace(value, REDACTED)
+    return redact_text(text)
+
+
+async def run_check(
+    ws: AgentWorkspace,
+    command: str,
+    *,
+    timeout_s: float = CHECK_TIMEOUT_S,
+    env_file: str | None = None,
+    secrets: tuple[str, ...] = (),
+) -> tuple[CheckResult, str]:
+    """Run one check command in the workdir. Returns the result and the full (redacted) output for the log.
+
+    With ``env_file`` the command runs with those variables exported; ``secrets`` values are removed from the output.
+    """
     started = time.monotonic()
-    r = await ws.execute(command, timeout_s=timeout_s)
+    wrapped = f"set -a && . {shlex.quote(env_file)} && set +a && {command}" if env_file else command
+    r = await ws.execute(wrapped, timeout_s=timeout_s)
     duration = time.monotonic() - started
-    output = redact_text(_join(r.stdout, r.stderr))
+    output = _scrub(_join(r.stdout, r.stderr), secrets)
     result = CheckResult(
         command=command,
         exit_code=r.exit_code,

@@ -28,6 +28,10 @@ class ArtifactStore(Protocol):
 
     async def read_bytes(self, task_id: str, name: str) -> bytes: ...
 
+    async def delete(self, task_id: str, name: str) -> None:
+        """Remove one artifact; a missing one is not an error."""
+        ...
+
 
 class LocalArtifactStore:
     """``<root>/<task-id>/<name>``. Every text and record is redacted before it is written."""
@@ -65,6 +69,9 @@ class LocalArtifactStore:
 
     async def read_bytes(self, task_id: str, name: str) -> bytes:
         return await asyncio.to_thread(self._path(task_id, name).read_bytes)
+
+    async def delete(self, task_id: str, name: str) -> None:
+        await asyncio.to_thread(self._path(task_id, name).unlink, missing_ok=True)
 
     @staticmethod
     def _write_bytes(path: Path, data: bytes) -> None:

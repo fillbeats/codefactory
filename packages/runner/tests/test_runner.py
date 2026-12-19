@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from codefactory.agent import AgentEvent, AgentWorkspace, OutcomeKind
-from codefactory.agent.testing import Script
+from codefactory.agent.testing import LocalAgentWorkspace, Script
 from codefactory.contracts import (
     ErrorInfo,
     LimitOverrides,
@@ -312,3 +312,19 @@ async def test_hidden_checks_dir_is_staged_after_the_diff(tmp_path: Path) -> Non
     assert result.status is TaskStatus.succeeded, (result.error, result.checks)
     assert result.diff_stats is not None and result.diff_stats.files == ["HELLO.md"]
     assert ".cf-hidden" not in (rig.artifacts_root / result.task_id / "diff.patch").read_text()
+
+
+async def test_workspace_secrets_reach_the_checks_only_and_never_the_output(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello))
+    secret = "s3cret-value-for-db"  # noqa: S105 - a fake value for the test
+    checks = ['test "$DB_PASSWORD" = "s3cret-value-for-db"', 'echo "password is $DB_PASSWORD"']
+    result = await rig.runner.run(spec(checks=checks), check_env={"DB_PASSWORD": secret})
+    assert [c.passed for c in result.checks] == [True, True]
+    assert secret not in result.checks[1].output_tail and "[REDACTED]" in result.checks[1].output_tail
+    logs = "".join(p.read_text() for p in (rig.artifacts_root / result.task_id / "checks").iterdir())
+    assert secret not in logs
+    workspace = rig.engine.sessions[0].workspace
+    assert isinstance(workspace, LocalAgentWorkspace)
+    env_files = [c for c in workspace.commands if "cf-check-env-" in c]
+    assert env_files and any(c.startswith("rm -f ") for c in env_files)
+    assert not list(Path("/tmp").glob("cf-check-env-*"))  # noqa: S108, ASYNC240 - the test workspace uses the host /tmp

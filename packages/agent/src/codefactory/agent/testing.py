@@ -42,7 +42,9 @@ class LocalAgentWorkspace:
         return command.replace(self._sandbox_root, str(self.root))
 
     async def upload(self, source: Path | bytes, destination: str) -> None:
-        target = self.local_path(destination)
+        """Like ``download``: paths under ``sandbox_root`` map into ``root``; others are the host's own paths, where
+        commands (rewritten only for ``sandbox_root``) look for them."""
+        target = self.local_path(destination) if destination.startswith(self._sandbox_root + "/") else Path(destination)
 
         def write() -> None:
             target.parent.mkdir(parents=True, exist_ok=True)

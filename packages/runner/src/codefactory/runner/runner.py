@@ -59,7 +59,14 @@ from codefactory.runner.artifacts import ArtifactStore
 from codefactory.runner.ports import RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
 from codefactory.runner.sinks import EventSink
-from codefactory.runner.workspace_ops import collect_diff, read_hidden_checks, run_check, stage_check_files
+from codefactory.runner.workspace_ops import (
+    collect_diff,
+    read_hidden_checks,
+    remove_check_env,
+    run_check,
+    stage_check_files,
+    write_check_env,
+)
 
 log = get_logger(__name__)
 
@@ -179,6 +186,7 @@ class TaskRunner:
         check_files: Mapping[str, str | bytes] | None = None,
         keep_sandbox: bool | None = None,
         first_seq: int = 1,
+        check_env: Mapping[str, str] | None = None,
     ) -> RunResult:
         """Run one task. Never raises for task failures; they are in the result. Re-raises asyncio cancellation.
 
@@ -197,7 +205,7 @@ class TaskRunner:
         with log_context(task_id=spec.id):
             try:
                 await self._artifacts.write_json(spec.id, "task.json", spec.model_dump(mode="json"))
-                await self._execute(spec, state, emitter, cancel, files)
+                await self._execute(spec, state, emitter, cancel, files, dict(check_env or {}))
             except _Cancelled:
                 state.cancelled = True
             except CodeFactoryError as e:
@@ -225,6 +233,7 @@ class TaskRunner:
         emitter: _Emitter,
         cancel: asyncio.Event,
         check_files: Mapping[str, str | bytes],
+        check_env: Mapping[str, str],
     ) -> None:
         await emitter.status(TaskStatus.provisioning, "Starting a sandbox")
         state.profile = profile = self._profiles.get(spec.profile)
@@ -279,19 +288,13 @@ class TaskRunner:
                     files |= await asyncio.to_thread(read_hidden_checks, spec.hidden_checks_dir)
                 await stage_check_files(ws, files)
                 state.checks = []
-                for n, command in enumerate(spec.checks, start=1):
-                    if cancel.is_set():
-                        state.cancelled = True
-                        break
-                    result, output = await run_check(ws, command)
-                    state.checks.append(result)
-                    await self._artifacts.write_text(spec.id, f"checks/{n}.log", f"$ {command}\n{output}")
-                    verdict = "timed out" if result.timed_out else f"exit {result.exit_code}"
-                    await emitter.emit(
-                        TaskEventKind.check,
-                        f"{command} · {verdict}",
-                        {"command": command, "exit_code": result.exit_code, "passed": result.passed},
-                    )
+                env_file = await write_check_env(ws, check_env) if check_env and spec.checks else None
+                secrets = tuple(check_env.values())
+                try:
+                    await self._run_checks(spec, state, emitter, cancel, ws, env_file, secrets)
+                finally:
+                    if env_file is not None:
+                        await remove_check_env(ws, env_file)
 
             if state.commit is not None and self._verdict(state)[0] is TaskStatus.succeeded:
                 bundle = await bundle_change(
@@ -327,6 +330,32 @@ class TaskRunner:
             commit_sha=commit_sha,
             bundle_artifact=BUNDLE_ARTIFACT,
         )
+
+    async def _run_checks(
+        self,
+        spec: TaskSpec,
+        state: _RunState,
+        emitter: _Emitter,
+        cancel: asyncio.Event,
+        ws: AgentWorkspace,
+        env_file: str | None,
+        secrets: tuple[str, ...],
+    ) -> None:
+        checks: list[CheckResult] = state.checks if state.checks is not None else []
+        state.checks = checks
+        for n, command in enumerate(spec.checks, start=1):
+            if cancel.is_set():
+                state.cancelled = True
+                break
+            result, output = await run_check(ws, command, env_file=env_file, secrets=secrets)
+            checks.append(result)
+            await self._artifacts.write_text(spec.id, f"checks/{n}.log", f"$ {command}\n{output}")
+            verdict = "timed out" if result.timed_out else f"exit {result.exit_code}"
+            await emitter.emit(
+                TaskEventKind.check,
+                f"{command} · {verdict}",
+                {"command": command, "exit_code": result.exit_code, "passed": result.passed},
+            )
 
     async def _run_agent(
         self,
