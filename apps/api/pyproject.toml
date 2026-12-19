@@ -23,3 +23,7 @@ module-name = "codefactory.api"
 codefactory-contracts = { workspace = true }
 codefactory-core = { workspace = true }
 codefactory-store = { workspace = true }
+
+[dependency-groups]
+# The tests drive the app through httpx's ASGI transport.
+dev = ["httpx>=0.28"]

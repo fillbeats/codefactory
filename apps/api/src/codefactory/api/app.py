@@ -1,0 +1,57 @@
+"""``create_app(settings, store)``: the Code Factory HTTP API (D-14). It only stores and enqueues (never runs work).
+
+The caller owns the store: ``create_app`` never closes it (``python -m codefactory.api`` does, on shutdown).
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Awaitable, Callable
+
+from fastapi import FastAPI, Request, Response
+
+from codefactory.api.ops import ops_router
+from codefactory.api.tools import tools_router
+from codefactory.api.v1 import StreamSettings, v1_router
+from codefactory.contracts import CONTRACT_VERSION
+from codefactory.core import Clock, ConfigError, Settings, SystemClock, get_logger
+from codefactory.store import TaskStore
+
+_log = get_logger("codefactory.api")
+
+
+def create_app(
+    settings: Settings,
+    store: TaskStore,
+    *,
+    clock: Clock | None = None,
+    stream: StreamSettings | None = None,
+) -> FastAPI:
+    """Build the app. Needs ``settings.superfill_secret`` (``CF_SUPERFILL_SECRET``); raises ``ConfigError`` without."""
+    if settings.superfill_secret is None or not settings.superfill_secret.get_secret_value():
+        raise ConfigError("superfill_secret_missing", "Set CF_SUPERFILL_SECRET (Superfill's CODE_FACTORY_SECRET).")
+    secret = settings.superfill_secret.get_secret_value()
+    used_clock: Clock = clock or SystemClock()
+
+    app = FastAPI(title="Code Factory", version=CONTRACT_VERSION, docs_url=None, redoc_url=None)
+    app.include_router(ops_router(store=store))
+    app.include_router(tools_router(store=store, secret=secret, git_url=settings.github_git_url, clock=used_clock))
+    app.include_router(v1_router(store=store, secret=secret, clock=used_clock, stream=stream or StreamSettings()))
+
+    @app.middleware("http")
+    async def access_log(  # pyright: ignore[reportUnusedFunction]
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        started = time.monotonic()
+        response = await call_next(request)
+        if request.url.path not in ("/healthz", "/readyz", "/metrics"):
+            _log.info(
+                "http.request",
+                method=request.method,
+                path=request.url.path[:200],
+                status=response.status_code,
+                duration_ms=round((time.monotonic() - started) * 1000, 1),
+            )
+        return response
+
+    return app

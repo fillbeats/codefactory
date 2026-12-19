@@ -993,6 +993,11 @@ dependencies = [
     { name = "uvicorn" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "httpx" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "codefactory-contracts", editable = "packages/contracts" },
@@ -1002,6 +1007,9 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.11" },
     { name = "uvicorn", specifier = ">=0.34" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "httpx", specifier = ">=0.28" }]
 
 [[package]]
 name = "codefactory-cli"

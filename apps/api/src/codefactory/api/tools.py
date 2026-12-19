@@ -1,0 +1,228 @@
+"""``POST /tools/{tool_name}``: Superfill's signed tool calls (``codefactory.contracts.tools``).
+
+Order of checks: body size (413) → signature (401) → tool name (404) → envelope and input (200 ``ToolFailure``) →
+the tool. Every tool-level outcome is HTTP 200 with ``ToolSuccess`` or ``ToolFailure``; Superfill shows anything else
+as "plugin unavailable". A user only ever sees their own tasks: another user's task id answers ``task_not_found``,
+the same as an id that does not exist.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from fastapi import APIRouter, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ValidationError
+
+from codefactory.api import cards
+from codefactory.api.signing import SignatureError, verify
+from codefactory.contracts import Delivery, GitHubRepoSource, TaskRecord, TaskSpec, TaskStatus
+from codefactory.contracts.tools import (
+    SIGNATURE_HEADER,
+    TIMESTAMP_HEADER,
+    TOOL_INPUTS,
+    CreateTaskInput,
+    ListTasksInput,
+    TaskRefInput,
+    ToolFailure,
+    ToolRequest,
+    ToolSuccess,
+)
+from codefactory.core import Clock, CodeFactoryError, get_logger, new_id
+from codefactory.store import TaskStore
+
+MAX_BODY_BYTES = 256 * 1024
+_log = get_logger("codefactory.api.tools")
+
+ToolOutcome = ToolSuccess | ToolFailure
+
+
+def tool_response(outcome: ToolOutcome) -> JSONResponse:
+    """Superfill's schema has optional fields, not nullable ones: leave out every None."""
+    return JSONResponse(outcome.model_dump(mode="json", exclude_none=True))
+
+
+def _not_found() -> ToolFailure:
+    return ToolFailure(code="task_not_found", message="There is no task with that id.")
+
+
+def _finished(record: TaskRecord, verb: str) -> ToolFailure:
+    word = cards.STATUS_LABEL[record.status].lower()
+    return ToolFailure(code="task_finished", message=f"The task already ended ({word}); there is nothing to {verb}.")
+
+
+def _input_errors(error: ValidationError) -> str:
+    """Which fields are wrong and why, without echoing their values."""
+    parts = [f"{'.'.join(str(part) for part in item['loc']) or 'input'}: {item['msg']}" for item in error.errors()[:5]]
+    return cards.clip("Invalid input. " + "; ".join(parts), 2000)
+
+
+@dataclass(frozen=True, slots=True)
+class ToolContext:
+    store: TaskStore
+    git_url: str
+
+    def success(self, record: TaskRecord, summary: str | None = None) -> ToolSuccess:
+        return ToolSuccess(
+            data=cards.task_data(record, git_url=self.git_url),
+            summary=cards.clip(summary or cards.summary(record, git_url=self.git_url), 2000),
+            card=cards.task_card(record, git_url=self.git_url),
+        )
+
+    async def own_task(self, task_id: str, user_id: str) -> TaskRecord | None:
+        record = await self.store.get_task(task_id)
+        return record if record is not None and record.owner == user_id else None
+
+
+# ---------------------------------------------------------------------------------------------------------------- tools
+
+
+async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    if not isinstance(payload, CreateTaskInput):
+        raise TypeError("create_task needs CreateTaskInput")
+    if not request.connection_id:
+        return ToolFailure(code="github_not_connected", message="Connect GitHub in Superfill first, then ask again.")
+    spec = TaskSpec(
+        id=new_id(),
+        prompt=payload.task,
+        repo=GitHubRepoSource(
+            repository=payload.repository,
+            base_branch=payload.base_branch,
+            user_id=request.user.id,
+            connection_id=request.connection_id,
+        ),
+        delivery=Delivery(mode=payload.deliver, require_approval=payload.require_approval),
+        checks=list(payload.checks),
+        profile="default",
+    )
+    record = await ctx.store.create_task(
+        spec,
+        owner=request.user.id,
+        title=cards.title_from_task(payload.task),
+        chat_id=request.chat_id,
+        call_id=request.call_id,
+    )
+    return ctx.success(record)
+
+
+async def get_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    if not isinstance(payload, TaskRefInput):
+        raise TypeError("get_task needs TaskRefInput")
+    record = await ctx.own_task(payload.task_id, request.user.id)
+    return ctx.success(record) if record else _not_found()
+
+
+async def list_tasks(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    if not isinstance(payload, ListTasksInput):
+        raise TypeError("list_tasks needs ListTasksInput")
+    records = await ctx.store.list_tasks(owner=request.user.id, repository=payload.repository, limit=payload.limit)
+    return ToolSuccess(
+        data={"tasks": [cards.task_data(r, git_url=ctx.git_url) for r in records]},
+        summary=cards.list_summary(records, repository_filter=payload.repository),
+        card=cards.list_card(records, repository_filter=payload.repository, git_url=ctx.git_url),
+    )
+
+
+async def approve_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    if not isinstance(payload, TaskRefInput):
+        raise TypeError("approve_task needs TaskRefInput")
+    record = await ctx.own_task(payload.task_id, request.user.id)
+    if record is None:
+        return _not_found()
+    if record.status is TaskStatus.awaiting_approval:
+        record = await ctx.store.approve(record.id)
+    if record.status in (TaskStatus.pushing, TaskStatus.succeeded):
+        return ctx.success(record)  # approved now, or a retry of an approval that already went through
+    if record.status.is_terminal:
+        return _finished(record, "approve")
+    return ToolFailure(
+        code="not_ready",
+        message="The task is not ready for approval yet: "
+        f"{cards.STATUS_LABEL[record.status].lower()}. Ask again once it is waiting for approval.",
+    )
+
+
+async def cancel_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    if not isinstance(payload, TaskRefInput):
+        raise TypeError("cancel_task needs TaskRefInput")
+    record = await ctx.own_task(payload.task_id, request.user.id)
+    if record is None:
+        return _not_found()
+    if record.status is TaskStatus.cancelled:
+        return ctx.success(record)  # a retried cancel
+    if record.status.is_terminal:
+        return _finished(record, "cancel")
+    return ctx.success(await ctx.store.request_cancel(record.id))
+
+
+Handler = Callable[[ToolContext, ToolRequest, BaseModel], Awaitable[ToolOutcome]]
+
+HANDLERS: dict[str, Handler] = {
+    "create_task": create_task,
+    "get_task": get_task,
+    "list_tasks": list_tasks,
+    "approve_task": approve_task,
+    "cancel_task": cancel_task,
+}
+
+
+# ---------------------------------------------------------------------------------------------------------------- route
+
+
+def tools_router(*, store: TaskStore, secret: str, git_url: str, clock: Clock) -> APIRouter:
+    router = APIRouter()
+    ctx = ToolContext(store=store, git_url=git_url)
+
+    @router.post("/tools/{tool_name}", response_model=None)
+    async def call_tool(tool_name: str, request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]
+        declared = request.headers.get("content-length")
+        if declared is not None and (not declared.isdigit() or int(declared) > MAX_BODY_BYTES):
+            return JSONResponse({"detail": "request too large"}, status_code=413)
+        received = bytearray()
+        async for chunk in request.stream():
+            received += chunk
+            if len(received) > MAX_BODY_BYTES:
+                return JSONResponse({"detail": "request too large"}, status_code=413)
+        body = bytes(received)
+        try:
+            verify(
+                secret,
+                timestamp=request.headers.get(TIMESTAMP_HEADER),
+                signature=request.headers.get(SIGNATURE_HEADER),
+                message=body,
+                now=clock.now().timestamp(),
+            )
+        except SignatureError as error:
+            _log.warning("tool.unauthorized", tool=tool_name[:64], reason=error.reason)
+            return JSONResponse({"detail": "invalid signature"}, status_code=401)
+
+        handler = HANDLERS.get(tool_name)
+        input_model = TOOL_INPUTS.get(tool_name)
+        if handler is None or input_model is None:
+            return JSONResponse({"detail": "unknown tool"}, status_code=404)
+        try:
+            call = ToolRequest.model_validate_json(body)
+        except ValidationError:
+            return tool_response(ToolFailure(code="invalid_request", message="The request is not a valid tool call."))
+        try:
+            payload = input_model.model_validate(call.input)
+        except ValidationError as error:
+            return tool_response(ToolFailure(code="invalid_input", message=_input_errors(error)))
+
+        try:
+            outcome = await handler(ctx, call, payload)
+        except CodeFactoryError as error:
+            outcome = ToolFailure(code=error.code, message=cards.clip(error.message, 2000) or "The tool failed.")
+        _log.info(
+            "tool.call",
+            tool=tool_name,
+            user_id=call.user.id,
+            call_id=call.call_id,
+            ok=outcome.ok,
+            code=None if isinstance(outcome, ToolSuccess) else outcome.code,
+            task_id=outcome.data.get("task_id") if isinstance(outcome, ToolSuccess) else None,
+        )
+        return tool_response(outcome)
+
+    return router
