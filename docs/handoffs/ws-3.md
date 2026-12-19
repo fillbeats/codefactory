@@ -8,7 +8,7 @@ Owner of: `packages/agent/`, `packages/runner/`, `profiles/` (work plan §3).
 |---|---|
 | **M5a** spike | done (findings below). Real-model check through Vizhi still open: needs model names and a token (§6 of the work plan) |
 | **M5b** agent | done on `ws3-agent-runner`, stacked on WS-1's `ws1-m2-contracts-core` |
-| **M5c** runner | next; needs WS-2 M3b (`SandboxProvider`) and M4 (`RepoSource`, `SandboxFiles`) |
+| **M5c** runner | done on `ws3-agent-runner`, against the brief's interfaces (`runner/ports.py`); switches to WS-2's real types in M7 |
 | **M7** end to end | after M5c and WS-1 M6 |
 | **M8** eval runs | after M7; needs Vizhi |
 
@@ -58,6 +58,44 @@ Measured on this Mac (Apple silicon, Docker Desktop, image already pulled) with 
    limit by calling `cancel()`.
 5. `codefactory-agent` now depends on `httpx` directly (it was transitive), for the tool-call check.
 
+## M5c contents (`codefactory.runner`)
+
+- `runner.py`: `TaskRunner.run(spec, *, cancel=None, check_files=None, keep_sandbox=False) -> RunResult`. Stages as in
+  brief §4.6. On every path (success, failure, limits, cancel, an exception, or the asyncio task itself being
+  cancelled) it closes the session, saves `sandbox.log`, destroys the sandbox and (except for task cancellation)
+  writes `result.json`. `seq` is gapless; a failing sink never fails the run.
+- `ports.py`: the `SandboxProvider` / `RepoSource` shapes the runner relies on, exactly the brief's signatures, as
+  structural protocols. WS-2's classes satisfy them without importing anything from the runner.
+- `workspace_ops.py`: diff against the baseline (new, changed, deleted and binary files; capped at 5 MB),
+  check-file staging (WS-2 R-1), checks with timeouts and full logs.
+- `sinks.py` (`EventSink`, `ConsoleSink`, `JsonlSink`), `artifacts.py` (`ArtifactStore`, `LocalArtifactStore`:
+  redacted writes, paths cannot escape the task directory), `profiles.py` (`ProfileStore`).
+- `profiles/default.yaml` (model still `SET-ME…` until M8 picks one) and `profiles/mock.yaml` (scripted model, for
+  trying the pipeline without Vizhi).
+- `codefactory.agent.mock_model`: the scripted OpenAI-compatible server moved out of the tests into the agent package,
+  so the runner tests, the mock profile and M7 can use it.
+- Tests: 38 runner unit tests (every path above, with fakes and a real local git workspace) and
+  `test_runner_docker.py`: **the runner end to end with the real engine and agent-server image and real git**
+  (repo copy-in, agent run, diff, checks, artifacts, cleanup) in about 20 s, with a minimal test-only Docker provider.
+
+### M5c decisions
+
+6. **Checks run whenever the agent finished, even with no changes**, so `cf eval` can score `expect: explanation`
+   tasks (WS-2 R-2). They are skipped after a timeout, cancel or limit; the diff is still collected so partial work
+   is visible.
+7. **"Collecting" is not a `TaskStatus`** (the contract has none); it is a `status` event with `data.stage`.
+8. **Cancelling the runner's own asyncio task** (second Ctrl-C, worker shutdown) stops the agent first, cleans up
+   within seconds, then re-raises `CancelledError`. No `result.json` in that case.
+9. `check_files` is a `run()` argument today and is merged with `TaskSpec.check_files` once WS-1 adds it (R-1 from
+   WS-2, which I support as proposed).
+10. The task prompt now says the agent has no root and lists the available tools (WS-2 R-5).
+
+## Answers to other workstreams
+
+- **WS-2 R-1 (check files):** agreed as proposed. The runner already stages them after collecting and before
+  checking, outside the diff; it reads `TaskSpec.check_files` as soon as the field exists.
+- **WS-2 R-5 (no root):** done, in `prompts/task.md`.
+
 ## Requests to other workstreams
 
 - **R1 → WS-1 (contracts, additive):** add to `ModelRef`
@@ -73,6 +111,14 @@ Measured on this Mac (Apple silicon, Docker Desktop, image already pulled) with 
 - **N1 → WS-2 (image, note, not blocking):** the hardening flags above work as they are. The upstream image is 5.66 GB; a
   slimmer image built from beats with `INSTALL_CAPABILITIES` and `INSTALL_ACP_PROVIDERS` empty would cut start-up and
   pull time later (D-3 already plans building from the fork).
+- **R3 → WS-1 (M6 `cf run` / `cf eval` wiring):** build the runner as `TaskRunner(sandboxes=DockerSandboxProvider(...),
+  engine=OpenHandsEngine(allow_version_mismatch=settings.allow_version_mismatch), repo_sources=<LocalRepoSource
+  factory from WS-2>, profiles=ProfileStore(settings.profiles_dir), sinks=[ConsoleSink(), JsonlSink(store)],
+  artifacts=LocalArtifactStore(settings.artifacts_dir), settings=settings)`. Ctrl-C: first press sets the `cancel`
+  event; second press cancels the task (the runner still destroys the sandbox). `cf doctor`'s tool check is
+  `codefactory.agent.toolcheck.check_tool_calling(base_url=..., api_key=..., model=profile.model.model)`.
+- **R4 → WS-1 (optional):** add `types-PyYAML` to the root dev group; `runner/profiles.py` then needs no
+  `pyright: ignore` comments.
 - **N2 → WS-2 (sandbox, note):** the docker SDK's type stubs reject `ports={"8000/tcp": ("127.0.0.1", None)}`; `0` as
   the host port also lets Docker pick a free port and type-checks.
 

@@ -9,6 +9,8 @@ How to work:
 - Run the relevant build, lint and test commands and fix what you broke before finishing.
 - Do not commit, push, or change git configuration or history. Leave your changes in the working tree.
 - Do not read, print or send environment variables, credentials or files outside the repository.
+- You have no root access, so you cannot install system packages. Use the project's own package manager; Node,
+  Python, npm, pnpm, yarn, git, ripgrep and a C compiler are available.
 - If the task is unclear or impossible, stop and explain why instead of guessing.
 
 When you finish, reply with a short summary: what you changed, which files, how you verified it, and anything left

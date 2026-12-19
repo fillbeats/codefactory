@@ -17,11 +17,10 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from codefactory.agent import mock_model as mock_llm
 from codefactory.agent.openhands_engine import OpenHandsEngine
 from codefactory.agent.types import AgentEvent, AgentSession, OpenedAgent, OutcomeKind
 from codefactory.contracts import AgentProfile, Limits, ModelRef, SandboxHandle, TaskEventKind
-
-from . import mock_llm
 
 pytestmark = pytest.mark.docker
 

@@ -992,6 +992,7 @@ dependencies = [
     { name = "codefactory-core" },
     { name = "codefactory-repo" },
     { name = "codefactory-sandbox" },
+    { name = "pyyaml" },
 ]
 
 [package.metadata]
@@ -1001,6 +1002,7 @@ requires-dist = [
     { name = "codefactory-core", editable = "packages/core" },
     { name = "codefactory-repo", editable = "packages/repo" },
     { name = "codefactory-sandbox", editable = "packages/sandbox" },
+    { name = "pyyaml", specifier = ">=6.0" },
 ]
 
 [[package]]

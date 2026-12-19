@@ -1,0 +1,60 @@
+"""Where a run's artifacts go (brief §4.6). Local directory now; S3-compatible later behind the same protocol."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any, Protocol
+
+from codefactory.core import redact_record, redact_text
+
+
+class ArtifactStore(Protocol):
+    def location(self, task_id: str) -> str:
+        """Where this task's artifacts live, for ``RunResult.artifacts_path``."""
+        ...
+
+    async def write_text(self, task_id: str, name: str, text: str) -> None: ...
+
+    async def write_json(self, task_id: str, name: str, value: dict[str, Any]) -> None: ...
+
+    async def append_jsonl(self, task_id: str, name: str, record: dict[str, Any]) -> None: ...
+
+
+class LocalArtifactStore:
+    """``<root>/<task-id>/<name>``. Every text and record is redacted before it is written."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def location(self, task_id: str) -> str:
+        return str(self._dir(task_id))
+
+    def _dir(self, task_id: str) -> Path:
+        if not task_id or "/" in task_id or "\\" in task_id or task_id in (".", ".."):
+            raise ValueError("invalid task id for an artifact path")
+        return self.root / task_id
+
+    def _path(self, task_id: str, name: str) -> Path:
+        path = (self._dir(task_id) / name).resolve()
+        if not path.is_relative_to(self._dir(task_id).resolve()):
+            raise ValueError("artifact name escapes the task directory")
+        return path
+
+    async def write_text(self, task_id: str, name: str, text: str) -> None:
+        await asyncio.to_thread(self._write, self._path(task_id, name), redact_text(text), "w")
+
+    async def write_json(self, task_id: str, name: str, value: dict[str, Any]) -> None:
+        text = json.dumps(redact_record(value), indent=2, sort_keys=True, default=str) + "\n"
+        await asyncio.to_thread(self._write, self._path(task_id, name), text, "w")
+
+    async def append_jsonl(self, task_id: str, name: str, record: dict[str, Any]) -> None:
+        line = json.dumps(redact_record(record), sort_keys=True, default=str) + "\n"
+        await asyncio.to_thread(self._write, self._path(task_id, name), line, "a")
+
+    @staticmethod
+    def _write(path: Path, text: str, mode: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open(mode, encoding="utf-8") as f:
+            f.write(text)

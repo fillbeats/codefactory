@@ -1,0 +1,13 @@
+# For trying the pipeline without Vizhi: point CF_MOCK_MODEL_URL at a scripted OpenAI-compatible server
+# (packages/agent/tests/mock_llm.py). Not a real model; never use for evals.
+name: mock
+model:
+  model: mock-coder
+  base_url_env: CF_MOCK_MODEL_URL
+  api_key_env: CF_MOCK_MODEL_KEY
+tools: [terminal, file_editor, task_tracker]
+condenser: false
+limits:
+  max_iterations: 20
+  max_budget_usd: 1.0
+  max_wall_seconds: 300

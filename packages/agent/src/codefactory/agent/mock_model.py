@@ -1,4 +1,6 @@
-"""Scripted OpenAI-compatible chat completions server (test helper; started in-process by docker tests).
+"""Scripted OpenAI-compatible chat completions server, for tests and for trying the pipeline without Vizhi.
+
+Not a model: it replays fixed scripts. Used by the docker tests and the ``mock`` profile (``profiles/mock.yaml``).
 
 Stateless: the step is derived from how many assistant turns are already in the request, so every
 conversation replays the same script. The script is chosen by the X-Mock-Script header, or by a

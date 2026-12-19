@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+import io
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from codefactory.agent.testing import LocalAgentWorkspace
+from codefactory.contracts import TaskEvent, TaskEventKind
+from codefactory.core import ConfigError, RepoError
+from codefactory.runner import ConsoleSink, LocalArtifactStore, ProfileStore
+from codefactory.runner.workspace_ops import collect_diff, run_check
+
+REPO_PROFILES = Path(__file__).resolve().parents[3] / "profiles"
+
+
+# ------------------------------------------------------------------------------------------------ profiles
+
+
+def test_repository_profiles_are_valid() -> None:
+    store = ProfileStore(REPO_PROFILES)
+    assert "default" in store.names()
+    for profile in store.all():
+        assert profile.limits.max_wall_seconds > 0
+
+
+def test_unknown_profile_lists_the_available_ones(tmp_path: Path) -> None:
+    (tmp_path / "a.yaml").write_text("name: a\nmodel:\n  model: m\n")
+    with pytest.raises(ConfigError, match="Available: a"):
+        ProfileStore(tmp_path).get("b")
+
+
+@pytest.mark.parametrize(
+    ("text", "match"),
+    [
+        ("name: x\n", "model"),
+        ("- a list\n", "mapping"),
+        ("name: other\nmodel:\n  model: m\n", "must be 'x'"),
+        ("name: x\nmodel: {model: m}\nsurprise: 1\n", "surprise"),
+        (": : :\n", "YAML"),
+    ],
+)
+def test_invalid_profiles(tmp_path: Path, text: str, match: str) -> None:
+    (tmp_path / "x.yaml").write_text(text)
+    with pytest.raises(ConfigError, match=match):
+        ProfileStore(tmp_path).get("x")
+
+
+def test_profile_names_cannot_be_paths(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError):
+        ProfileStore(tmp_path).get("../etc/passwd")
+
+
+# ------------------------------------------------------------------------------------------------ artifacts
+
+
+async def test_artifact_paths_stay_inside_the_task_directory(tmp_path: Path) -> None:
+    store = LocalArtifactStore(tmp_path)
+    await store.write_text("t1", "checks/1.log", "ok")
+    assert (tmp_path / "t1" / "checks" / "1.log").read_text() == "ok"
+    with pytest.raises(ValueError, match="escapes"):
+        await store.write_text("t1", "../t2/x", "no")
+    with pytest.raises(ValueError, match="invalid task id"):
+        store.location("../x")
+
+
+async def test_artifacts_are_redacted(tmp_path: Path) -> None:
+    store = LocalArtifactStore(tmp_path)
+    token = "ghp_" + "c" * 36
+    await store.write_text("t", "a.log", f"token {token}")
+    await store.write_json("t", "b.json", {"api_key": "plain-secret", "n": 3})
+    assert token not in (tmp_path / "t" / "a.log").read_text()
+    text = (tmp_path / "t" / "b.json").read_text()
+    assert "plain-secret" not in text and '"n": 3' in text
+
+
+# ------------------------------------------------------------------------------------------------ console
+
+
+async def test_console_sink_hides_other_unless_verbose() -> None:
+    def event(kind: TaskEventKind) -> TaskEvent:
+        return TaskEvent(task_id="t", seq=1, at=datetime(2026, 1, 1, 12, 0, tzinfo=UTC), kind=kind, summary="hi")
+
+    out = io.StringIO()
+    sink = ConsoleSink(out, colour=False)
+    await sink.emit(event(TaskEventKind.command))
+    await sink.emit(event(TaskEventKind.other))
+    assert out.getvalue() == "12:00:00      $ hi\n"
+    verbose = io.StringIO()
+    await ConsoleSink(verbose, colour=False, verbose=True).emit(event(TaskEventKind.other))
+    assert "hi" in verbose.getvalue()
+
+
+# ------------------------------------------------------------------------------------------------ diff and checks
+
+
+async def _repo(tmp_path: Path) -> tuple[LocalAgentWorkspace, str]:
+    ws = LocalAgentWorkspace(tmp_path)
+    r = await ws.execute(
+        "git init -q && echo a > a.txt && git add -A && git -c user.name=t -c user.email=t@t "
+        "commit -qm base && git rev-parse HEAD"
+    )
+    return ws, r.stdout.strip()
+
+
+async def test_diff_counts_new_changed_deleted_and_binary_files(tmp_path: Path) -> None:
+    ws, base = await _repo(tmp_path)
+    await ws.execute("echo b >> a.txt && printf 'x\\n' > new.txt && printf '\\x00\\x01' > bin.dat")
+    diff = await collect_diff(ws, base)
+    assert sorted(diff.stats.files) == ["a.txt", "bin.dat", "new.txt"]
+    assert (diff.stats.insertions, diff.stats.deletions) == (2, 0)
+    assert "Binary files" in diff.patch
+    assert not diff.truncated
+
+
+async def test_diff_rejects_a_bad_baseline(tmp_path: Path) -> None:
+    ws, _ = await _repo(tmp_path)
+    with pytest.raises(RepoError):
+        await collect_diff(ws, "HEAD; rm -rf /")
+
+
+async def test_check_timeout(tmp_path: Path) -> None:
+    ws, _ = await _repo(tmp_path)
+    result, _ = await run_check(ws, "sleep 5", timeout_s=0.5)
+    assert result.timed_out and result.exit_code is None and not result.passed

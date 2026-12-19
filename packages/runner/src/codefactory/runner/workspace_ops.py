@@ -1,0 +1,92 @@
+"""Steps the runner performs inside the sandbox through the agent's workspace: diff, check files, checks."""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+
+from codefactory.agent import AgentWorkspace
+from codefactory.contracts import CheckResult, DiffStats
+from codefactory.core import RepoError, redact_text
+
+DIFF_MAX_BYTES = 5 * 1024 * 1024
+CHECK_TIMEOUT_S = 600.0
+OUTPUT_TAIL_CHARS = 2000
+_SHA = re.compile(r"^[0-9a-f]{7,64}$")
+_GIT = "git -c core.quotepath=off"
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedDiff:
+    stats: DiffStats
+    patch: str
+    truncated: bool
+
+
+async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
+    """Everything the agent changed since the baseline commit, including new files (brief §4.6 step 4)."""
+    if not _SHA.match(baseline_sha):
+        raise RepoError("bad_baseline", "The repository baseline is not a commit id.")
+    staged = await ws.execute(f"{_GIT} add -A", timeout_s=120)
+    if staged.exit_code != 0:
+        raise RepoError("diff_failed", "Could not stage the agent's changes for the diff.")
+    numstat = await ws.execute(f"{_GIT} diff --cached --no-renames --numstat {baseline_sha}", timeout_s=120)
+    if numstat.exit_code != 0:
+        raise RepoError("diff_failed", "Could not compute the diff.")
+    insertions = deletions = 0
+    files: list[str] = []
+    for line in numstat.stdout.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        added, removed, path = parts
+        files.append(path)
+        insertions += int(added) if added.isdigit() else 0  # "-" for binary files
+        deletions += int(removed) if removed.isdigit() else 0
+    patch_r = await ws.execute(f"{_GIT} diff --cached --no-renames {baseline_sha}", timeout_s=300)
+    if patch_r.exit_code != 0:
+        raise RepoError("diff_failed", "Could not produce the patch.")
+    patch, truncated = _cap(patch_r.stdout, DIFF_MAX_BYTES)
+    stats = DiffStats(files_changed=len(files), insertions=insertions, deletions=deletions, files=files)
+    return CollectedDiff(stats=stats, patch=patch, truncated=truncated)
+
+
+async def stage_check_files(ws: AgentWorkspace, files: Mapping[str, str]) -> None:
+    """Write files needed only by the checks (e.g. hidden benchmark tests) into the workdir, after the diff."""
+    for rel, content in files.items():
+        path = PurePosixPath(rel)
+        if path.is_absolute() or ".." in path.parts or not path.parts:
+            raise RepoError("bad_check_file", f"Check file paths must be relative to the repository: {rel!r}.")
+        await ws.upload(content.encode("utf-8"), f"{ws.workdir.rstrip('/')}/{path}")
+
+
+async def run_check(ws: AgentWorkspace, command: str, *, timeout_s: float = CHECK_TIMEOUT_S) -> tuple[CheckResult, str]:
+    """Run one check command in the workdir. Returns the result and the full (redacted) output for the log."""
+    started = time.monotonic()
+    r = await ws.execute(command, timeout_s=timeout_s)
+    duration = time.monotonic() - started
+    output = redact_text(_join(r.stdout, r.stderr))
+    result = CheckResult(
+        command=command,
+        exit_code=r.exit_code,
+        duration_s=round(duration, 3),
+        output_tail=output[-OUTPUT_TAIL_CHARS:],
+        timed_out=r.timed_out,
+    )
+    return result, output
+
+
+def _join(stdout: str, stderr: str) -> str:
+    if stdout and stderr:
+        return f"{stdout.rstrip()}\n{stderr}"
+    return stdout or stderr
+
+
+def _cap(text: str, max_bytes: int) -> tuple[str, bool]:
+    data = text.encode("utf-8")
+    if len(data) <= max_bytes:
+        return text, False
+    return data[:max_bytes].decode("utf-8", errors="ignore") + "\n…[diff truncated]\n", True

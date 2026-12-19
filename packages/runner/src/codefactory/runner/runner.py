@@ -1,0 +1,420 @@
+"""TaskRunner: one task from provisioning to a RunResult (brief §4.6, ARCHITECTURE §4).
+
+Guarantees, on every path (success, failure, limits, cancel, an exception, or the asyncio task itself being
+cancelled): the agent session is closed, the sandbox is destroyed (unless ``keep_sandbox``), ``result.json`` is
+written, and event ``seq`` numbers start at 1 with no gaps.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import Awaitable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, TypeVar
+
+from codefactory.agent import AgentEngine, AgentOutcome, AgentSession, OpenedAgent, OutcomeKind, render_task_prompt
+from codefactory.contracts import (
+    AgentProfile,
+    CheckResult,
+    DiffStats,
+    ErrorInfo,
+    Limits,
+    RunMetrics,
+    RunResult,
+    SandboxHandle,
+    SandboxSpec,
+    TaskEvent,
+    TaskEventKind,
+    TaskSpec,
+    TaskStatus,
+)
+from codefactory.core import Clock, CodeFactoryError, Settings, SystemClock, get_logger, log_context, redact_record
+from codefactory.runner.artifacts import ArtifactStore
+from codefactory.runner.ports import RepoSourceFactory, SandboxProvider
+from codefactory.runner.profiles import ProfileStore
+from codefactory.runner.sinks import EventSink
+from codefactory.runner.workspace_ops import collect_diff, run_check, stage_check_files
+
+log = get_logger(__name__)
+
+WORKDIR = "/workspace/project"
+# After cancel(), how long the agent gets to report its outcome before the runner stops waiting.
+CANCEL_GRACE_S = 30.0
+# After the run, how long to wait for the last events to be forwarded.
+EVENT_DRAIN_S = 10.0
+SANDBOX_LOG_TAIL = 500
+
+T = TypeVar("T")
+
+_LIMIT_STATUS = {
+    OutcomeKind.budget_exceeded: TaskStatus.budget_exceeded,
+    OutcomeKind.cancelled: TaskStatus.cancelled,
+}
+
+
+class _Cancelled(Exception):
+    """The caller set the cancel event before the agent started."""
+
+
+@dataclass
+class _RunState:
+    """Everything known about the run so far; read by the finally block whatever happened."""
+
+    profile: AgentProfile | None = None
+    handle: SandboxHandle | None = None
+    opened: OpenedAgent | None = None
+    outcome: AgentOutcome | None = None
+    timed_out: bool = False
+    cancelled: bool = False
+    agent_started_at: float | None = None
+    agent_ended_at: float | None = None
+    diff_stats: DiffStats | None = None
+    checks: list[CheckResult] | None = None
+    error: ErrorInfo | None = None
+
+
+class _Emitter:
+    """Assigns gapless ``seq`` numbers and fans events out to the sinks. A failing sink never fails the run."""
+
+    def __init__(self, task_id: str, sinks: Sequence[EventSink], clock: Clock) -> None:
+        self.task_id = task_id
+        self._sinks = sinks
+        self._clock = clock
+        self._seq = 0
+        self._lock = asyncio.Lock()
+
+    async def emit(
+        self, kind: TaskEventKind, summary: str, data: Mapping[str, Any] | None = None, at: datetime | None = None
+    ) -> None:
+        async with self._lock:
+            self._seq += 1
+            event = TaskEvent(
+                task_id=self.task_id,
+                seq=self._seq,
+                at=at or self._clock.now(),
+                kind=kind,
+                summary=summary,
+                data=redact_record(dict(data or {})),
+            )
+            for sink in self._sinks:
+                try:
+                    await sink.emit(event)
+                except Exception as e:
+                    log.warning("sink_emit_failed", sink=type(sink).__name__, error=type(e).__name__)
+
+    async def raw(self, record: dict[str, Any]) -> None:
+        for sink in self._sinks:
+            try:
+                await sink.raw(self.task_id, record)
+            except Exception as e:
+                log.warning("sink_raw_failed", sink=type(sink).__name__, error=type(e).__name__)
+
+    async def status(self, status: TaskStatus, summary: str) -> None:
+        await self.emit(TaskEventKind.status, summary, {"status": status.value})
+
+
+class TaskRunner:
+    def __init__(
+        self,
+        *,
+        sandboxes: SandboxProvider,
+        engine: AgentEngine,
+        repo_sources: RepoSourceFactory,
+        profiles: ProfileStore,
+        sinks: Sequence[EventSink],
+        artifacts: ArtifactStore,
+        settings: Settings,
+        clock: Clock | None = None,
+        owner: str = "local",
+    ) -> None:
+        self._sandboxes = sandboxes
+        self._engine = engine
+        self._repo_sources = repo_sources
+        self._profiles = profiles
+        self._sinks = sinks
+        self._artifacts = artifacts
+        self._settings = settings
+        self._clock = clock or SystemClock()
+        self._owner = owner
+
+    async def run(
+        self,
+        spec: TaskSpec,
+        *,
+        cancel: asyncio.Event | None = None,
+        check_files: Mapping[str, str] | None = None,
+        keep_sandbox: bool = False,
+    ) -> RunResult:
+        """Run one task. Never raises for task failures; they are in the result. Re-raises asyncio cancellation."""
+        cancel = cancel or asyncio.Event()
+        started = self._clock.monotonic()
+        emitter = _Emitter(spec.id, self._sinks, self._clock)
+        state = _RunState()
+        files = dict(getattr(spec, "check_files", None) or {}) | dict(check_files or {})
+        with log_context(task_id=spec.id):
+            try:
+                await self._artifacts.write_json(spec.id, "task.json", spec.model_dump(mode="json"))
+                await self._execute(spec, state, emitter, cancel, files)
+            except _Cancelled:
+                state.cancelled = True
+            except CodeFactoryError as e:
+                state.error = e.to_info()
+                log.warning("task_failed", code=e.code)
+            except asyncio.CancelledError:
+                state.cancelled = True
+                await asyncio.shield(self._cleanup(spec, state, emitter, keep_sandbox))
+                raise
+            except Exception:
+                log.exception("task_crashed")
+                state.error = ErrorInfo(code="internal_error", message="Something went wrong inside Code Factory.")
+            await asyncio.shield(self._cleanup(spec, state, emitter, keep_sandbox))
+            result = self._result(spec, state, started)
+            await emitter.status(result.status, _final_summary(result))
+            await self._artifacts.write_json(spec.id, "result.json", result.model_dump(mode="json"))
+            return result
+
+    # ----------------------------------------------------------------------------------------------- stages
+
+    async def _execute(
+        self, spec: TaskSpec, state: _RunState, emitter: _Emitter, cancel: asyncio.Event, check_files: Mapping[str, str]
+    ) -> None:
+        await emitter.status(TaskStatus.provisioning, "Starting a sandbox")
+        state.profile = profile = self._profiles.get(spec.profile)
+        limits = profile.limits.with_overrides(spec.limits)
+        sandbox_spec = SandboxSpec(
+            image=self._settings.sandbox_image,
+            ttl_seconds=limits.max_wall_seconds + 1800,
+            labels={"codefactory.profile": profile.name},
+        )
+        # Not raced against cancel: an interrupted create could leave a container nobody knows about.
+        state.handle = await self._sandboxes.create(sandbox_spec, owner=self._owner, task_id=spec.id)
+        with log_context(task_id=spec.id, sandbox_id=state.handle.id):
+            await self._unless_cancelled(self._sandboxes.wait_ready(state.handle), cancel)
+
+            await emitter.status(TaskStatus.preparing_repo, "Copying the repository in")
+            state.opened = await self._engine.open(
+                sandbox=state.handle, profile=profile, limits=limits, task_id=spec.id, workdir=WORKDIR
+            )
+            baseline = await self._unless_cancelled(
+                self._repo_sources(spec.repo).materialize(state.opened.workspace, workdir=WORKDIR), cancel
+            )
+
+            await emitter.status(TaskStatus.running_agent, f"Agent working ({profile.model.model})")
+            await self._run_agent(spec, state, emitter, cancel, limits, profile)
+
+            ws = state.opened.workspace
+            await emitter.emit(TaskEventKind.status, "Collecting changes", {"stage": "collecting"})
+            diff = await collect_diff(ws, baseline.baseline_sha)
+            state.diff_stats = diff.stats
+            await self._artifacts.write_text(spec.id, "diff.patch", diff.patch)
+            await emitter.emit(
+                TaskEventKind.metric,
+                _diff_summary(diff.stats, diff.truncated),
+                {
+                    "files_changed": diff.stats.files_changed,
+                    "insertions": diff.stats.insertions,
+                    "deletions": diff.stats.deletions,
+                    "truncated": diff.truncated,
+                },
+            )
+
+            if state.outcome is not None and state.outcome.agent_finished and not state.cancelled:
+                await emitter.status(TaskStatus.checking, f"Running {len(spec.checks)} check(s)")
+                await stage_check_files(ws, check_files)
+                state.checks = []
+                for n, command in enumerate(spec.checks, start=1):
+                    if cancel.is_set():
+                        state.cancelled = True
+                        break
+                    result, output = await run_check(ws, command)
+                    state.checks.append(result)
+                    await self._artifacts.write_text(spec.id, f"checks/{n}.log", f"$ {command}\n{output}")
+                    verdict = "timed out" if result.timed_out else f"exit {result.exit_code}"
+                    await emitter.emit(
+                        TaskEventKind.check,
+                        f"{command} · {verdict}",
+                        {"command": command, "exit_code": result.exit_code, "passed": result.passed},
+                    )
+
+    async def _run_agent(
+        self,
+        spec: TaskSpec,
+        state: _RunState,
+        emitter: _Emitter,
+        cancel: asyncio.Event,
+        limits: Limits,
+        profile: AgentProfile,
+    ) -> None:
+        if state.opened is None:
+            raise RuntimeError("agent not opened")
+        session = state.opened.session
+        prompt = render_task_prompt(prompt=spec.prompt, workdir=WORKDIR, prompt_additions=profile.prompt_additions)
+        if cancel.is_set():
+            raise _Cancelled
+        state.agent_started_at = self._clock.monotonic()
+        await session.start(prompt=prompt)
+        pump = asyncio.create_task(self._pump(session, emitter))
+        waiter = asyncio.create_task(session.wait())
+        stop = asyncio.create_task(cancel.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {waiter, stop}, timeout=limits.max_wall_seconds, return_when=asyncio.FIRST_COMPLETED
+            )
+            if waiter not in done:
+                if stop in done:
+                    state.cancelled = True
+                    await emitter.emit(TaskEventKind.status, "Stopping the agent", {"stage": "cancelling"})
+                else:
+                    state.timed_out = True
+                    await emitter.emit(
+                        TaskEventKind.status, "Time limit reached; stopping the agent", {"stage": "timeout"}
+                    )
+                await session.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(waiter), CANCEL_GRACE_S)
+                except TimeoutError:
+                    log.warning("agent_did_not_stop_in_time")
+            if waiter.done() and not waiter.cancelled():
+                state.outcome = waiter.result()
+        finally:
+            state.agent_ended_at = self._clock.monotonic()
+            stop.cancel()
+            if not waiter.done():
+                # Reached when this task itself is cancelled: stop the agent first, so its event stream ends now
+                # instead of after EVENT_DRAIN_S.
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(session.cancel())
+                waiter.cancel()
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(pump), EVENT_DRAIN_S)
+            if not pump.done():
+                pump.cancel()
+
+    async def _pump(self, session: AgentSession, emitter: _Emitter) -> None:
+        try:
+            async for ev in session.events():
+                if ev.raw is not None:
+                    await emitter.raw(ev.raw)
+                if ev.kind is not None:
+                    await emitter.emit(ev.kind, ev.summary, ev.data, at=ev.at)
+        except Exception as e:
+            log.warning("event_pump_failed", error=type(e).__name__)
+
+    async def _unless_cancelled(self, work: Awaitable[T], cancel: asyncio.Event) -> T:
+        if cancel.is_set():
+            if asyncio.iscoroutine(work):
+                work.close()
+            raise _Cancelled
+        task: asyncio.Future[T] = asyncio.ensure_future(work)
+        stop = asyncio.create_task(cancel.wait())
+        try:
+            done, _ = await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                return task.result()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+            raise _Cancelled
+        finally:
+            stop.cancel()
+
+    # ----------------------------------------------------------------------------------------------- cleanup
+
+    async def _cleanup(self, spec: TaskSpec, state: _RunState, emitter: _Emitter, keep_sandbox: bool) -> None:
+        """Close the session, keep the sandbox log, destroy the sandbox. Each step is independent of the others."""
+        if state.opened is not None:
+            try:
+                await state.opened.session.close()
+            except Exception as e:
+                log.warning("session_close_failed", error=type(e).__name__)
+        handle, state.handle = state.handle, None  # cleanup runs at most once per sandbox
+        if handle is None:
+            return
+        try:
+            await self._artifacts.write_text(
+                spec.id, "sandbox.log", await self._sandboxes.logs(handle.id, tail=SANDBOX_LOG_TAIL)
+            )
+        except Exception as e:
+            log.warning("sandbox_logs_failed", error=type(e).__name__)
+        if keep_sandbox:
+            log.warning("sandbox_kept", sandbox_id=handle.id, url=handle.url)
+            return
+        try:
+            await self._sandboxes.destroy(handle.id)
+        except Exception as e:
+            log.error("sandbox_destroy_failed", sandbox_id=handle.id, error=type(e).__name__)
+            await emitter.emit(
+                TaskEventKind.error,
+                "Could not remove the sandbox; it will be cleaned up later.",
+                {"sandbox_id": handle.id},
+            )
+
+    # ----------------------------------------------------------------------------------------------- result
+
+    def _result(self, spec: TaskSpec, state: _RunState, started: float) -> RunResult:
+        status, error = self._verdict(state)
+        outcome = state.outcome
+        agent_s = 0.0
+        if state.agent_started_at is not None:
+            agent_s = (state.agent_ended_at or self._clock.monotonic()) - state.agent_started_at
+        model = state.profile.model.model if state.profile else (outcome.model if outcome else "unknown")
+        metrics = RunMetrics(
+            duration_s=round(self._clock.monotonic() - started, 3),
+            agent_duration_s=round(agent_s, 3),
+            iterations=outcome.iterations if outcome else None,
+            prompt_tokens=outcome.prompt_tokens if outcome else None,
+            completion_tokens=outcome.completion_tokens if outcome else None,
+            cost_usd=outcome.cost_usd if outcome else None,
+            model=model,
+        )
+        return RunResult(
+            task_id=spec.id,
+            status=status,
+            agent_finished=bool(outcome and outcome.agent_finished),
+            summary=outcome.summary if outcome else None,
+            diff_stats=state.diff_stats,
+            checks=state.checks or [],
+            metrics=metrics,
+            error=error,
+            artifacts_path=self._artifacts.location(spec.id),
+        )
+
+    @staticmethod
+    def _verdict(state: _RunState) -> tuple[TaskStatus, ErrorInfo | None]:
+        if state.cancelled:
+            return TaskStatus.cancelled, ErrorInfo(code="cancelled", message="The task was stopped.")
+        if state.timed_out:
+            return TaskStatus.timed_out, ErrorInfo(code="timed_out", message="The agent ran out of time.")
+        if state.error is not None:
+            return TaskStatus.failed, state.error
+        outcome = state.outcome
+        if outcome is None:
+            return TaskStatus.failed, ErrorInfo(code="agent_error", message="The agent did not report an outcome.")
+        if outcome.kind in _LIMIT_STATUS:
+            return _LIMIT_STATUS[outcome.kind], outcome.error
+        if not outcome.agent_finished:
+            return TaskStatus.failed, outcome.error or ErrorInfo(code="agent_error", message="The agent stopped early.")
+        if state.diff_stats is None or state.diff_stats.files_changed == 0:
+            return TaskStatus.failed, ErrorInfo(
+                code="no_changes", message="The agent finished without changing anything."
+            )
+        failed = [c for c in state.checks or [] if not c.passed]
+        if failed:
+            return TaskStatus.failed, ErrorInfo(
+                code="checks_failed", message=f"{len(failed)} check(s) failed: {failed[0].command}"
+            )
+        return TaskStatus.succeeded, None
+
+
+def _diff_summary(stats: DiffStats, truncated: bool) -> str:
+    text = f"{stats.files_changed} file(s) changed, +{stats.insertions} -{stats.deletions}"
+    return text + " (diff truncated)" if truncated else text
+
+
+def _final_summary(result: RunResult) -> str:
+    if result.status is TaskStatus.succeeded:
+        return "Succeeded"
+    reason = result.error.message if result.error else result.status.value
+    return f"{result.status.value.replace('_', ' ').capitalize()}: {reason}"

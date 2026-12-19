@@ -1,0 +1,301 @@
+"""TaskRunner behaviour on every path (brief §6 test 4), with fakes for sandbox and repo and a scripted agent."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from codefactory.agent import AgentEvent, AgentWorkspace, OutcomeKind
+from codefactory.agent.testing import Script
+from codefactory.contracts import (
+    ErrorInfo,
+    LimitOverrides,
+    LocalRepoSource,
+    TaskEventKind,
+    TaskSpec,
+    TaskStatus,
+)
+from codefactory.core import AgentError, new_id
+
+from .fakes import RecordingSink, make_rig
+
+
+def spec(**kw: object) -> TaskSpec:
+    base: dict[str, object] = {
+        "id": new_id(),
+        "prompt": "Add HELLO.md",
+        "repo": LocalRepoSource(path="/repos/fixture"),
+        "profile": "test",
+    }
+    base.update(kw)
+    return TaskSpec.model_validate(base)
+
+
+async def write_hello(ws: AgentWorkspace) -> None:
+    await ws.upload(b"hello\n", f"{ws.workdir}/HELLO.md")
+
+
+def ev(kind: TaskEventKind, summary: str) -> AgentEvent:
+    return AgentEvent(at=datetime.now(UTC), kind=kind, summary=summary, raw={"_class": "ActionEvent", "n": summary})
+
+
+AGENT_EVENTS = [
+    ev(TaskEventKind.command, "ls"),
+    ev(TaskEventKind.file_edit, "created HELLO.md"),
+    ev(TaskEventKind.agent_message, "Done"),
+]
+
+
+def statuses(sink: RecordingSink) -> list[str]:
+    return [e.data["status"] for e in sink.events if e.kind is TaskEventKind.status and "status" in e.data]
+
+
+async def test_happy_path(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
+    s = spec(checks=["test -f HELLO.md", "grep -q hello HELLO.md"])
+    result = await rig.runner.run(s)
+
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.error is None
+    assert result.agent_finished
+    assert result.summary == "Added HELLO.md"
+    assert result.diff_stats is not None
+    assert (result.diff_stats.files_changed, result.diff_stats.insertions, result.diff_stats.files) == (
+        1,
+        1,
+        ["HELLO.md"],
+    )
+    assert [c.passed for c in result.checks] == [True, True]
+    assert result.metrics.model == "test-model"
+    assert result.metrics.cost_usd == 0.01
+
+    # events: gapless seq, the statuses in order, agent events forwarded with their raw records
+    seqs = [e.seq for e in rig.sink.events]
+    assert seqs == list(range(1, len(seqs) + 1))
+    assert statuses(rig.sink) == ["provisioning", "preparing_repo", "running_agent", "checking", "succeeded"]
+    assert [e.summary for e in rig.sink.events if e.kind is TaskEventKind.command] == ["ls"]
+    assert len(rig.sink.raws) == 3
+    assert [e.kind for e in rig.sink.events].count(TaskEventKind.check) == 2
+
+    # the sandbox is gone and the session closed; the prompt was framed
+    assert rig.sandboxes.alive == set()
+    session = rig.engine.sessions[0]
+    assert session.closed
+    assert "Task:\nAdd HELLO.md" in session.prompts[0]
+    assert "/workspace/project" in session.prompts[0]
+
+    # artifacts
+    d = rig.artifacts_root / s.id
+    for name in (
+        "task.json",
+        "events.jsonl",
+        "raw-events.jsonl",
+        "diff.patch",
+        "checks/1.log",
+        "result.json",
+        "sandbox.log",
+    ):
+        assert (d / name).is_file(), name
+    assert "+hello" in (d / "diff.patch").read_text()
+    stored = json.loads((d / "result.json").read_text())
+    assert stored["status"] == "succeeded"
+    lines = (d / "events.jsonl").read_text().splitlines()
+    assert len(lines) == len(rig.sink.events)
+    assert result.artifacts_path == str(d)
+
+
+async def test_no_changes_still_runs_checks(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary="Nothing to do: the task is unclear."))
+    result = await rig.runner.run(spec(checks=["true"]))
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "no_changes"
+    assert [c.passed for c in result.checks] == [True]  # evals score "explanation" tasks on this (WS-2 R-2)
+
+
+async def test_failing_check(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello))
+    result = await rig.runner.run(spec(checks=["true", "echo boom >&2; exit 3"]))
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "checks_failed"
+    assert result.checks[1].exit_code == 3
+    assert "boom" in result.checks[1].output_tail
+    assert "boom" in (rig.artifacts_root / result.task_id / "checks" / "2.log").read_text()
+
+
+async def test_timeout_stops_the_agent_and_cleans_up(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello, hang=True))
+    started = time.monotonic()
+    result = await rig.runner.run(spec(limits=LimitOverrides(max_wall_seconds=1), checks=["true"]))
+    assert time.monotonic() - started < 10
+    assert result.status is TaskStatus.timed_out
+    assert rig.engine.sessions[0].cancelled
+    assert result.checks == []  # checks are skipped when the agent did not finish
+    assert result.diff_stats is not None and result.diff_stats.files_changed == 1  # partial work is still shown
+    assert rig.sandboxes.alive == set()
+
+
+async def test_cancel_during_the_agent(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(hang=True))
+    cancel = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.3, cancel.set)
+    result = await rig.runner.run(spec(), cancel=cancel)
+    assert result.status is TaskStatus.cancelled
+    assert rig.engine.sessions[0].cancelled
+    assert rig.sandboxes.alive == set()
+    assert statuses(rig.sink)[-1] == "cancelled"
+
+
+async def test_cancel_before_start_never_starts_the_agent(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script())
+    cancel = asyncio.Event()
+    cancel.set()
+    result = await rig.runner.run(spec(), cancel=cancel)
+    assert result.status is TaskStatus.cancelled
+    assert rig.sandboxes.created and rig.sandboxes.alive == set()  # created, then destroyed
+    assert all(not s.prompts for s in rig.engine.sessions)
+
+
+async def test_cancel_while_waiting_for_the_sandbox(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script())
+    rig.sandboxes.hang_ready = True
+    cancel = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.2, cancel.set)
+    result = await asyncio.wait_for(rig.runner.run(spec(), cancel=cancel), 5)
+    assert result.status is TaskStatus.cancelled
+    assert rig.sandboxes.alive == set()
+
+
+async def test_budget_limit(tmp_path: Path) -> None:
+    error = ErrorInfo(code="budget_exceeded", message="The cost budget for this task was reached.")
+    rig = make_rig(
+        tmp_path, Script(act=write_hello, outcome_kind=OutcomeKind.budget_exceeded, error=error, summary=None)
+    )
+    result = await rig.runner.run(spec(checks=["true"]))
+    assert result.status is TaskStatus.budget_exceeded
+    assert result.error == error
+    assert result.checks == []
+    assert result.diff_stats is not None and result.diff_stats.files_changed == 1
+
+
+@pytest.mark.parametrize("kind", [OutcomeKind.max_iterations, OutcomeKind.stuck, OutcomeKind.error])
+async def test_agent_stopping_early_is_failed(tmp_path: Path, kind: OutcomeKind) -> None:
+    error = ErrorInfo(code=kind.value, message="stopped")
+    rig = make_rig(tmp_path, Script(outcome_kind=kind, error=error, summary=None))
+    result = await rig.runner.run(spec())
+    assert result.status is TaskStatus.failed
+    assert result.error == error
+
+
+async def test_engine_error_is_reported_and_cleaned_up(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script())
+    rig.engine.open_error = AgentError("version_mismatch", "Rebuild the sandbox image.")
+    result = await rig.runner.run(spec())
+    assert result.status is TaskStatus.failed
+    assert result.error == ErrorInfo(code="version_mismatch", message="Rebuild the sandbox image.")
+    assert rig.sandboxes.alive == set()
+
+
+async def test_a_bug_becomes_internal_error_and_is_cleaned_up(tmp_path: Path) -> None:
+    async def boom(ws: AgentWorkspace) -> None:
+        raise RuntimeError("secret detail sk-abc123def456ghi789jkl012mno")
+
+    rig = make_rig(tmp_path, Script(act=boom))
+    result = await rig.runner.run(spec())
+    # the scripted agent's own failure surfaces as an agent problem, never as a crash of the runner
+    assert result.status in (TaskStatus.failed,)
+    assert rig.sandboxes.alive == set()
+    assert "sk-abc123" not in (rig.artifacts_root / result.task_id / "result.json").read_text()
+
+
+async def test_sandbox_failure(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script())
+    rig.sandboxes.fail_create = True
+    result = await rig.runner.run(spec())
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "docker_unavailable"
+    assert rig.engine.sessions == []
+
+
+async def test_unknown_profile_creates_nothing(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script())
+    result = await rig.runner.run(spec(profile="nope"))
+    assert result.error is not None and result.error.code == "unknown_profile"
+    assert rig.sandboxes.created == []
+
+
+async def test_task_cancellation_propagates_after_cleanup(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(hang=True))
+    task = asyncio.create_task(rig.runner.run(spec()))
+    await asyncio.sleep(0.3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert rig.sandboxes.created and rig.sandboxes.alive == set()
+    assert rig.engine.sessions[0].closed
+
+
+async def test_a_broken_sink_does_not_fail_the_run(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), extra_sinks=[RecordingSink(fail=True)])
+    result = await rig.runner.run(spec())
+    assert result.status is TaskStatus.succeeded
+
+
+async def test_check_files_are_staged_after_the_diff(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello))
+    result = await rig.runner.run(
+        spec(checks=["test -f .cf-hidden/check.sh && sh .cf-hidden/check.sh"]),
+        check_files={".cf-hidden/check.sh": "grep -q hello HELLO.md\n"},
+    )
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.diff_stats is not None and result.diff_stats.files == ["HELLO.md"]  # hidden files are not in the diff
+
+
+async def test_check_files_cannot_escape_the_repo(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello))
+    result = await rig.runner.run(spec(checks=["true"]), check_files={"../escape.sh": "x"})
+    assert result.error is not None and result.error.code == "bad_check_file"
+    assert rig.sandboxes.alive == set()
+
+
+async def test_keep_sandbox(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello))
+    await rig.runner.run(spec(), keep_sandbox=True)
+    assert len(rig.sandboxes.alive) == 1
+
+
+async def test_destroy_failure_is_reported_not_raised(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello))
+    rig.sandboxes.fail_destroy = True
+    result = await rig.runner.run(spec())
+    assert result.status is TaskStatus.succeeded
+    assert any("Could not remove the sandbox" in e.summary for e in rig.sink.events)
+
+
+async def test_secrets_in_agent_events_are_redacted_in_artifacts(tmp_path: Path) -> None:
+    token = "ghp_" + "b" * 36
+    leaky = AgentEvent(
+        at=datetime.now(UTC),
+        kind=TaskEventKind.command,
+        summary="push",
+        data={"command": f"git push https://{token}@github.com/o/r"},
+        raw={"token": token},
+    )
+    rig = make_rig(tmp_path, Script(events=[leaky], act=write_hello))
+    result = await rig.runner.run(spec())
+    d = rig.artifacts_root / result.task_id
+    for name in ("events.jsonl", "raw-events.jsonl"):
+        assert token not in (d / name).read_text(), name
+
+
+async def test_sandbox_spec_uses_settings_and_limits(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello))
+    await rig.runner.run(spec(limits=LimitOverrides(max_wall_seconds=120)))
+    (sbx,) = rig.sandboxes.specs
+    assert sbx.image == "codefactory-sandbox:local"
+    assert sbx.ttl_seconds == 120 + 1800
+    assert sbx.labels["codefactory.profile"] == "test"
