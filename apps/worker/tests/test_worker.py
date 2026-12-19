@@ -172,3 +172,23 @@ async def test_lost_lease_leaves_the_task_alone(lease_s: float) -> None:
     await asyncio.wait_for(worker.handle(job), 5)
     record = await store.get_task("t-lease")
     assert record is not None and record.status is TaskStatus.running_agent, "not touched after the lease was lost"
+
+
+async def test_a_cancel_between_delivery_retries_wins_and_nothing_is_pushed() -> None:
+    deliverer = FakeDeliverer(fail_with=[unavailable()])
+    worker, store, _, _, clock = rig(deliverer=deliverer)
+    await store.create_task(github_spec("t-stop", approval=False), owner="u1", title="t")
+    await worker.drain()  # run + a deliver attempt released for a retry
+    await store.request_cancel("t-stop")  # pushing: only the flag is set
+    clock.advance(10)
+    await worker.drain()
+    record = await store.get_task("t-stop")
+    assert record is not None and record.status is TaskStatus.cancelled
+    assert deliverer.delivered == [] and deliverer.discarded == ["t-stop"]
+
+
+async def test_bundles_are_dropped_after_delivery() -> None:
+    worker, store, _, deliverer, _ = rig()
+    await store.create_task(github_spec("t-drop", approval=False), owner="u1", title="t")
+    await worker.drain()
+    assert deliverer.delivered == ["t-drop"] and deliverer.discarded == ["t-drop"]

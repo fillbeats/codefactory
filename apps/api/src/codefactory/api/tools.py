@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
 from codefactory.api import cards
-from codefactory.api.signing import SignatureError, verify
+from codefactory.api.signing import SignatureError, tool_message, verify
 from codefactory.contracts import Delivery, GitHubRepoSource, TaskRecord, TaskSpec, TaskStatus
 from codefactory.contracts.tools import (
     SIGNATURE_HEADER,
@@ -191,7 +191,7 @@ def tools_router(*, store: TaskStore, secret: str, git_url: str, clock: Clock, p
                 secret,
                 timestamp=request.headers.get(TIMESTAMP_HEADER),
                 signature=request.headers.get(SIGNATURE_HEADER),
-                message=body,
+                message=tool_message(tool_name, body),
                 now=clock.now().timestamp(),
             )
         except SignatureError as error:

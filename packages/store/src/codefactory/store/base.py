@@ -81,7 +81,8 @@ class TaskStore(Protocol):
         clear_error: bool = False,
     ) -> TaskRecord:
         """Change the given fields. Sets ``started_at`` on the first move out of ``queued`` and ``finished_at`` when the
-        status becomes terminal. Raises ``KeyError`` for an unknown task."""
+        status becomes terminal. A terminal status never changes again (the other fields still do), so a late write
+        from a worker cannot revive a cancelled task. Raises ``KeyError`` for an unknown task."""
         ...
 
     async def request_cancel(self, task_id: str) -> TaskRecord:

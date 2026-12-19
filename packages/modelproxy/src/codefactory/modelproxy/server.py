@@ -14,6 +14,7 @@ from types import TracebackType
 
 import httpx
 import uvicorn
+from pydantic import SecretStr
 
 from codefactory.contracts import ModelRef
 from codefactory.core import ConfigError, Settings, get_logger
@@ -168,9 +169,9 @@ class ModelProxy:
                 raise
             return granted
 
-    async def revoke(self, task_id: str) -> None:
+    async def revoke(self, task_id: str, *, api_key: SecretStr | None = None) -> None:
         async with self._lock:
-            self.grants.revoke(task_id)
+            self.grants.revoke(task_id, token=api_key)
             if not self._pinned and len(self.grants) == 0:
                 await self.server.stop()
                 await self.app.aclose()

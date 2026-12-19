@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from pydantic import SecretStr
 
 from codefactory.agent import mock_model as mock_llm
 from codefactory.contracts import LocalRepoSource, ModelRef, TaskSpec, TaskStatus
@@ -66,11 +67,11 @@ class Recorder:
         self.granted.append(found)
         return found
 
-    async def revoke(self, task_id: str) -> None:
+    async def revoke(self, task_id: str, *, api_key: SecretStr | None = None) -> None:
         state = self.proxy.grants.get(task_id)
         if state is not None:
             self.final.append(state)
-        await self.proxy.revoke(task_id)
+        await self.proxy.revoke(task_id, api_key=api_key)
 
 
 async def test_agent_calls_the_model_only_through_the_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

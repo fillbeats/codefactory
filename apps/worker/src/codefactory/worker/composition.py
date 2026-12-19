@@ -109,5 +109,6 @@ async def build_worker(
             approval_ttl=timedelta(hours=settings.approval_ttl_hours),
             max_run_attempts=config.max_run_attempts,
             max_deliver_attempts=config.max_deliver_attempts,
+            artifacts_root=settings.artifacts_dir,
         )
         yield WorkerRuntime(store=store, worker=worker, reaper=reaper)

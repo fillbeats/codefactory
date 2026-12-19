@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
@@ -111,3 +112,26 @@ async def test_vault_stores_only_ciphertext() -> None:
     raw = await store.get_secrets(owner="u", repository="a/b")
     assert b"postgres://fake" not in raw["DB_URL"]
     assert await vault.env_for(store, owner="u", repository="a/b") == {"DB_URL": "postgres://fake"}
+
+
+async def test_bundles_of_finished_tasks_are_deleted(tmp_path: Path) -> None:
+    clock = FakeClock(NOW)
+    store = MemoryTaskStore(clock=clock)
+    for task_id in ("t-live", "t-done"):
+        await store.create_task(github_spec(task_id), owner="u1", title="t")
+        (tmp_path / task_id).mkdir()
+        (tmp_path / task_id / "delivery.bundle").write_bytes(b"bundle")
+    await store.update_task("t-live", status=TaskStatus.awaiting_approval)
+    await store.request_cancel("t-done")  # queued: cancelled at once, its bundle is now useless
+    swept = Reaper(
+        store=store,
+        sandboxes=None,
+        deliverer=None,
+        approval_ttl=timedelta(hours=72),
+        clock=clock,
+        artifacts_root=tmp_path,
+    )
+    report = await swept.sweep()
+    assert report.bundles_deleted == ["t-done"]
+    assert (tmp_path / "t-live" / "delivery.bundle").exists()
+    assert not (tmp_path / "t-done" / "delivery.bundle").exists()

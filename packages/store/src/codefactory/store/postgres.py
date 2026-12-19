@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import RowMapping, Select, and_, delete, exists, func, insert, or_, select, text, update
+from sqlalchemy import RowMapping, Select, and_, case, delete, exists, func, insert, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
@@ -172,12 +172,16 @@ class PostgresTaskStore:
     ) -> TaskRecord:
         now = self._clock.now()
         values: dict[str, Any] = {"updated_at": now}
+        terminal = [s.value for s in TaskStatus if s.is_terminal]
         if status is not None:
-            values["status"] = status.value
+            # A finished task stays finished (cancel races): the status columns only move while not terminal.
+            values["status"] = case((tasks.c.status.in_(terminal), tasks.c.status), else_=status.value)
             if status is not TaskStatus.queued:
                 values["started_at"] = func.coalesce(tasks.c.started_at, now)
             if status.is_terminal:
-                values["finished_at"] = func.coalesce(tasks.c.finished_at, now)
+                values["finished_at"] = case(
+                    (tasks.c.status.in_(terminal), tasks.c.finished_at), else_=func.coalesce(tasks.c.finished_at, now)
+                )
         if result is not None:
             values["result"] = _json(result)
         if delivery is not None:

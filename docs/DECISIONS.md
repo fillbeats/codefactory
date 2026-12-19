@@ -181,3 +181,17 @@ repository hooks and filters never run outside the sandbox.
 **Decision.** The clone token reaches the sandbox only as a 0600 file read by a `GIT_ASKPASS` helper, used before the
 agent starts and deleted; remotes carry no credentials; pushes happen on the worker host (D-15). From step 5 the
 model key is replaced by a per-task token for Code Factory's model proxy, which closes D-8's accepted risk.
+
+## D-17. Fixes from the step 2–6 review (2026-12-20)
+
+**Decision.** (1) Only the exact commit made from the agent's diff is bundled and pushed: the runner refuses to
+bundle a branch the checks changed, and the host push refuses a bundle whose tip is not the approved commit or is
+more than one commit on the base. (2) Workspace secrets reach checks only with `CF_SANDBOX_NETWORK=allowlist`, and
+the agent's model token is revoked before the checks; the vault documents that checks can see the values. (3) The
+tool-call signature covers the tool name: `"<timestamp>.<tool_name>.<raw body>"` (Superfill and Code Factory). (4) A
+terminal task status never changes again (store rule), and a cancel wins over any push not yet made. (5) Network
+errors during a push are retried. (6) Bundles are deleted when a delivery ends; the reaper sweeps the rest. (7) A
+model grant is revoked by its own token, so a stale clean-up cannot end a newer run's grant.
+
+**Why.** Each closes a confirmed path in the independent review: pushing content the user did not approve,
+leaking secrets to agent-written code, bypassing Superfill's confirmation by replay, reviving cancelled tasks.

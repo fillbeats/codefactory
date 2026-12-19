@@ -196,6 +196,21 @@ async def test_update_task_changes_only_given_fields(store: TaskStore) -> None:
     assert updated.delivery == pushed
 
 
+async def test_a_terminal_status_never_changes_again(store: TaskStore, clock: FakeClock) -> None:
+    """A worker's late write must not revive a task the user cancelled (review finding 4)."""
+    task_id = await create(store)
+    cancelled = await store.request_cancel(task_id)  # queued: cancelled at once
+    assert cancelled.status is TaskStatus.cancelled
+    clock.advance(5)
+    result = run_result(task_id, TaskStatus.failed)
+    late = await store.update_task(task_id, status=TaskStatus.provisioning, result=result)
+    assert late.status is TaskStatus.cancelled
+    assert late.finished_at == cancelled.finished_at
+    assert late.result == result, "non-status fields are still recorded"
+    again = await store.update_task(task_id, status=TaskStatus.succeeded)
+    assert again.status is TaskStatus.cancelled and again.finished_at == cancelled.finished_at
+
+
 async def test_update_unknown_task_raises_key_error(store: TaskStore) -> None:
     with pytest.raises(KeyError):
         await store.update_task("no-such-task", status=TaskStatus.failed)

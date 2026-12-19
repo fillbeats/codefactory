@@ -51,3 +51,14 @@ def test_bad_signatures_fail(
 def test_request_message_binds_method_target_and_user() -> None:
     assert request_message("get", "/v1/tasks/t1?after=3", "u1") == b"GET /v1/tasks/t1?after=3\nu1"
     assert request_message("GET", "/v1/tasks/t1", "u1") != request_message("GET", "/v1/tasks/t1", "u2")
+
+
+async def test_a_signed_call_cannot_be_replayed_as_another_tool() -> None:
+    """Review finding 3: get_task, approve_task and cancel_task take the same input; the tool name is signed."""
+    from codefactory.api.signing import tool_message
+
+    body = b'{"callId":"c","user":{"id":"u1"},"chatId":"h","input":{"task_id":"t"}}'
+    signature = sign(SECRET, NOW, tool_message("get_task", body))
+    assert verify(SECRET, timestamp=str(NOW), signature=signature, message=tool_message("get_task", body), now=NOW)
+    with pytest.raises(SignatureError):
+        verify(SECRET, timestamp=str(NOW), signature=signature, message=tool_message("approve_task", body), now=NOW)

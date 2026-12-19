@@ -3,7 +3,8 @@
 Each sweep:
 - destroys sandboxes past their expiry (found by labels, so sandboxes of crashed workers are found too);
 - retries or fails jobs whose worker died (lease ran out);
-- cancels tasks that waited for approval longer than ``approval_ttl`` and drops their bundles.
+- cancels tasks that waited for approval longer than ``approval_ttl`` and drops their bundles;
+- deletes delivery bundles of tasks that are finished (for example cancelled while waiting for approval).
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import asyncio
 import contextlib
 from dataclasses import dataclass, field
 from datetime import timedelta
+from pathlib import Path
 
 from codefactory.contracts import ErrorInfo, TaskEventKind, TaskStatus
 from codefactory.core import Clock, SystemClock, get_logger
@@ -28,6 +30,7 @@ class SweepReport:
     jobs_requeued: list[str] = field(default_factory=lambda: [])
     tasks_failed: list[str] = field(default_factory=lambda: [])
     approvals_expired: list[str] = field(default_factory=lambda: [])
+    bundles_deleted: list[str] = field(default_factory=lambda: [])
 
 
 class Reaper:
@@ -41,6 +44,8 @@ class Reaper:
         max_run_attempts: int = 2,
         max_deliver_attempts: int = 5,
         clock: Clock | None = None,
+        artifacts_root: Path | None = None,
+        bundle_name: str = "delivery.bundle",
     ) -> None:
         self._store = store
         self._sandboxes = sandboxes
@@ -48,6 +53,8 @@ class Reaper:
         self._approval_ttl = approval_ttl
         self._max = {"run": max_run_attempts, "deliver": max_deliver_attempts}
         self._clock = clock or SystemClock()
+        self._artifacts_root = artifacts_root
+        self._bundle_name = bundle_name
 
     async def run_forever(self, stop: asyncio.Event, *, interval_s: float = 60.0) -> None:
         while not stop.is_set():
@@ -63,6 +70,7 @@ class Reaper:
         await self._sandboxes_past_expiry(report)
         await self._orphaned_jobs(report)
         await self._stale_approvals(report)
+        await self._finished_bundles(report)
         if report.sandboxes_destroyed or report.jobs_requeued or report.tasks_failed or report.approvals_expired:
             log.info(
                 "reaper_swept",
@@ -118,3 +126,15 @@ class Reaper:
                 with contextlib.suppress(Exception):
                     await self._deliverer.discard(record)
             report.approvals_expired.append(record.id)
+
+    async def _finished_bundles(self, report: SweepReport) -> None:
+        if self._artifacts_root is None:
+            return
+        root = self._artifacts_root
+        bundles = await asyncio.to_thread(lambda: sorted(root.glob(f"*/{self._bundle_name}")))
+        for bundle in bundles:
+            record = await self._store.get_task(bundle.parent.name)
+            if record is None or record.status.is_terminal:
+                with contextlib.suppress(OSError):
+                    await asyncio.to_thread(bundle.unlink)
+                    report.bundles_deleted.append(bundle.parent.name)

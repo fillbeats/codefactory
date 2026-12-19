@@ -2,7 +2,12 @@
 
 A workspace is ``(owner, repository)``. Values are encrypted with Fernet (AES-128-CBC + HMAC-SHA256) under
 ``Settings.vault_key`` before they reach the store, and decrypted only in the worker, right before the checks run.
-They are given to the check commands only, never to the agent, and never logged.
+They are given to the check commands only, never logged, and only when sandboxes run with the network allow-list
+(``CF_SANDBOX_NETWORK=allowlist``); the agent's model token is revoked before the checks start.
+
+Be clear about what that protects: the checks run the repository's scripts as the agent left them, so code the
+agent wrote can read these values while the checks run. Store only low-privilege, test-scoped credentials here
+(a read-only package token, a test database), never production secrets.
 """
 
 from __future__ import annotations

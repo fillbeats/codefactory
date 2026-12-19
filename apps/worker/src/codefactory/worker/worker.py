@@ -228,6 +228,19 @@ class Worker:
     async def _finish_run(self, record: TaskRecord, result: RunResult, events: TaskEvents) -> None:
         delivery = result.delivery
         wants_delivery = record.spec.delivery.mode != "none"
+        latest = await self._store.get_task(record.id)
+        if latest is not None and latest.cancel_requested:
+            # Cancelled in the run's last moments: never go on to approval or (auto-)push.
+            await self._store.update_task(
+                record.id,
+                status=TaskStatus.cancelled,
+                result=result,
+                error=ErrorInfo(code="cancelled", message="The task was stopped."),
+            )
+            await events.status(TaskStatus.cancelled, "Cancelled; nothing was pushed")
+            if delivery is not None:
+                await self._discard(latest.model_copy(update={"delivery": delivery}))
+            return
         if result.status is TaskStatus.succeeded and wants_delivery and delivery is not None:
             await self._store.update_task(
                 record.id, status=TaskStatus.awaiting_approval, result=result, delivery=delivery, clear_error=True
@@ -274,6 +287,16 @@ class Worker:
             await self._fail(record.id, ErrorInfo(code="delivery_missing", message="There is no change to push."))
             await self._complete(job)
             return
+        if record.cancel_requested:  # also between retries: a cancel always wins over a push not yet made
+            await self._store.update_task(
+                record.id,
+                status=TaskStatus.cancelled,
+                error=ErrorInfo(code="cancelled", message="The task was stopped before anything was pushed."),
+            )
+            await events.status(TaskStatus.cancelled, "Cancelled; nothing was pushed")
+            await self._discard(record)
+            await self._complete(job)
+            return
         await events.status(TaskStatus.pushing, f"Pushing {record.delivery.branch}", branch=record.delivery.branch)
         try:
             delivery = await self._deliverer.deliver(record, emit=events.emit)
@@ -286,14 +309,23 @@ class Worker:
                 await self._store.release_job(job.id, worker_id=self._config.worker_id, retry_in_s=wait)
                 return
             await self._fail(record.id, error.to_info())
+            await self._discard(record)
             await self._complete(job)
             return
         await self._store.update_task(record.id, status=TaskStatus.succeeded, delivery=delivery, clear_error=True)
+        await self._discard(record)
         where = delivery.pr_url or delivery.branch
         await events.status(TaskStatus.succeeded, f"Delivered: {where}", branch=delivery.branch, pr_url=delivery.pr_url)
         await self._complete(job)
 
     # ------------------------------------------------------------------------------------------------ helpers
+
+    async def _discard(self, record: TaskRecord) -> None:
+        """Drop the kept bundle once a delivery can no longer happen or has happened (review finding 6)."""
+        try:
+            await self._deliverer.discard(record)
+        except Exception as error:
+            log.warning("bundle_discard_failed", error=type(error).__name__)
 
     async def _complete(self, job: Job) -> None:
         await self._store.complete_job(job.id, worker_id=self._config.worker_id)

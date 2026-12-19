@@ -103,14 +103,27 @@ async def bundle_change(
     branch: str,
     staging_dir: str = STAGING_DIR,
     max_bytes: int = MAX_BUNDLE_BYTES,
+    expected_sha: str | None = None,
 ) -> bytes:
-    """``git bundle create`` of ``base_sha..refs/heads/<branch>``, copied out of the sandbox, then deleted there."""
+    """``git bundle create`` of ``base_sha..refs/heads/<branch>``, copied out of the sandbox, then deleted there.
+
+    With ``expected_sha`` it refuses (``change_modified``) unless the branch still points at exactly that commit:
+    the checks run code the agent wrote, which could otherwise amend the branch after the diff was taken."""
     check_sha(base_sha)
     check_branch(branch)
+    ref = q("refs/heads/" + branch)
+    guard = ""
+    if expected_sha is not None:
+        check_sha(expected_sha)
+        guard = f'test "$({GIT} rev-parse --verify {q("refs/heads/" + branch + "^{commit}")})" = {expected_sha} && '
     path = f"{staging_dir.rstrip('/')}/cf-bundle-{uuid.uuid4().hex}.bundle"
     try:
+        if guard:
+            same = await target.execute(guard + "true", cwd=workdir, timeout_s=60)
+            if not ok(same):
+                raise RepoError("change_modified", "The branch changed after the diff was taken (during the checks).")
         made = await target.execute(
-            f"{GIT} bundle create -q {q(path)} {base_sha}..{q('refs/heads/' + branch)} && wc -c < {q(path)}",
+            f"{GIT} bundle create -q {q(path)} {base_sha}..{ref} && wc -c < {q(path)}",
             cwd=workdir,
             timeout_s=300,
         )
@@ -149,6 +162,7 @@ async def push_bundle(
     token: SecretStr | None,
     git_url: str = "https://github.com",
     timeout_s: float = HOST_GIT_TIMEOUT_S,
+    expected_sha: str | None = None,
 ) -> PushOutcome:
     """Push ``branch`` from ``bundle`` to ``<git_url>/<repository>.git`` without a sandbox (D-15).
 
@@ -163,7 +177,9 @@ async def push_bundle(
     check_branch(branch)
     remote = remote_url(git_url, repository)
     secret = token.get_secret_value() if token is not None else ""
-    return await asyncio.to_thread(_push, bundle, remote, base_sha, branch, secret, timeout_s)
+    if expected_sha is not None:
+        check_sha(expected_sha)
+    return await asyncio.to_thread(_push, bundle, remote, base_sha, branch, secret, timeout_s, expected_sha)
 
 
 def _git_env(home: Path, remote: str, token: str) -> dict[str, str]:
@@ -198,7 +214,37 @@ def _git_env(home: Path, remote: str, token: str) -> dict[str, str]:
     return env
 
 
-def _push(bundle: Path, remote: str, base_sha: str, branch: str, token: str, timeout_s: float) -> PushOutcome:
+_TRANSIENT = (
+    "could not resolve host",
+    "failed to connect",
+    "connection timed out",
+    "connection reset",
+    "operation timed out",
+    "rpc failed",
+    "early eof",
+    "the remote end hung up unexpectedly",
+    "returned error: 500",
+    "returned error: 502",
+    "returned error: 503",
+    "returned error: 504",
+    "temporary failure",
+)
+
+
+def _transient(stderr: str) -> bool:
+    text = stderr.lower()
+    return any(marker in text for marker in _TRANSIENT)
+
+
+def _push(
+    bundle: Path,
+    remote: str,
+    base_sha: str,
+    branch: str,
+    token: str,
+    timeout_s: float,
+    expected_sha: str | None = None,
+) -> PushOutcome:
     if not bundle.is_file():
         raise RepoError("bundle_missing", "The change's bundle is missing.")
     bundle = bundle.resolve()
@@ -223,7 +269,8 @@ def _push(bundle: Path, remote: str, base_sha: str, branch: str, token: str, tim
         if done.returncode != 0:
             detail = scrub(done.stderr.strip() or done.stdout.strip(), token).splitlines()[-3:]
             suffix = f" ({' / '.join(detail)})" if detail else ""
-            raise RepoError(code, f"{message}{suffix}"[:500])
+            # Network blips and GitHub 5xx are worth another try; the bundle is still there (review finding 5).
+            raise RepoError(code, f"{message}{suffix}"[:500], retryable=_transient(done.stderr))
         return done.stdout
 
     try:
@@ -263,6 +310,13 @@ def _push(bundle: Path, remote: str, base_sha: str, branch: str, token: str, tim
         check_sha(commit)
         if commit == base_sha:
             raise RepoError("bundle_invalid", "The bundle's branch holds no change.")
+        if expected_sha is not None and commit != expected_sha:
+            raise RepoError("change_modified", "The prepared change is not the commit that was approved.")
+        parent = git(
+            *at, "rev-parse", "--verify", f"{commit}^", code="bundle_invalid", message="The bundle has no parent."
+        ).strip()
+        if expected_sha is not None and parent != base_sha:
+            raise RepoError("bundle_invalid", "The prepared change is not one commit on the base.")
         git(
             *at,
             "merge-base",

@@ -126,9 +126,17 @@ class ModelGrants:
         log.info("model_grant_created", task_id=task_id, model=model.model, budget_usd=budget_usd)
         return Grant(task_id=task_id, model=model.model, base_url=self._base_url, api_key=SecretStr(token))
 
-    def revoke(self, task_id: str) -> GrantState | None:
-        """End the task's grant. Idempotent; returns the final state (spend) when there was one."""
+    def revoke(self, task_id: str, *, token: SecretStr | None = None) -> GrantState | None:
+        """End the task's grant. Idempotent; returns the final state (spend) when there was one.
+
+        With ``token`` only that grant ends: a late clean-up of an earlier run never revokes the task's newer grant."""
         with self._lock:
+            current = self._by_task.get(task_id)
+            if token is not None and (
+                current is None
+                or not hmac.compare_digest(current.token.get_secret_value().encode(), token.get_secret_value().encode())
+            ):
+                return None
             state = self._drop(task_id)
         if state is not None:
             log.info(

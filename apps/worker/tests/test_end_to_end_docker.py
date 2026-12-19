@@ -30,7 +30,7 @@ from pydantic import SecretStr
 from codefactory.agent import mock_model as mock_llm
 from codefactory.agent.openhands_engine import OpenHandsEngine
 from codefactory.api.app import create_app
-from codefactory.api.signing import sign
+from codefactory.api.signing import sign, tool_message
 from codefactory.contracts.tools import SIGNATURE_HEADER, TIMESTAMP_HEADER
 from codefactory.core import Settings
 from codefactory.repo import GitToken, RepoSources
@@ -145,7 +145,7 @@ async def call_tool(client: httpx.AsyncClient, tool: str, payload: dict[str, Any
         headers={
             "content-type": "application/json",
             TIMESTAMP_HEADER: str(ts),
-            SIGNATURE_HEADER: sign(SECRET, ts, body),
+            SIGNATURE_HEADER: sign(SECRET, ts, tool_message(tool, body)),
         },
     )
     assert response.status_code == 200, response.text

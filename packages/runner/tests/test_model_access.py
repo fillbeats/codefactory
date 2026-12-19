@@ -41,7 +41,8 @@ class FakeModelAccess:
             raise self.fail_grant
         return Endpoint("http://proxy:8790/v1", SecretStr(f"sk-cf-token-for-{task_id}"))
 
-    async def revoke(self, task_id: str) -> None:
+    async def revoke(self, task_id: str, *, api_key: SecretStr | None = None) -> None:
+        assert api_key is None or api_key.get_secret_value() == f"sk-cf-token-for-{task_id}", "revokes its own grant"
         self.calls.append(("revoke", task_id))
         if self.fail_revoke:
             raise RuntimeError("proxy gone")

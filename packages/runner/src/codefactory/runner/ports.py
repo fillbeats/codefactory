@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Protocol
 
+from pydantic import SecretStr
+
 from codefactory.agent import ModelEndpoint
 from codefactory.contracts import ModelRef, RepoSourceSpec, SandboxHandle, SandboxSpec
 from codefactory.repo import RepoBaseline, RepoSource
@@ -48,6 +50,6 @@ class ModelAccess(Protocol):
         """A token that may call only ``model.model`` for this task, up to ``budget_usd`` (None: no ceiling)."""
         ...
 
-    async def revoke(self, task_id: str) -> None:
-        """End the task's token. Idempotent."""
+    async def revoke(self, task_id: str, *, api_key: SecretStr | None = None) -> None:
+        """End the task's token (only that token when ``api_key`` is given). Idempotent."""
         ...

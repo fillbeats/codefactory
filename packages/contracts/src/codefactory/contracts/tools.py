@@ -4,7 +4,7 @@ Transport (Superfill ``src/lib/tools/router/remote.ts``)::
 
     POST {CODE_FACTORY_URL}/tools/{tool_name}
     X-Superfill-Timestamp: <unix seconds>
-    X-Superfill-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>" with CODE_FACTORY_SECRET>
+    X-Superfill-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<tool_name>.<raw body>" with CODE_FACTORY_SECRET>
     body: ToolRequest  →  200 ToolSuccess | ToolFailure
 
 Code Factory rejects signatures older than 300 seconds. Superfill exposes the tools to its model as

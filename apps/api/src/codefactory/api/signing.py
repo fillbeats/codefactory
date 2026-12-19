@@ -21,7 +21,7 @@ import hmac
 
 from codefactory.contracts.tools import SIGNATURE_MAX_AGE_S, USER_HEADER
 
-__all__ = ["USER_HEADER", "SignatureError", "request_message", "verify"]
+__all__ = ["USER_HEADER", "SignatureError", "request_message", "tool_message", "verify"]
 _PREFIX = "sha256="
 
 
@@ -37,6 +37,12 @@ def sign(secret: str, timestamp: int, message: bytes) -> str:
     """``sha256=<hex>`` over ``"<timestamp>." + message``, as Superfill computes it."""
     digest = hmac.new(secret.encode(), f"{timestamp}.".encode() + message, hashlib.sha256).hexdigest()
     return _PREFIX + digest
+
+
+def tool_message(tool_name: str, body: bytes) -> bytes:
+    """The signed message (after ``"<timestamp>."``) of a tool call: the tool name, a dot, then the raw body. Binding
+    the name stops a captured ``get_task`` call from being replayed as ``approve_task`` (same input shape)."""
+    return tool_name.encode() + b"." + body
 
 
 def request_message(method: str, target: str, user_id: str) -> bytes:

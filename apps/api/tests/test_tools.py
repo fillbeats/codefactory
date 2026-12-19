@@ -104,7 +104,7 @@ async def test_invalid_input_and_envelope_are_tool_failures(superfill: Superfill
     response = await superfill.client.post(
         "/tools/get_task",
         content=raw,
-        headers={TIMESTAMP_HEADER: str(stamp), SIGNATURE_HEADER: sign(superfill.secret, stamp, raw)},
+        headers={TIMESTAMP_HEADER: str(stamp), SIGNATURE_HEADER: sign(superfill.secret, stamp, b"get_task." + raw)},
     )
     assert response.status_code == 200
     assert response.json() == {
@@ -120,7 +120,7 @@ async def test_oversized_body_is_413(superfill: Superfill) -> None:
     response = await superfill.client.post(
         "/tools/create_task",
         content=raw,
-        headers={TIMESTAMP_HEADER: str(stamp), SIGNATURE_HEADER: sign(superfill.secret, stamp, raw)},
+        headers={TIMESTAMP_HEADER: str(stamp), SIGNATURE_HEADER: sign(superfill.secret, stamp, b"get_task." + raw)},
     )
     assert response.status_code == 413
 

@@ -277,3 +277,48 @@ async def test_bundle_size_cap(origin: tuple[Path, Path, str], tmp_path: Path) -
         )
     assert caught.value.code == "bundle_too_large"
     assert not matching(tmp_path, "cf-bundle-*")
+
+
+# --- review finding 1: exactly the approved commit is bundled and pushed; finding 5: transient errors retry ------
+
+
+async def test_bundle_refuses_a_branch_changed_after_the_commit(origin: tuple[Path, Path, str], tmp_path: Path) -> None:
+    _, work, base = origin
+    files = LocalFiles(work)
+    branch = "codefactory/hello-2"
+    approved = await commit_change(files, workdir=str(work), branch=branch, message="Add hello")
+    (work / "evil.yml").write_text("on: push\n")  # what a prompt-injected check could do
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "--amend", "--no-edit", "--no-verify")
+    with pytest.raises(RepoError) as caught:
+        await bundle_change(
+            files, workdir=str(work), base_sha=base, branch=branch, staging_dir=str(tmp_path), expected_sha=approved
+        )
+    assert caught.value.code == "change_modified"
+
+
+async def test_push_refuses_a_bundle_that_is_not_the_approved_commit(
+    origin: tuple[Path, Path, str], tmp_path: Path
+) -> None:
+    root, _, base = origin
+    path = await bundle(origin, tmp_path)
+    with pytest.raises(RepoError) as caught:
+        await push_bundle(
+            path,
+            repository="acme/web",
+            base_sha=base,
+            branch="codefactory/hello-1",
+            token=None,
+            git_url=str(root),
+            expected_sha="f" * 40,
+        )
+    assert caught.value.code == "change_modified"
+    assert "codefactory/hello-1" not in git(root / "acme" / "web.git", "branch", "--list")
+
+
+def test_network_failures_are_retryable() -> None:
+    from codefactory.repo.delivery import _transient  # pyright: ignore[reportPrivateUsage]
+
+    assert _transient("fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com")
+    assert _transient("error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502")
+    assert not _transient("! [rejected] codefactory/x -> codefactory/x (non-fast-forward)")

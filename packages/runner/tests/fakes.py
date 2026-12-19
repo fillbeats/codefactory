@@ -144,6 +144,7 @@ def make_rig(
     repo_files: Mapping[str, str] | None = None,
     extra_sinks: list[Any] | None = None,
     branch: str | None = None,
+    settings: Settings | None = None,
 ) -> Rig:
     profiles = tmp_path / "profiles"
     profiles.mkdir(exist_ok=True)
@@ -169,7 +170,7 @@ def make_rig(
         profiles=ProfileStore(profiles),
         sinks=[sink, JsonlSink(artifacts), *(extra_sinks or [])],
         artifacts=artifacts,
-        settings=Settings(),
+        settings=settings or Settings(),
     )
     return Rig(
         runner=runner,

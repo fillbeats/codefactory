@@ -118,6 +118,8 @@ class MemoryTaskStore:
             now = self._clock.now()
             old = row.record
             changes: dict[str, object] = {"updated_at": now}
+            if old.status.is_terminal:
+                status = None  # a finished task stays finished (cancel races); other fields may still be recorded
             if status is not None:
                 changes["status"] = status
                 if status is not TaskStatus.queued and old.started_at is None:

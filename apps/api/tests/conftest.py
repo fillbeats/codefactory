@@ -12,7 +12,7 @@ import pytest
 from pydantic import SecretStr
 
 from codefactory.api import StreamSettings, create_app
-from codefactory.api.signing import USER_HEADER, request_message, sign
+from codefactory.api.signing import USER_HEADER, request_message, sign, tool_message
 from codefactory.contracts.tools import SIGNATURE_HEADER, TIMESTAMP_HEADER
 from codefactory.core import Settings
 from codefactory.core.testing import FakeClock
@@ -74,7 +74,7 @@ class Superfill:
         headers = {
             "Content-Type": "application/json",
             TIMESTAMP_HEADER: str(stamp),
-            SIGNATURE_HEADER: sign(secret or self.secret, stamp, raw.encode()),
+            SIGNATURE_HEADER: sign(secret or self.secret, stamp, tool_message(name, raw.encode())),
         }
         return await self.client.post(f"/tools/{name}", content=raw, headers=headers)
 

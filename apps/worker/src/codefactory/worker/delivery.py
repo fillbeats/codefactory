@@ -73,10 +73,11 @@ class GitHubDeliverer:
                 branch=delivery.branch,
                 token=token.token,
                 git_url=self._git_url,
+                expected_sha=delivery.commit_sha,  # exactly the commit the user approved (review finding 1)
             )
         note = "was already pushed" if outcome.already_there else "pushed"
         await emit(TaskEventKind.status, f"Branch {delivery.branch} {note}", {"stage": "pushed"})
-        pushed = delivery.model_copy(update={"pushed": True, "commit_sha": outcome.commit_sha})
+        pushed = delivery.model_copy(update={"pushed": True})
         if record.spec.delivery.mode != "pull_request":
             return pushed
         title = record.spec.delivery.pr_title or record.title

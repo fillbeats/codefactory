@@ -20,7 +20,7 @@ from codefactory.contracts import (
     TaskSpec,
     TaskStatus,
 )
-from codefactory.core import AgentError, new_id
+from codefactory.core import AgentError, Settings, new_id
 
 from .fakes import RecordingSink, make_rig
 
@@ -314,8 +314,15 @@ async def test_hidden_checks_dir_is_staged_after_the_diff(tmp_path: Path) -> Non
     assert ".cf-hidden" not in (rig.artifacts_root / result.task_id / "diff.patch").read_text()
 
 
-async def test_workspace_secrets_reach_the_checks_only_and_never_the_output(tmp_path: Path) -> None:
+async def test_workspace_secrets_are_withheld_without_the_network_allowlist(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(act=write_hello))
+    result = await rig.runner.run(spec(checks=['test -z "$DB_PASSWORD"']), check_env={"DB_PASSWORD": "fake-value-1"})
+    assert [c.passed for c in result.checks] == [True], "the open-network default never hands secrets to checks"
+    assert any(e.data.get("stage") == "secrets_withheld" for e in rig.sink.events)
+
+
+async def test_workspace_secrets_reach_the_checks_only_and_never_the_output(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), settings=Settings(sandbox_network="allowlist"))
     secret = "s3cret-value-for-db"  # noqa: S105 - a fake value for the test
     checks = ['test "$DB_PASSWORD" = "s3cret-value-for-db"', 'echo "password is $DB_PASSWORD"']
     result = await rig.runner.run(spec(checks=checks), check_env={"DB_PASSWORD": secret})

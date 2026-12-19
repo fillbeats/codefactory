@@ -112,6 +112,7 @@ class _RunState:
     delivery: DeliveryResult | None = None
     """Set once the bundle is saved, only for a run that succeeded."""
     model_granted: bool = False  # a model grant may exist; clean-up revokes it
+    model_endpoint: ModelEndpoint | None = None
 
 
 class _Emitter:
@@ -262,6 +263,7 @@ class TaskRunner:
                 endpoint = await self._model_access.grant(
                     task_id=spec.id, owner=self._owner, model=profile.model, budget_usd=limits.max_budget_usd
                 )
+                state.model_endpoint = endpoint
             state.opened = await self._engine.open(
                 sandbox=state.handle,
                 profile=profile,
@@ -276,6 +278,8 @@ class TaskRunner:
 
             await emitter.status(TaskStatus.running_agent, f"Agent working ({profile.model.model})")
             await self._run_agent(spec, state, emitter, cancel, limits, profile)
+            # The agent is done: its model token ends now, before the checks run (agent-written code runs there).
+            await self._revoke_model(spec, state)
 
             ws = state.opened.workspace
             await emitter.emit(TaskEventKind.status, "Collecting changes", {"stage": "collecting"})
@@ -306,6 +310,14 @@ class TaskRunner:
                     files |= await asyncio.to_thread(read_hidden_checks, spec.hidden_checks_dir)
                 await stage_check_files(ws, files)
                 state.checks = []
+                if check_env and self._settings.sandbox_network != "allowlist":
+                    # Checks run code the agent wrote; with an open network it could send secrets anywhere.
+                    await emitter.emit(
+                        TaskEventKind.status,
+                        "Workspace secrets were not given to the checks: they need CF_SANDBOX_NETWORK=allowlist",
+                        {"stage": "secrets_withheld", "names": sorted(check_env)},
+                    )
+                    check_env = {}
                 env_file = await write_check_env(ws, check_env) if check_env and spec.checks else None
                 secrets = tuple(check_env.values())
                 try:
@@ -316,7 +328,11 @@ class TaskRunner:
 
             if state.commit is not None and self._verdict(state)[0] is TaskStatus.succeeded:
                 bundle = await bundle_change(
-                    ws, workdir=WORKDIR, base_sha=state.commit.base_sha, branch=state.commit.branch
+                    ws,
+                    workdir=WORKDIR,
+                    base_sha=state.commit.base_sha,
+                    branch=state.commit.branch,
+                    expected_sha=state.commit.commit_sha,  # the checks may not alter what the user approves
                 )
                 await self._artifacts.write_bytes(spec.id, BUNDLE_ARTIFACT, bundle)
                 state.delivery = state.commit
@@ -459,6 +475,16 @@ class TaskRunner:
 
     # ----------------------------------------------------------------------------------------------- cleanup
 
+    async def _revoke_model(self, spec: TaskSpec, state: _RunState) -> None:
+        """End this run's model token (only this run's: a newer run of the same task keeps its own). Idempotent."""
+        if state.model_granted and self._model_access is not None:
+            state.model_granted = False
+            key = state.model_endpoint.api_key if state.model_endpoint is not None else None
+            try:
+                await self._model_access.revoke(spec.id, api_key=key)
+            except Exception as e:
+                log.error("model_revoke_failed", error=type(e).__name__)
+
     async def _cleanup(self, spec: TaskSpec, state: _RunState, emitter: _Emitter, keep_sandbox: bool) -> None:
         """Close the session, keep the sandbox log, destroy the sandbox. Each step is independent of the others."""
         if state.opened is not None:
@@ -466,12 +492,7 @@ class TaskRunner:
                 await state.opened.session.close()
             except Exception as e:
                 log.warning("session_close_failed", error=type(e).__name__)
-        if state.model_granted and self._model_access is not None:
-            state.model_granted = False
-            try:
-                await self._model_access.revoke(spec.id)
-            except Exception as e:
-                log.error("model_revoke_failed", error=type(e).__name__)
+        await self._revoke_model(spec, state)
         handle, state.handle = state.handle, None  # cleanup runs at most once per sandbox
         if handle is None:
             return
