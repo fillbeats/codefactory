@@ -6,15 +6,16 @@ import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from codefactory.agent import AgentWorkspace
-from codefactory.contracts import CheckResult, DiffStats
+from codefactory.contracts import HIDDEN_CHECKS_DIRNAME, CheckResult, DiffStats
 from codefactory.core import RepoError, redact_text
 
 DIFF_MAX_BYTES = 5 * 1024 * 1024
 CHECK_TIMEOUT_S = 600.0
 OUTPUT_TAIL_CHARS = 2000
+HIDDEN_CHECKS_MAX_BYTES = 10 * 1024 * 1024
 _SHA = re.compile(r"^[0-9a-f]{7,64}$")
 _GIT = "git -c core.quotepath=off"
 
@@ -54,13 +55,35 @@ async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
     return CollectedDiff(stats=stats, patch=patch, truncated=truncated)
 
 
-async def stage_check_files(ws: AgentWorkspace, files: Mapping[str, str]) -> None:
+async def stage_check_files(ws: AgentWorkspace, files: Mapping[str, str | bytes]) -> None:
     """Write files needed only by the checks (e.g. hidden benchmark tests) into the workdir, after the diff."""
     for rel, content in files.items():
         path = PurePosixPath(rel)
         if path.is_absolute() or ".." in path.parts or not path.parts:
             raise RepoError("bad_check_file", f"Check file paths must be relative to the repository: {rel!r}.")
-        await ws.upload(content.encode("utf-8"), f"{ws.workdir.rstrip('/')}/{path}")
+        data = content.encode("utf-8") if isinstance(content, str) else content
+        await ws.upload(data, f"{ws.workdir.rstrip('/')}/{path}")
+
+
+def read_hidden_checks(directory: str, *, max_bytes: int = HIDDEN_CHECKS_MAX_BYTES) -> dict[str, bytes]:
+    """Files of ``TaskSpec.hidden_checks_dir`` keyed by their path under ``.cf-hidden/`` (WS1-R1). Blocking.
+
+    Regular files only; symlinks are skipped so nothing outside the directory can be pulled in.
+    """
+    root = Path(directory)
+    if not root.is_absolute() or not root.is_dir():
+        raise RepoError("bad_hidden_checks", "The hidden checks directory must be an existing absolute path.")
+    files: dict[str, bytes] = {}
+    total = 0
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        data = path.read_bytes()
+        total += len(data)
+        if total > max_bytes:
+            raise RepoError("bad_hidden_checks", "The hidden checks directory is too large.")
+        files[f"{HIDDEN_CHECKS_DIRNAME}/{path.relative_to(root).as_posix()}"] = data
+    return files
 
 
 async def run_check(ws: AgentWorkspace, command: str, *, timeout_s: float = CHECK_TIMEOUT_S) -> tuple[CheckResult, str]:

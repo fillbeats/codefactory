@@ -51,5 +51,9 @@ class ProfileStore:
             )
         return profile
 
-    def all(self) -> list[AgentProfile]:
+    def list(self) -> list[AgentProfile]:
+        """Every profile, validated (WS1-R2)."""
         return [self.get(n) for n in self.names()]
+
+    def all(self) -> list[AgentProfile]:
+        return self.list()

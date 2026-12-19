@@ -299,3 +299,14 @@ async def test_sandbox_spec_uses_settings_and_limits(tmp_path: Path) -> None:
     assert sbx.image == "codefactory-sandbox:local"
     assert sbx.ttl_seconds == 120 + 1800
     assert sbx.labels["codefactory.profile"] == "test"
+
+
+async def test_hidden_checks_dir_is_staged_after_the_diff(tmp_path: Path) -> None:
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    (hidden / "check.sh").write_text("grep -q hello HELLO.md\n")
+    rig = make_rig(tmp_path, Script(act=write_hello))
+    result = await rig.runner.run(spec(checks=["sh .cf-hidden/check.sh"], hidden_checks_dir=str(hidden)))
+    assert result.status is TaskStatus.succeeded, (result.error, result.checks)
+    assert result.diff_stats is not None and result.diff_stats.files == ["HELLO.md"]
+    assert ".cf-hidden" not in (rig.artifacts_root / result.task_id / "diff.patch").read_text()

@@ -47,14 +47,10 @@ def test_api_base() -> None:
     assert api_base("https://h/v1/") == "https://h/v1"
 
 
-def test_prices_absent_until_the_contract_has_them() -> None:
+def test_prices_per_token() -> None:
     assert prices_per_token(PROFILE.model) == (None, None)
-
-    class WithPrices:
-        input_cost_per_mtok = 0.5
-        output_cost_per_mtok = 2
-
-    assert prices_per_token(WithPrices()) == (0.5e-6, 2e-6)  # type: ignore[arg-type]
+    priced = ModelRef(model="m", input_cost_per_mtok=0.5, output_cost_per_mtok=2)
+    assert prices_per_token(priced) == (0.5e-6, 2e-6)
 
 
 def test_build_llm() -> None:

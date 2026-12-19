@@ -90,6 +90,19 @@ Measured on this Mac (Apple silicon, Docker Desktop, image already pulled) with 
    WS-2, which I support as proposed).
 10. The task prompt now says the agent has no root and lists the available tools (WS-2 R-5).
 
+## Integration update (after rebasing onto `ws1-m6-cli`, contracts 1.1.0)
+
+- Branch rebased cleanly onto WS-1's `ws1-m6-cli` (M1, M2, contracts 1.1.0, M6).
+- **Prices:** `codefactory.agent.llm` now reads `ModelRef.input_cost_per_mtok` / `output_cost_per_mtok` directly.
+- **WS1-R1 (hidden checks) — done:** `TaskSpec.hidden_checks_dir` is read on the host (regular files only, symlinks
+  skipped, 10 MB cap) and staged into `<workdir>/.cf-hidden/` after the diff and before the checks; it never appears
+  in `diff.patch`. The `check_files` argument of `run()` stays as the general mechanism underneath.
+- **WS1-R2 (composition) — done:** `codefactory.runner.build_task_runner(settings, *, console, keep_sandbox=False)` and
+  `ProfileStore.list()`. It loads `codefactory.sandbox.DockerSandboxProvider` and `codefactory.repo.repo_source_for` by
+  name (WS-2's names, checked against their work in progress) and raises `ConfigError("component_missing", …)` naming
+  the missing one until WS-2's code is merged. `TaskRunner(keep_sandbox=...)` sets the default for `run()`.
+- `make check`: everything passes except two WS-1 CLI tests that asserted the runner was missing (request R5).
+
 ## Answers to other workstreams
 
 - **WS-2 R-1 (check files):** agreed as proposed. The runner already stages them after collecting and before
@@ -117,6 +130,11 @@ Measured on this Mac (Apple silicon, Docker Desktop, image already pulled) with 
   artifacts=LocalArtifactStore(settings.artifacts_dir), settings=settings)`. Ctrl-C: first press sets the `cancel`
   event; second press cancels the task (the runner still destroys the sandbox). `cf doctor`'s tool check is
   `codefactory.agent.toolcheck.check_tool_calling(base_url=..., api_key=..., model=profile.model.model)`.
+- **R5 → WS-1 (blocking `make check` once WS-3 is merged):** `apps/cli/tests/test_run.py::
+  test_cli_reports_missing_components_as_config_errors` and `apps/cli/tests/test_admin_commands.py::
+  test_missing_components_name_the_owner` assume `codefactory.runner.ProfileStore` / `build_task_runner` do not exist.
+  With WS-3 merged they do, so both fail. Please make them simulate a missing component (e.g. monkeypatch
+  `services._load`/`importlib.import_module` to raise `ImportError`) instead of relying on real absence.
 - **R4 → WS-1 (optional):** add `types-PyYAML` to the root dev group; `runner/profiles.py` then needs no
   `pyright: ignore` comments.
 - **N2 → WS-2 (sandbox, note):** the docker SDK's type stubs reject `ports={"8000/tcp": ("127.0.0.1", None)}`; `0` as

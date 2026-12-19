@@ -35,7 +35,7 @@ from codefactory.runner.artifacts import ArtifactStore
 from codefactory.runner.ports import RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
 from codefactory.runner.sinks import EventSink
-from codefactory.runner.workspace_ops import collect_diff, run_check, stage_check_files
+from codefactory.runner.workspace_ops import collect_diff, read_hidden_checks, run_check, stage_check_files
 
 log = get_logger(__name__)
 
@@ -128,6 +128,7 @@ class TaskRunner:
         settings: Settings,
         clock: Clock | None = None,
         owner: str = "local",
+        keep_sandbox: bool = False,
     ) -> None:
         self._sandboxes = sandboxes
         self._engine = engine
@@ -138,21 +139,27 @@ class TaskRunner:
         self._settings = settings
         self._clock = clock or SystemClock()
         self._owner = owner
+        self._keep_sandbox = keep_sandbox
 
     async def run(
         self,
         spec: TaskSpec,
         *,
         cancel: asyncio.Event | None = None,
-        check_files: Mapping[str, str] | None = None,
-        keep_sandbox: bool = False,
+        check_files: Mapping[str, str | bytes] | None = None,
+        keep_sandbox: bool | None = None,
     ) -> RunResult:
-        """Run one task. Never raises for task failures; they are in the result. Re-raises asyncio cancellation."""
+        """Run one task. Never raises for task failures; they are in the result. Re-raises asyncio cancellation.
+
+        ``check_files`` and ``spec.hidden_checks_dir`` are staged into the workdir after the diff, before the checks.
+        ``keep_sandbox`` (debug only) defaults to the runner's setting.
+        """
         cancel = cancel or asyncio.Event()
+        keep_sandbox = self._keep_sandbox if keep_sandbox is None else keep_sandbox
         started = self._clock.monotonic()
         emitter = _Emitter(spec.id, self._sinks, self._clock)
         state = _RunState()
-        files = dict(getattr(spec, "check_files", None) or {}) | dict(check_files or {})
+        files: dict[str, str | bytes] = dict(check_files or {})
         with log_context(task_id=spec.id):
             try:
                 await self._artifacts.write_json(spec.id, "task.json", spec.model_dump(mode="json"))
@@ -178,7 +185,12 @@ class TaskRunner:
     # ----------------------------------------------------------------------------------------------- stages
 
     async def _execute(
-        self, spec: TaskSpec, state: _RunState, emitter: _Emitter, cancel: asyncio.Event, check_files: Mapping[str, str]
+        self,
+        spec: TaskSpec,
+        state: _RunState,
+        emitter: _Emitter,
+        cancel: asyncio.Event,
+        check_files: Mapping[str, str | bytes],
     ) -> None:
         await emitter.status(TaskStatus.provisioning, "Starting a sandbox")
         state.profile = profile = self._profiles.get(spec.profile)
@@ -222,7 +234,10 @@ class TaskRunner:
 
             if state.outcome is not None and state.outcome.agent_finished and not state.cancelled:
                 await emitter.status(TaskStatus.checking, f"Running {len(spec.checks)} check(s)")
-                await stage_check_files(ws, check_files)
+                files = dict(check_files)
+                if spec.hidden_checks_dir:
+                    files |= await asyncio.to_thread(read_hidden_checks, spec.hidden_checks_dir)
+                await stage_check_files(ws, files)
                 state.checks = []
                 for n, command in enumerate(spec.checks, start=1):
                     if cancel.is_set():

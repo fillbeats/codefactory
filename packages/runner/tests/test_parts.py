@@ -124,3 +124,61 @@ async def test_check_timeout(tmp_path: Path) -> None:
     ws, _ = await _repo(tmp_path)
     result, _ = await run_check(ws, "sleep 5", timeout_s=0.5)
     assert result.timed_out and result.exit_code is None and not result.passed
+
+
+# ------------------------------------------------------------------------------------------------ composition
+
+
+def test_build_task_runner_wires_sinks_and_options(tmp_path: Path) -> None:
+    from codefactory.core import Settings
+    from codefactory.runner import build_task_runner
+
+    from .fakes import FakeRepoSource, FakeSandboxProvider
+
+    settings = Settings(artifacts_dir=tmp_path / "runs", profiles_dir=REPO_PROFILES)
+    runner = build_task_runner(
+        settings,
+        console=False,
+        keep_sandbox=True,
+        sandboxes=FakeSandboxProvider(),
+        repo_sources=lambda spec: FakeRepoSource({}),
+    )
+    assert [type(s).__name__ for s in runner._sinks] == ["JsonlSink"]  # pyright: ignore[reportPrivateUsage]
+    assert runner._keep_sandbox is True  # pyright: ignore[reportPrivateUsage]
+    with_console = build_task_runner(
+        settings, console=True, sandboxes=FakeSandboxProvider(), repo_sources=lambda spec: FakeRepoSource({})
+    )
+    assert [type(s).__name__ for s in with_console._sinks] == ["ConsoleSink", "JsonlSink"]  # pyright: ignore[reportPrivateUsage]
+
+
+def test_build_task_runner_names_a_missing_component(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import codefactory.runner.composition as composition
+    from codefactory.core import Settings
+
+    def missing(module: str, name: str, provided_by: str) -> object:
+        raise ConfigError("component_missing", f"needs {module}.{name} ({provided_by})")
+
+    monkeypatch.setattr(composition, "_load", missing)
+    with pytest.raises(ConfigError, match="DockerSandboxProvider"):
+        composition.build_task_runner(Settings(artifacts_dir=tmp_path), console=False)
+
+
+def test_profile_store_list(tmp_path: Path) -> None:
+    assert [p.name for p in ProfileStore(REPO_PROFILES).list()] == ProfileStore(REPO_PROFILES).names()
+
+
+# ------------------------------------------------------------------------------------------------ hidden checks
+
+
+def test_read_hidden_checks(tmp_path: Path) -> None:
+    from codefactory.runner.workspace_ops import read_hidden_checks
+
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "a.test.js").write_text("ok")
+    (tmp_path / "sub" / "b.py").write_bytes(b"\x00bin")
+    (tmp_path / "link").symlink_to("/etc/hosts")
+    assert read_hidden_checks(str(tmp_path)) == {".cf-hidden/a.test.js": b"ok", ".cf-hidden/sub/b.py": b"\x00bin"}
+    with pytest.raises(RepoError):
+        read_hidden_checks("relative/dir")
+    with pytest.raises(RepoError, match="too large"):
+        read_hidden_checks(str(tmp_path), max_bytes=3)

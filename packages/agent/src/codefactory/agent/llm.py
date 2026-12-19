@@ -34,19 +34,16 @@ def api_base(base_url: str) -> str:
 
 
 def prices_per_token(ref: ModelRef) -> tuple[float | None, float | None]:
-    """USD per input and output token, from the profile's per-million prices when the contract provides them.
+    """USD per input and output token from the profile's per-million prices (contracts 1.1.0).
 
     LiteLLM does not know Vizhi's model names, so without prices every cost reads as 0 and the budget limit can
-    never trigger. ``getattr`` keeps this working before and after the additive contract fields land (WS-3 request
-    R1 in docs/handoffs/ws-3.md).
+    never trigger (M5a spike). None means unknown.
     """
-    per_m_in: object = getattr(ref, "input_cost_per_mtok", None)
-    per_m_out: object = getattr(ref, "output_cost_per_mtok", None)
-    return _per_token(per_m_in), _per_token(per_m_out)
+    return _per_token(ref.input_cost_per_mtok), _per_token(ref.output_cost_per_mtok)
 
 
-def _per_token(per_million: object) -> float | None:
-    return float(per_million) / 1_000_000 if isinstance(per_million, int | float) else None
+def _per_token(per_million: float | None) -> float | None:
+    return per_million / 1_000_000 if per_million is not None else None
 
 
 def vizhi_tags(*, task_id: str, profile: str) -> str:
