@@ -1,0 +1,58 @@
+"""The ``RepoSource`` protocol and what it works with (brief §4.3)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+
+class CommandOutcome(Protocol):
+    """The result of a command run in the sandbox."""
+
+    @property
+    def exit_code(self) -> int | None:
+        """None when the command did not finish (for example on timeout)."""
+        ...
+
+    @property
+    def stdout(self) -> str: ...
+
+    @property
+    def stderr(self) -> str: ...
+
+    @property
+    def timed_out(self) -> bool: ...
+
+
+class SandboxFiles(Protocol):
+    """File and command access to a sandbox. Structurally the same as ``codefactory.agent.AgentWorkspace``, so the
+    runner passes the agent's workspace straight in; ``repo`` never imports ``agent`` or ``openhands``."""
+
+    @property
+    def workdir(self) -> str: ...
+
+    async def upload(self, source: Path | bytes, destination: str) -> None:
+        """Copy a local file (or bytes) to an absolute path in the sandbox."""
+        ...
+
+    async def execute(self, command: str, *, cwd: str | None = None, timeout_s: float = 600) -> CommandOutcome:
+        """Run a shell command. ``cwd`` defaults to ``workdir``."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class RepoBaseline:
+    """Where the repository is in the sandbox, and the commit the agent's diff is measured against."""
+
+    workdir: str
+    baseline_sha: str
+    """The ``codefactory: baseline`` commit. It exists only inside the sandbox."""
+    had_git: bool
+    """Whether the source already was a git repository (otherwise one was initialised in the sandbox)."""
+
+
+class RepoSource(Protocol):
+    """Puts a repository into a sandbox and records the baseline."""
+
+    async def materialize(self, target: SandboxFiles, *, workdir: str) -> RepoBaseline: ...

@@ -1,0 +1,14 @@
+id: node-api-health
+fixture: node-api
+kind: feature
+expect: changes
+max_minutes: 15
+prompt: |
+  Add GET /health that returns {"ok": true}, with a test
+checks:
+  - npm test
+  - node --test ".cf-hidden/*.test.js"
+  - grep -rqs -- "/health" test
+notes: >
+  The brief §1 example task. The hidden test calls the route through createApp(); the last check confirms the agent
+  wrote its own test.

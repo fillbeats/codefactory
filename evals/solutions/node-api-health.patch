@@ -1,0 +1,42 @@
+diff --git a/src/server.js b/src/server.js
+index 13e6af5..123cfa3 100644
+--- a/src/server.js
++++ b/src/server.js
+@@ -1,6 +1,7 @@
+ import http from 'node:http';
+ import { pathToFileURL } from 'node:url';
+ 
++import { sendJson } from './http-utils.js';
+ import { Router } from './router.js';
+ import { registerTodoRoutes } from './routes/todos.js';
+ import { TodoStore } from './store.js';
+@@ -12,6 +13,7 @@ import { TodoStore } from './store.js';
+  */
+ export function createApp({ store = new TodoStore() } = {}) {
+   const router = new Router();
++  router.get('/health', ({ res }) => sendJson(res, 200, { ok: true }));
+   registerTodoRoutes(router, store);
+   return http.createServer((req, res) => router.handle(req, res));
+ }
+diff --git a/test/health.test.js b/test/health.test.js
+new file mode 100644
+index 0000000..e0d4938
+--- /dev/null
++++ b/test/health.test.js
+@@ -0,0 +1,16 @@
++import assert from 'node:assert/strict';
++import { after, before, test } from 'node:test';
++
++import { request, startServer } from './helpers.js';
++
++let server;
++before(async () => {
++  server = await startServer();
++});
++after(() => server.close());
++
++test('GET /health returns ok', async () => {
++  const res = await request(server.baseUrl, 'GET', '/health');
++  assert.equal(res.status, 200);
++  assert.deepEqual(res.body, { ok: true });
++});

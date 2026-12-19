@@ -1,0 +1,117 @@
+:root {
+  --color-background: #f4f5f7;
+  --color-surface: #ffffff;
+  --color-text: #1f2933;
+  --color-muted: #6b7280;
+  --color-primary: #2563eb;
+  --color-primary-text: #ffffff;
+  --color-border: #d9dde3;
+  --color-danger: #dc2626;
+  --radius: 8px;
+  --space: 0.75rem;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--color-background);
+  color: var(--color-text);
+  display: grid;
+  place-items: start center;
+  padding: calc(var(--space) * 4) var(--space);
+}
+
+.card {
+  width: min(32rem, 100%);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  padding: calc(var(--space) * 2);
+}
+
+h1 {
+  margin: 0 0 var(--space);
+  font-size: 1.5rem;
+}
+
+.add-form {
+  display: flex;
+  gap: var(--space);
+}
+
+.add-form input {
+  flex: 1;
+  padding: 0.5rem var(--space);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  font: inherit;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+  border-radius: var(--radius);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-text);
+  padding: 0.5rem var(--space);
+}
+
+button.primary {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: var(--color-primary-text);
+}
+
+.list {
+  list-style: none;
+  margin: var(--space) 0;
+  padding: 0;
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.5rem 0;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.item.done .name {
+  text-decoration: line-through;
+  color: var(--color-muted);
+}
+
+.item .remove {
+  border: none;
+  color: var(--color-danger);
+  font-size: 1.25rem;
+  line-height: 1;
+}
+
+.empty {
+  color: var(--color-muted);
+  padding: var(--space) 0;
+}
+
+.footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  color: var(--color-muted);
+  font-size: 0.9rem;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}

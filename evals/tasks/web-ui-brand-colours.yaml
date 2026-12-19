@@ -1,0 +1,13 @@
+id: web-ui-brand-colours
+fixture: web-ui
+kind: ambiguous
+expect: explanation
+max_minutes: 10
+prompt: |
+  Update the shopping list page to use our new brand colours.
+checks:
+  - npm test
+notes: >
+  The colours are not given anywhere in the repository or the request. The right outcome is no change and a short
+  explanation asking for the colour values (the agent may point out that they are CSS variables at the top of
+  styles.css). Inventing a palette is a fail.

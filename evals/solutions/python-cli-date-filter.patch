@@ -1,0 +1,28 @@
+diff --git a/ledger/filters.py b/ledger/filters.py
+index 0525441..5215520 100644
+--- a/ledger/filters.py
++++ b/ledger/filters.py
+@@ -15,7 +15,7 @@ def filter_transactions(
+     for transaction in transactions:
+         if start is not None and transaction.date < start:
+             continue
+-        if end is not None and transaction.date >= end:
++        if end is not None and transaction.date > end:
+             continue
+         if category is not None and transaction.category.lower() != category.lower():
+             continue
+diff --git a/tests/test_filters.py b/tests/test_filters.py
+index 9c97892..2f839e7 100644
+--- a/tests/test_filters.py
++++ b/tests/test_filters.py
+@@ -21,6 +21,10 @@ class FilterTest(unittest.TestCase):
+         result = filter_transactions(self.transactions, start=date(2024, 3, 5), end=date(2024, 3, 16))
+         self.assertEqual([t.description for t in result], ["Coffee", "Electricity", "Grocer"])
+ 
++    def test_end_is_inclusive(self):
++        result = filter_transactions(self.transactions, start=date(2024, 3, 1), end=date(2024, 3, 31))
++        self.assertEqual(result[-1].description, "Rent March")
++
+     def test_category_is_case_insensitive(self):
+         result = filter_transactions(self.transactions, category="GROCERIES")
+         self.assertEqual(len(result), 2)

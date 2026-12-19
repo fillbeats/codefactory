@@ -1,0 +1,5 @@
+Date        Description  Category    Amount
+----------  -----------  ---------  -------
+2024-03-02  Grocer       groceries   -82.35
+2024-03-15  Grocer       groceries  -120.07
+2 transaction(s), total -202.42

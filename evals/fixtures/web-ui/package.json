@@ -1,0 +1,13 @@
+{
+  "name": "web-ui",
+  "version": "1.0.0",
+  "description": "A shopping list page in plain HTML, CSS and JavaScript modules.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

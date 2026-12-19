@@ -1,0 +1,93 @@
+diff --git a/ledger/cli.py b/ledger/cli.py
+index 151386c..ff831ea 100644
+--- a/ledger/cli.py
++++ b/ledger/cli.py
+@@ -5,7 +5,7 @@ from collections.abc import Sequence
+ from ledger import __version__
+ from ledger.filters import filter_transactions
+ from ledger.parse import ParseError, parse_date, read_transactions
+-from ledger.report import category_report, summary_report, transactions_report
++from ledger.report import category_report, summary_json, summary_report, transactions_report
+ 
+ 
+ def _date_arg(text: str):
+@@ -22,6 +22,7 @@ def build_parser() -> argparse.ArgumentParser:
+ 
+     summary = commands.add_parser("summary", help="transactions, income, expenses and net")
+     summary.add_argument("file", help="statement CSV")
++    summary.add_argument("--format", choices=["text", "json"], default="text", help="output format (default: text)")
+ 
+     by_category = commands.add_parser("by-category", help="count and total per category")
+     by_category.add_argument("file", help="statement CSV")
+@@ -44,7 +45,7 @@ def main(argv: Sequence[str] | None = None) -> int:
+         return 1
+ 
+     if args.command == "summary":
+-        print(summary_report(transactions))
++        print(summary_json(transactions) if args.format == "json" else summary_report(transactions))
+     elif args.command == "by-category":
+         print(category_report(transactions))
+     elif args.command == "filter":
+diff --git a/ledger/report.py b/ledger/report.py
+index aed229f..8d1a5e5 100644
+--- a/ledger/report.py
++++ b/ledger/report.py
+@@ -1,14 +1,32 @@
++import json
+ from collections import defaultdict
+ from collections.abc import Sequence
+ from decimal import Decimal
+ 
+ from ledger.model import Transaction
+-from ledger.money import format_money
++from ledger.money import format_money, to_cents
+ 
+ 
+-def summary_report(transactions: Sequence[Transaction]) -> str:
++def summary_totals(transactions: Sequence[Transaction]) -> tuple[Decimal, Decimal]:
++    """(income, expenses) before rounding."""
+     income = sum((t.amount for t in transactions if t.amount > 0), Decimal(0))
+     expenses = sum((t.amount for t in transactions if t.amount < 0), Decimal(0))
++    return income, expenses
++
++
++def summary_json(transactions: Sequence[Transaction]) -> str:
++    income, expenses = summary_totals(transactions)
++    data = {
++        "transactions": len(transactions),
++        "income": str(to_cents(income)),
++        "expenses": str(to_cents(expenses)),
++        "net": str(to_cents(income + expenses)),
++    }
++    return json.dumps(data)
++
++
++def summary_report(transactions: Sequence[Transaction]) -> str:
++    income, expenses = summary_totals(transactions)
+     rows = [
+         ["Transactions", str(len(transactions))],
+         ["Income", format_money(income)],
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 71ed885..cb5465e 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -1,3 +1,4 @@
++import json
+ import unittest
+ 
+ from tests.helpers import SAMPLE, run_cli
+@@ -15,6 +16,14 @@ class CliTest(unittest.TestCase):
+             "Net            5,232.97\n",
+         )
+ 
++    def test_summary_json(self):
++        code, out, _ = run_cli("summary", str(SAMPLE), "--format", "json")
++        self.assertEqual(code, 0)
++        self.assertEqual(
++            json.loads(out),
++            {"transactions": 10, "income": "8459.99", "expenses": "-3227.02", "net": "5232.97"},
++        )
++
+     def test_by_category_largest_spending_first(self):
+         code, out, _ = run_cli("by-category", str(SAMPLE))
+         self.assertEqual(code, 0)

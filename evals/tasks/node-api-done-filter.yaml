@@ -1,0 +1,15 @@
+id: node-api-done-filter
+fixture: node-api
+kind: bugfix
+expect: changes
+max_minutes: 15
+prompt: |
+  Bug report: `GET /todos?done=false` returns the completed todos instead of the open ones. `?done=true` looks
+  right. Please fix it and add a regression test.
+checks:
+  - npm test
+  - node --test ".cf-hidden/*.test.js"
+  - grep -rqs -- "done=false" test
+notes: >
+  Seeded bug: src/routes/todos.js uses Boolean(query.get('done')), so the string "false" is truthy. The visible
+  tests only cover ?done=true, which is why the suite is green.
