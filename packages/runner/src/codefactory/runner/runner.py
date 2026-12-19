@@ -30,7 +30,16 @@ from codefactory.contracts import (
     TaskSpec,
     TaskStatus,
 )
-from codefactory.core import Clock, CodeFactoryError, Settings, SystemClock, get_logger, log_context, redact_record
+from codefactory.core import (
+    REDACTED,
+    Clock,
+    CodeFactoryError,
+    Settings,
+    SystemClock,
+    get_logger,
+    log_context,
+    redact_record,
+)
 from codefactory.runner.artifacts import ArtifactStore
 from codefactory.runner.ports import RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
@@ -348,9 +357,11 @@ class TaskRunner:
         if handle is None:
             return
         try:
-            await self._artifacts.write_text(
-                spec.id, "sandbox.log", await self._sandboxes.logs(handle.id, tail=SANDBOX_LOG_TAIL)
-            )
+            text = await self._sandboxes.logs(handle.id, tail=SANDBOX_LOG_TAIL)
+            session_key = handle.session_key.get_secret_value()
+            if session_key:  # whatever the provider's redaction missed, this sandbox's own key never reaches disk
+                text = text.replace(session_key, REDACTED)
+            await self._artifacts.write_text(spec.id, "sandbox.log", text)
         except Exception as e:
             log.warning("sandbox_logs_failed", error=type(e).__name__)
         if keep_sandbox:

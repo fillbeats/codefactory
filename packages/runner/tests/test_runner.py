@@ -102,6 +102,8 @@ async def test_happy_path(tmp_path: Path) -> None:
     ):
         assert (d / name).is_file(), name
     assert "+hello" in (d / "diff.patch").read_text()
+    sandbox_log = (d / "sandbox.log").read_text()
+    assert "sess-key" not in sandbox_log and "[REDACTED]" in sandbox_log
     stored = json.loads((d / "result.json").read_text())
     assert stored["status"] == "succeeded"
     lines = (d / "events.jsonl").read_text().splitlines()

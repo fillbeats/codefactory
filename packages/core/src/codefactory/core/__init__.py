@@ -20,6 +20,7 @@ from codefactory.core.logging import (
     redact_value,
 )
 from codefactory.core.settings import Settings, lookup_env, lookup_secret
+from codefactory.core.text import printable
 
 __all__ = [
     "REDACTED",
@@ -38,6 +39,7 @@ __all__ = [
     "lookup_env",
     "lookup_secret",
     "new_id",
+    "printable",
     "redact_record",
     "redact_text",
     "redact_value",

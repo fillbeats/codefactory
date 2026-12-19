@@ -208,3 +208,72 @@ def test_factory_and_protocols(repo: Path, tmp_path: Path) -> None:
     assert source.exclude == ("dist",)
     files: SandboxFiles = LocalFiles(tmp_path)
     assert files.workdir == str(tmp_path)
+
+
+# --- review fixes: absolute links inside the repo, unreadable files, glob-excluded .git ---------------------------
+
+
+def test_absolute_link_inside_the_repo_becomes_relative(tmp_path: Path) -> None:
+    import tarfile
+
+    from codefactory.repo.local import build_archive
+
+    root = tmp_path / "repo"
+    (root / "docs").mkdir(parents=True)
+    (root / "a.txt").write_text("a")
+    (root / "docs" / "abs_link").symlink_to((root / "a.txt").resolve())
+    archive = tmp_path / "out.tar.gz"
+    build_archive(root.resolve(), archive, exclude=())
+    with tarfile.open(archive) as tar:
+        link = tar.getmember("docs/abs_link")
+    assert link.issym() and link.linkname == "../a.txt"
+    assert str(tmp_path) not in link.linkname
+
+
+def test_unreadable_file_is_a_repo_error(tmp_path: Path) -> None:
+    import os
+
+    from codefactory.core import RepoError
+    from codefactory.repo.local import build_archive
+
+    if os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    root = tmp_path / "repo"
+    root.mkdir()
+    secret = root / "locked.txt"
+    secret.write_text("x")
+    secret.chmod(0)
+    try:
+        with pytest.raises(RepoError) as caught:
+            build_archive(root, tmp_path / "out.tar.gz", exclude=())
+        assert caught.value.code == "repo_unreadable" and "locked.txt" in caught.value.message
+    finally:
+        secret.chmod(0o600)
+
+
+def test_unreadable_directory_is_a_repo_error_not_a_silent_skip(tmp_path: Path) -> None:
+    import os
+
+    from codefactory.core import RepoError
+    from codefactory.repo.local import build_archive
+
+    if os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    root = tmp_path / "repo"
+    (root / "sealed").mkdir(parents=True)
+    (root / "sealed").chmod(0)
+    try:
+        with pytest.raises(RepoError) as caught:
+            build_archive(root, tmp_path / "out.tar.gz", exclude=())
+        assert caught.value.code == "repo_unreadable"
+    finally:
+        (root / "sealed").chmod(0o700)
+
+
+async def test_glob_excluded_git_counts_as_no_git(repo: Path, sandbox: tuple[LocalFiles, Path, Path]) -> None:
+    files, workdir, staging = sandbox
+    git(repo, "init", "-q")
+    source = LocalRepoSource(repo, exclude=(".*",), staging_dir=str(staging))
+    baseline = await source.materialize(files, workdir=str(workdir))
+    assert baseline.had_git is False  # .git was not copied, so a fresh repository is initialised
+    assert (workdir / ".git").is_dir()

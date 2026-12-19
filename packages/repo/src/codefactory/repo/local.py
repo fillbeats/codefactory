@@ -73,7 +73,10 @@ def iter_repo_entries(
         if on_skip is not None:
             on_skip(path)
 
-    for current, dirnames, filenames in os.walk(root, followlinks=False):
+    def unreadable(error: OSError) -> None:
+        raise RepoError("repo_unreadable", f"Cannot read {error.filename} in the repository: {error.strerror}.")
+
+    for current, dirnames, filenames in os.walk(root, followlinks=False, onerror=unreadable):
         here = Path(current)
         dirnames.sort()
         kept: list[str] = []
@@ -121,16 +124,29 @@ def build_archive(
 
     with tarfile.open(destination, mode="w:gz", compresslevel=6) as archive:
         for path, rel in iter_repo_entries(root, exclude, on_skip=skipped.append):
-            if not path.is_symlink() and path.is_file():
-                total += path.stat().st_size
-                files += 1
-                if total > max_bytes:
-                    raise RepoError(
-                        "repo_too_large",
-                        f"The repository is larger than {max_bytes // (1024 * 1024)} MB after exclusions. Exclude "
-                        "build output or large assets.",
-                    )
-            archive.add(path, arcname=rel, recursive=False, filter=anonymous)
+            try:
+                if not path.is_symlink() and path.is_file():
+                    total += path.stat().st_size
+                    files += 1
+                    if total > max_bytes:
+                        raise RepoError(
+                            "repo_too_large",
+                            f"The repository is larger than {max_bytes // (1024 * 1024)} MB after exclusions. "
+                            "Exclude build output or large assets.",
+                        )
+                info = archive.gettarinfo(path, arcname=rel)
+                if info.issym() and os.path.isabs(info.linkname):
+                    # An absolute link to a file inside the repo (checked by iter_repo_entries) would point at this
+                    # machine's path in the sandbox, and reveal it. Point it relatively at the final target.
+                    info.linkname = os.path.relpath((path.parent / info.linkname).resolve(), path.parent)
+                info = anonymous(info)
+                if info.isreg():
+                    with path.open("rb") as handle:
+                        archive.addfile(info, handle)
+                else:
+                    archive.addfile(info)
+            except OSError as error:
+                raise RepoError("repo_unreadable", f"Cannot read {rel} in the repository: {error.strerror}.") from error
     return ArchiveStats(files=files, bytes=total, skipped_symlinks=len(skipped))
 
 
@@ -165,7 +181,8 @@ class LocalRepoSource:
 
     async def materialize(self, target: SandboxFiles, *, workdir: str) -> RepoBaseline:
         root = self._check_path()
-        had_git = (root / ".git").is_dir() and not (root / ".git").is_symlink() and ".git" not in self.exclude
+        git_dir = root / ".git"
+        had_git = git_dir.is_dir() and not git_dir.is_symlink() and not _excluded(".git", self.exclude)
         remote_archive = f"{self.staging_dir.rstrip('/')}/cf-repo-{uuid.uuid4().hex}.tar.gz"
 
         local = await asyncio.to_thread(_temporary_file)

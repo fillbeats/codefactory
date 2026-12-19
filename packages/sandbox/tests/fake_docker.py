@@ -90,6 +90,7 @@ class FakeClient:
     def __init__(self) -> None:
         self.containers = FakeContainers(self)
         self.images = FakeImages()
+        self.images.labels["codefactory-sandbox:local"] = {}  # the image the tests' specs use is "built"
         self.closed = False
         self.version_error: Exception | None = None
 

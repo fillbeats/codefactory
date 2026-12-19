@@ -8,6 +8,7 @@ the first call that needs it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import secrets
 import threading
 import time
@@ -80,14 +81,21 @@ def build_labels(
     }
 
 
-def build_run_kwargs(spec: SandboxSpec, *, labels: Mapping[str, str], session_key: str, name: str) -> dict[str, Any]:
+def build_run_kwargs(
+    spec: SandboxSpec,
+    *,
+    labels: Mapping[str, str],
+    session_key: str,
+    name: str,
+    extra_hosts: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """Arguments for ``containers.run``: resource limits and hardening from brief §4.2.
 
     The session key goes into the environment, never onto a command line. ``SandboxSpec.env`` may override the
-    defaults but never ``SESSION_API_KEY``.
+    defaults but never ``SESSION_API_KEY``. ``extra_hosts`` is added only when given (see ``DockerSandboxProvider``).
     """
     memory = f"{spec.memory_mb}m"
-    return {
+    kwargs: dict[str, Any] = {
         "image": spec.image,
         "name": name,
         "detach": True,
@@ -104,6 +112,9 @@ def build_run_kwargs(spec: SandboxSpec, *, labels: Mapping[str, str], session_ke
         # Port 0: Docker picks a free port, which is read back afterwards (no race with other processes).
         "ports": {AGENT_SERVER_PORT: (BIND_HOST, 0)},
     }
+    if extra_hosts:
+        kwargs["extra_hosts"] = dict(extra_hosts)
+    return kwargs
 
 
 def _parse_time(value: str | None) -> datetime | None:
@@ -161,8 +172,13 @@ class DockerSandboxProvider:
         clock: Clock | None = None,
         probe: Probe = http_status,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        extra_hosts: Mapping[str, str] | None = None,
     ) -> None:
+        """``extra_hosts`` adds ``/etc/hosts`` entries to every sandbox. Off by default: sandboxes get no route to the
+        host. Tests that run a model on the host pass ``{"host.docker.internal": "host-gateway"}``, which Linux needs
+        (Docker Desktop provides that name itself)."""
         self._client_factory = client_factory
+        self._extra_hosts = dict(extra_hosts or {})
         self._clock: Clock = clock or SystemClock()
         self._probe = probe
         self._sleep = sleep
@@ -219,15 +235,29 @@ class DockerSandboxProvider:
         created_at = self._clock.now()
         expires_at = created_at + timedelta(seconds=spec.ttl_seconds)
         labels = build_labels(spec, owner=owner, task_id=task_id, created_at=created_at, expires_at=expires_at)
-        kwargs = build_run_kwargs(spec, labels=labels, session_key=session_key, name=_container_name(task_id))
+        kwargs = build_run_kwargs(
+            spec,
+            labels=labels,
+            session_key=session_key,
+            name=_container_name(task_id),
+            extra_hosts=self._extra_hosts,
+        )
 
+        abandoned = threading.Event()
         work = asyncio.ensure_future(
-            self._run(lambda: self._create_sync(kwargs), code="sandbox_create_failed", doing="start the sandbox")
+            self._run(
+                lambda: self._create_sync(kwargs, abandoned),
+                code="sandbox_create_failed",
+                doing="start the sandbox",
+            )
         )
         try:
             container_id, url = await asyncio.shield(work)
         except asyncio.CancelledError:
-            # The thread cannot be stopped. If it still creates the container, remove it when it does.
+            # The thread cannot be stopped. It checks ``abandoned`` once the container exists and removes it itself,
+            # which also works while ``asyncio.run`` is shutting down (the executor waits for the thread). If the
+            # thread has already returned, the done-callback removes the container instead.
+            abandoned.set()
             work.add_done_callback(self._remove_abandoned)
             raise
         log.info("sandbox_created", sandbox_id=container_id[:12], url=url, image=spec.image)
@@ -240,16 +270,30 @@ class DockerSandboxProvider:
             expires_at=expires_at,
         )
 
-    def _create_sync(self, kwargs: dict[str, Any]) -> tuple[str, str]:
+    def _create_sync(self, kwargs: dict[str, Any], abandoned: threading.Event | None = None) -> tuple[str, str]:
         client = self._docker()
         image = str(kwargs["image"])
+        try:
+            client.images.get(image)  # containers.run would otherwise try to pull a missing image from a registry
+        except docker.errors.ImageNotFound as error:
+            raise SandboxError(
+                "image_not_found", f"The sandbox image {image} is not on this machine. Build it: sandbox-image/build.sh"
+            ) from error
         try:
             container: Container = client.containers.run(**kwargs)
         except docker.errors.ImageNotFound as error:
             raise SandboxError(
                 "image_not_found", f"The sandbox image {image} is not on this machine. Build it: sandbox-image/build.sh"
             ) from error
+        except docker.errors.APIError:
+            # run = create + start. If start failed, the container exists in "created" state and auto_remove never
+            # fires; remove it by its (unique) name. The original error is the one to report.
+            with contextlib.suppress(docker.errors.DockerException, OSError):
+                self._remove_sync(str(kwargs["name"]))
+            raise
         try:
+            if abandoned is not None and abandoned.is_set():
+                raise SandboxError("sandbox_create_cancelled", "Sandbox creation was cancelled.")
             return container.id or "", self._read_url(container)
         except BaseException:
             self._remove_sync(container.id or "")
@@ -276,7 +320,8 @@ class DockerSandboxProvider:
             return
         container_id, _ = work.result()
         log.warning("sandbox_abandoned", sandbox_id=container_id[:12])
-        threading.Thread(target=self._remove_sync, args=(container_id,), daemon=True).start()
+        # Not a daemon thread: the interpreter waits for it at exit, so the removal is not cut short.
+        threading.Thread(target=self._remove_sync, args=(container_id,), name="codefactory-sandbox-cleanup").start()
 
     def _remove_sync(self, sandbox_id: str) -> None:
         container = self._managed(sandbox_id)

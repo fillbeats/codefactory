@@ -10,7 +10,8 @@ from codefactory.cli.interrupts import EXIT_INTERRUPTED, InterruptOptions, super
 from codefactory.cli.output import Output
 from codefactory.cli.ports import RunnerOptions, SandboxAdmin, Services
 from codefactory.contracts import LimitOverrides, LocalRepoSource, RunResult, TaskSpec, TaskStatus
-from codefactory.core import ConfigError, get_logger, new_id
+from codefactory.core import ConfigError, Settings, get_logger, new_id
+from codefactory.core.settings import DEFAULT_ENV_FILE
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -32,6 +33,33 @@ class RunRequest:
     max_usd: float | None
     keep_sandbox: bool
     json: bool
+
+
+def ensure_config_outside_repo(repo: Path, settings: Settings, *, cwd: Path | None = None) -> None:
+    """Refuse to run when Code Factory's own configuration would come from the repository being worked on.
+
+    ``.env`` and ``profiles/`` are read from the current directory. Inside an untrusted clone, they would let the
+    repository choose the model endpoint the API key is sent to. Raises ``ConfigError(config_inside_repo)``.
+    """
+    root = repo.expanduser().resolve()
+    here = (cwd or Path.cwd()).resolve()
+
+    def inside(path: Path) -> bool:
+        resolved = (here / path).resolve() if not path.is_absolute() else path.resolve()
+        return resolved == root or root in resolved.parents
+
+    found: list[str] = []
+    if (here / DEFAULT_ENV_FILE).is_file() and inside(DEFAULT_ENV_FILE):
+        found.append(f"{DEFAULT_ENV_FILE} ({here / DEFAULT_ENV_FILE})")
+    if inside(settings.profiles_dir) and (here / settings.profiles_dir).is_dir():
+        found.append(f"the profiles directory ({(here / settings.profiles_dir).resolve()})")
+    if found:
+        raise ConfigError(
+            "config_inside_repo",
+            f"Code Factory would read {' and '.join(found)} from inside the repository it is about to work on, so "
+            "that repository could choose where your API key is sent. Run cf from outside the repository, or set "
+            "CF_PROFILES_DIR to a directory outside it.",
+        )
 
 
 def build_spec(request: RunRequest) -> TaskSpec:

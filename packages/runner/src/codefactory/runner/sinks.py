@@ -6,6 +6,7 @@ import sys
 from typing import Any, Protocol, TextIO
 
 from codefactory.contracts import TaskEvent, TaskEventKind
+from codefactory.core import printable
 from codefactory.runner.artifacts import ArtifactStore
 
 
@@ -74,7 +75,7 @@ class ConsoleSink:
             return
         label = _LABELS[event.kind]
         time = event.at.strftime("%H:%M:%S")
-        line = f"{time} {label:>6} {event.summary}"
+        line = f"{time} {label:>6} {printable(event.summary)}"
         if self._colour:
             line = f"{_COLOURS[event.kind]}{line}\x1b[0m"
         self._stream.write(line + "\n")

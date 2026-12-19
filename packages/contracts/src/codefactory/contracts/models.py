@@ -17,7 +17,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
-CONTRACT_VERSION = "1.1.0"
+CONTRACT_VERSION = "1.2.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
@@ -72,7 +72,17 @@ class LimitOverrides(_Input):
 # Task input
 # ---------------------------------------------------------------------------------------------------------------
 
-DEFAULT_REPO_EXCLUDES: tuple[str, ...] = ("node_modules", ".venv", "dist", "build", ".next", "__pycache__")
+DEFAULT_REPO_EXCLUDES: tuple[str, ...] = (
+    "node_modules",
+    ".venv",
+    "dist",
+    "build",
+    ".next",
+    "__pycache__",
+    # Local secrets never go into the sandbox, where the agent and the model could read them (1.2.0).
+    ".env",
+    ".env.*",
+)
 
 
 class LocalRepoSource(_Input):
@@ -121,8 +131,17 @@ class ModelRef(_Input):
     """Which model the agent uses and where its credentials come from. Secrets are referenced, never written."""
 
     model: str = Field(min_length=1, description="The model name as Vizhi names it.")
-    base_url_env: str = Field(default="CF_VIZHI_BASE_URL", description="Environment variable holding the API base URL.")
-    api_key_env: str = Field(default="CF_VIZHI_API_KEY", description="Environment variable holding the API key.")
+    base_url_env: str = Field(
+        default="CF_VIZHI_BASE_URL",
+        pattern=r"^CF_[A-Z0-9_]+$",
+        description="Environment variable holding the API base URL. Must start with CF_ (1.2.0).",
+    )
+    api_key_env: str = Field(
+        default="CF_VIZHI_API_KEY",
+        pattern=r"^CF_[A-Z0-9_]+$",
+        description="Environment variable holding the API key. Must start with CF_, so a profile cannot send any "
+        "other secret in the environment (for example AWS_SECRET_ACCESS_KEY) to a model endpoint (1.2.0).",
+    )
     temperature: float | None = Field(
         default=None, ge=0, le=2, description="Sampling temperature; None uses the default."
     )

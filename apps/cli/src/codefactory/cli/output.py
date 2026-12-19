@@ -12,6 +12,7 @@ from typing import TextIO
 import typer
 
 from codefactory.contracts import RunResult, TaskStatus
+from codefactory.core import printable
 
 DIFF_PREVIEW_LINES = 400
 
@@ -58,11 +59,12 @@ class Output:
         """The human summary printed after ``cf run``."""
         status = self.style(result.status.value, _STATUS_COLOURS.get(result.status), bold=True)
         self.line()
-        self.line(f"Result: {status}" + (f" ({result.error.code}: {result.error.message})" if result.error else ""))
+        error = f" ({result.error.code}: {printable(result.error.message)})" if result.error else ""
+        self.line(f"Result: {status}{error}")
         if result.summary:
             self.line()
             self.line("Agent summary:")
-            for text in result.summary.strip().splitlines():
+            for text in printable(result.summary).strip().splitlines():
                 self.line(f"  {text}")
         if result.diff_stats is not None:
             stats = result.diff_stats
@@ -74,18 +76,18 @@ class Output:
                 + self.style(f"-{stats.deletions}", typer.colors.RED)
             )
             for path in stats.files:
-                self.line(f"  {path}")
+                self.line(f"  {printable(path)}")
         if result.checks:
             self.line()
             self.line("Checks:")
             for check in result.checks:
                 mark = self.style("pass", typer.colors.GREEN) if check.passed else self.style("FAIL", typer.colors.RED)
                 why = " (timed out)" if check.timed_out else f" (exit {check.exit_code})" if not check.passed else ""
-                self.line(f"  {mark}  {check.command}  {check.duration_s:.1f}s{why}")
+                self.line(f"  {mark}  {printable(check.command)}  {check.duration_s:.1f}s{why}")
         if diff_text:
             self.line()
             self.line("Diff:")
-            lines = diff_text.splitlines()
+            lines = printable(diff_text).splitlines()
             for text in lines[:DIFF_PREVIEW_LINES]:
                 self.line(self._diff_line(text))
             if len(lines) > DIFF_PREVIEW_LINES:

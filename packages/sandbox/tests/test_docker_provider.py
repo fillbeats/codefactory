@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Any, cast
 
 import docker
 import docker.errors
@@ -117,6 +118,58 @@ async def test_missing_image_is_a_clear_error() -> None:
         await provider.create(spec(), owner="a", task_id="t")
     assert caught.value.code == "image_not_found"
     assert "sandbox-image/build.sh" in caught.value.message
+
+
+async def test_missing_image_is_never_pulled() -> None:
+    provider, client, _ = make()
+    del client.images.labels["codefactory-sandbox:local"]
+    with pytest.raises(SandboxError) as caught:
+        await provider.create(spec(), owner="a", task_id="t")
+    assert caught.value.code == "image_not_found"
+    assert client.containers.by_id == {}  # containers.run (which would pull) was not called
+
+
+async def test_failed_start_removes_the_created_container() -> None:
+    provider, client, _ = make()
+    created = FakeContainer(
+        id="c-created", labels={LABEL_MANAGED: "true"}, status="created", log_bytes=b"", run_kwargs={}
+    )
+    client.containers.by_id["c-created"] = created
+
+    def run(**kwargs: Any) -> FakeContainer:
+        client.containers.by_id[kwargs["name"]] = created  # Docker created it under its name, then start failed
+        raise api_error(500, "port is already allocated")
+
+    client.containers.run = run  # type: ignore[method-assign]
+    with pytest.raises(SandboxError) as caught:
+        await provider.create(spec(), owner="a", task_id="t")
+    assert caught.value.code == "sandbox_create_failed"
+    assert created.removed
+
+
+async def test_abandoned_create_removes_its_container_from_the_worker_thread() -> None:
+    import threading
+
+    provider, client, _ = make()
+    gate = threading.Event()
+    real_run = client.containers.run
+
+    def slow_run(**kwargs: Any) -> FakeContainer:
+        gate.wait(5)
+        return real_run(**kwargs)
+
+    client.containers.run = slow_run  # type: ignore[method-assign]
+    task = asyncio.ensure_future(provider.create(spec(), owner="a", task_id="t"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gate.set()  # the thread now creates the container, sees it was abandoned, and removes it
+    for _ in range(100):
+        if client.containers.by_id and all(c.removed for c in client.containers.by_id.values()):
+            break
+        await asyncio.sleep(0.02)
+    assert client.containers.by_id and all(c.removed for c in client.containers.by_id.values())
 
 
 async def test_api_error_on_create() -> None:
@@ -305,3 +358,11 @@ async def test_close_reconnects_on_next_use() -> None:
     await provider.close()
     assert client.closed
     assert await provider.docker_version() == "29.9.3"
+
+
+def test_extra_hosts_only_when_asked() -> None:
+    assert "extra_hosts" not in build_run_kwargs(spec(), labels={}, session_key="k", name="n")
+    kwargs = build_run_kwargs(
+        spec(), labels={}, session_key="k", name="n", extra_hosts={"host.docker.internal": "host-gateway"}
+    )
+    assert kwargs["extra_hosts"] == {"host.docker.internal": "host-gateway"}

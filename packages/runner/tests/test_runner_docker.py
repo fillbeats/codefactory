@@ -1,7 +1,7 @@
 """The runner end to end with WS-2's DockerSandboxProvider and LocalRepoSource, the real engine and sandbox image,
 real git, and the scripted model (no Vizhi). Needs ``sandbox-image/build.sh`` to have been run (M7).
 
-The scripted model runs on the host; the sandbox reaches it at ``host.docker.internal``, which Docker Desktop provides.
+The scripted model runs on the host; the sandbox reaches it at ``host.docker.internal`` (mapped explicitly for Linux).
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ async def test_runner_end_to_end_with_the_real_agent_server(tmp_path: Path, monk
     repo = tmp_path / "repo"
     shutil.copytree(FIXTURE, repo)  # no .git: the repo source initialises one in the sandbox
     owner = f"test-{secrets.token_hex(4)}"
-    provider = DockerSandboxProvider()
+    provider = DockerSandboxProvider(extra_hosts={"host.docker.internal": "host-gateway"})
     server, port = mock_llm.start()
     try:
         monkeypatch.setenv("CF_MOCK_MODEL_URL", f"http://host.docker.internal:{port}")

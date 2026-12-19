@@ -16,7 +16,7 @@ from codefactory.cli.evals import EvalRequest, eval_command
 from codefactory.cli.interrupts import EXIT_INTERRUPTED
 from codefactory.cli.output import Output
 from codefactory.cli.ports import Services
-from codefactory.cli.run_cmd import EXIT_CONFIG, EXIT_FAILED, RunRequest, run_command
+from codefactory.cli.run_cmd import EXIT_CONFIG, EXIT_FAILED, RunRequest, ensure_config_outside_repo, run_command
 from codefactory.cli.services import load_services
 from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_logging, get_logger
 
@@ -99,7 +99,12 @@ def run(
         keep_sandbox=keep_sandbox,
         json=json_output,
     )
-    _execute(lambda _settings, services, out: run_command(request, services, out))
+
+    def body(settings: Settings, services: Services, out: Output) -> Coroutine[Any, Any, int]:
+        ensure_config_outside_repo(request.repo, settings)
+        return run_command(request, services, out)
+
+    _execute(body)
 
 
 @app.command(name="eval")

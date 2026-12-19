@@ -276,8 +276,23 @@ def test_contracts_import_only_pydantic_and_stdlib() -> None:
 # --- 1.1.0 additions (WS-3 R1, WS-1 hidden checks) ----------------------------------------------------------------
 
 
-def test_contract_version_is_1_1() -> None:
-    assert contracts.CONTRACT_VERSION == "1.1.0"
+def test_contract_version_is_1_2() -> None:
+    assert contracts.CONTRACT_VERSION == "1.2.0"
+
+
+# --- 1.2.0: profiles may only name CF_ variables; .env files are not copied into the sandbox ------------------------
+
+
+@pytest.mark.parametrize("name", ["AWS_SECRET_ACCESS_KEY", "cf_vizhi_api_key", "CF_", "PATH", "CF_X;rm"])
+def test_model_env_names_must_be_cf_variables(name: str) -> None:
+    with pytest.raises(ValidationError):
+        ModelRef(model="m", api_key_env=name)
+    with pytest.raises(ValidationError):
+        ModelRef(model="m", base_url_env=name)
+
+
+def test_env_files_are_excluded_by_default() -> None:
+    assert {".env", ".env.*"} <= set(LocalRepoSource(path="/r").exclude)
 
 
 def test_model_prices_default_to_unknown_and_accept_zero() -> None:

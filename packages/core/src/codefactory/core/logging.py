@@ -27,6 +27,15 @@ _SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), REDACTED),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), REDACTED),
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), REDACTED),
+    # name=value / name: value where the name looks secret (WS-2 R-6), e.g. SESSION_API_KEY=..., "api_key": "...".
+    # The value needs 8+ characters and at least one letter, so "max_tokens=4096" or "tokens: 400" stay readable.
+    (
+        re.compile(
+            r"(?i)\b([\w\-]*(?:key|token|secret|password|passwd)[\w\-]*[\"']?)(\s*[:=]\s*)([\"']?)"
+            r"(?=[^\s\"',;]*[A-Za-z])[^\s\"',;]{8,}"
+        ),
+        rf"\1\2\3{REDACTED}",
+    ),
 )
 _LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
 

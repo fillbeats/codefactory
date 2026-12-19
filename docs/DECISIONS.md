@@ -136,3 +136,19 @@ writes JSON Schema, and Superfill generates TypeScript types from it, with a tes
 taught about task length, retries and cancellation.
 
 **Why.** Choosing before we know how long tasks run and how they fail would be guessing.
+
+## D-12. Code Factory never takes its configuration from the repository it works on
+
+**Decision.** Three rules, added at integration after review (contracts 1.2.0):
+
+1. A profile may only name `CF_*` environment variables for its model URL and key (`ModelRef.base_url_env`,
+   `api_key_env`).
+2. `.env` and `.env.*` are in `DEFAULT_REPO_EXCLUDES`: local secrets are not copied into the sandbox.
+3. `cf run` refuses (`config_inside_repo`) when the `.env` or `profiles/` it would read lies inside `--repo`.
+
+**Why.** `.env` and `profiles/` are read from the current directory (D-9). Run inside an untrusted clone, the clone
+could otherwise choose the endpoint our API key is sent to, or name any other secret in the environment as the "API
+key". Rule 1 is a tightening of 1.1.0: accepted as a minor bump because no profile outside this repository exists yet.
+
+**Later.** From step 2 (worker), configuration comes from a Code Factory home directory or the deployment, never the
+current directory; D-9's local `.env` stays a developer convenience only.

@@ -35,11 +35,8 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --frozen
-      - name: Build sandbox image
-        run: |
-          if [ -x sandbox-image/build.sh ]; then
-            sandbox-image/build.sh
-          else
-            echo "sandbox-image/build.sh not present yet (WS-2 M3a); skipping"
-          fi
+      - name: Build and smoke-test the sandbox image
+        run: sandbox-image/build.sh && sandbox-image/smoke.sh
       - run: make test-docker
+      - name: Verify the eval benchmark (fixtures, hidden checks, reference solutions)
+        run: uv run --no-project --with pyyaml python evals/verify.py

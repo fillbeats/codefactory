@@ -8,8 +8,8 @@ Owner of: `packages/agent/`, `packages/runner/`, `profiles/` (work plan §3).
 |---|---|
 | **M5a** spike | done (findings below). Real-model check through Vizhi still open: needs model names and a token (§6 of the work plan) |
 | **M5b** agent | done on `ws3-agent-runner`, stacked on WS-1's `ws1-m2-contracts-core` |
-| **M5c** runner | done on `ws3-agent-runner`, against the brief's interfaces (`runner/ports.py`); switches to WS-2's real types in M7 |
-| **M7** end to end | after M5c and WS-1 M6 |
+| **M5c** runner | done; uses WS-2's real `RepoSource`/`RepoBaseline` since M7 |
+| **M7** end to end | **done** on `integrate-01` (WS-1 + WS-2 + WS-3 merged): `cf run` on an eval fixture with the real `DockerSandboxProvider`, `LocalRepoSource`, agent-server image and scripted model; docker test `test_runner_docker.py` covers it |
 | **M8** eval runs | after M7; needs Vizhi |
 
 ## M5a findings (agent-server 1.73.1, SDK 1.73.1)
@@ -102,6 +102,24 @@ Measured on this Mac (Apple silicon, Docker Desktop, image already pulled) with 
   name (WS-2's names, checked against their work in progress) and raises `ConfigError("component_missing", …)` naming
   the missing one until WS-2's code is merged. `TaskRunner(keep_sandbox=...)` sets the default for `run()`.
 - `make check`: everything passes except two WS-1 CLI tests that asserted the runner was missing (request R5).
+
+## Integration (`integrate-01`, 2026-12-20)
+
+WS-2 merged with no conflicts. Changes made while integrating, each with tests:
+
+- Runner uses WS-2's `RepoSource`/`RepoBaseline`; keeps a narrower `SandboxProvider` view. `test_ports_conformance.py`.
+- `build_task_runner` imports `DockerSandboxProvider` and `repo_source_for` directly (no name lookup).
+- R5 closed: the two CLI tests simulate a missing component with `monkeypatch.delattr`.
+- SDK banner and INFO logs no longer interleave with the console view (`LOG_LEVEL=DEBUG` restores them).
+- `DockerSandboxProvider(extra_hosts=...)`: opt-in, off by default; the docker test maps `host.docker.internal`
+  so it also runs on Linux CI. CI's docker job now also runs `smoke.sh` and `evals/verify.py` (WS-2 R-3).
+- WS-2 R-6 closed: `redact_text` also redacts `name=value` / `name: value` secrets.
+- Independent review findings, all fixed: an abandoned `create()` now removes its container from the worker thread
+  (survives `asyncio.run` shutdown); missing images are never pulled; a failed start removes the "created"
+  container; agent text is stripped of control characters before it reaches a terminal (`core.printable`);
+  unreadable files and directories are `repo_unreadable` (no silent skip); absolute in-repo symlinks are made
+  relative (no host path in the sandbox); `had_git` honours glob excludes; the runner removes the session key from
+  `sandbox.log`; configuration from inside the repo is refused (D-12, contracts 1.2.0).
 
 ## Answers to other workstreams
 

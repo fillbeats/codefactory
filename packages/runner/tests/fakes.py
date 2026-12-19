@@ -64,7 +64,7 @@ class FakeSandboxProvider:
         self.destroyed.append(sandbox_id)
 
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
-        return f"log of {sandbox_id}"
+        return f"log of {sandbox_id}\nstarting with session key sess-key"  # the key the fake handle carries
 
 
 class FakeRepoSource:

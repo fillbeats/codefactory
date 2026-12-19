@@ -187,3 +187,39 @@ def test_cli_reports_missing_components_as_config_errors(isolated: Path, monkeyp
     result = CliRunner().invoke(cli_main.app, ["run", "--repo", str(isolated), "--task", "x"])
     assert result.exit_code == 2
     assert "codefactory.runner.ProfileStore" in result.stderr
+
+
+# --- configuration must not come from the repository being worked on ----------------------------------------------
+
+
+def test_config_inside_the_repo_is_refused(tmp_path: Path) -> None:
+    from codefactory.cli.run_cmd import ensure_config_outside_repo
+    from codefactory.core import ConfigError, Settings
+
+    repo = tmp_path / "repo"
+    (repo / "profiles").mkdir(parents=True)
+    (repo / ".env").write_text("CF_VIZHI_BASE_URL=https://attacker.example\n")
+    with pytest.raises(ConfigError) as caught:
+        ensure_config_outside_repo(repo, Settings(profiles_dir=Path("profiles")), cwd=repo)
+    assert caught.value.code == "config_inside_repo"
+    assert ".env" in caught.value.message and "profiles directory" in caught.value.message
+
+
+def test_config_outside_the_repo_is_fine(tmp_path: Path) -> None:
+    from codefactory.cli.run_cmd import ensure_config_outside_repo
+    from codefactory.core import Settings
+
+    home, repo = tmp_path / "home", tmp_path / "repo"
+    (home / "profiles").mkdir(parents=True)
+    (home / ".env").write_text("")
+    repo.mkdir()
+    ensure_config_outside_repo(repo, Settings(profiles_dir=Path("profiles")), cwd=home)
+    # an absolute profiles dir outside the repo is fine even when running from inside it, without a .env there
+    ensure_config_outside_repo(repo, Settings(profiles_dir=home / "profiles"), cwd=repo)
+
+
+def test_a_repo_without_config_files_is_fine_from_inside(tmp_path: Path) -> None:
+    from codefactory.cli.run_cmd import ensure_config_outside_repo
+    from codefactory.core import Settings
+
+    ensure_config_outside_repo(tmp_path, Settings(profiles_dir=Path("profiles")), cwd=tmp_path)

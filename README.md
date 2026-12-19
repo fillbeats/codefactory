@@ -64,6 +64,10 @@ uv run cf sandbox ls                   # Code Factory containers (found by label
 uv run cf sandbox rm --expired         # or: rm ID…, rm --all
 ```
 
+Run `cf` from this repository's root (where `.env` and `profiles/` are), and point `--repo` at the repository to work
+on. `cf run` refuses to start if its `.env` or `profiles/` would come from inside `--repo`, so a repository can never
+configure where your API key goes (D-12). `.env` files are never copied into the sandbox.
+
 | Command | Notes |
 |---|---|
 | `cf run --repo PATH --task TEXT` | Also `--task-file F`, `--profile NAME`, `--check CMD` (repeatable), `--max-minutes N`, `--max-usd X`, `--keep-sandbox` (debug), `--json` (print only the `RunResult`). Exit 0 succeeded, 1 failed, 2 configuration error, 130 Ctrl-C. Artifacts go to `.cf/runs/<task-id>/`. |
