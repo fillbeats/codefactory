@@ -1,0 +1,13 @@
+id: python-cli-date-filter
+fixture: python-cli
+kind: bugfix
+expect: changes
+max_minutes: 15
+prompt: |
+  Bug report: `python -m ledger filter statement.csv --from 2024-03-01 --to 2024-03-31` leaves out the transactions
+  dated 31 March, although the help says both dates are inclusive. Please fix it and add a regression test.
+checks:
+  - python -m unittest discover -s tests -t .
+  - python -m unittest discover -s .cf-hidden
+notes: >
+  Seeded bug: ledger/filters.py compares the end date with >= instead of >.

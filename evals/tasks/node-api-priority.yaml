@@ -1,0 +1,21 @@
+id: node-api-priority
+fixture: node-api
+kind: multi_file
+expect: changes
+max_minutes: 20
+prompt: |
+  Add a `priority` field to todos.
+
+  - Allowed values are "low", "normal" and "high". A new todo is "normal" unless the request says otherwise.
+  - Accept it when creating (POST /todos) and updating (PATCH /todos/:id). Reject any other value with 400.
+  - Include it in every todo the API returns.
+  - Let GET /todos filter by it, for example `GET /todos?priority=high`.
+
+  Add tests for the new behaviour.
+checks:
+  - npm test
+  - node --test ".cf-hidden/*.test.js"
+  - grep -rqs -- "priority" test
+notes: >
+  Needs changes in validate.js (allowed fields), store.js (default and filter) and routes/todos.js (query
+  parameter), plus tests: the "read several files" task.

@@ -1,0 +1,19 @@
+id: python-cli-summary-json
+fixture: python-cli
+kind: feature
+expect: changes
+max_minutes: 15
+prompt: |
+  Add a `--format` option to the `summary` command, with the values `text` (the default: today's output, unchanged)
+  and `json`. With `--format json`, print a single JSON object like this:
+
+      {"transactions": 10, "income": "8459.99", "expenses": "-3227.02", "net": "5232.97"}
+
+  `transactions` is a number. The amounts are strings with exactly two decimals and no thousands separators, with the
+  same values and signs as the text output. Add tests.
+checks:
+  - python -m unittest discover -s tests -t .
+  - python -m unittest discover -s .cf-hidden
+  - grep -rqs -- "json" tests
+notes: >
+  The hidden test uses its own statement, so hard-coding the sample's numbers fails.

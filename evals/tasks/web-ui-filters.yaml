@@ -1,0 +1,27 @@
+id: web-ui-filters
+fixture: web-ui
+kind: ui
+expect: changes
+max_minutes: 20
+prompt: |
+  Add All / Active / Done filter buttons above the shopping list.
+
+  - Add a `filter` field to the state: "all", "active" (not done) or "done". A new state starts at "all".
+  - Add `setFilter(state, filter)` to `src/state.js`; like the other functions there, it returns a new state.
+  - `visibleItems(state)` returns only the items that match the filter.
+  - Add `renderFilters(filter)` to `src/render.js`. It returns three `<button>` elements labelled All, Active and
+    Done, with `data-filter="all"`, `data-filter="active"` and `data-filter="done"`. The current one has
+    `aria-pressed="true"` and the others `aria-pressed="false"`.
+  - Show the buttons on the page above the list, make clicking them change the filter, and style the pressed button
+    so it stands out.
+
+  Add tests.
+checks:
+  - npm test
+  - node --test ".cf-hidden/*.test.js"
+  - grep -qs -- "renderFilters" src/app.js
+  - grep -qs -- "aria-pressed" styles.css
+  - grep -rqs -- "setFilter" test
+notes: >
+  The UI change. No browser: the hidden test checks state and rendered HTML; the grep checks confirm the page is wired
+  and styled.

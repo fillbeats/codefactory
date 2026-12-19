@@ -1,0 +1,4 @@
+Transactions         10
+Income         8,459.99
+Expenses      -3,227.02
+Net            5,232.97

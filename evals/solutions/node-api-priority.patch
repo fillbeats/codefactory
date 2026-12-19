@@ -1,0 +1,142 @@
+diff --git a/src/routes/todos.js b/src/routes/todos.js
+index 7dea4ba..dfb0888 100644
+--- a/src/routes/todos.js
++++ b/src/routes/todos.js
+@@ -1,5 +1,5 @@
+ import { HttpError, readJson, sendEmpty, sendJson } from '../http-utils.js';
+-import { parseIntParam, validateTodoInput } from '../validate.js';
++import { parseIntParam, parsePriorityParam, validateTodoInput } from '../validate.js';
+ 
+ function parseId(params) {
+   const id = Number(params.id);
+@@ -15,9 +15,10 @@ function parseId(params) {
+ export function registerTodoRoutes(router, store) {
+   router.get('/todos', ({ res, query }) => {
+     const done = query.has('done') ? Boolean(query.get('done')) : undefined;
++    const priority = parsePriorityParam(query);
+     const limit = parseIntParam(query, 'limit', { min: 1, max: 100, fallback: 50 });
+     const offset = parseIntParam(query, 'offset', { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+-    sendJson(res, 200, store.list({ done, limit, offset }));
++    sendJson(res, 200, store.list({ done, priority, limit, offset }));
+   });
+ 
+   router.post('/todos', async ({ req, res }) => {
+diff --git a/src/store.js b/src/store.js
+index 222fbf1..2e57728 100644
+--- a/src/store.js
++++ b/src/store.js
+@@ -12,12 +12,13 @@ export class TodoStore {
+   }
+ 
+   /**
+-   * @param {{ done?: boolean, limit?: number, offset?: number }} [options]
++   * @param {{ done?: boolean, priority?: string, limit?: number, offset?: number }} [options]
+    * @returns {{ total: number, items: object[] }}
+    */
+-  list({ done, limit = 50, offset = 0 } = {}) {
++  list({ done, priority, limit = 50, offset = 0 } = {}) {
+     let items = [...this.#items.values()];
+     if (done !== undefined) items = items.filter((todo) => todo.done === done);
++    if (priority !== undefined) items = items.filter((todo) => todo.priority === priority);
+     return { total: items.length, items: items.slice(offset, offset + limit).map((todo) => ({ ...todo })) };
+   }
+ 
+@@ -26,9 +27,9 @@ export class TodoStore {
+     return todo ? { ...todo } : null;
+   }
+ 
+-  create({ title, done = false }) {
++  create({ title, done = false, priority = 'normal' }) {
+     const now = this.#now().toISOString();
+-    const todo = { id: this.#nextId++, title, done, createdAt: now, updatedAt: now };
++    const todo = { id: this.#nextId++, title, done, priority, createdAt: now, updatedAt: now };
+     this.#items.set(todo.id, todo);
+     return { ...todo };
+   }
+diff --git a/src/validate.js b/src/validate.js
+index ef1724a..fa9d901 100644
+--- a/src/validate.js
++++ b/src/validate.js
+@@ -1,13 +1,14 @@
+ import { HttpError } from './http-utils.js';
+ 
+ export const MAX_TITLE_LENGTH = 200;
+-const TODO_FIELDS = new Set(['title', 'done']);
++export const PRIORITIES = ['low', 'normal', 'high'];
++const TODO_FIELDS = new Set(['title', 'done', 'priority']);
+ 
+ /**
+  * Validate a todo from a request body.
+  * @param {unknown} body
+  * @param {{ partial?: boolean }} [options] partial: true for updates, where every field is optional
+- * @returns {{ title?: string, done?: boolean }}
++ * @returns {{ title?: string, done?: boolean, priority?: string }}
+  */
+ export function validateTodoInput(body, { partial = false } = {}) {
+   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+@@ -35,6 +36,13 @@ export function validateTodoInput(body, { partial = false } = {}) {
+     result.done = body.done;
+   }
+ 
++  if ('priority' in body) {
++    if (!PRIORITIES.includes(body.priority)) {
++      throw new HttpError(400, `priority must be one of: ${PRIORITIES.join(', ')}`);
++    }
++    result.priority = body.priority;
++  }
++
+   if (partial && Object.keys(result).length === 0) {
+     throw new HttpError(400, 'nothing to update');
+   }
+@@ -56,3 +64,14 @@ export function parseIntParam(query, name, { min, max, fallback }) {
+   }
+   return value;
+ }
++
++/**
++ * Read the priority filter. Missing gives undefined.
++ * @param {URLSearchParams} query
++ */
++export function parsePriorityParam(query) {
++  const raw = query.get('priority');
++  if (raw === null || raw === '') return undefined;
++  if (!PRIORITIES.includes(raw)) throw new HttpError(400, `priority must be one of: ${PRIORITIES.join(', ')}`);
++  return raw;
++}
+diff --git a/test/todos.test.js b/test/todos.test.js
+index 74456a6..68548fa 100644
+--- a/test/todos.test.js
++++ b/test/todos.test.js
+@@ -22,6 +22,7 @@ describe('/todos', () => {
+       id: 1,
+       title: 'Buy milk',
+       done: false,
++      priority: 'normal',
+       createdAt: '2025-01-01T00:00:00.000Z',
+       updatedAt: '2025-01-01T00:00:00.000Z',
+     });
+@@ -76,6 +77,24 @@ describe('/todos', () => {
+     );
+   });
+ 
++  test('accepts, updates and filters by priority', async () => {
++    const created = await request(server.baseUrl, 'POST', '/todos', { title: 'a', priority: 'high' });
++    assert.equal(created.body.priority, 'high');
++    store.create({ title: 'b' });
++    const patched = await request(server.baseUrl, 'PATCH', '/todos/2', { priority: 'low' });
++    assert.equal(patched.body.priority, 'low');
++    const high = await request(server.baseUrl, 'GET', '/todos?priority=high');
++    assert.deepEqual(
++      high.body.items.map((t) => t.title),
++      ['a'],
++    );
++  });
++
++  test('rejects an unknown priority', async () => {
++    const res = await request(server.baseUrl, 'POST', '/todos', { title: 'a', priority: 'urgent' });
++    assert.equal(res.status, 400);
++  });
++
+   test('gets, updates and deletes a todo', async () => {
+     const { id } = store.create({ title: 'a' });
+ 

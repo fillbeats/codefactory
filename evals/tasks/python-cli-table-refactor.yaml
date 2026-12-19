@@ -1,0 +1,23 @@
+id: python-cli-table-refactor
+fixture: python-cli
+kind: refactor
+expect: changes
+max_minutes: 20
+prompt: |
+  `ledger/report.py` builds its tables with copies of the same column-width and alignment code. Move that code into
+  one function and use it for both tables that have column headers (the `by-category` and `filter` output).
+
+  - Put it in a new module, `ledger/table.py`, as `format_table(headers, rows, right_align=())`.
+  - `headers` is a list of strings, `rows` a list of lists of strings, and `right_align` a collection of column
+    indexes to right-align; other columns are left-aligned.
+  - It returns the table as one string without a trailing newline: the header line, a line of dashes under each
+    column, then one line per row, with columns separated by two spaces.
+
+  This is a refactor: the output of every command must stay exactly the same, and the existing tests must keep
+  passing.
+checks:
+  - python -m unittest discover -s tests -t .
+  - python -m unittest discover -s .cf-hidden
+notes: >
+  The hidden test compares every command's output with golden files captured from the original fixture, and calls
+  format_table directly.

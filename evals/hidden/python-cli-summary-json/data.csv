@@ -1,0 +1,5 @@
+date,description,category,amount
+2024-05-01,Salary,income,"$3,000.00"
+2024-05-02,Groceries,groceries,-1234.56
+2024-05-03,Bonus,income,250.5
+2024-05-04,Bus,transport,-2.40

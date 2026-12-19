@@ -1,0 +1,164 @@
+diff --git a/index.html b/index.html
+index 2471717..918fbe3 100644
+--- a/index.html
++++ b/index.html
+@@ -14,6 +14,7 @@
+         <input id="item-name" name="item" type="text" placeholder="Add an item" maxlength="80" required />
+         <button type="submit" class="primary">Add</button>
+       </form>
++      <div id="filters" class="filters" role="group" aria-label="Show"></div>
+       <ul id="list" class="list" aria-live="polite"></ul>
+       <footer id="footer" class="footer"></footer>
+     </main>
+diff --git a/src/app.js b/src/app.js
+index 5fc14dc..77d7e93 100644
+--- a/src/app.js
++++ b/src/app.js
+@@ -1,16 +1,18 @@
+-import { renderFooter, renderList } from './render.js';
+-import { addItem, clearDone, removeItem, toggleItem, visibleItems } from './state.js';
++import { renderFilters, renderFooter, renderList } from './render.js';
++import { addItem, clearDone, removeItem, setFilter, toggleItem, visibleItems } from './state.js';
+ import { loadState, saveState } from './storage.js';
+ 
+ const storage = globalThis.localStorage;
+ const form = document.querySelector('#add-form');
+ const input = form.querySelector('input[name="item"]');
++const filters = document.querySelector('#filters');
+ const list = document.querySelector('#list');
+ const footer = document.querySelector('#footer');
+ 
+ let state = loadState(storage);
+ 
+ function render() {
++  filters.innerHTML = renderFilters(state.filter);
+   list.innerHTML = renderList(visibleItems(state));
+   footer.innerHTML = renderFooter(state);
+ }
+@@ -37,6 +39,11 @@ list.addEventListener('click', (event) => {
+   if (target.dataset.action === 'remove') update(removeItem(state, id));
+ });
+ 
++filters.addEventListener('click', (event) => {
++  const button = event.target.closest('[data-filter]');
++  if (button) update(setFilter(state, button.dataset.filter));
++});
++
+ footer.addEventListener('click', (event) => {
+   if (event.target.closest('[data-action="clear-done"]')) update(clearDone(state));
+ });
+diff --git a/src/render.js b/src/render.js
+index 0b06a3a..907c2c0 100644
+--- a/src/render.js
++++ b/src/render.js
+@@ -28,3 +28,15 @@ export function renderFooter(state) {
+   const clear = done > 0 ? '<button type="button" data-action="clear-done">Clear done</button>' : '';
+   return `<span class="count">${label}</span>${clear}`;
+ }
++
++const FILTER_LABELS = { all: 'All', active: 'Active', done: 'Done' };
++
++/** The filter buttons; the current one is pressed. */
++export function renderFilters(current) {
++  return Object.entries(FILTER_LABELS)
++    .map(
++      ([filter, label]) =>
++        `<button type="button" data-filter="${filter}" aria-pressed="${filter === current}">${label}</button>`,
++    )
++    .join('');
++}
+diff --git a/src/state.js b/src/state.js
+index 455c33a..9f0e4c1 100644
+--- a/src/state.js
++++ b/src/state.js
+@@ -1,15 +1,17 @@
+ /**
+  * Shopping list state. Every function returns a new state and leaves its input unchanged.
+  * @typedef {{ id: number, name: string, done: boolean }} Item
+- * @typedef {{ items: Item[], nextId: number }} State
++ * @typedef {'all' | 'active' | 'done'} Filter
++ * @typedef {{ items: Item[], nextId: number, filter: Filter }} State
+  */
+ 
+ export const MAX_NAME_LENGTH = 80;
++export const FILTERS = ['all', 'active', 'done'];
+ 
+ /** @param {Item[]} [items] @returns {State} */
+ export function createState(items = []) {
+   const nextId = items.reduce((max, item) => Math.max(max, item.id), 0) + 1;
+-  return { items: items.map((item) => ({ ...item })), nextId };
++  return { items: items.map((item) => ({ ...item })), nextId, filter: 'all' };
+ }
+ 
+ /** Add an item. Blank names are ignored; names are trimmed and cut to MAX_NAME_LENGTH. */
+@@ -38,8 +40,16 @@ export function clearDone(state) {
+   return { ...state, items: state.items.filter((item) => !item.done) };
+ }
+ 
+-/** The items to show in the list. */
++/** Show all items, only those not done ("active"), or only done ones. Unknown filters are ignored. */
++export function setFilter(state, filter) {
++  if (!FILTERS.includes(filter)) return state;
++  return { ...state, filter };
++}
++
++/** The items to show in the list, given the current filter. */
+ export function visibleItems(state) {
++  if (state.filter === 'active') return state.items.filter((item) => !item.done);
++  if (state.filter === 'done') return state.items.filter((item) => item.done);
+   return state.items;
+ }
+ 
+diff --git a/styles.css b/styles.css
+index 7375aee..07764ab 100644
+--- a/styles.css
++++ b/styles.css
+@@ -68,6 +68,18 @@ button.primary {
+   color: var(--color-primary-text);
+ }
+ 
++.filters {
++  display: flex;
++  gap: 0.5rem;
++  margin-top: var(--space);
++}
++
++.filters button[aria-pressed="true"] {
++  background: var(--color-primary);
++  border-color: var(--color-primary);
++  color: var(--color-primary-text);
++}
++
+ .list {
+   list-style: none;
+   margin: var(--space) 0;
+diff --git a/test/filters.test.js b/test/filters.test.js
+new file mode 100644
+index 0000000..df2ed02
+--- /dev/null
++++ b/test/filters.test.js
+@@ -0,0 +1,24 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++import { renderFilters } from '../src/render.js';
++import { addItem, createState, setFilter, toggleItem, visibleItems } from '../src/state.js';
++
++test('setFilter changes the visible items', () => {
++  const state = toggleItem(addItem(addItem(createState(), 'a'), 'b'), 1);
++  assert.equal(state.filter, 'all');
++  assert.deepEqual(
++    visibleItems(setFilter(state, 'active')).map((i) => i.name),
++    ['b'],
++  );
++  assert.deepEqual(
++    visibleItems(setFilter(state, 'done')).map((i) => i.name),
++    ['a'],
++  );
++});
++
++test('renderFilters presses the current button', () => {
++  const html = renderFilters('done');
++  assert.match(html, /data-filter="done" aria-pressed="true"/);
++  assert.match(html, /data-filter="all" aria-pressed="false"/);
++});

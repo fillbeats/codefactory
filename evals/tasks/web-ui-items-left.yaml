@@ -1,0 +1,13 @@
+id: web-ui-items-left
+fixture: web-ui
+kind: ui
+expect: changes
+max_minutes: 10
+prompt: |
+  The footer shows the total number of items on the list. Change it to show how many are still to buy (not done):
+  "0 items left", "1 item left", "2 items left". Keep the "Clear done" button as it is, and update the tests.
+checks:
+  - npm test
+  - node --test ".cf-hidden/*.test.js"
+notes: >
+  A small, well-specified change; a good baseline for cost and time.

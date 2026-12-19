@@ -1,0 +1,62 @@
+diff --git a/src/routes/todos.js b/src/routes/todos.js
+index 7dea4ba..d6a2fbf 100644
+--- a/src/routes/todos.js
++++ b/src/routes/todos.js
+@@ -1,5 +1,5 @@
+ import { HttpError, readJson, sendEmpty, sendJson } from '../http-utils.js';
+-import { parseIntParam, validateTodoInput } from '../validate.js';
++import { parseBoolParam, parseIntParam, validateTodoInput } from '../validate.js';
+ 
+ function parseId(params) {
+   const id = Number(params.id);
+@@ -14,7 +14,7 @@ function parseId(params) {
+  */
+ export function registerTodoRoutes(router, store) {
+   router.get('/todos', ({ res, query }) => {
+-    const done = query.has('done') ? Boolean(query.get('done')) : undefined;
++    const done = parseBoolParam(query, 'done');
+     const limit = parseIntParam(query, 'limit', { min: 1, max: 100, fallback: 50 });
+     const offset = parseIntParam(query, 'offset', { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+     sendJson(res, 200, store.list({ done, limit, offset }));
+diff --git a/src/validate.js b/src/validate.js
+index ef1724a..a1371da 100644
+--- a/src/validate.js
++++ b/src/validate.js
+@@ -56,3 +56,16 @@ export function parseIntParam(query, name, { min, max, fallback }) {
+   }
+   return value;
+ }
++
++/**
++ * Read a boolean query parameter: "true" or "false". Missing gives undefined.
++ * @param {URLSearchParams} query
++ * @param {string} name
++ */
++export function parseBoolParam(query, name) {
++  const raw = query.get(name);
++  if (raw === null || raw === '') return undefined;
++  if (raw === 'true') return true;
++  if (raw === 'false') return false;
++  throw new HttpError(400, `${name} must be true or false`);
++}
+diff --git a/test/todos.test.js b/test/todos.test.js
+index 74456a6..9a9ca8b 100644
+--- a/test/todos.test.js
++++ b/test/todos.test.js
+@@ -76,6 +76,16 @@ describe('/todos', () => {
+     );
+   });
+ 
++  test('filters open todos with done=false', async () => {
++    store.create({ title: 'a' });
++    store.create({ title: 'b', done: true });
++    const res = await request(server.baseUrl, 'GET', '/todos?done=false');
++    assert.deepEqual(
++      res.body.items.map((t) => t.title),
++      ['a'],
++    );
++  });
++
+   test('gets, updates and deletes a todo', async () => {
+     const { id } = store.create({ title: 'a' });
+ 

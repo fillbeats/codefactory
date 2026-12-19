@@ -1,0 +1,9 @@
+Category       Count      Total
+-------------  -----  ---------
+housing            2  -2,900.00
+groceries          2    -202.42
+utilities          1     -96.10
+entertainment      1     -24.00
+eating out         1      -4.50
+shopping           1      59.99
+income             2   8,400.00

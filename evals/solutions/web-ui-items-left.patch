@@ -1,0 +1,33 @@
+diff --git a/src/render.js b/src/render.js
+index 0b06a3a..20ebc9a 100644
+--- a/src/render.js
++++ b/src/render.js
+@@ -24,7 +24,8 @@ export function renderList(items) {
+ 
+ export function renderFooter(state) {
+   const { total, done } = counts(state);
+-  const label = `${total} ${total === 1 ? 'item' : 'items'}`;
++  const left = total - done;
++  const label = `${left} ${left === 1 ? 'item' : 'items'} left`;
+   const clear = done > 0 ? '<button type="button" data-action="clear-done">Clear done</button>' : '';
+   return `<span class="count">${label}</span>${clear}`;
+ }
+diff --git a/test/render.test.js b/test/render.test.js
+index e04ec8a..33ead33 100644
+--- a/test/render.test.js
++++ b/test/render.test.js
+@@ -20,10 +20,11 @@ test('renderList shows an empty message', () => {
+   assert.match(renderList([]), /class="empty"/);
+ });
+ 
+-test('renderFooter counts items and offers to clear done ones', () => {
++test('renderFooter counts items left and offers to clear done ones', () => {
+   let state = addItem(addItem(createState(), 'a'), 'b');
+-  assert.equal(renderFooter(state), '<span class="count">2 items</span>');
++  assert.equal(renderFooter(state), '<span class="count">2 items left</span>');
+   state = toggleItem(state, 1);
++  assert.match(renderFooter(state), />1 item left</);
+   assert.match(renderFooter(state), /data-action="clear-done"/);
+-  assert.match(renderFooter(addItem(createState(), 'a')), />1 item</);
++  assert.match(renderFooter(toggleItem(state, 2)), />0 items left</);
+ });
