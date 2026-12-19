@@ -80,6 +80,10 @@ class AgentWorkspace(Protocol):
         """Run a shell command. ``cwd`` defaults to ``workdir``."""
         ...
 
+    async def download(self, path: str) -> bytes:
+        """Read a file at an absolute path in the sandbox."""
+        ...
+
 
 class AgentSession(Protocol):
     """One agent run in one sandbox. ``start`` once, consume ``events`` while awaiting ``wait``, then ``close``."""

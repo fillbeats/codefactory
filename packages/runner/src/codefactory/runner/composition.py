@@ -1,13 +1,14 @@
 """The composition root: a ready-to-use TaskRunner from settings (WS1-R2; brief §4.7 via ``cf run`` / ``cf eval``).
 
-Wires WS-2's ``DockerSandboxProvider`` and ``repo_source_for``, the OpenHands engine, profiles, sinks and the local
-artifact store. Tests pass their own ``sandboxes`` and ``repo_sources``.
+Wires WS-2's ``DockerSandboxProvider``, the repo sources (``RepoSources`` with Superfill's broker when
+``CF_SUPERFILL_URL`` and ``CF_INTERNAL_SERVICE_TOKEN`` are set, else ``repo_source_for``: local paths only), the
+OpenHands engine, profiles, sinks and the local artifact store. Tests pass their own ``sandboxes`` and ``repo_sources``.
 """
 
 from __future__ import annotations
 
 from codefactory.core import Settings
-from codefactory.repo import repo_source_for
+from codefactory.repo import RepoSources, SuperfillBroker, repo_source_for
 from codefactory.runner.artifacts import LocalArtifactStore
 from codefactory.runner.ports import RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
@@ -34,7 +35,7 @@ def build_task_runner(
     if sandboxes is None:
         sandboxes = DockerSandboxProvider()
     if repo_sources is None:
-        repo_sources = repo_source_for
+        repo_sources = default_repo_sources(settings)
     artifacts = LocalArtifactStore(settings.artifacts_dir)
     sinks: list[EventSink] = [JsonlSink(artifacts)]
     if console:
@@ -50,3 +51,10 @@ def build_task_runner(
         owner=owner,
         keep_sandbox=keep_sandbox,
     )
+
+
+def default_repo_sources(settings: Settings) -> RepoSourceFactory:
+    """GitHub and local sources when Superfill's broker is configured; local sources only otherwise."""
+    if settings.superfill_url and settings.internal_service_token is not None:
+        return RepoSources(SuperfillBroker.from_settings(settings), git_url=settings.github_git_url)
+    return repo_source_for

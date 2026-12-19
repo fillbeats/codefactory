@@ -1,0 +1,151 @@
+"""The runner's delivery stage (brief 02 WS-G.4) and ``first_seq``, with fakes and real git in a local workspace."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from pydantic import SecretStr
+
+from codefactory.agent import AgentWorkspace
+from codefactory.agent.testing import Script
+from codefactory.contracts import Delivery, GitHubRepoSource, TaskEventKind, TaskSpec, TaskStatus
+from codefactory.core import Settings, new_id
+from codefactory.repo import AUTHOR_EMAIL, RepoSources, repo_source_for
+from codefactory.runner.composition import default_repo_sources
+
+from .fakes import Rig, make_rig
+
+
+def gh_spec(**kw: object) -> TaskSpec:
+    base: dict[str, object] = {
+        "id": new_id(),
+        "prompt": "Add a HELLO file",
+        "repo": GitHubRepoSource(repository="acme/web", user_id="u-1", connection_id="c-1"),
+        "profile": "test",
+        "checks": ["test -f HELLO.md"],
+        "delivery": Delivery(mode="pull_request"),
+    }
+    base.update(kw)
+    return TaskSpec.model_validate(base)
+
+
+async def write_hello(ws: AgentWorkspace) -> None:
+    await ws.upload(b"hello\n", f"{ws.workdir}/HELLO.md")
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(  # noqa: S603
+        ["git", *args],  # noqa: S607
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def stages(rig: Rig) -> list[str]:
+    return [str(e.data["stage"]) for e in rig.sink.events if e.kind is TaskEventKind.status and "stage" in e.data]
+
+
+async def test_succeeded_run_commits_and_bundles(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), branch="main")
+    spec = gh_spec()
+    result = await rig.runner.run(spec, check_files={".cf-hidden/check.sh": "exit 0\n"})
+
+    assert result.status is TaskStatus.succeeded, result.error
+    d = result.delivery
+    assert d is not None
+    assert d.branch == f"codefactory/add-a-hello-file-{spec.id.replace('-', '')[:8]}"
+    assert (d.base_branch, d.pushed, d.pr_url, d.bundle_artifact) == ("main", False, None, "delivery.bundle")
+    project = rig.local()
+    assert git(project, "rev-parse", f"{d.commit_sha}~1") == d.base_sha
+    assert git(project, "show", "--name-only", "--format=", d.commit_sha).splitlines() == ["HELLO.md"]
+    assert git(project, "log", "-1", "--format=%ae|%s", d.commit_sha) == f"{AUTHOR_EMAIL}|Add a HELLO file"
+
+    bundle = rig.artifacts_root / spec.id / "delivery.bundle"
+    assert bundle.read_bytes().startswith(b"# v")
+    assert bundle.stat().st_mode & 0o077 == 0, "the bundle is private to its owner"
+    heads = git(project, "bundle", "list-heads", str(bundle))
+    assert heads == f"{d.commit_sha} refs/heads/{d.branch}"
+    assert [s for s in stages(rig) if s in ("collecting", "committing", "committed")] == [
+        "collecting",
+        "committing",
+        "committed",
+    ]
+
+    stored = (rig.artifacts_root / spec.id / "result.json").read_text()
+    assert d.commit_sha in stored
+    seqs = [e.seq for e in rig.sink.events]
+    assert seqs == list(range(1, len(seqs) + 1))
+
+
+async def test_failed_checks_block_delivery(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), branch="main")
+    spec = gh_spec(checks=["false"])
+    result = await rig.runner.run(spec)
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "checks_failed"
+    assert result.delivery is None
+    assert not (rig.artifacts_root / spec.id / "delivery.bundle").exists()
+
+
+async def test_checks_may_be_optional_for_delivery(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), branch="main")
+    spec = gh_spec(checks=["false"], delivery=Delivery(mode="branch", require_checks_pass=False))
+    result = await rig.runner.run(spec)
+    assert result.status is TaskStatus.succeeded, result.error
+    assert [c.passed for c in result.checks] == [False]
+    assert result.delivery is not None
+
+
+async def test_no_changes_means_no_delivery(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(), branch="main")
+    result = await rig.runner.run(gh_spec())
+    assert result.error is not None and result.error.code == "no_changes"
+    assert result.delivery is None
+    assert "committing" not in stages(rig)
+
+
+async def test_custom_branch_and_message(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), branch="main")
+    spec = gh_spec(delivery=Delivery(mode="branch", branch="feature/hello", commit_message="Say hello\n\nBody."))
+    result = await rig.runner.run(spec)
+    assert result.delivery is not None and result.delivery.branch == "feature/hello"
+    assert git(rig.local(), "log", "-1", "--format=%B", result.delivery.commit_sha) == "Say hello\n\nBody."
+
+
+async def test_delivery_branch_must_not_be_the_base_branch(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), branch="main")
+    result = await rig.runner.run(gh_spec(delivery=Delivery(mode="branch", branch="main")))
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "bad_branch"
+    assert rig.sandboxes.alive == set()
+
+
+async def test_without_delivery_nothing_is_committed(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), branch="main")
+    result = await rig.runner.run(gh_spec(delivery=Delivery()))
+    assert result.status is TaskStatus.succeeded
+    assert result.delivery is None
+    assert git(rig.local(), "log", "--format=%s") == "codefactory: baseline"
+
+
+async def test_first_seq_continues_the_numbering(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), branch="main")
+    await rig.runner.run(gh_spec(), first_seq=42)
+    seqs = [e.seq for e in rig.sink.events]
+    assert seqs[0] == 42
+    assert seqs == list(range(42, 42 + len(seqs)))
+
+
+def test_composition_picks_repo_sources() -> None:
+    assert default_repo_sources(Settings(_env_file=None)) is repo_source_for  # type: ignore[call-arg]
+    configured = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        superfill_url="https://sf.test",
+        internal_service_token=SecretStr("svc"),
+        github_git_url="https://git.example",
+    )
+    sources = default_repo_sources(configured)
+    assert isinstance(sources, RepoSources) and sources.git_url == "https://git.example"

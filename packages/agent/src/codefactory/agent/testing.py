@@ -50,6 +50,12 @@ class LocalAgentWorkspace:
 
         await asyncio.to_thread(write)
 
+    async def download(self, path: str) -> bytes:
+        """Paths under ``sandbox_root`` map into ``root``; others are read where commands would have written them
+        (commands are only rewritten for ``sandbox_root``, so e.g. ``/tmp/x`` in a command is the host's)."""
+        local = self.local_path(path) if path.startswith(self._sandbox_root + "/") else Path(path)
+        return await asyncio.to_thread(local.read_bytes)
+
     async def execute(self, command: str, *, cwd: str | None = None, timeout_s: float = 600) -> CommandResult:
         self.commands.append(command)
         local_cwd = self.local_path(cwd or self._workdir)

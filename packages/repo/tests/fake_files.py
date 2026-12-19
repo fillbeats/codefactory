@@ -24,6 +24,7 @@ class LocalFiles:
         self._workdir = workdir
         self.uploads: list[str] = []
         self.commands: list[str] = []
+        self.downloads: list[str] = []
 
     @property
     def workdir(self) -> str:
@@ -39,6 +40,10 @@ class LocalFiles:
             target.write_bytes(data)
 
         await asyncio.to_thread(write)
+
+    async def download(self, path: str) -> bytes:
+        self.downloads.append(path)
+        return await asyncio.to_thread(Path(path).read_bytes)
 
     async def execute(self, command: str, *, cwd: str | None = None, timeout_s: float = 600) -> Outcome:
         self.commands.append(command)

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import tempfile
 import threading
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -148,6 +149,22 @@ class RemoteAgentWorkspace:
         result = await asyncio.to_thread(self._remote.file_upload, source, destination)
         if not result.success:
             raise AgentError("upload_failed", f"Could not copy a file into the sandbox ({destination}).")
+
+    async def download(self, path: str) -> bytes:
+        def fetch() -> bytes:
+            # The SDK only downloads to a local file: use a private temporary one and always remove it.
+            handle, name = tempfile.mkstemp(prefix="cf-download-")
+            os.close(handle)
+            local = Path(name)
+            try:
+                result = self._remote.file_download(path, local)
+                if not result.success:
+                    raise AgentError("download_failed", f"Could not copy a file out of the sandbox ({path}).")
+                return local.read_bytes()
+            finally:
+                local.unlink(missing_ok=True)
+
+        return await asyncio.to_thread(fetch)
 
     async def execute(self, command: str, *, cwd: str | None = None, timeout_s: float = 600) -> CommandResult:
         r = await asyncio.to_thread(self._remote.execute_command, command, cwd or self._workdir, timeout_s)
