@@ -14,6 +14,8 @@ with ``loop.call_soon_threadsafe``. Findings from the M5a spike that shape this 
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import threading
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -21,6 +23,8 @@ from datetime import UTC, datetime
 from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Any
+
+os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")  # the SDK prints a banner on import otherwise
 
 from openhands.sdk import Agent, Conversation
 from openhands.sdk.conversation.exceptions import ConversationRunError
@@ -43,6 +47,19 @@ from codefactory.core import (
 )
 
 log = get_logger(__name__)
+
+
+def _quiet_sdk_logging() -> None:
+    """The SDK logs every step at INFO through a handler on the root logger, which would interleave with the
+    console view. Its own loggers drop to WARNING; ours are untouched. ``LOG_LEVEL=DEBUG`` keeps them verbose."""
+    if os.environ.get("LOG_LEVEL", "").upper() == "DEBUG":
+        return
+    for name in [n for n in logging.root.manager.loggerDict if n == "openhands" or n.startswith("openhands.")]:
+        logging.getLogger(name).setLevel(logging.WARNING)
+    logging.getLogger("openhands").setLevel(logging.WARNING)
+
+
+_quiet_sdk_logging()
 
 SDK_DIST = "openhands-sdk"
 # How long close() waits for the run thread after interrupting it, before giving up on it (it is a daemon thread

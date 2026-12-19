@@ -151,16 +151,15 @@ def test_build_task_runner_wires_sinks_and_options(tmp_path: Path) -> None:
     assert [type(s).__name__ for s in with_console._sinks] == ["ConsoleSink", "JsonlSink"]  # pyright: ignore[reportPrivateUsage]
 
 
-def test_build_task_runner_names_a_missing_component(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import codefactory.runner.composition as composition
+def test_build_task_runner_defaults_to_the_docker_provider_and_repo_sources(tmp_path: Path) -> None:
     from codefactory.core import Settings
+    from codefactory.repo import repo_source_for
+    from codefactory.runner import build_task_runner
+    from codefactory.sandbox import DockerSandboxProvider
 
-    def missing(module: str, name: str, provided_by: str) -> object:
-        raise ConfigError("component_missing", f"needs {module}.{name} ({provided_by})")
-
-    monkeypatch.setattr(composition, "_load", missing)
-    with pytest.raises(ConfigError, match="DockerSandboxProvider"):
-        composition.build_task_runner(Settings(artifacts_dir=tmp_path), console=False)
+    runner = build_task_runner(Settings(artifacts_dir=tmp_path), console=False)  # Docker is contacted on first use
+    assert isinstance(runner._sandboxes, DockerSandboxProvider)  # pyright: ignore[reportPrivateUsage]
+    assert runner._repo_sources is repo_source_for  # pyright: ignore[reportPrivateUsage]
 
 
 def test_profile_store_list(tmp_path: Path) -> None:

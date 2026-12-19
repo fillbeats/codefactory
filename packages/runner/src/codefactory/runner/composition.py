@@ -1,31 +1,19 @@
 """The composition root: a ready-to-use TaskRunner from settings (WS1-R2; brief §4.7 via ``cf run`` / ``cf eval``).
 
-The Docker provider (``codefactory.sandbox``) and the repo sources (``codefactory.repo``) are WS-2's. Until their code
-is merged they are found by name at call time, so this module imports and type-checks without them, and fails with
-a clear ``ConfigError`` naming the missing component. Tests pass their own ``sandboxes`` and ``repo_sources``.
+Wires WS-2's ``DockerSandboxProvider`` and ``repo_source_for``, the OpenHands engine, profiles, sinks and the local
+artifact store. Tests pass their own ``sandboxes`` and ``repo_sources``.
 """
 
 from __future__ import annotations
 
-import importlib
-from typing import cast
-
-from codefactory.core import ConfigError, Settings
+from codefactory.core import Settings
+from codefactory.repo import repo_source_for
 from codefactory.runner.artifacts import LocalArtifactStore
 from codefactory.runner.ports import RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
 from codefactory.runner.runner import TaskRunner
 from codefactory.runner.sinks import ConsoleSink, EventSink, JsonlSink
-
-
-def _load(module: str, name: str, provided_by: str) -> object:
-    try:
-        return getattr(importlib.import_module(module), name)
-    except (ImportError, AttributeError) as error:
-        raise ConfigError(
-            "component_missing",
-            f"Running tasks needs {module}.{name} ({provided_by}), which is not available in this installation yet.",
-        ) from error
+from codefactory.sandbox import DockerSandboxProvider
 
 
 def build_task_runner(
@@ -44,10 +32,9 @@ def build_task_runner(
     from codefactory.agent.openhands_engine import OpenHandsEngine  # loads the SDK only when a runner is built
 
     if sandboxes is None:
-        provider_cls = _load("codefactory.sandbox", "DockerSandboxProvider", "WS-2 M3b")
-        sandboxes = cast(SandboxProvider, cast(type, provider_cls)())
+        sandboxes = DockerSandboxProvider()
     if repo_sources is None:
-        repo_sources = cast(RepoSourceFactory, _load("codefactory.repo", "repo_source_for", "WS-2 M4"))
+        repo_sources = repo_source_for
     artifacts = LocalArtifactStore(settings.artifacts_dir)
     sinks: list[EventSink] = [JsonlSink(artifacts)]
     if console:

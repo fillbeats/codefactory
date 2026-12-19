@@ -182,7 +182,8 @@ def test_cli_exit_codes(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None
     assert "Unknown profile" in bad_profile.stderr
 
 
-def test_cli_reports_missing_components_as_config_errors(isolated: Path) -> None:
+def test_cli_reports_missing_components_as_config_errors(isolated: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr("codefactory.runner.ProfileStore")  # real services, as if WS-3's runner were not installed
     result = CliRunner().invoke(cli_main.app, ["run", "--repo", str(isolated), "--task", "x"])
     assert result.exit_code == 2
     assert "codefactory.runner.ProfileStore" in result.stderr

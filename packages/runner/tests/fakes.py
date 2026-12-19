@@ -11,10 +11,10 @@ from typing import Any
 
 from pydantic import SecretStr
 
-from codefactory.agent import AgentWorkspace
 from codefactory.agent.testing import LocalAgentWorkspace, Script, ScriptedAgentEngine
 from codefactory.contracts import RepoSourceSpec, SandboxHandle, SandboxSpec, TaskEvent
 from codefactory.core import SandboxError, Settings
+from codefactory.repo import SandboxFiles
 from codefactory.runner import (
     JsonlSink,
     LocalArtifactStore,
@@ -68,12 +68,12 @@ class FakeSandboxProvider:
 
 
 class FakeRepoSource:
-    """Writes fixture files into the workspace and makes the baseline commit, as WS-2's LocalRepoSource will."""
+    """Writes fixture files into the workspace and makes the baseline commit, as WS-2's LocalRepoSource does."""
 
     def __init__(self, files: Mapping[str, str]) -> None:
         self.files = files
 
-    async def materialize(self, target: AgentWorkspace, *, workdir: str) -> RepoBaseline:
+    async def materialize(self, target: SandboxFiles, *, workdir: str) -> RepoBaseline:
         for rel, text in self.files.items():
             await target.upload(text.encode(), f"{workdir}/{rel}")
         r = await target.execute(
@@ -81,7 +81,7 @@ class FakeRepoSource:
             "-m 'codefactory: baseline' --no-verify && git rev-parse HEAD"
         )
         assert r.exit_code == 0, r.stderr
-        return RepoBaseline(workdir=workdir, baseline_sha=r.stdout.strip().splitlines()[-1])
+        return RepoBaseline(workdir=workdir, baseline_sha=r.stdout.strip().splitlines()[-1], had_git=False)
 
 
 @dataclass

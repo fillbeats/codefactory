@@ -96,7 +96,8 @@ def test_doctor_exit_code_reflects_failures(services: FakeServices) -> None:
     assert "CF_VIZHI_BASE_URL and CF_VIZHI_API_KEY not set" in result.stdout
 
 
-def test_missing_components_name_the_owner() -> None:
-    result = invoke("profiles")  # real services: codefactory.runner has no ProfileStore yet
+def test_missing_components_name_the_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr("codefactory.runner.ProfileStore")  # real services, as if WS-3's runner were not installed
+    result = invoke("profiles")
     assert result.exit_code == 2
     assert "WS-3" in result.stderr
