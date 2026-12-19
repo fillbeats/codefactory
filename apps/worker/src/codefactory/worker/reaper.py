@@ -1,0 +1,120 @@
+"""The reaper (ARCHITECTURE.md §2, component 14): cleans up after crashes and forgotten tasks.
+
+Each sweep:
+- destroys sandboxes past their expiry (found by labels, so sandboxes of crashed workers are found too);
+- retries or fails jobs whose worker died (lease ran out);
+- cancels tasks that waited for approval longer than ``approval_ttl`` and drops their bundles.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from dataclasses import dataclass, field
+from datetime import timedelta
+
+from codefactory.contracts import ErrorInfo, TaskEventKind, TaskStatus
+from codefactory.core import Clock, SystemClock, get_logger
+from codefactory.store import TaskStore
+from codefactory.worker.events import TaskEvents
+from codefactory.worker.ports import Deliverer, SandboxSweeper
+
+log = get_logger(__name__)
+
+
+@dataclass(slots=True)
+class SweepReport:
+    sandboxes_destroyed: list[str] = field(default_factory=lambda: [])
+    jobs_requeued: list[str] = field(default_factory=lambda: [])
+    tasks_failed: list[str] = field(default_factory=lambda: [])
+    approvals_expired: list[str] = field(default_factory=lambda: [])
+
+
+class Reaper:
+    def __init__(
+        self,
+        *,
+        store: TaskStore,
+        sandboxes: SandboxSweeper | None,
+        deliverer: Deliverer | None,
+        approval_ttl: timedelta,
+        max_run_attempts: int = 2,
+        max_deliver_attempts: int = 5,
+        clock: Clock | None = None,
+    ) -> None:
+        self._store = store
+        self._sandboxes = sandboxes
+        self._deliverer = deliverer
+        self._approval_ttl = approval_ttl
+        self._max = {"run": max_run_attempts, "deliver": max_deliver_attempts}
+        self._clock = clock or SystemClock()
+
+    async def run_forever(self, stop: asyncio.Event, *, interval_s: float = 60.0) -> None:
+        while not stop.is_set():
+            try:
+                await self.sweep()
+            except Exception:
+                log.exception("reaper_sweep_failed")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=interval_s)
+
+    async def sweep(self) -> SweepReport:
+        report = SweepReport()
+        await self._sandboxes_past_expiry(report)
+        await self._orphaned_jobs(report)
+        await self._stale_approvals(report)
+        if report.sandboxes_destroyed or report.jobs_requeued or report.tasks_failed or report.approvals_expired:
+            log.info(
+                "reaper_swept",
+                sandboxes=len(report.sandboxes_destroyed),
+                requeued=len(report.jobs_requeued),
+                failed=len(report.tasks_failed),
+                approvals=len(report.approvals_expired),
+            )
+        return report
+
+    async def _sandboxes_past_expiry(self, report: SweepReport) -> None:
+        if self._sandboxes is None:
+            return
+        now = self._clock.now()
+        for info in await self._sandboxes.list():
+            if info.is_expired(now):
+                try:
+                    await self._sandboxes.destroy(info.id)
+                    report.sandboxes_destroyed.append(info.id)
+                except Exception as error:
+                    log.warning("reaper_destroy_failed", sandbox_id=info.id[:12], error=type(error).__name__)
+
+    async def _orphaned_jobs(self, report: SweepReport) -> None:
+        for job in await self._store.expired_jobs():
+            events = TaskEvents(self._store, job.task_id, self._clock)
+            record = await self._store.get_task(job.task_id)
+            if record is None or record.status.is_terminal:
+                await self._store.drop_job(job.id)
+                continue
+            if job.attempts < self._max[job.kind]:
+                if job.kind == "run":
+                    await self._store.update_task(job.task_id, status=TaskStatus.queued, clear_error=True)
+                await self._store.requeue_job(job.id, retry_in_s=10)
+                await events.emit(TaskEventKind.status, "The worker stopped responding; trying again", {"retry": True})
+                report.jobs_requeued.append(job.task_id)
+            else:
+                error = ErrorInfo(code="worker_lost", message="The task was interrupted too many times.")
+                await self._store.update_task(job.task_id, status=TaskStatus.failed, error=error)
+                await self._store.drop_job(job.id)
+                await events.status(TaskStatus.failed, error.message, code=error.code)
+                report.tasks_failed.append(job.task_id)
+
+    async def _stale_approvals(self, report: SweepReport) -> None:
+        older_than = self._clock.now() - self._approval_ttl
+        for record in await self._store.stale_approvals(older_than=older_than):
+            updated = await self._store.request_cancel(record.id)
+            if updated.status is not TaskStatus.cancelled:
+                continue
+            await TaskEvents(self._store, record.id, self._clock).status(
+                TaskStatus.cancelled, "Nobody approved the change in time; it was not pushed"
+            )
+            if self._deliverer is not None:
+                with contextlib.suppress(Exception):
+                    await self._deliverer.discard(record)
+            report.approvals_expired.append(record.id)

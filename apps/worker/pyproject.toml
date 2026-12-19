@@ -12,6 +12,7 @@ dependencies = [
     "codefactory-repo",
     "codefactory-modelproxy",
     "pydantic>=2.11",
+    "cryptography>=44",
 ]
 
 [build-system]

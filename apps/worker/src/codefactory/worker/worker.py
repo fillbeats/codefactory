@@ -1,0 +1,298 @@
+"""The worker: claims jobs from the store and carries each task through its lifecycle (ARCHITECTURE.md §4).
+
+One worker runs up to ``slots`` jobs at once. Per job it holds a lease and renews it; a worker that loses its lease
+stops touching that task (another worker or the reaper owns it now). A ``run`` job runs the ``TaskRunner``; a
+``deliver`` job pushes the approved change. On shutdown, running jobs are stopped and handed back to the queue, so a
+deploy never turns a user's task into ``cancelled``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from codefactory.contracts import ErrorInfo, RunResult, TaskEventKind, TaskRecord, TaskStatus
+from codefactory.core import Clock, CodeFactoryError, SystemClock, get_logger, log_context
+from codefactory.store import Job, TaskStore
+from codefactory.worker.events import StoreEventSink, TaskEvents
+from codefactory.worker.ports import Deliverer, RunnerFactory
+from codefactory.worker.vault import Vault
+
+log = get_logger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerConfig:
+    worker_id: str
+    slots: int = 2
+    per_user_running: int = 1
+    lease_s: float = 60.0
+    poll_s: float = 2.0
+    cancel_poll_s: float = 2.0
+    max_run_attempts: int = 2
+    max_deliver_attempts: int = 5
+    deliver_retry_s: float = 30.0
+
+
+class _LeaseLost(Exception):
+    pass
+
+
+async def _wait(event: asyncio.Event) -> None:
+    await event.wait()
+
+
+class Worker:
+    def __init__(
+        self,
+        *,
+        store: TaskStore,
+        runner_factory: RunnerFactory,
+        deliverer: Deliverer,
+        config: WorkerConfig,
+        vault: Vault | None = None,
+        clock: Clock | None = None,
+    ) -> None:
+        self._store = store
+        self._runner_factory = runner_factory
+        self._deliverer = deliverer
+        self._config = config
+        self._vault = vault
+        self._clock = clock or SystemClock()
+        self._shutdown = asyncio.Event()
+
+    # ------------------------------------------------------------------------------------------------ loop
+
+    async def run_forever(self, stop: asyncio.Event) -> None:
+        """Claim and run jobs until ``stop`` is set, then hand running jobs back and return."""
+        running: set[asyncio.Task[None]] = set()
+        log.info("worker_started", worker_id=self._config.worker_id, slots=self._config.slots)
+        try:
+            while not stop.is_set():
+                job = None
+                if len(running) < self._config.slots:
+                    try:
+                        job = await self._claim()
+                    except Exception as error:  # the database is briefly unreachable: keep the worker alive
+                        log.warning("claim_failed", error=type(error).__name__)
+                if job is not None:
+                    log.info("job_claimed", task_id=job.task_id, job_kind=job.kind, attempt=job.attempts)
+                    task = asyncio.create_task(self.handle(job), name=f"cf-job-{job.id}")
+                    running.add(task)
+                    task.add_done_callback(running.discard)
+                    continue
+                stopping: asyncio.Task[None] = asyncio.create_task(_wait(stop))
+                await asyncio.wait(  # whichever comes first: stop, a finished job (frees a slot), the poll interval
+                    {stopping, *running}, timeout=self._config.poll_s, return_when=asyncio.FIRST_COMPLETED
+                )
+                stopping.cancel()
+        finally:
+            self._shutdown.set()
+            if running:
+                log.info("worker_stopping", running=len(running))
+                await asyncio.gather(*running, return_exceptions=True)
+            log.info("worker_stopped", worker_id=self._config.worker_id)
+
+    async def drain(self, *, max_jobs: int = 100) -> int:
+        """Run jobs one at a time until none is claimable (tests, ``cf worker --once``). Returns how many ran."""
+        count = 0
+        while count < max_jobs:
+            job = await self._claim()
+            if job is None:
+                return count
+            await self.handle(job)
+            count += 1
+        return count
+
+    async def _claim(self) -> Job | None:
+        return await self._store.claim_job(
+            worker_id=self._config.worker_id,
+            lease_s=self._config.lease_s,
+            per_user_running=self._config.per_user_running,
+        )
+
+    async def handle(self, job: Job) -> None:
+        """Work on one claimed job, renewing its lease. Never raises (errors end up on the task)."""
+        lost = asyncio.Event()
+        renew = asyncio.create_task(self._renew(job, lost))
+        with log_context(task_id=job.task_id):
+            try:
+                if job.kind == "run":
+                    await self._run_job(job, lost)
+                else:
+                    await self._deliver_job(job)
+            except _LeaseLost:
+                log.warning("lease_lost")
+            except Exception:
+                log.exception("job_crashed")
+                with contextlib.suppress(Exception):
+                    await self._fail(
+                        job.task_id, ErrorInfo(code="internal_error", message="Code Factory hit an error.")
+                    )
+                    await self._store.complete_job(job.id, worker_id=self._config.worker_id)
+            finally:
+                renew.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await renew
+
+    async def _renew(self, job: Job, lost: asyncio.Event) -> None:
+        interval = max(self._config.lease_s / 3, 0.05)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                ok = await self._store.renew_lease(
+                    job.id, worker_id=self._config.worker_id, lease_s=self._config.lease_s
+                )
+            except Exception as error:
+                log.warning("lease_renew_failed", error=type(error).__name__)
+                continue
+            if not ok:
+                lost.set()
+                return
+
+    # ------------------------------------------------------------------------------------------------ run jobs
+
+    async def _run_job(self, job: Job, lost: asyncio.Event) -> None:
+        record = await self._store.get_task(job.task_id)
+        if record is None:
+            await self._store.drop_job(job.id)
+            return
+        events = TaskEvents(self._store, record.id, self._clock)
+        if record.status.is_terminal:
+            await self._complete(job)
+            return
+        if record.cancel_requested:
+            await self._store.update_task(
+                record.id,
+                status=TaskStatus.cancelled,
+                error=ErrorInfo(code="cancelled", message="The task was stopped."),
+            )
+            await events.status(TaskStatus.cancelled, "Cancelled before it started")
+            await self._complete(job)
+            return
+
+        check_env = await self._check_env(record)
+        cancel = asyncio.Event()
+        user_cancel = asyncio.Event()
+        watcher = asyncio.create_task(self._watch(record.id, cancel, user_cancel, lost))
+        runner = self._runner_factory([StoreEventSink(self._store)])
+        try:
+            result = await runner.run(
+                record.spec, cancel=cancel, first_seq=record.last_event_seq + 1, check_env=check_env
+            )
+        finally:
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
+
+        if lost.is_set():
+            raise _LeaseLost
+        if self._shutdown.is_set() and not user_cancel.is_set() and result.status is TaskStatus.cancelled:
+            # A deploy stopped it, not the user: put it back in the queue as it was.
+            await self._store.update_task(record.id, status=TaskStatus.queued, clear_error=True)
+            await events.emit(
+                TaskEventKind.status, "Worker restarting; the task will start again", {"status": "queued"}
+            )
+            await self._store.release_job(job.id, worker_id=self._config.worker_id)
+            return
+        await self._finish_run(record, result, events)
+        await self._complete(job)
+
+    async def _watch(
+        self, task_id: str, cancel: asyncio.Event, user_cancel: asyncio.Event, lost: asyncio.Event
+    ) -> None:
+        """Turn a user's cancel request, a lost lease or a shutdown into the runner's cancel event."""
+        while not cancel.is_set():
+            if lost.is_set() or self._shutdown.is_set():
+                cancel.set()
+                return
+            try:
+                record = await self._store.get_task(task_id)
+            except Exception as error:
+                log.warning("cancel_poll_failed", error=type(error).__name__)
+                record = None
+            if record is not None and record.cancel_requested:
+                user_cancel.set()
+                cancel.set()
+                return
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._shutdown.wait(), timeout=self._config.cancel_poll_s)
+
+    async def _finish_run(self, record: TaskRecord, result: RunResult, events: TaskEvents) -> None:
+        delivery = result.delivery
+        wants_delivery = record.spec.delivery.mode != "none"
+        if result.status is TaskStatus.succeeded and wants_delivery and delivery is not None:
+            await self._store.update_task(
+                record.id, status=TaskStatus.awaiting_approval, result=result, delivery=delivery, clear_error=True
+            )
+            if record.spec.delivery.require_approval:
+                await events.status(
+                    TaskStatus.awaiting_approval,
+                    f"Ready on {delivery.branch}; waiting for approval to push",
+                    branch=delivery.branch,
+                )
+            else:
+                await self._store.approve(record.id)
+                await events.status(TaskStatus.pushing, f"Pushing {delivery.branch}", branch=delivery.branch)
+            return
+        if result.status is TaskStatus.succeeded and wants_delivery:
+            # Succeeded with nothing to deliver should not happen (no change is a failure); never claim a push.
+            error = ErrorInfo(code="delivery_missing", message="The change could not be prepared for pushing.")
+            await self._store.update_task(record.id, status=TaskStatus.failed, result=result, error=error)
+            await events.status(TaskStatus.failed, error.message)
+            return
+        await self._store.update_task(record.id, status=result.status, result=result, error=result.error)
+
+    async def _check_env(self, record: TaskRecord) -> Mapping[str, str]:
+        if self._vault is None or record.spec.repo.kind != "github":
+            return {}
+        try:
+            return await self._vault.env_for(self._store, owner=record.owner, repository=record.spec.repo.repository)
+        except CodeFactoryError as error:
+            log.warning("vault_unavailable", code=error.code)
+            return {}
+
+    # ------------------------------------------------------------------------------------------------ deliver jobs
+
+    async def _deliver_job(self, job: Job) -> None:
+        record = await self._store.get_task(job.task_id)
+        if record is None:
+            await self._store.drop_job(job.id)
+            return
+        if record.status is not TaskStatus.pushing:
+            await self._complete(job)  # cancelled or already done meanwhile
+            return
+        events = TaskEvents(self._store, record.id, self._clock)
+        if record.delivery is None:
+            await self._fail(record.id, ErrorInfo(code="delivery_missing", message="There is no change to push."))
+            await self._complete(job)
+            return
+        await events.status(TaskStatus.pushing, f"Pushing {record.delivery.branch}", branch=record.delivery.branch)
+        try:
+            delivery = await self._deliverer.deliver(record, emit=events.emit)
+        except CodeFactoryError as error:
+            if error.retryable and job.attempts < self._config.max_deliver_attempts:
+                wait = self._config.deliver_retry_s * job.attempts
+                await events.emit(
+                    TaskEventKind.error, f"{error.message} Retrying in {wait:.0f} s.", {"code": error.code}
+                )
+                await self._store.release_job(job.id, worker_id=self._config.worker_id, retry_in_s=wait)
+                return
+            await self._fail(record.id, error.to_info())
+            await self._complete(job)
+            return
+        await self._store.update_task(record.id, status=TaskStatus.succeeded, delivery=delivery, clear_error=True)
+        where = delivery.pr_url or delivery.branch
+        await events.status(TaskStatus.succeeded, f"Delivered: {where}", branch=delivery.branch, pr_url=delivery.pr_url)
+        await self._complete(job)
+
+    # ------------------------------------------------------------------------------------------------ helpers
+
+    async def _complete(self, job: Job) -> None:
+        await self._store.complete_job(job.id, worker_id=self._config.worker_id)
+
+    async def _fail(self, task_id: str, error: ErrorInfo) -> None:
+        await self._store.update_task(task_id, status=TaskStatus.failed, error=error)
+        await TaskEvents(self._store, task_id, self._clock).status(TaskStatus.failed, error.message, code=error.code)
