@@ -1,0 +1,113 @@
+"""The worker's composition root: real store, sandboxes, runner, delivery, model proxy, vault and reaper."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import socket
+from collections.abc import AsyncGenerator, Sequence
+from dataclasses import dataclass
+from datetime import timedelta
+from urllib.parse import urlsplit
+
+from codefactory.core import ConfigError, Settings
+from codefactory.modelproxy import ModelProxy
+from codefactory.repo import SuperfillBroker
+from codefactory.repo.github_api import GitHubApi
+from codefactory.runner import EventSink, JsonlSink, LocalArtifactStore, ProfileStore, TaskRunner
+from codefactory.runner.composition import default_repo_sources
+from codefactory.sandbox.factory import sandbox_provider_from_settings
+from codefactory.sandbox.warm_pool import WarmPoolProvider
+from codefactory.store import PostgresTaskStore, TaskStore, async_database_url
+from codefactory.store.vault import Vault
+from codefactory.worker.delivery import GitHubDeliverer
+from codefactory.worker.ports import TaskRun
+from codefactory.worker.reaper import Reaper
+from codefactory.worker.worker import Worker, WorkerConfig
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerRuntime:
+    store: TaskStore
+    worker: Worker
+    reaper: Reaper
+
+
+def default_worker_id() -> str:
+    return os.environ.get("CF_WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
+
+
+def _proxy_hosts(settings: Settings) -> dict[str, str] | None:
+    if settings.model_proxy and urlsplit(settings.model_proxy_url).hostname == "host.docker.internal":
+        return {"host.docker.internal": "host-gateway"}
+    return None
+
+
+@contextlib.asynccontextmanager
+async def build_worker(
+    settings: Settings, *, worker_id: str | None = None, store: TaskStore | None = None
+) -> AsyncGenerator[WorkerRuntime]:
+    """Everything a worker process needs, started; stops and closes it all on exit."""
+    from codefactory.agent.openhands_engine import OpenHandsEngine  # loads the SDK only in the worker
+
+    worker_id = worker_id or default_worker_id()
+    if store is None:
+        if settings.database_url is None:
+            raise ConfigError("database_not_configured", "Set CF_DATABASE_URL to the Code Factory Postgres database.")
+        store = PostgresTaskStore.connect(async_database_url(settings.database_url.get_secret_value()))
+    if settings.superfill_url is None or settings.internal_service_token is None:
+        raise ConfigError(
+            "broker_not_configured",
+            "Set CF_SUPERFILL_URL and CF_INTERNAL_SERVICE_TOKEN: the worker gets GitHub tokens from Superfill.",
+        )
+
+    async with contextlib.AsyncExitStack() as stack:
+        stack.push_async_callback(store.close)
+        proxy: ModelProxy | None = None
+        if settings.model_proxy:
+            proxy = ModelProxy.from_settings(settings)
+            await proxy.start()
+            stack.push_async_callback(proxy.close)
+        sandboxes = sandbox_provider_from_settings(settings, extra_hosts=_proxy_hosts(settings))
+        if isinstance(sandboxes, WarmPoolProvider):
+            await sandboxes.start()
+            stack.push_async_callback(sandboxes.close)
+
+        artifacts = LocalArtifactStore(settings.artifacts_dir)
+        profiles = ProfileStore(settings.profiles_dir)
+        repo_sources = default_repo_sources(settings)
+        engine = OpenHandsEngine(allow_version_mismatch=settings.allow_version_mismatch)
+
+        def runner_factory(sinks: Sequence[EventSink]) -> TaskRun:
+            return TaskRunner(
+                sandboxes=sandboxes,
+                engine=engine,
+                repo_sources=repo_sources,
+                profiles=profiles,
+                sinks=[*sinks, JsonlSink(artifacts)],
+                artifacts=artifacts,
+                settings=settings,
+                owner=worker_id,
+                model_access=proxy,
+            )
+
+        deliverer = GitHubDeliverer(
+            tokens=SuperfillBroker.from_settings(settings),
+            github=GitHubApi(base_url=settings.github_api_url),
+            artifacts=artifacts,
+            git_url=settings.github_git_url,
+        )
+        vault = Vault(settings.vault_key) if settings.vault_key is not None else None
+        config = WorkerConfig(
+            worker_id=worker_id, slots=settings.worker_slots, per_user_running=settings.per_user_running
+        )
+        worker = Worker(store=store, runner_factory=runner_factory, deliverer=deliverer, config=config, vault=vault)
+        reaper = Reaper(
+            store=store,
+            sandboxes=sandboxes,
+            deliverer=deliverer,
+            approval_ttl=timedelta(hours=settings.approval_ttl_hours),
+            max_run_attempts=config.max_run_attempts,
+            max_deliver_attempts=config.max_deliver_attempts,
+        )
+        yield WorkerRuntime(store=store, worker=worker, reaper=reaper)

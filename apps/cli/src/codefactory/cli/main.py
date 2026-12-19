@@ -17,6 +17,7 @@ from codefactory.cli.interrupts import EXIT_INTERRUPTED
 from codefactory.cli.output import Output
 from codefactory.cli.ports import Services
 from codefactory.cli.run_cmd import EXIT_CONFIG, EXIT_FAILED, RunRequest, ensure_config_outside_repo, run_command
+from codefactory.cli.secrets_cmd import secrets_app
 from codefactory.cli.services import load_services
 from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_logging, get_logger
 
@@ -29,6 +30,7 @@ app = typer.Typer(
 )
 sandbox_app = typer.Typer(help="Manage Code Factory sandbox containers (found by label only).", no_args_is_help=True)
 app.add_typer(sandbox_app, name="sandbox")
+app.add_typer(secrets_app, name="secrets")
 
 log = get_logger("codefactory.cli")
 

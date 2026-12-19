@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+from pydantic import SecretStr
+
+from codefactory.contracts import SandboxSpec, TaskStatus
+from codefactory.core import ConfigError
+from codefactory.core.testing import FakeClock
+from codefactory.sandbox.testing import FakeSandboxProvider
+from codefactory.store import MemoryTaskStore
+from codefactory.store.vault import Vault
+from codefactory.worker.reaper import Reaper
+
+from .fakes import NOW, FakeDeliverer, delivery_for, github_spec, run_result
+
+
+def reaper(store: MemoryTaskStore, clock: FakeClock, sandboxes: FakeSandboxProvider | None = None) -> Reaper:
+    return Reaper(
+        store=store,
+        sandboxes=sandboxes,
+        deliverer=FakeDeliverer(),
+        approval_ttl=timedelta(hours=72),
+        max_run_attempts=2,
+        clock=clock,
+    )
+
+
+async def test_expired_sandboxes_are_destroyed_and_live_ones_kept() -> None:
+    clock = FakeClock(NOW)
+    sandboxes = FakeSandboxProvider(clock=clock)
+    old = await sandboxes.create(SandboxSpec(image="i", ttl_seconds=60), owner="w1", task_id="a")
+    clock.advance(120)
+    new = await sandboxes.create(SandboxSpec(image="i", ttl_seconds=3600), owner="w1", task_id="b")
+    report = await reaper(MemoryTaskStore(clock=clock), clock, sandboxes).sweep()
+    assert report.sandboxes_destroyed == [old.id]
+    assert new.id not in sandboxes.destroyed
+
+
+async def test_a_dead_workers_job_is_retried_then_failed() -> None:
+    clock = FakeClock(NOW)
+    store = MemoryTaskStore(clock=clock)
+    await store.create_task(github_spec("t-dead"), owner="u1", title="t")
+    the_reaper = reaper(store, clock)
+
+    for attempt in (1, 2):
+        job = await store.claim_job(worker_id="gone", lease_s=30, per_user_running=1)
+        assert job is not None and job.attempts == attempt
+        await store.update_task("t-dead", status=TaskStatus.running_agent)
+        clock.advance(60)
+        report = await the_reaper.sweep()
+        if attempt == 1:
+            assert report.jobs_requeued == ["t-dead"]
+            record = await store.get_task("t-dead")
+            assert record is not None and record.status is TaskStatus.queued
+            clock.advance(15)
+        else:
+            assert report.tasks_failed == ["t-dead"]
+    record = await store.get_task("t-dead")
+    assert record is not None and record.status is TaskStatus.failed
+    assert record.error is not None and record.error.code == "worker_lost"
+
+
+async def test_unapproved_changes_expire_and_their_bundle_is_dropped() -> None:
+    clock = FakeClock(NOW)
+    store = MemoryTaskStore(clock=clock)
+    await store.create_task(github_spec("t-stale"), owner="u1", title="t")
+    delivery = delivery_for("t-stale")
+    await store.update_task(
+        "t-stale",
+        status=TaskStatus.awaiting_approval,
+        result=run_result("t-stale", TaskStatus.succeeded, delivery=delivery),
+        delivery=delivery,
+    )
+    job = await store.claim_job(worker_id="w", lease_s=30, per_user_running=1)
+    if job is not None:
+        await store.complete_job(job.id, worker_id="w")
+    the_reaper = reaper(store, clock)
+    assert (await the_reaper.sweep()).approvals_expired == []
+    clock.advance(73 * 3600)
+    report = await the_reaper.sweep()
+    assert report.approvals_expired == ["t-stale"]
+    record = await store.get_task("t-stale")
+    assert record is not None and record.status is TaskStatus.cancelled
+
+
+def test_vault_round_trip_and_wrong_key() -> None:
+    vault = Vault(SecretStr(Vault.generate_key()))
+    token = vault.encrypt("value-1")
+    assert b"value-1" not in token
+    assert vault.decrypt(token) == "value-1"
+    other = Vault(SecretStr(Vault.generate_key()))
+    with pytest.raises(ConfigError, match="decrypted"):
+        other.decrypt(token)
+    with pytest.raises(ConfigError):
+        Vault(SecretStr("not-a-key"))
+
+
+@pytest.mark.parametrize("name", ["lower", "PATH", "CF_VIZHI_API_KEY", "SESSION_API_KEY", "1ABC", "A-B", "OH_X"])
+async def test_vault_refuses_unsafe_names(name: str) -> None:
+    vault = Vault(SecretStr(Vault.generate_key()))
+    with pytest.raises(ConfigError):
+        await vault.put(MemoryTaskStore(), owner="u", repository="a/b", name=name, value="v")
+
+
+async def test_vault_stores_only_ciphertext() -> None:
+    store = MemoryTaskStore()
+    vault = Vault(SecretStr(Vault.generate_key()))
+    await vault.put(store, owner="u", repository="a/b", name="DB_URL", value="postgres://fake")
+    raw = await store.get_secrets(owner="u", repository="a/b")
+    assert b"postgres://fake" not in raw["DB_URL"]
+    assert await vault.env_for(store, owner="u", repository="a/b") == {"DB_URL": "postgres://fake"}

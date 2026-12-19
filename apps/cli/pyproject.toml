@@ -7,6 +7,7 @@ dependencies = [
     "codefactory-contracts",
     "codefactory-core",
     "codefactory-runner",
+    "codefactory-store",
     "typer>=0.16",
     "httpx>=0.28",
     "pyyaml>=6.0",
@@ -27,3 +28,4 @@ module-name = "codefactory.cli"
 codefactory-contracts = { workspace = true }
 codefactory-core = { workspace = true }
 codefactory-runner = { workspace = true }
+codefactory-store = { workspace = true }

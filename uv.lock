@@ -1019,6 +1019,7 @@ dependencies = [
     { name = "codefactory-contracts" },
     { name = "codefactory-core" },
     { name = "codefactory-runner" },
+    { name = "codefactory-store" },
     { name = "httpx" },
     { name = "pydantic" },
     { name = "pyyaml" },
@@ -1030,6 +1031,7 @@ requires-dist = [
     { name = "codefactory-contracts", editable = "packages/contracts" },
     { name = "codefactory-core", editable = "packages/core" },
     { name = "codefactory-runner", editable = "packages/runner" },
+    { name = "codefactory-store", editable = "packages/store" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "pydantic", specifier = ">=2.11" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -1163,6 +1165,7 @@ dependencies = [
     { name = "asyncpg" },
     { name = "codefactory-contracts" },
     { name = "codefactory-core" },
+    { name = "cryptography" },
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
 
@@ -1172,6 +1175,7 @@ requires-dist = [
     { name = "asyncpg", specifier = ">=0.30" },
     { name = "codefactory-contracts", editable = "packages/contracts" },
     { name = "codefactory-core", editable = "packages/core" },
+    { name = "cryptography", specifier = ">=44" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },
 ]
 
@@ -1187,7 +1191,6 @@ dependencies = [
     { name = "codefactory-runner" },
     { name = "codefactory-sandbox" },
     { name = "codefactory-store" },
-    { name = "cryptography" },
     { name = "pydantic" },
 ]
 
@@ -1200,7 +1203,6 @@ requires-dist = [
     { name = "codefactory-runner", editable = "packages/runner" },
     { name = "codefactory-sandbox", editable = "packages/sandbox" },
     { name = "codefactory-store", editable = "packages/store" },
-    { name = "cryptography", specifier = ">=44" },
     { name = "pydantic", specifier = ">=2.11" },
 ]
 

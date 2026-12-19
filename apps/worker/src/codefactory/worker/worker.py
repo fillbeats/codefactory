@@ -16,9 +16,9 @@ from dataclasses import dataclass
 from codefactory.contracts import ErrorInfo, RunResult, TaskEventKind, TaskRecord, TaskStatus
 from codefactory.core import Clock, CodeFactoryError, SystemClock, get_logger, log_context
 from codefactory.store import Job, TaskStore
+from codefactory.store.vault import Vault
 from codefactory.worker.events import StoreEventSink, TaskEvents
 from codefactory.worker.ports import Deliverer, RunnerFactory
-from codefactory.worker.vault import Vault
 
 log = get_logger(__name__)
 

@@ -35,7 +35,15 @@ def create_app(
 
     app = FastAPI(title="Code Factory", version=CONTRACT_VERSION, docs_url=None, redoc_url=None)
     app.include_router(ops_router(store=store))
-    app.include_router(tools_router(store=store, secret=secret, git_url=settings.github_git_url, clock=used_clock))
+    app.include_router(
+        tools_router(
+            store=store,
+            secret=secret,
+            git_url=settings.github_git_url,
+            clock=used_clock,
+            profile=settings.default_profile,
+        )
+    )
     app.include_router(v1_router(store=store, secret=secret, clock=used_clock, stream=stream or StreamSettings()))
 
     @app.middleware("http")

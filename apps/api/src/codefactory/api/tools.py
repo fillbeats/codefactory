@@ -62,6 +62,7 @@ def _input_errors(error: ValidationError) -> str:
 class ToolContext:
     store: TaskStore
     git_url: str
+    profile: str = "default"
 
     def success(self, record: TaskRecord, summary: str | None = None) -> ToolSuccess:
         return ToolSuccess(
@@ -94,7 +95,7 @@ async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         ),
         delivery=Delivery(mode=payload.deliver, require_approval=payload.require_approval),
         checks=list(payload.checks),
-        profile="default",
+        profile=ctx.profile,
     )
     record = await ctx.store.create_task(
         spec,
@@ -170,9 +171,9 @@ HANDLERS: dict[str, Handler] = {
 # ---------------------------------------------------------------------------------------------------------------- route
 
 
-def tools_router(*, store: TaskStore, secret: str, git_url: str, clock: Clock) -> APIRouter:
+def tools_router(*, store: TaskStore, secret: str, git_url: str, clock: Clock, profile: str = "default") -> APIRouter:
     router = APIRouter()
-    ctx = ToolContext(store=store, git_url=git_url)
+    ctx = ToolContext(store=store, git_url=git_url, profile=profile)
 
     @router.post("/tools/{tool_name}", response_model=None)
     async def call_tool(tool_name: str, request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]
