@@ -244,7 +244,13 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
     elif status is TaskStatus.succeeded and answer(record) is not None:
         text = f"{head} finished. {ANSWER_GUIDANCE}"
     elif status is TaskStatus.succeeded:
-        text = f"{head} succeeded. {detail(record)}" + (f" Link: {url}" if url else "")
+        merge_note = (
+            " Code Factory opened it but does not merge it: it stays open until someone merges it (GitHub's "
+            "merge_pull_request tool, after the user confirms, or on GitHub)."
+            if record.delivery and record.delivery.pr_url
+            else ""
+        )
+        text = f"{head} succeeded. {detail(record)}" + (f" Link: {url}." if url else "") + merge_note
     else:
         saved = saved_work(record)
         retry = (

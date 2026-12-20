@@ -305,6 +305,7 @@ async def test_succeeded_card_links_the_pull_request(superfill: Superfill, store
     assert response["card"]["url"] == "https://github.com/acme/web/pull/42"
     assert response["card"]["detail"] == "Pull request #42 opened from codefactory/dark-mode-0123abcd."
     assert "https://github.com/acme/web/pull/42" in response["summary"]
+    assert "does not merge it" in response["summary"]  # the chat model must not report it as merged
     assert response["data"]["pr_number"] == 42
 
 
