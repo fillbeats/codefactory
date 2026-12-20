@@ -335,3 +335,19 @@ async def test_workspace_secrets_reach_the_checks_only_and_never_the_output(tmp_
     env_files = [c for c in workspace.commands if "cf-check-env-" in c]
     assert env_files and any(c.startswith("rm -f ") for c in env_files)
     assert not list(Path("/tmp").glob("cf-check-env-*"))  # noqa: S108, ASYNC240 - the test workspace uses the host /tmp
+
+
+async def test_an_answer_task_succeeds_with_the_agents_answer_and_no_changes(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary="## Overview\nA small Node API with a todo store."))
+    result = await rig.runner.run(spec(checks=[]).model_copy(update={"expect": "answer"}))
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.summary is not None and result.summary.startswith("## Overview")
+    assert result.delivery is None
+    assert "Do not modify, create or delete any file" in rig.engine.sessions[0].prompts[0]
+
+
+async def test_an_answer_task_without_an_answer_fails(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary="  "))
+    result = await rig.runner.run(spec(checks=[]).model_copy(update={"expect": "answer"}))
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "no_answer"

@@ -459,3 +459,36 @@ async def test_cards_are_plain_printable_text(superfill: Superfill, store: Memor
     assert "\x1b" not in detail and "\x07" not in detail and "\u202e" not in detail
     assert len(detail) <= 1000 and detail.endswith("…")
     assert datetime.fromisoformat(response["data"]["created_at"]) == datetime(2026, 1, 1, tzinfo=UTC)
+
+
+# --- explain_code (contracts 1.4.0): read-only questions about a repository ----------------------------------------
+
+
+async def test_explain_code_queues_a_read_only_question(superfill: Superfill, store: MemoryTaskStore) -> None:
+    response = await superfill.ok("explain_code", {"repository": "acme/web"})
+    record = await store.get_task(response["data"]["task_id"])
+    assert record is not None
+    assert record.spec.expect == "answer" and record.spec.delivery.mode == "none" and record.spec.checks == []
+    assert "Summarize this repository" in record.spec.prompt
+    assert response["card"]["kind"] == "task" and response["card"]["status"] == "queued"
+    assert response["data"]["kind"] == "question"
+
+
+async def test_a_finished_question_shows_its_answer_as_a_text_card(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    response = await superfill.ok("explain_code", {"repository": "acme/web", "question": "How does login work?"})
+    task_id = response["data"]["task_id"]
+    answer = "## Overview\nLogin lives in `src/auth.ts` and uses sessions.\x1b[31m"
+    done = result(task_id).model_copy(update={"summary": answer, "delivery": None, "diff_stats": None, "checks": []})
+    await store.update_task(task_id, status=TaskStatus.succeeded, result=done)
+    got = await superfill.ok("get_task", {"task_id": task_id})
+    assert got["card"]["kind"] == "text"
+    assert got["card"]["body"].startswith("## Overview") and "\x1b" not in got["card"]["body"]
+    assert got["data"]["answer"].startswith("## Overview")
+    assert "src/auth.ts" in got["summary"]
+
+
+async def test_explain_code_needs_a_github_connection(superfill: Superfill) -> None:
+    failure = await superfill.fail("explain_code", {"repository": "acme/web"}, connection_id=None)
+    assert failure["code"] == "github_not_connected"

@@ -276,8 +276,17 @@ def test_contracts_import_only_pydantic_and_stdlib() -> None:
 # --- 1.1.0 additions (WS-3 R1, WS-1 hidden checks) ----------------------------------------------------------------
 
 
-def test_contract_version_is_1_3() -> None:
-    assert contracts.CONTRACT_VERSION == "1.3.0"
+def test_contract_version_is_1_4() -> None:
+    assert contracts.CONTRACT_VERSION == "1.4.0"
+
+
+def test_answer_tasks_deliver_nothing() -> None:
+    ok = TaskSpec.model_validate({"id": TASK_ID, "prompt": "Explain", "repo": _github(), "expect": "answer"})
+    assert ok.expect == "answer" and ok.delivery.mode == "none"
+    with pytest.raises(ValidationError, match="delivers nothing"):
+        TaskSpec.model_validate(
+            {"id": TASK_ID, "prompt": "p", "repo": _github(), "expect": "answer", "delivery": {"mode": "branch"}}
+        )
 
 
 # --- 1.2.0: profiles may only name CF_ variables; .env files are not copied into the sandbox ------------------------
@@ -370,7 +379,14 @@ def test_tool_request_and_inputs() -> None:
     assert created.deliver == "pull_request" and created.require_approval
     with pytest.raises(ValidationError):
         tools.CreateTaskInput.model_validate({"repository": "acme/web", "task": "x", "checks": ["c"] * 11})
-    assert set(tools.TOOL_INPUTS) == {"create_task", "get_task", "list_tasks", "approve_task", "cancel_task"}
+    assert set(tools.TOOL_INPUTS) == {
+        "create_task",
+        "explain_code",
+        "get_task",
+        "list_tasks",
+        "approve_task",
+        "cancel_task",
+    }
     ok = tools.ToolSuccess(summary="Queued.", card=tools.TaskCard(title="Add dark mode", status="queued"))
     assert ok.model_dump(mode="json", exclude_none=True)["card"] == {
         "kind": "task",

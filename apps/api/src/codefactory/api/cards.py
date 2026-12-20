@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 from codefactory.contracts import TaskRecord, TaskStatus
-from codefactory.contracts.tools import CARD_LIST_MAX_ITEMS, CardTaskStatus, ListCard, ListCardItem, TaskCard
+from codefactory.contracts.tools import CARD_LIST_MAX_ITEMS, CardTaskStatus, ListCard, ListCardItem, TaskCard, TextCard
 from codefactory.core import printable
 
 TITLE_MAX = 80
@@ -163,6 +163,25 @@ def task_card(record: TaskRecord, *, git_url: str) -> TaskCard:
     )
 
 
+ANSWER_CARD_MAX = 4000
+
+
+def answer(record: TaskRecord) -> str | None:
+    """The agent's answer of a finished question task (``expect == "answer"``), as plain printable text."""
+    if record.spec.expect != "answer" or record.status is not TaskStatus.succeeded or record.result is None:
+        return None
+    text = printable(record.result.summary or "").strip()
+    return text or None
+
+
+def card(record: TaskRecord, *, git_url: str) -> TaskCard | TextCard:
+    """The card for a task: a finished question shows its answer as text; everything else is a task card."""
+    text = answer(record)
+    if text is not None:
+        return TextCard(title=clip(record.title, 200) or "Code explanation", body=clip(text, ANSWER_CARD_MAX))
+    return task_card(record, git_url=git_url)
+
+
 def summary(record: TaskRecord, *, git_url: str) -> str:
     """One or two sentences for Superfill's model. Names the task id so the model can ask about it later."""
     where = f" on {repository(record)}" if repository(record) else ""
@@ -182,6 +201,8 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
         text = f"{head} was approved and is being pushed."
     elif not status.is_terminal:
         text = f"{head} is running: {STATUS_LABEL[status].lower()}."
+    elif status is TaskStatus.succeeded and answer(record) is not None:
+        text = f"{head} finished. The answer is on the card; its start: {clip(answer(record) or '', 1700)}"
     elif status is TaskStatus.succeeded:
         text = f"{head} succeeded. {detail(record)}" + (f" Link: {url}" if url else "")
     else:
@@ -203,7 +224,11 @@ def task_data(record: TaskRecord, *, git_url: str) -> dict[str, Any]:
         "cancel_requested": record.cancel_requested,
         "url": task_url(record, git_url=git_url),
     }
-    if result and result.diff_stats:
+    data["kind"] = "question" if record.spec.expect == "answer" else "change"
+    text = answer(record)
+    if text is not None:
+        data["answer"] = clip(text, 20_000)
+    if result and result.diff_stats and record.spec.expect != "answer":
         data["files_changed"] = result.diff_stats.files_changed
     if record.delivery:
         data["branch"] = record.delivery.branch

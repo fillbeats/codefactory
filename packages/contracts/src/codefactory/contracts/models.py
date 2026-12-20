@@ -26,7 +26,7 @@ from pydantic import (
     model_validator,
 )
 
-CONTRACT_VERSION = "1.3.0"
+CONTRACT_VERSION = "1.4.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
@@ -192,11 +192,18 @@ class TaskSpec(_Input):
         "and before the checks run, so the agent never sees it. Used by the benchmark's hidden checks.",
     )
     delivery: Delivery = Field(default_factory=Delivery, description="What happens to a successful change (1.3.0).")
+    expect: Literal["changes", "answer"] = Field(
+        default="changes",
+        description="changes: the task must change the repository. answer: a question about the code (explain, "
+        "summarize, review); the agent must not edit, its final message is the result, nothing is delivered (1.4.0).",
+    )
 
     @model_validator(mode="after")
     def _delivery_needs_github(self) -> TaskSpec:
         if self.delivery.mode != "none" and self.repo.kind != "github":
             raise ValueError("delivery.mode other than 'none' needs a GitHub repository source")
+        if self.expect == "answer" and self.delivery.mode != "none":
+            raise ValueError("an answer task delivers nothing: delivery.mode must be 'none'")
         return self
 
 

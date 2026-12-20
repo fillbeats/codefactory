@@ -153,6 +153,22 @@ class CreateTaskInput(_In):
     )
 
 
+class ExplainCodeInput(_In):
+    """``explain_code`` (risk: read, long-running): answer a question about a repository (summarize, explain, review).
+
+    Runs the agent read-only in a sandbox; it never changes or pushes anything. The answer arrives on the task card."""
+
+    repository: str = Field(pattern=REPOSITORY_PATTERN, description="owner/name of a repository the user can read.")
+    question: str = Field(
+        default="Summarize this repository: what it does, how it is structured, the main parts and how they connect, "
+        "and how to run and test it.",
+        min_length=1,
+        max_length=4000,
+        description="What to explain, in the user's words. Default: a summary of the whole repository.",
+    )
+    base_branch: BranchName | None = Field(default=None, description="Default: the default branch.")
+
+
 class TaskRefInput(_In):
     """``get_task`` (read), ``approve_task`` (write, confirm), ``cancel_task`` (write, confirm)."""
 
@@ -166,10 +182,11 @@ class ListTasksInput(_In):
     limit: int = Field(default=10, ge=1, le=CARD_LIST_MAX_ITEMS)
 
 
-ToolName = Literal["create_task", "get_task", "list_tasks", "approve_task", "cancel_task"]
+ToolName = Literal["create_task", "explain_code", "get_task", "list_tasks", "approve_task", "cancel_task"]
 
 TOOL_INPUTS: dict[str, type[BaseModel]] = {
     "create_task": CreateTaskInput,
+    "explain_code": ExplainCodeInput,
     "get_task": TaskRefInput,
     "list_tasks": ListTasksInput,
     "approve_task": TaskRefInput,

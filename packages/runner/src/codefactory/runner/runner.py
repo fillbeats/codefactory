@@ -113,6 +113,7 @@ class _RunState:
     """Set once the bundle is saved, only for a run that succeeded."""
     model_granted: bool = False  # a model grant may exist; clean-up revokes it
     model_endpoint: ModelEndpoint | None = None
+    expects_answer: bool = False  # TaskSpec.expect == "answer": the final message is the result, no change needed
 
 
 class _Emitter:
@@ -207,7 +208,10 @@ class TaskRunner:
         keep_sandbox = self._keep_sandbox if keep_sandbox is None else keep_sandbox
         started = self._clock.monotonic()
         emitter = _Emitter(spec.id, self._sinks, self._clock, first_seq)
-        state = _RunState(checks_must_pass=spec.delivery.mode == "none" or spec.delivery.require_checks_pass)
+        state = _RunState(
+            checks_must_pass=spec.delivery.mode == "none" or spec.delivery.require_checks_pass,
+            expects_answer=spec.expect == "answer",
+        )
         files: dict[str, str | bytes] = dict(check_files or {})
         with log_context(task_id=spec.id):
             try:
@@ -403,7 +407,9 @@ class TaskRunner:
         if state.opened is None:
             raise RuntimeError("agent not opened")
         session = state.opened.session
-        prompt = render_task_prompt(prompt=spec.prompt, workdir=WORKDIR, prompt_additions=profile.prompt_additions)
+        prompt = render_task_prompt(
+            prompt=spec.prompt, workdir=WORKDIR, prompt_additions=profile.prompt_additions, expect=spec.expect
+        )
         if cancel.is_set():
             raise _Cancelled
         state.agent_started_at = self._clock.monotonic()
@@ -563,6 +569,11 @@ class TaskRunner:
             return _LIMIT_STATUS[outcome.kind], outcome.error
         if not outcome.agent_finished:
             return TaskStatus.failed, outcome.error or ErrorInfo(code="agent_error", message="The agent stopped early.")
+        if state.expects_answer:
+            # A question about the code: the answer is the result. Any stray edit is ignored and never delivered.
+            if not (outcome.summary or "").strip():
+                return TaskStatus.failed, ErrorInfo(code="no_answer", message="The agent finished without an answer.")
+            return TaskStatus.succeeded, None
         if state.diff_stats is None or state.diff_stats.files_changed == 0:
             return TaskStatus.failed, ErrorInfo(
                 code="no_changes", message="The agent finished without changing anything."

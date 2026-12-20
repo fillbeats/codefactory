@@ -23,6 +23,7 @@ from codefactory.contracts.tools import (
     TIMESTAMP_HEADER,
     TOOL_INPUTS,
     CreateTaskInput,
+    ExplainCodeInput,
     ListTasksInput,
     TaskRefInput,
     ToolFailure,
@@ -68,7 +69,7 @@ class ToolContext:
         return ToolSuccess(
             data=cards.task_data(record, git_url=self.git_url),
             summary=cards.clip(summary or cards.summary(record, git_url=self.git_url), 2000),
-            card=cards.task_card(record, git_url=self.git_url),
+            card=cards.card(record, git_url=self.git_url),
         )
 
     async def own_task(self, task_id: str, user_id: str) -> TaskRecord | None:
@@ -101,6 +102,33 @@ async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         spec,
         owner=request.user.id,
         title=cards.title_from_task(payload.task),
+        chat_id=request.chat_id,
+        call_id=request.call_id,
+    )
+    return ctx.success(record)
+
+
+async def explain_code(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    if not isinstance(payload, ExplainCodeInput):
+        raise TypeError("explain_code needs ExplainCodeInput")
+    if not request.connection_id:
+        return ToolFailure(code="github_not_connected", message="Connect GitHub in Superfill first, then ask again.")
+    spec = TaskSpec(
+        id=new_id(),
+        prompt=payload.question,
+        repo=GitHubRepoSource(
+            repository=payload.repository,
+            base_branch=payload.base_branch,
+            user_id=request.user.id,
+            connection_id=request.connection_id,
+        ),
+        expect="answer",  # read-only: nothing is committed, pushed or delivered
+        profile=ctx.profile,
+    )
+    record = await ctx.store.create_task(
+        spec,
+        owner=request.user.id,
+        title=cards.title_from_task(f"Explain {payload.repository}: {payload.question}"),
         chat_id=request.chat_id,
         call_id=request.call_id,
     )
@@ -161,6 +189,7 @@ Handler = Callable[[ToolContext, ToolRequest, BaseModel], Awaitable[ToolOutcome]
 
 HANDLERS: dict[str, Handler] = {
     "create_task": create_task,
+    "explain_code": explain_code,
     "get_task": get_task,
     "list_tasks": list_tasks,
     "approve_task": approve_task,
