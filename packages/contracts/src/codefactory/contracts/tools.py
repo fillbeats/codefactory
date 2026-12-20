@@ -179,7 +179,7 @@ class GetTaskInput(TaskRefInput):
     """``get_task`` (read). ``after_seq`` (contracts 1.5.0): also return the task's steps after this event number, so
     Superfill can show the agent's progress live while it follows a running task. The model never needs it."""
 
-    after_seq: int | None = Field(default=None, ge=0)
+    after_seq: int | None = Field(default=None, ge=0, le=2_147_483_647)
 
 
 class ListTasksInput(_In):
