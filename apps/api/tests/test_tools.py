@@ -145,7 +145,8 @@ async def test_create_task_stores_a_github_task_and_returns_a_queued_card(
         "status": "queued",
         "detail": "Waiting for a free worker.",
     }
-    assert task_id in response["summary"]
+    assert response["data"]["task_id"] == task_id
+    assert "is queued" in response["summary"] and task_id not in response["summary"]  # shown on the card: plain words
     assert response["data"]["status"] == "queued"
 
     record = await store.get_task(task_id)
@@ -486,7 +487,7 @@ async def test_a_finished_question_shows_its_answer_as_a_text_card(
     assert got["card"]["kind"] == "text"
     assert got["card"]["body"].startswith("## Overview") and "\x1b" not in got["card"]["body"]
     assert got["data"]["answer"].startswith("## Overview")
-    assert "src/auth.ts" in got["summary"]
+    assert "data.answer" in got["summary"] and "own words" in got["summary"]  # the chat model answers from it
 
 
 async def test_explain_code_needs_a_github_connection(superfill: Superfill) -> None:
@@ -559,3 +560,52 @@ async def test_a_failed_task_summary_tells_the_model_not_to_retry_on_its_own(
     await store.update_task(task_id, status=TaskStatus.failed, error=ErrorInfo(code="no_answer", message="none"))
     got = await superfill.ok("get_task", {"task_id": task_id})
     assert "do not start it again unless they ask" in got["summary"]
+
+
+# --- get_task with after_seq (contracts 1.5.0): the steps Superfill shows while it follows a running task -----------
+
+
+async def test_get_task_after_seq_returns_new_steps_only(superfill: Superfill, store: MemoryTaskStore) -> None:
+    from codefactory.contracts import TaskEvent, TaskEventKind
+
+    task_id = await created(superfill)
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    events = [
+        TaskEvent(task_id=task_id, seq=1, at=at, kind=TaskEventKind.status, summary="Starting a sandbox"),
+        TaskEvent(task_id=task_id, seq=2, at=at, kind=TaskEventKind.command, summary="git ls-files | head"),
+        TaskEvent(task_id=task_id, seq=3, at=at, kind=TaskEventKind.command_output, summary="exit 0 · README.md"),
+        TaskEvent(
+            task_id=task_id, seq=4, at=at, kind=TaskEventKind.other, summary="viewed /workspace/project/README.md"
+        ),
+        TaskEvent(task_id=task_id, seq=5, at=at, kind=TaskEventKind.agent_message, summary="x" * 1000),
+    ]
+    await store.append_events(task_id, events)
+    first = await superfill.ok("get_task", {"task_id": task_id, "after_seq": 0})
+    steps = first["data"]["steps"]
+    assert [s["seq"] for s in steps] == [1, 2, 4, 5]  # command output is left out
+    assert steps[1] == {"seq": 2, "kind": "command", "text": "git ls-files | head"}
+    assert len(steps[3]["text"]) <= 240
+    assert first["data"]["last_event_seq"] == 5
+    again = await superfill.ok("get_task", {"task_id": task_id, "after_seq": 5})
+    assert again["data"]["steps"] == [] and again["data"]["last_event_seq"] == 5
+    plain = await superfill.ok("get_task", {"task_id": task_id})
+    assert "steps" not in plain["data"]  # the model's own calls stay small
+
+
+async def test_get_task_steps_are_capped_to_the_newest(superfill: Superfill, store: MemoryTaskStore) -> None:
+    from codefactory.contracts import TaskEvent, TaskEventKind
+
+    task_id = await created(superfill)
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    await store.append_events(
+        task_id,
+        [
+            TaskEvent(task_id=task_id, seq=n, at=at, kind=TaskEventKind.command, summary=f"echo {n}")
+            for n in range(1, 81)
+        ],
+    )
+    got = await superfill.ok("get_task", {"task_id": task_id, "after_seq": 0})
+    assert [s["seq"] for s in got["data"]["steps"]] == list(range(51, 81))
+    assert got["data"]["last_event_seq"] == 80
+    failure = await superfill.fail("get_task", {"task_id": task_id, "after_seq": -1})
+    assert failure["code"] == "invalid_input"

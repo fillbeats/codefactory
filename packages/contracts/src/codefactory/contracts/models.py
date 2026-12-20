@@ -26,7 +26,7 @@ from pydantic import (
     model_validator,
 )
 
-CONTRACT_VERSION = "1.4.0"
+CONTRACT_VERSION = "1.5.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300

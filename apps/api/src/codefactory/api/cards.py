@@ -167,9 +167,10 @@ def task_card(record: TaskRecord, *, git_url: str) -> TaskCard:
 
 ANSWER_CARD_MAX = 4000
 
-NO_POLLING = (
-    "The card in the chat updates by itself until the task ends, so do not call get_task again to wait: "
-    "tell the user it is running and that the result will appear on the card."
+# Read by the chat model with a finished answer (Superfill does not show the summary of an answer card).
+ANSWER_GUIDANCE = (
+    "The agent's full report is in data.answer. Answer the user's question from it in your own words: lead with what "
+    "they asked, keep the useful file paths, and do not paste the whole report (the user can open it on the card)."
 )
 
 
@@ -190,13 +191,13 @@ def card(record: TaskRecord, *, git_url: str) -> TaskCard | TextCard:
 
 
 def summary(record: TaskRecord, *, git_url: str) -> str:
-    """One or two sentences for Superfill's model. Names the task id so the model can ask about it later."""
+    """One or two plain sentences, shown on the card and read by Superfill's model. The task id is in the data."""
     where = f" on {repository(record)}" if repository(record) else ""
-    head = f'Task {record.id} "{clip(record.title, 120)}"{where}'
+    head = f'"{clip(record.title, 120)}"{where}'
     status = record.status
     url = task_url(record, git_url=git_url)
     if status is TaskStatus.queued:
-        text = f"{head} is queued and starts when a worker is free. {NO_POLLING}"
+        text = f"{head} is queued and starts when a worker is free."
     elif status is TaskStatus.awaiting_approval:
         text = (
             f"{head} is ready for review ({_ready_state(record)}). "
@@ -207,9 +208,9 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
     elif status is TaskStatus.pushing:
         text = f"{head} was approved and is being pushed."
     elif not status.is_terminal:
-        text = f"{head} is running: {STATUS_LABEL[status].lower()}. {NO_POLLING}"
+        text = f"{head} is running: {STATUS_LABEL[status].lower()}."
     elif status is TaskStatus.succeeded and answer(record) is not None:
-        text = f"{head} finished. The answer is on the card; its start: {clip(answer(record) or '', 1700)}"
+        text = f"{head} finished. {ANSWER_GUIDANCE}"
     elif status is TaskStatus.succeeded:
         text = f"{head} succeeded. {detail(record)}" + (f" Link: {url}" if url else "")
     else:

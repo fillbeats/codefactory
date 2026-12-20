@@ -18,20 +18,21 @@ from pydantic import BaseModel, ValidationError
 
 from codefactory.api import cards
 from codefactory.api.signing import SignatureError, tool_message, verify
-from codefactory.contracts import Delivery, GitHubRepoSource, TaskRecord, TaskSpec, TaskStatus
+from codefactory.contracts import Delivery, GitHubRepoSource, TaskEventKind, TaskRecord, TaskSpec, TaskStatus
 from codefactory.contracts.tools import (
     SIGNATURE_HEADER,
     TIMESTAMP_HEADER,
     TOOL_INPUTS,
     CreateTaskInput,
     ExplainCodeInput,
+    GetTaskInput,
     ListTasksInput,
     TaskRefInput,
     ToolFailure,
     ToolRequest,
     ToolSuccess,
 )
-from codefactory.core import Clock, CodeFactoryError, get_logger, new_id
+from codefactory.core import Clock, CodeFactoryError, get_logger, new_id, printable
 from codefactory.store import TaskStore
 
 MAX_BODY_BYTES = 256 * 1024
@@ -175,11 +176,41 @@ def _answered_recently(record: TaskRecord, now: datetime | None) -> bool:
     return (now - finished).total_seconds() <= ANSWER_REUSE_SECONDS
 
 
+# Steps a follower sees: what the agent said and did. Command output, metrics and raw records are left out.
+PROGRESS_KINDS = frozenset(
+    {
+        TaskEventKind.agent_message,
+        TaskEventKind.command,
+        TaskEventKind.file_edit,
+        TaskEventKind.check,
+        TaskEventKind.error,
+        TaskEventKind.other,
+        TaskEventKind.status,
+    }
+)
+PROGRESS_MAX_STEPS = 30
+PROGRESS_STEP_CHARS = 240
+
+
 async def get_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
-    if not isinstance(payload, TaskRefInput):
-        raise TypeError("get_task needs TaskRefInput")
+    if not isinstance(payload, GetTaskInput):
+        raise TypeError("get_task needs GetTaskInput")
     record = await ctx.own_task(payload.task_id, request.user.id)
-    return ctx.success(record) if record else _not_found()
+    if record is None:
+        return _not_found()
+    outcome = ctx.success(record)
+    if payload.after_seq is not None:
+        # Superfill follows the task: the steps since the last read, newest last (at most PROGRESS_MAX_STEPS).
+        events = await ctx.store.list_events(record.id, after_seq=payload.after_seq, limit=500)
+        steps = [
+            {"seq": e.seq, "kind": e.kind.value, "text": cards.clip(printable(e.summary), PROGRESS_STEP_CHARS)}
+            for e in events
+            if e.kind in PROGRESS_KINDS and e.summary.strip()
+        ][-PROGRESS_MAX_STEPS:]
+        last = max([payload.after_seq, *(e.seq for e in events)])
+        data = {**outcome.data, "steps": steps, "last_event_seq": last}
+        outcome = outcome.model_copy(update={"data": data})
+    return outcome
 
 
 async def list_tasks(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:

@@ -277,7 +277,7 @@ def test_contracts_import_only_pydantic_and_stdlib() -> None:
 
 
 def test_contract_version_is_1_4() -> None:
-    assert contracts.CONTRACT_VERSION == "1.4.0"
+    assert contracts.CONTRACT_VERSION == "1.5.0"
 
 
 def test_answer_tasks_deliver_nothing() -> None:

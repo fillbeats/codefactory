@@ -175,6 +175,13 @@ class TaskRefInput(_In):
     task_id: str = Field(min_length=1, max_length=100)
 
 
+class GetTaskInput(TaskRefInput):
+    """``get_task`` (read). ``after_seq`` (contracts 1.5.0): also return the task's steps after this event number, so
+    Superfill can show the agent's progress live while it follows a running task. The model never needs it."""
+
+    after_seq: int | None = Field(default=None, ge=0)
+
+
 class ListTasksInput(_In):
     """``list_tasks`` (read): the user's recent tasks, newest first."""
 
@@ -187,7 +194,7 @@ ToolName = Literal["create_task", "explain_code", "get_task", "list_tasks", "app
 TOOL_INPUTS: dict[str, type[BaseModel]] = {
     "create_task": CreateTaskInput,
     "explain_code": ExplainCodeInput,
-    "get_task": TaskRefInput,
+    "get_task": GetTaskInput,
     "list_tasks": ListTasksInput,
     "approve_task": TaskRefInput,
     "cancel_task": TaskRefInput,
