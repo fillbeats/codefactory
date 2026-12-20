@@ -58,6 +58,12 @@ def _quiet_sdk_logging() -> None:
     for name in [n for n in logging.root.manager.loggerDict if n == "openhands" or n.startswith("openhands.")]:
         logging.getLogger(name).setLevel(logging.WARNING)
     logging.getLogger("openhands").setLevel(logging.WARNING)
+    # The SDK's setup also sets the root logger and every logger that existed at import to INFO. That turns on
+    # SQLAlchemy's statement log (every query, with parameters) and httpx's request log in the worker. Undo it;
+    # Code Factory's own logs go through structlog and are unaffected.
+    logging.root.setLevel(logging.WARNING)
+    for name in ("sqlalchemy", "sqlalchemy.engine", "sqlalchemy.engine.Engine", "sqlalchemy.pool", "httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 _quiet_sdk_logging()
