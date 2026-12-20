@@ -3,7 +3,7 @@
 # models; they are read once the contract has the fields (WS-3 request R1). `cf doctor` explains what is missing.
 name: default
 model:
-  model: nvidia/poolside/laguna-xs-2.1
+  model: meta/muse-spark-1.2
   base_url_env: CF_VIZHI_BASE_URL
   api_key_env: CF_VIZHI_API_KEY
   temperature: 0.2
