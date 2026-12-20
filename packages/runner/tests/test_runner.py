@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from codefactory.agent import AgentEvent, AgentWorkspace, OutcomeKind
+from codefactory.agent import ANSWER_WRAP_UP, AgentEvent, AgentWorkspace, OutcomeKind
 from codefactory.agent.testing import LocalAgentWorkspace, Script
 from codefactory.contracts import (
     ErrorInfo,
@@ -344,6 +344,31 @@ async def test_an_answer_task_succeeds_with_the_agents_answer_and_no_changes(tmp
     assert result.summary is not None and result.summary.startswith("## Overview")
     assert result.delivery is None
     assert "Do not modify, create or delete any file" in rig.engine.sessions[0].prompts[0]
+
+
+async def test_an_answer_task_has_a_low_step_limit_a_wrap_up_and_no_checks(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary="## Overview"))
+    result = await rig.runner.run(spec(checks=["false"]).model_copy(update={"expect": "answer"}))
+    assert result.status is TaskStatus.succeeded, result.error
+    assert rig.engine.limits[0].max_iterations == Settings().answer_max_iterations
+    session = rig.engine.sessions[0]
+    assert session.wrap_ups == [ANSWER_WRAP_UP]
+    assert f"at most {Settings().answer_max_iterations} steps" in session.prompts[0]
+    assert result.checks == []  # a question runs no checks (the failing one above would fail a change task)
+
+
+async def test_an_answer_task_keeps_a_lower_step_limit(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary="ok"))
+    task = spec(checks=[], limits=LimitOverrides(max_iterations=4)).model_copy(update={"expect": "answer"})
+    await rig.runner.run(task)
+    assert rig.engine.limits[0].max_iterations == 4
+
+
+async def test_a_change_task_keeps_its_step_limit_and_gets_no_wrap_up(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello))
+    await rig.runner.run(spec())
+    assert rig.engine.limits[0].max_iterations > Settings().answer_max_iterations
+    assert rig.engine.sessions[0].wrap_ups == [None]
 
 
 async def test_an_answer_task_without_an_answer_fails(tmp_path: Path) -> None:

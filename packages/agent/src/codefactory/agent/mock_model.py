@@ -10,7 +10,9 @@ task id).
 Scripts:
   basic    explore -> write a file -> finish
   slow     run `sleep 60` (used to test pause/cancel)
-  loop     never finish (used to test max iterations and budget)
+  loop     never finish (used to test max iterations, budget and the condenser)
+  reply    explore -> answer in a plain message, without the finish tool (some models do this)
+  wrapup   keep exploring until told the step limit is reached, then finish with an answer
 """
 
 from __future__ import annotations
@@ -23,12 +25,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 REQUESTS: list[dict[str, object]] = []
+SCRIPTS = ("basic", "slow", "loop", "reply", "wrapup")
 
 
 def _script_from_tags(tags: str) -> str:
     for tag in tags.split(","):
         name = tag.strip().removeprefix("task-")
-        if name in ("basic", "slow", "loop"):
+        if name in SCRIPTS:
             return name
     return "basic"
 
@@ -63,7 +66,13 @@ def call(name: str, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def plan(script: str, step: int, tools: list[dict[str, Any]]) -> dict[str, Any]:
+def _told_to_wrap_up(msgs: list[dict[str, Any]]) -> bool:
+    return any(m.get("role") == "user" and "step limit" in json.dumps(m.get("content")) for m in msgs)
+
+
+def plan(
+    script: str, step: int, tools: list[dict[str, Any]], msgs: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     term = tool_name(tools, "terminal")
     finish = tool_name(tools, "finish")
     if script == "basic":
@@ -79,6 +88,18 @@ def plan(script: str, step: int, tools: list[dict[str, Any]]) -> dict[str, Any]:
         steps = [("Running a long command.", [call(term, {"command": "sleep 60", "timeout": 120})])] * 50
     elif script == "loop":
         steps = [(f"Step {step}: still working.", [call(term, {"command": f"echo step {step}"})])] * 1000
+    elif script == "reply":
+        if step == 0:
+            return {"role": "assistant", "content": "Looking.", "tool_calls": [call(term, {"command": "ls -la"})]}
+        return {"role": "assistant", "content": "## Summary\nA tiny repository with a README."}
+    elif script == "wrapup":
+        if _told_to_wrap_up(msgs or []):
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [call(finish, {"message": "Wrapped-up answer."})],
+            }
+        steps = [(f"Exploring {step}.", [call(term, {"command": f"echo explore {step}"})])] * 1000
     else:
         raise ValueError(script)
     text, calls = steps[min(step, len(steps) - 1)]
@@ -113,7 +134,9 @@ class Handler(BaseHTTPRequestHandler):
             }
         )
         # Calls without tools (condenser, titles) get plain text.
-        msg = plan(script, step, tools) if tools else {"role": "assistant", "content": "Summary of earlier steps."}
+        msg = (
+            plan(script, step, tools, msgs) if tools else {"role": "assistant", "content": "Summary of earlier steps."}
+        )
         usage = {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100}
         if body.get("stream"):
             self._stream(msg, usage)

@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from codefactory.api.signing import sign
-from codefactory.api.tools import MAX_BODY_BYTES
+from codefactory.api.tools import ANSWER_REUSE_SECONDS, MAX_BODY_BYTES
 from codefactory.contracts import (
     CheckResult,
     DeliveryResult,
@@ -492,3 +492,70 @@ async def test_a_finished_question_shows_its_answer_as_a_text_card(
 async def test_explain_code_needs_a_github_connection(superfill: Superfill) -> None:
     failure = await superfill.fail("explain_code", {"repository": "acme/web"}, connection_id=None)
     assert failure["code"] == "github_not_connected"
+
+
+# --- a repeated question reuses the task (chat models repeat calls; each task is a full agent run) -----------------
+
+
+def answered(task_id: str, text: str = "## Overview") -> RunResult:
+    return result(task_id).model_copy(update={"summary": text, "delivery": None, "diff_stats": None, "checks": []})
+
+
+async def test_the_same_question_while_it_runs_returns_the_same_task(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    first = await superfill.ok("explain_code", {"repository": "acme/web", "question": "How does login work?"})
+    again = await superfill.ok("explain_code", {"repository": "acme/web", "question": "  how does LOGIN work? "})
+    assert again["data"]["task_id"] == first["data"]["task_id"]
+    assert len(await store.list_tasks(owner="user-a", limit=20)) == 1
+
+
+async def test_a_question_answered_recently_returns_the_answer(
+    superfill: Superfill, store: MemoryTaskStore, clock: FakeClock
+) -> None:
+    first = await superfill.ok("explain_code", {"repository": "acme/web"})
+    task_id = first["data"]["task_id"]
+    await store.update_task(task_id, status=TaskStatus.succeeded, result=answered(task_id))
+    clock.advance(60)
+    again = await superfill.ok("explain_code", {"repository": "acme/web"})
+    assert again["data"]["task_id"] == task_id and again["card"]["kind"] == "text"
+
+
+async def test_an_old_answer_or_a_failed_question_is_asked_again(
+    superfill: Superfill, store: MemoryTaskStore, clock: FakeClock
+) -> None:
+    first = await superfill.ok("explain_code", {"repository": "acme/web"})
+    task_id = first["data"]["task_id"]
+    await store.update_task(task_id, status=TaskStatus.succeeded, result=answered(task_id))
+    clock.advance(ANSWER_REUSE_SECONDS + 1)
+    second = await superfill.ok("explain_code", {"repository": "acme/web"})
+    assert second["data"]["task_id"] != task_id
+    await store.update_task(
+        second["data"]["task_id"], status=TaskStatus.failed, error=ErrorInfo(code="no_answer", message="none")
+    )
+    third = await superfill.ok("explain_code", {"repository": "acme/web"})
+    assert third["data"]["task_id"] not in (task_id, second["data"]["task_id"])
+
+
+async def test_a_different_question_branch_repository_or_user_is_a_new_task(superfill: Superfill) -> None:
+    first = await superfill.ok("explain_code", {"repository": "acme/web", "question": "How does login work?"})
+    ids = {first["data"]["task_id"]}
+    for payload, kw in [
+        ({"repository": "acme/web", "question": "How are tests run?"}, {}),
+        ({"repository": "acme/web", "question": "How does login work?", "base_branch": "dev"}, {}),
+        ({"repository": "acme/api", "question": "How does login work?"}, {}),
+        ({"repository": "acme/web", "question": "How does login work?"}, {"user": "user-b"}),
+    ]:
+        response = await superfill.ok("explain_code", payload, **kw)
+        ids.add(response["data"]["task_id"])
+    assert len(ids) == 5
+
+
+async def test_a_failed_task_summary_tells_the_model_not_to_retry_on_its_own(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    first = await superfill.ok("explain_code", {"repository": "acme/web"})
+    task_id = first["data"]["task_id"]
+    await store.update_task(task_id, status=TaskStatus.failed, error=ErrorInfo(code="no_answer", message="none"))
+    got = await superfill.ok("get_task", {"task_id": task_id})
+    assert "do not start it again unless they ask" in got["summary"]

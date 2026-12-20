@@ -17,6 +17,8 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from codefactory.agent import ANSWER_WRAP_UP
+from codefactory.agent import llm as llm_mod
 from codefactory.agent import mock_model as mock_llm
 from codefactory.agent.openhands_engine import OpenHandsEngine
 from codefactory.agent.types import AgentEvent, AgentSession, OpenedAgent, OutcomeKind
@@ -95,11 +97,11 @@ def profile(monkeypatch: pytest.MonkeyPatch, port: int) -> AgentProfile:
     )
 
 
-async def _open(sandbox: SandboxHandle, prof: AgentProfile, script: str) -> OpenedAgent:
+async def _open(sandbox: SandboxHandle, prof: AgentProfile, script: str, *, max_iterations: int = 10) -> OpenedAgent:
     opened = await OpenHandsEngine().open(
         sandbox=sandbox,
         profile=prof,
-        limits=Limits(max_iterations=10, max_wall_seconds=120),
+        limits=Limits(max_iterations=max_iterations, max_wall_seconds=120),
         task_id=script,
         workdir="/workspace/project",
     )
@@ -155,3 +157,47 @@ async def test_cancel_stops_a_running_command_quickly(
 async def _drain(s: AgentSession) -> None:
     async for _ in s.events():
         pass
+
+
+async def _play(s: AgentSession, prompt: str, wrap_up: str | None = None) -> tuple[list[AgentEvent], object]:
+    await s.start(prompt=prompt, wrap_up=wrap_up)
+
+    async def events() -> list[AgentEvent]:
+        return [e async for e in s.events()]
+
+    evs, outcome = await asyncio.wait_for(asyncio.gather(events(), s.wait()), 150)
+    await s.close()
+    return evs, outcome
+
+
+async def test_a_plain_reply_ends_the_run_and_is_the_answer(
+    sandbox: SandboxHandle, mock_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = await _open(sandbox, profile(monkeypatch, mock_port), "reply")
+    _, outcome = await _play(opened.session, "Summarize the repository.")
+    assert getattr(outcome, "kind", None) is OutcomeKind.finished, outcome
+    assert getattr(outcome, "summary", "") == "## Summary\nA tiny repository with a README."
+
+
+async def test_the_step_limit_wrap_up_gets_an_answer(
+    sandbox: SandboxHandle, mock_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened = await _open(sandbox, profile(monkeypatch, mock_port), "wrapup", max_iterations=3)
+    _, outcome = await _play(opened.session, "Summarize the repository.", wrap_up=ANSWER_WRAP_UP)
+    assert getattr(outcome, "kind", None) is OutcomeKind.finished, outcome
+    assert getattr(outcome, "summary", "") == "Wrapped-up answer."
+
+
+async def test_the_condenser_summarizes_older_steps(
+    sandbox: SandboxHandle, mock_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(llm_mod, "CONDENSE_AT_EVENTS", 12)
+    mock_llm.REQUESTS.clear()
+    opened = await _open(sandbox, profile(monkeypatch, mock_port), "loop", max_iterations=16)
+    evs, outcome = await _play(opened.session, "Keep going.")
+    assert getattr(outcome, "kind", None) is OutcomeKind.max_iterations, outcome
+    assert any("Condensed earlier steps" in e.summary for e in evs)
+    summaries = [r for r in mock_llm.REQUESTS if not r["tool_names"]]
+    assert summaries, "the condenser asked the model for a summary"
+    sizes = [int(str(r["n_messages"])) for r in mock_llm.REQUESTS if r["tool_names"]]
+    assert max(sizes) < 2 * 16, sizes  # without condensing the last request would hold every step (~2 per step)

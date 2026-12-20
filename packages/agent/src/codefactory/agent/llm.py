@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 from openhands.sdk import LLM, Agent, Tool
+from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from openhands.tools.file_editor import FileEditorTool
-from openhands.tools.preset.default import get_default_condenser, register_default_tools
+from openhands.tools.preset.default import register_default_tools
 from openhands.tools.task_tracker import TaskTrackerTool
 from openhands.tools.terminal import TerminalTool
 from pydantic import SecretStr
 
 from codefactory.agent.types import ModelEndpoint
 from codefactory.contracts import AgentProfile, ModelRef
+
+# The agent re-sends its whole history on every step, so history size is the cost per step. The SDK's default
+# condenses only past 240 events, which a task never reaches: a summary of a mid-size repository re-sent everything
+# and cost 1.8M input tokens. Past CONDENSE_AT_EVENTS events (about 15 steps) older steps are summarized; this is a
+# soft trigger (skipped when nothing can be condensed). CONDENSE_AT_TOKENS is a hard backstop: the SDK must then cut
+# the history to half of it, so it stays well above the system prompt (~8k tokens) plus one large tool output.
+CONDENSE_AT_EVENTS = 30
+CONDENSE_AT_TOKENS = 40_000
+CONDENSE_KEEP_FIRST = 4  # the system prompt and the task message are never summarized away
 
 _TOOL_NAMES = {
     "terminal": TerminalTool.name,
@@ -85,5 +95,15 @@ def build_agent(profile: AgentProfile, llm: LLM) -> Agent:
     """The default OpenHands coding agent, restricted to the profile's tools, without a browser (brief §2, §4.4)."""
     register_default_tools(enable_browser=False)
     tools = [Tool(name=_TOOL_NAMES[name]) for name in profile.tools]
-    condenser = get_default_condenser(llm.model_copy(update={"usage_id": "condenser"})) if profile.condenser else None
+    condenser = build_condenser(llm) if profile.condenser else None
     return Agent(llm=llm, tools=tools, system_prompt_kwargs={"cli_mode": True}, condenser=condenser)
+
+
+def build_condenser(llm: LLM) -> LLMSummarizingCondenser:
+    """Summarizes older steps once the history passes CONDENSE_AT_TOKENS (or CONDENSE_AT_EVENTS events)."""
+    return LLMSummarizingCondenser(
+        llm=llm.model_copy(update={"usage_id": "condenser"}),
+        max_tokens=CONDENSE_AT_TOKENS,
+        max_size=CONDENSE_AT_EVENTS,
+        keep_first=CONDENSE_KEEP_FIRST,
+    )

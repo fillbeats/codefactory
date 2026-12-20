@@ -1,9 +1,19 @@
 import json
 
 import httpx
+from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from pydantic import SecretStr
 
-from codefactory.agent.llm import api_base, build_agent, build_llm, model_route, prices_per_token, vizhi_tags
+from codefactory.agent.llm import (
+    CONDENSE_AT_EVENTS,
+    CONDENSE_AT_TOKENS,
+    api_base,
+    build_agent,
+    build_llm,
+    model_route,
+    prices_per_token,
+    vizhi_tags,
+)
 from codefactory.agent.prompt import load_template, render_task_prompt
 from codefactory.agent.toolcheck import check_tool_calling
 from codefactory.contracts import AgentProfile, ModelRef
@@ -73,6 +83,27 @@ def test_build_agent_uses_profile_tools_and_condenser() -> None:
     agent = build_agent(lean, llm)
     assert [t.name for t in agent.tools] == ["terminal"]
     assert agent.condenser is None
+
+
+def test_condenser_starts_early_by_token_count() -> None:
+    # The SDK default waits for 240 events, so every step re-sent the whole history (1.8M tokens for one summary).
+    llm = build_llm(PROFILE, task_id="t1", base_url="https://v", api_key=SecretStr("k"))
+    condenser = build_agent(PROFILE, llm).condenser
+    assert condenser is not None
+    assert isinstance(condenser, LLMSummarizingCondenser)
+    assert condenser.max_tokens == CONDENSE_AT_TOKENS
+    assert condenser.max_size == CONDENSE_AT_EVENTS
+    assert condenser.llm.usage_id == "condenser"
+
+
+def test_answer_prompt_states_the_step_budget_and_how_to_stop() -> None:
+    text = render_task_prompt(prompt="Summarize.", workdir="/w", expect="answer", max_steps=25)
+    assert "at most 25 steps" in text
+    assert "call the finish tool" in text
+    assert "git internals" in text
+    assert "{" not in text.replace("{prompt}", "")  # every placeholder filled
+    without = render_task_prompt(prompt="Summarize.", workdir="/w", expect="answer")
+    assert "{max_steps}" not in without
 
 
 # ------------------------------------------------------------------------------------------------ tool check

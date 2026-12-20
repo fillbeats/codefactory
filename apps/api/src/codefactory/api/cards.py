@@ -213,7 +213,10 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
     elif status is TaskStatus.succeeded:
         text = f"{head} succeeded. {detail(record)}" + (f" Link: {url}" if url else "")
     else:
-        text = f"{head} ended ({STATUS_LABEL[status].lower()}): {failure_message(record)}"
+        text = (
+            f"{head} ended ({STATUS_LABEL[status].lower()}): {failure_message(record)} "
+            "Tell the user; do not start it again unless they ask."
+        )
     return clip(text, 2000)
 
 

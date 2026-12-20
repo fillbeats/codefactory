@@ -114,6 +114,7 @@ class ScriptedSession:
     workspace: AgentWorkspace
     model: str
     prompts: list[str] = field(default_factory=lambda: [])
+    wrap_ups: list[str | None] = field(default_factory=lambda: [])
     cancelled: bool = False
     closed: bool = False
     _queue: asyncio.Queue[AgentEvent | None] = field(default_factory=lambda: asyncio.Queue())
@@ -121,10 +122,11 @@ class ScriptedSession:
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
     _emitted: int = 0
 
-    async def start(self, *, prompt: str) -> None:
+    async def start(self, *, prompt: str, wrap_up: str | None = None) -> None:
         if self.script.start_error is not None:
             raise self.script.start_error
         self.prompts.append(prompt)
+        self.wrap_ups.append(wrap_up)
         self._task = asyncio.create_task(self._play())
 
     async def _play(self) -> None:
@@ -200,6 +202,7 @@ class ScriptedAgentEngine:
         self.sessions: list[ScriptedSession] = []
         self.open_error: Exception | None = None
         self.model_endpoints: list[ModelEndpoint | None] = []  # what each open() was given
+        self.limits: list[Limits] = []  # the limits each open() was given
 
     async def open(
         self,
@@ -212,6 +215,7 @@ class ScriptedAgentEngine:
         model_endpoint: ModelEndpoint | None = None,
     ) -> OpenedAgent:
         self.model_endpoints.append(model_endpoint)
+        self.limits.append(limits)
         if self.open_error is not None:
             raise self.open_error
         workspace = self._workspace_factory(workdir)

@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any, TypeVar
 
 from codefactory.agent import (
+    ANSWER_WRAP_UP,
     AgentEngine,
     AgentOutcome,
     AgentSession,
@@ -249,6 +250,9 @@ class TaskRunner:
         await emitter.status(TaskStatus.provisioning, "Starting a sandbox")
         state.profile = profile = self._profiles.get(spec.profile)
         limits = profile.limits.with_overrides(spec.limits)
+        if spec.expect == "answer" and limits.max_iterations > self._settings.answer_max_iterations:
+            # A question needs far fewer steps than a change; every step re-sends the history, so this bounds cost.
+            limits = limits.model_copy(update={"max_iterations": self._settings.answer_max_iterations})
         sandbox_spec = SandboxSpec(
             image=self._settings.sandbox_image,
             ttl_seconds=limits.max_wall_seconds + 1800,
@@ -284,6 +288,9 @@ class TaskRunner:
             await self._run_agent(spec, state, emitter, cancel, limits, profile)
             # The agent is done: its model token ends now, before the checks run (agent-written code runs there).
             await self._revoke_model(spec, state)
+            if state.expects_answer:
+                # A question: the answer is the result. No change is collected, checked or delivered.
+                return
 
             ws = state.opened.workspace
             await emitter.emit(TaskEventKind.status, "Collecting changes", {"stage": "collecting"})
@@ -408,12 +415,16 @@ class TaskRunner:
             raise RuntimeError("agent not opened")
         session = state.opened.session
         prompt = render_task_prompt(
-            prompt=spec.prompt, workdir=WORKDIR, prompt_additions=profile.prompt_additions, expect=spec.expect
+            prompt=spec.prompt,
+            workdir=WORKDIR,
+            prompt_additions=profile.prompt_additions,
+            expect=spec.expect,
+            max_steps=limits.max_iterations,
         )
         if cancel.is_set():
             raise _Cancelled
         state.agent_started_at = self._clock.monotonic()
-        await session.start(prompt=prompt)
+        await session.start(prompt=prompt, wrap_up=ANSWER_WRAP_UP if spec.expect == "answer" else None)
         pump = asyncio.create_task(self._pump(session, emitter))
         waiter = asyncio.create_task(session.wait())
         stop = asyncio.create_task(cancel.wait())

@@ -90,7 +90,10 @@ class AgentWorkspace(Protocol):
 class AgentSession(Protocol):
     """One agent run in one sandbox. ``start`` once, consume ``events`` while awaiting ``wait``, then ``close``."""
 
-    async def start(self, *, prompt: str) -> None: ...
+    async def start(self, *, prompt: str, wrap_up: str | None = None) -> None:
+        """Start the run. ``wrap_up``: when the step limit is reached, this message is sent and the agent gets a
+        few more steps to finish (answer tasks: "answer now with what you have read")."""
+        ...
 
     def events(self) -> AsyncIterator[AgentEvent]:
         """Normalized events in order. Ends after the run ends (or the session closes)."""

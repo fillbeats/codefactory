@@ -32,7 +32,7 @@ from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
 from codefactory.agent.llm import build_agent, build_llm
-from codefactory.agent.mapping import finish_message, is_agent_step, map_record, slim_raw
+from codefactory.agent.mapping import agent_reply, finish_message, is_agent_step, map_record, slim_raw
 from codefactory.agent.types import AgentEvent, AgentOutcome, CommandResult, ModelEndpoint, OpenedAgent, OutcomeKind
 from codefactory.contracts import AgentProfile, ErrorInfo, Limits, SandboxHandle
 from codefactory.core import (
@@ -80,6 +80,24 @@ _LIMIT_CODES = {
     "MaxBudgetReached": OutcomeKind.budget_exceeded,
     "MaxIterationsReached": OutcomeKind.max_iterations,
 }
+# Steps the agent gets after the wrap-up message (step limit reached, "answer now"). Past this it is interrupted.
+WRAP_UP_STEPS = 3
+
+# Model errors the SDK reports (its LLM exception class names), as codes and messages a user can act on.
+_MODEL_ERRORS: dict[str, tuple[str, str]] = {
+    "LLMAuthenticationError": ("model_auth_failed", "The model gateway rejected the API key."),
+    "LLMTimeoutError": ("model_unavailable", "The model did not respond in time. Try again in a few minutes."),
+    "LLMServiceUnavailableError": ("model_unavailable", "The model is unavailable right now. Try again later."),
+    "LLMNoResponseError": ("model_unavailable", "The model returned an empty response. Try again later."),
+    "LLMContextWindowExceedError": (
+        "context_too_long",
+        "The conversation grew larger than the model can read. Ask a narrower question or use a larger model.",
+    ),
+    "LLMContentPolicyViolationError": ("model_refused", "The model refused the request (content policy)."),
+    "LLMBadRequestError": ("model_bad_request", "The model gateway rejected a request."),
+}
+# Words in a rate-limit error that mean a spending or token limit, not a short burst limit.
+_QUOTA_WORDS = ("token limit", "budget", "quota", "spent", "credit", "limit reached", "has reached")
 
 
 class OpenHandsEngine:
@@ -209,16 +227,21 @@ class OpenHandsSession:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._finish_summary: str | None = None
+        self._last_reply: str | None = None  # the agent's last plain message (some models answer without finish)
         self._iterations = 0
+        self._wrap_up: str | None = None
+        self._wrap_up_steps: int | None = None  # steps left after the wrap-up message; None when not wrapping up
+        self._wrapped_up = False
         self._cancel_requested = False
         self._closed = False
         self._ended = False  # the end-of-events marker was queued
 
     # ------------------------------------------------------------------------------------------- lifecycle
 
-    async def start(self, *, prompt: str) -> None:
+    async def start(self, *, prompt: str, wrap_up: str | None = None) -> None:
         if self._loop is not None:
             raise AgentError("session_reused", "An agent session can only be started once.")
+        self._wrap_up = wrap_up.strip() if wrap_up and wrap_up.strip() else None
         self._loop = asyncio.get_running_loop()
         self._done = self._loop.create_future()
         try:
@@ -243,6 +266,27 @@ class OpenHandsSession:
 
     def _run(self) -> None:
         """The run thread. Always resolves ``_done`` and ends the event stream, whatever happens."""
+        end = self._run_once()
+        if end.error_code == "MaxIterationsReached" and self._wrap_up is not None and not self._cancel_requested:
+            # Step limit reached: one short extra run in which the agent must answer from what it has read. It is
+            # interrupted after WRAP_UP_STEPS steps; if it still gives nothing, the step-limit outcome stands.
+            try:
+                with self._lock:
+                    self._wrap_up_steps = WRAP_UP_STEPS
+                    self._wrapped_up = True
+                self._conv.send_message(self._wrap_up)
+                second = self._run_once()
+                # A cancel during the wrap-up reports as a cancel; otherwise only a properly finished run replaces the
+                # step-limit outcome (an interrupted wrap-up ends "paused").
+                if self._cancel_requested or (not second.failed and self._status() == "finished"):
+                    end = second
+            except Exception as e:
+                log.warning("agent_wrap_up_failed", error=type(e).__name__)
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._resolve, end)
+
+    def _run_once(self) -> _RunEnd:
         end = _RunEnd()
         try:
             self._conv.run(blocking=True, timeout=self._limits.max_wall_seconds + RUN_TIMEOUT_MARGIN_SECONDS)
@@ -253,10 +297,8 @@ class OpenHandsSession:
             end.error_detail = str(getattr(ce, "detail", "") or "") or None
         except Exception as e:
             end.failed = True
-            end.error_code = type(e).__name__
-        loop = self._loop
-        if loop is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(self._resolve, end)
+            end.error_code = type(e).__name__  # never the exception's text: it may hold anything
+        return end
 
     def _resolve(self, end: _RunEnd) -> None:
         if self._done is not None and not self._done.done():
@@ -271,7 +313,8 @@ class OpenHandsSession:
         status = await asyncio.to_thread(self._status)
         kind, error = self._classify(end, status)
         with self._lock:
-            summary = self._finish_summary
+            # The finish tool's message is the answer; models that reply in plain text instead are taken at their word.
+            summary = self._finish_summary if (self._finish_summary or "").strip() else self._last_reply
             iterations = self._iterations
         return AgentOutcome(
             kind=kind, summary=summary, error=error, model=self._model, iterations=iterations, **metrics
@@ -328,11 +371,21 @@ class OpenHandsSession:
             raw = {"_class": type(event).__name__, "_dump_failed": True}
         try:
             message = finish_message(raw)
+            reply = agent_reply(raw)
+            interrupt = False
             with self._lock:
                 if is_agent_step(raw):
                     self._iterations += 1
+                    if self._wrap_up_steps is not None:
+                        self._wrap_up_steps -= 1
+                        interrupt = self._wrap_up_steps < 0
                 if message is not None:
                     self._finish_summary = redact_text(message)
+                if reply is not None:
+                    self._last_reply = redact_text(reply)
+            if interrupt:
+                # Never block the SDK's thread: interrupt from a short-lived one.
+                threading.Thread(target=self._interrupt_quietly, name="codefactory-wrap-up-stop", daemon=True).start()
             at = _parse_time(raw.get("timestamp")) or self._clock.now()
             stored = redact_record(slim_raw(raw))
             mapped = map_record(raw)
@@ -351,6 +404,12 @@ class OpenHandsSession:
             return
         for ev in events:
             loop.call_soon_threadsafe(self._put, ev)
+
+    def _interrupt_quietly(self) -> None:
+        try:
+            self._conv.interrupt()
+        except Exception as e:
+            log.warning("agent_interrupt_failed", error=type(e).__name__)
 
     def _put(self, ev: AgentEvent) -> None:
         if not self._ended:
@@ -378,6 +437,9 @@ class OpenHandsSession:
             return OutcomeKind.stuck, ErrorInfo(code="agent_stuck", message="The agent got stuck repeating itself.")
         if not end.failed and status == "finished":
             return OutcomeKind.finished, None
+        model_error = _model_error(end.error_code, end.error_detail)
+        if model_error is not None:
+            return OutcomeKind.error, model_error
         code = end.error_code or (f"status_{status}" if status else "unknown")
         detail = redact_text(end.error_detail or "")[:200]
         message = "The agent stopped with an error." + (f" {detail}" if detail else "")
@@ -401,6 +463,28 @@ class OpenHandsSession:
             }
         except Exception:
             return {"prompt_tokens": None, "completion_tokens": None, "cost_usd": None}
+
+
+def _model_error(code: str | None, detail: str | None) -> ErrorInfo | None:
+    """A model or gateway failure as a clear, actionable error; None when ``code`` is not one."""
+    if not code:
+        return None
+    text = (detail or "").lower()
+    if code == "LLMRateLimitError":
+        if any(word in text for word in _QUOTA_WORDS):
+            return ErrorInfo(
+                code="model_quota_exceeded",
+                message="The model's usage limit on the gateway (Vizhi) was reached. Ask an admin to raise the "
+                "token's limit, then run the task again.",
+            )
+        return ErrorInfo(
+            code="model_rate_limited",
+            message="The model gateway is rate-limiting requests. Try again in a few minutes.",
+        )
+    if code in _MODEL_ERRORS:
+        error_code, message = _MODEL_ERRORS[code]
+        return ErrorInfo(code=error_code, message=message)
+    return None
 
 
 def _parse_time(value: object) -> datetime | None:

@@ -52,6 +52,18 @@ def finish_message(raw: Mapping[str, Any]) -> str | None:
     return None
 
 
+def agent_reply(raw: Mapping[str, Any]) -> str | None:
+    """The text of a plain message from the agent (a reply without a tool call), else None. Some models end with
+    such a reply instead of calling finish; it is then their answer."""
+    try:
+        if _class(raw) == "MessageEvent" and raw.get("source") == "agent":
+            text = _text(_dict(raw.get("llm_message")).get("content"))
+            return text if text.strip() else None
+    except Exception:
+        return None
+    return None
+
+
 def is_agent_step(raw: Mapping[str, Any]) -> bool:
     """True for records that count as one agent step (a tool call the agent made)."""
     return _class(raw) == "ActionEvent" and raw.get("source") == "agent"

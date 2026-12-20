@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
@@ -59,11 +60,17 @@ def _input_errors(error: ValidationError) -> str:
     return cards.clip("Invalid input. " + "; ".join(parts), 2000)
 
 
+# A question already being answered, or answered this recently, is not asked again: the existing task is returned.
+# Chat models repeat calls (a retry after "hi", a loop); each new task costs a full agent run.
+ANSWER_REUSE_SECONDS = 30 * 60
+
+
 @dataclass(frozen=True, slots=True)
 class ToolContext:
     store: TaskStore
     git_url: str
     profile: str = "default"
+    clock: Clock | None = None
 
     def success(self, record: TaskRecord, summary: str | None = None) -> ToolSuccess:
         return ToolSuccess(
@@ -113,6 +120,9 @@ async def explain_code(ctx: ToolContext, request: ToolRequest, payload: BaseMode
         raise TypeError("explain_code needs ExplainCodeInput")
     if not request.connection_id:
         return ToolFailure(code="github_not_connected", message="Connect GitHub in Superfill first, then ask again.")
+    existing = await _same_question(ctx, request.user.id, payload)
+    if existing is not None:
+        return ctx.success(existing)
     spec = TaskSpec(
         id=new_id(),
         prompt=payload.question,
@@ -133,6 +143,36 @@ async def explain_code(ctx: ToolContext, request: ToolRequest, payload: BaseMode
         call_id=request.call_id,
     )
     return ctx.success(record)
+
+
+def _question_key(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+async def _same_question(ctx: ToolContext, user_id: str, payload: ExplainCodeInput) -> TaskRecord | None:
+    """The user's task for the same question on the same repository and branch that is still running, or that
+    succeeded within ANSWER_REUSE_SECONDS; None otherwise (failed or cancelled tasks are asked again)."""
+    now = ctx.clock.now() if ctx.clock is not None else None
+    key = _question_key(payload.question)
+    for record in await ctx.store.list_tasks(owner=user_id, repository=payload.repository, limit=20):
+        spec = record.spec
+        repo = spec.repo
+        if spec.expect != "answer" or _question_key(spec.prompt) != key:
+            continue
+        if not isinstance(repo, GitHubRepoSource) or repo.base_branch != payload.base_branch:
+            continue
+        if not record.status.is_terminal:
+            return record
+        if _answered_recently(record, now):
+            return record
+    return None
+
+
+def _answered_recently(record: TaskRecord, now: datetime | None) -> bool:
+    finished = record.finished_at
+    if record.status is not TaskStatus.succeeded or now is None or finished is None:
+        return False
+    return (now - finished).total_seconds() <= ANSWER_REUSE_SECONDS
 
 
 async def get_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
@@ -202,7 +242,7 @@ HANDLERS: dict[str, Handler] = {
 
 def tools_router(*, store: TaskStore, secret: str, git_url: str, clock: Clock, profile: str = "default") -> APIRouter:
     router = APIRouter()
-    ctx = ToolContext(store=store, git_url=git_url, profile=profile)
+    ctx = ToolContext(store=store, git_url=git_url, profile=profile, clock=clock)
 
     @router.post("/tools/{tool_name}", response_model=None)
     async def call_tool(tool_name: str, request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]

@@ -52,6 +52,13 @@ class Settings(BaseSettings):
     default_profile: str = Field(
         default="default", min_length=1, description="Agent profile for tasks created through Superfill."
     )
+    answer_max_iterations: int = Field(
+        default=25,
+        ge=3,
+        le=500,
+        description="Step limit for questions about the code (explain_code); lower than a coding task's. At the "
+        "limit the agent is told to answer with what it has read.",
+    )
     worker_slots: int = Field(default=2, ge=1, le=64, description="Tasks one worker runs at the same time.")
     per_user_running: int = Field(default=1, ge=1, le=64, description="Running tasks per user across all workers.")
     approval_ttl_hours: int = Field(
