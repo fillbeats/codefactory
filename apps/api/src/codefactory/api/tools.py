@@ -27,6 +27,7 @@ from codefactory.contracts.tools import (
     ExplainCodeInput,
     GetTaskInput,
     ListTasksInput,
+    ResumeTaskInput,
     TaskRefInput,
     ToolFailure,
     ToolRequest,
@@ -258,6 +259,49 @@ async def cancel_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
 
 Handler = Callable[[ToolContext, ToolRequest, BaseModel], Awaitable[ToolOutcome]]
 
+
+async def resume_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    """A new attempt at a coding task that stopped early, starting from the work it saved (contracts 1.6.0)."""
+    if not isinstance(payload, ResumeTaskInput):
+        raise TypeError("resume_task needs ResumeTaskInput")
+    if not request.connection_id:
+        return ToolFailure(code="github_not_connected", message="Connect GitHub in Superfill first, then ask again.")
+    previous = await ctx.own_task(payload.task_id, request.user.id)
+    if previous is None:
+        return _not_found()
+    if not previous.status.is_terminal:
+        return ToolFailure(code="still_running", message="That task is still running; there is nothing to resume yet.")
+    if previous.status is TaskStatus.succeeded:
+        return ToolFailure(code="already_succeeded", message="That task already finished. Start a new task instead.")
+    if previous.spec.expect == "answer":
+        return ToolFailure(code="not_resumable", message="Questions are not resumed: ask the question again.")
+    repo = previous.spec.repo
+    if not isinstance(repo, GitHubRepoSource):
+        return ToolFailure(code="not_resumable", message="Only tasks on GitHub repositories can be resumed.")
+    # The same retry asked twice (a repeated call, a chat model looping) returns the attempt already running.
+    for record in await ctx.store.list_tasks(owner=request.user.id, repository=repo.repository, limit=20):
+        if record.spec.resume_from == previous.id and not record.status.is_terminal:
+            return ctx.success(record)
+    saved = cards.saved_work(previous)
+    spec = previous.spec.model_copy(
+        update={
+            "id": new_id(),
+            # The connection used now, never the old one; the rest of the request is the same.
+            "repo": repo.model_copy(update={"user_id": request.user.id, "connection_id": request.connection_id}),
+            "resume_from": previous.id if saved else None,
+        }
+    )
+    title = f"Resume: {previous.title}" if saved else f"Retry: {previous.title}"
+    record = await ctx.store.create_task(
+        spec,
+        owner=request.user.id,
+        title=cards.clip(title, cards.TITLE_MAX),
+        chat_id=request.chat_id,
+        call_id=request.call_id,
+    )
+    return ctx.success(record)
+
+
 HANDLERS: dict[str, Handler] = {
     "create_task": create_task,
     "explain_code": explain_code,
@@ -265,6 +309,7 @@ HANDLERS: dict[str, Handler] = {
     "list_tasks": list_tasks,
     "approve_task": approve_task,
     "cancel_task": cancel_task,
+    "resume_task": resume_task,
 }
 
 

@@ -57,6 +57,55 @@ async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
     return CollectedDiff(stats=stats, patch=patch, truncated=truncated)
 
 
+# ---------------------------------------------------------------------------------------------------- resuming
+
+# Inside the checkout's .git: in the sandbox, never part of the change, removed after use.
+RESUME_PATCH_NAME = ".git/codefactory-resume.patch"
+_TRUNCATED_MARK = "…[diff truncated]"
+
+
+@dataclass(frozen=True, slots=True)
+class AppliedWork:
+    """The earlier attempt's saved work, now in the working tree."""
+
+    files: list[str]
+    three_way: bool  # applied with a 3-way merge (the base had moved), not as a plain patch
+
+
+async def apply_previous_work(ws: AgentWorkspace, patch: str) -> AppliedWork | None:
+    """Applies an earlier attempt's saved diff to the fresh checkout. None when there is nothing usable (empty or
+    truncated patch) or it does not apply: the working tree is then back to the clean checkout, so the task simply
+    starts fresh. Never raises for a patch that does not fit."""
+    if not patch.strip() or _TRUNCATED_MARK in patch:
+        return None
+    patch_path = f"{ws.workdir}/{RESUME_PATCH_NAME}"
+    await ws.upload(patch.encode("utf-8"), patch_path)
+    try:
+        applied_with: str | None = None
+        for mode in ("plain", "3way"):
+            flags = "--whitespace=nowarn" + (" --3way" if mode == "3way" else "")
+            r = await ws.execute(f"{_GIT} apply {flags} {RESUME_PATCH_NAME}", timeout_s=120)
+            if r.exit_code == 0:
+                applied_with = mode
+                break
+            # A failed apply (a 3-way one may leave conflict markers) must not leave anything behind.
+            await _clean_checkout(ws)
+        if applied_with is None:
+            return None
+        listed = await ws.execute(f"{_GIT} add -A && {_GIT} diff --cached --no-renames --name-only HEAD", timeout_s=120)
+        if listed.exit_code != 0:
+            await _clean_checkout(ws)
+            return None
+        files = [line for line in listed.stdout.splitlines() if line.strip()]
+        return AppliedWork(files=files, three_way=applied_with == "3way")
+    finally:
+        await ws.execute(f"rm -f {RESUME_PATCH_NAME}", timeout_s=30)
+
+
+async def _clean_checkout(ws: AgentWorkspace) -> None:
+    await ws.execute(f"{_GIT} reset -q --hard HEAD && {_GIT} clean -fdq", timeout_s=120)
+
+
 async def stage_check_files(ws: AgentWorkspace, files: Mapping[str, str | bytes]) -> None:
     """Write files needed only by the checks (e.g. hidden benchmark tests) into the workdir, after the diff."""
     for rel, content in files.items():

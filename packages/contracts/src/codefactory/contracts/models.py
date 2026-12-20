@@ -26,7 +26,7 @@ from pydantic import (
     model_validator,
 )
 
-CONTRACT_VERSION = "1.5.0"
+CONTRACT_VERSION = "1.6.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
@@ -197,6 +197,13 @@ class TaskSpec(_Input):
         description="changes: the task must change the repository. answer: a question about the code (explain, "
         "summarize, review); the agent must not edit, its final message is the result, nothing is delivered (1.4.0).",
     )
+    resume_from: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        description="Id of an earlier attempt at this task that stopped early: its saved work is applied to the "
+        "repository before the agent starts, and the agent continues from it (1.6.0).",
+    )
 
     @model_validator(mode="after")
     def _delivery_needs_github(self) -> TaskSpec:
@@ -204,6 +211,8 @@ class TaskSpec(_Input):
             raise ValueError("delivery.mode other than 'none' needs a GitHub repository source")
         if self.expect == "answer" and self.delivery.mode != "none":
             raise ValueError("an answer task delivers nothing: delivery.mode must be 'none'")
+        if self.resume_from is not None and self.expect == "answer":
+            raise ValueError("a question is asked again, not resumed: resume_from needs expect='changes'")
         return self
 
 

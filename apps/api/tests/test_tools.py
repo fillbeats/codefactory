@@ -609,3 +609,76 @@ async def test_get_task_steps_are_capped_to_the_newest(superfill: Superfill, sto
     assert got["data"]["last_event_seq"] == 80
     failure = await superfill.fail("get_task", {"task_id": task_id, "after_seq": -1})
     assert failure["code"] == "invalid_input"
+
+
+# --- resume_task (contracts 1.6.0): continue a coding task that stopped early from the work it saved ---------------
+
+
+def stopped(task_id: str, *, files: int) -> RunResult:
+    return result(task_id, files=files).model_copy(update={"status": TaskStatus.failed, "delivery": None})
+
+
+async def stopped_task(superfill: Superfill, store: MemoryTaskStore, *, files: int = 9) -> str:
+    task_id = await created(superfill)
+    await store.update_task(
+        task_id,
+        status=TaskStatus.failed,
+        result=stopped(task_id, files=files),
+        error=ErrorInfo(code="model_quota_exceeded", message="The model's usage limit was reached."),
+    )
+    return task_id
+
+
+async def test_a_failed_task_card_says_its_work_was_saved_and_how_to_continue(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    task_id = await stopped_task(superfill, store)
+    got = await superfill.ok("get_task", {"task_id": task_id})
+    assert "Work saved: 9 file(s)" in got["card"]["detail"]
+    assert "resume_task" in got["summary"] and "do not use create_task" in got["summary"]
+    assert got["data"]["resumable"] is True and got["data"]["saved_work"]["files"] == 9
+
+
+async def test_resume_task_starts_a_new_attempt_from_the_saved_work(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    task_id = await stopped_task(superfill, store)
+    resumed = await superfill.ok("resume_task", {"task_id": task_id}, connection_id="conn-2")
+    new = await store.get_task(resumed["data"]["task_id"])
+    old = await store.get_task(task_id)
+    assert new is not None and old is not None and new.id != task_id
+    assert new.spec.resume_from == task_id
+    assert new.title.startswith("Resume: ")
+    assert (
+        new.spec.prompt == old.spec.prompt
+        and new.spec.delivery == old.spec.delivery
+        and new.spec.checks == old.spec.checks
+    )
+    assert new.spec.repo.connection_id == "conn-2", "the connection used now, not the old one"  # type: ignore[union-attr]
+    assert resumed["data"]["resumed_from"] == task_id and resumed["card"]["status"] == "queued"
+    # Asked again while it runs: the same attempt, not another one.
+    again = await superfill.ok("resume_task", {"task_id": task_id})
+    assert again["data"]["task_id"] == new.id
+
+
+async def test_a_task_that_saved_nothing_is_retried_from_scratch(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await stopped_task(superfill, store, files=0)
+    resumed = await superfill.ok("resume_task", {"task_id": task_id})
+    new = await store.get_task(resumed["data"]["task_id"])
+    assert new is not None and new.spec.resume_from is None and new.title.startswith("Retry: ")
+
+
+async def test_resume_task_refuses_what_cannot_be_resumed(superfill: Superfill, store: MemoryTaskStore) -> None:
+    running = await created(superfill)
+    assert (await superfill.fail("resume_task", {"task_id": running}))["code"] == "still_running"
+    done = await created(superfill)
+    await store.update_task(done, status=TaskStatus.succeeded, result=result(done))
+    assert (await superfill.fail("resume_task", {"task_id": done}))["code"] == "already_succeeded"
+    question = (await superfill.ok("explain_code", {"repository": "acme/web"}))["data"]["task_id"]
+    await store.update_task(question, status=TaskStatus.failed, error=ErrorInfo(code="no_answer", message="none"))
+    assert (await superfill.fail("resume_task", {"task_id": question}))["code"] == "not_resumable"
+    stopped_id = await stopped_task(superfill, store)
+    assert (await superfill.fail("resume_task", {"task_id": stopped_id}, user="user-b"))["code"] == "task_not_found"
+    assert (await superfill.fail("resume_task", {"task_id": stopped_id}, connection_id=None))[
+        "code"
+    ] == "github_not_connected"

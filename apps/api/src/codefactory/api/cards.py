@@ -139,10 +139,42 @@ def failure_message(record: TaskRecord) -> str:
     return record.error.message if record.error else _FAILED_DEFAULT.get(record.status, "The task did not succeed.")
 
 
+def saved_work(record: TaskRecord) -> tuple[int, int] | None:
+    """(files, added lines) of the work a coding task saved before it stopped early; None when there is none.
+    Such a task can be resumed from that work (resume_task, contracts 1.6.0)."""
+    status = record.status
+    if not status.is_terminal or status is TaskStatus.succeeded or record.spec.expect == "answer":
+        return None
+    stats = record.result.diff_stats if record.result else None
+    if stats is None or stats.files_changed == 0:
+        return None
+    return stats.files_changed, stats.insertions
+
+
+def resumable(record: TaskRecord) -> bool:
+    """A coding task that stopped early on a GitHub repository can be tried again (from its saved work if any)."""
+    status = record.status
+    return (
+        status.is_terminal
+        and status is not TaskStatus.succeeded
+        and record.spec.expect != "answer"
+        and record.spec.repo.kind == "github"
+    )
+
+
+def _saved_note(record: TaskRecord) -> str:
+    saved = saved_work(record)
+    return f" Work saved: {saved[0]} file(s), +{saved[1]} lines; it can continue from there." if saved else ""
+
+
 def detail(record: TaskRecord) -> str:
     status = record.status
     if status.is_terminal:
-        text = _succeeded_detail(record) if status is TaskStatus.succeeded else failure_message(record)
+        text = (
+            _succeeded_detail(record)
+            if status is TaskStatus.succeeded
+            else failure_message(record) + _saved_note(record)
+        )
     elif record.cancel_requested:
         text = "Cancelling…"
     elif status is TaskStatus.awaiting_approval:
@@ -214,8 +246,15 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
     elif status is TaskStatus.succeeded:
         text = f"{head} succeeded. {detail(record)}" + (f" Link: {url}" if url else "")
     else:
+        saved = saved_work(record)
+        retry = (
+            f" Its work so far ({saved[0]} file(s), +{saved[1]} lines) was saved: if the user wants to retry or "
+            "continue, call resume_task with this task_id (it continues from that work); do not use create_task."
+            if saved
+            else (" If the user wants to retry, call resume_task with this task_id." if resumable(record) else "")
+        )
         text = (
-            f"{head} ended ({STATUS_LABEL[status].lower()}): {failure_message(record)} "
+            f"{head} ended ({STATUS_LABEL[status].lower()}): {failure_message(record)}{retry} "
             "Tell the user; do not start it again unless they ask."
         )
     return clip(text, 2000)
@@ -236,6 +275,13 @@ def task_data(record: TaskRecord, *, git_url: str) -> dict[str, Any]:
         "url": task_url(record, git_url=git_url),
     }
     data["kind"] = "question" if record.spec.expect == "answer" else "change"
+    if resumable(record):
+        saved = saved_work(record)
+        data["resumable"] = True
+        if saved:
+            data["saved_work"] = {"files": saved[0], "insertions": saved[1]}
+    if record.spec.resume_from:
+        data["resumed_from"] = record.spec.resume_from
     text = answer(record)
     if text is not None:
         data["answer"] = clip(text, 20_000)

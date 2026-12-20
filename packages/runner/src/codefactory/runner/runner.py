@@ -63,6 +63,7 @@ from codefactory.runner.profiles import ProfileStore
 from codefactory.runner.safety import sandbox_network_policy
 from codefactory.runner.sinks import EventSink
 from codefactory.runner.workspace_ops import (
+    apply_previous_work,
     collect_diff,
     read_hidden_checks,
     remove_check_env,
@@ -80,6 +81,7 @@ CANCEL_GRACE_S = 30.0
 EVENT_DRAIN_S = 10.0
 SANDBOX_LOG_TAIL = 500
 BUNDLE_ARTIFACT = "delivery.bundle"
+DIFF_ARTIFACT = "diff.patch"  # the agent's change, saved even when a run stops early (resume_from reads it)
 
 T = TypeVar("T")
 
@@ -116,6 +118,7 @@ class _RunState:
     model_granted: bool = False  # a model grant may exist; clean-up revokes it
     model_endpoint: ModelEndpoint | None = None
     expects_answer: bool = False  # TaskSpec.expect == "answer": the final message is the result, no change needed
+    resume_note: str = ""  # told to the agent when an earlier attempt's work was applied (TaskSpec.resume_from)
 
 
 class _Emitter:
@@ -285,6 +288,8 @@ class TaskRunner:
             baseline = await self._unless_cancelled(
                 self._repo_sources(spec.repo).materialize(state.opened.workspace, workdir=WORKDIR), cancel
             )
+            if spec.resume_from:
+                state.resume_note = await self._resume(spec.resume_from, state.opened.workspace, emitter)
 
             await emitter.status(TaskStatus.running_agent, f"Agent working ({profile.model.model})")
             await self._run_agent(spec, state, emitter, cancel, limits, profile)
@@ -298,7 +303,7 @@ class TaskRunner:
             await emitter.emit(TaskEventKind.status, "Collecting changes", {"stage": "collecting"})
             diff = await collect_diff(ws, baseline.baseline_sha)
             state.diff_stats = diff.stats
-            await self._artifacts.write_text(spec.id, "diff.patch", diff.patch)
+            await self._artifacts.write_text(spec.id, DIFF_ARTIFACT, diff.patch)
             await emitter.emit(
                 TaskEventKind.metric,
                 _diff_summary(diff.stats, diff.truncated),
@@ -354,6 +359,36 @@ class TaskRunner:
                     f"Change committed on {state.commit.branch}",
                     {"stage": "committed", "branch": state.commit.branch, "commit": state.commit.commit_sha},
                 )
+
+    async def _resume(self, previous: str, ws: AgentWorkspace, emitter: _Emitter) -> str:
+        """Puts an earlier attempt's saved work into the fresh checkout; returns what to tell the agent ("" when the
+        task starts fresh because there was nothing usable)."""
+        await emitter.emit(TaskEventKind.status, "Restoring the earlier attempt's work", {"stage": "resuming"})
+        try:
+            patch = (await self._artifacts.read_bytes(previous, DIFF_ARTIFACT)).decode("utf-8")
+        except Exception:
+            patch = ""
+        applied = await apply_previous_work(ws, patch) if patch else None
+        if applied is None or not applied.files:
+            await emitter.emit(
+                TaskEventKind.status,
+                "The earlier attempt's work could not be restored; starting fresh",
+                {"stage": "resume_skipped"},
+            )
+            return ""
+        shown = ", ".join(applied.files[:30]) + (
+            f" and {len(applied.files) - 30} more" if len(applied.files) > 30 else ""
+        )
+        await emitter.emit(
+            TaskEventKind.status,
+            f"Continuing from the earlier attempt: {len(applied.files)} file(s) already done",
+            {"stage": "resumed", "files": applied.files[:200], "three_way": applied.three_way},
+        )
+        return (
+            "An earlier attempt at this task stopped before it finished (for example at a usage, time or step limit). "
+            f"Its work is already in the working tree: {shown}. Do not start over: first check what is there and "
+            "whether it works, then finish what is missing, fix what is broken, and verify."
+        )
 
     async def _commit(self, spec: TaskSpec, baseline: RepoBaseline, ws: AgentWorkspace) -> DeliveryResult:
         delivery = spec.delivery
@@ -419,7 +454,7 @@ class TaskRunner:
         prompt = render_task_prompt(
             prompt=spec.prompt,
             workdir=WORKDIR,
-            prompt_additions=profile.prompt_additions,
+            prompt_additions="\n\n".join(p for p in (profile.prompt_additions.strip(), state.resume_note) if p),
             expect=spec.expect,
             max_steps=limits.max_iterations,
         )

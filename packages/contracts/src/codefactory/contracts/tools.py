@@ -182,6 +182,11 @@ class GetTaskInput(TaskRefInput):
     after_seq: int | None = Field(default=None, ge=0, le=2_147_483_647)
 
 
+class ResumeTaskInput(TaskRefInput):
+    """``resume_task`` (write, confirm; contracts 1.6.0): a new attempt at a coding task that stopped early (usage
+    limit, time or step limit, error), starting from the work the earlier attempt saved instead of from scratch."""
+
+
 class ListTasksInput(_In):
     """``list_tasks`` (read): the user's recent tasks, newest first."""
 
@@ -189,7 +194,9 @@ class ListTasksInput(_In):
     limit: int = Field(default=10, ge=1, le=CARD_LIST_MAX_ITEMS)
 
 
-ToolName = Literal["create_task", "explain_code", "get_task", "list_tasks", "approve_task", "cancel_task"]
+ToolName = Literal[
+    "create_task", "explain_code", "get_task", "list_tasks", "approve_task", "cancel_task", "resume_task"
+]
 
 TOOL_INPUTS: dict[str, type[BaseModel]] = {
     "create_task": CreateTaskInput,
@@ -198,4 +205,5 @@ TOOL_INPUTS: dict[str, type[BaseModel]] = {
     "list_tasks": ListTasksInput,
     "approve_task": TaskRefInput,
     "cancel_task": TaskRefInput,
+    "resume_task": ResumeTaskInput,
 }
