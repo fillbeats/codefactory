@@ -169,19 +169,162 @@ async def test_bundle_and_push(origin: tuple[Path, Path, str], tmp_path: Path) -
     assert again.already_there is True
 
 
-async def test_push_refuses_an_existing_branch_with_other_commits(
+def other_commit(root: Path, tmp_path: Path, branch: str, files: dict[str, str], name: str = "other") -> str:
+    """Someone else pushes a commit to ``branch`` on the remote (created from main when missing); returns its sha."""
+    clone = tmp_path / f"clone-{name}"
+    git(tmp_path, "clone", "-q", f"file://{root}/acme/web.git", str(clone))
+    remote_has = git(clone, "ls-remote", "--heads", "origin", branch)
+    git(clone, "switch", "-q", "-c", branch, f"origin/{branch}" if remote_has else "origin/main")
+    for path, text in files.items():
+        (clone / path).write_text(text)
+    git(clone, "add", "-A")
+    git(clone, "commit", "-q", "-m", f"{name} was here")
+    git(clone, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+    return git(clone, "rev-parse", "HEAD")
+
+
+async def test_a_new_branch_whose_name_is_taken_gets_the_next_free_name(
+    origin: tuple[Path, Path, str], tmp_path: Path
+) -> None:
+    """Somebody else's branch with the same name is never touched: the change goes to <branch>-2 (1.7.0)."""
+    root, work, base = origin
+    path = await bundle(origin, tmp_path)
+    commit = git(work, "rev-parse", "HEAD")
+    remote = root / "acme" / "web.git"
+    git(remote, "update-ref", "refs/heads/codefactory/hello-1", git(remote, "rev-parse", "main~1"))
+    outcome = await push_bundle(
+        path, repository="acme/web", base_sha=base, branch="codefactory/hello-1", token=None, git_url=str(root)
+    )
+    assert (outcome.branch, outcome.commit_sha, outcome.rebased_onto) == ("codefactory/hello-1-2", commit, None)
+    assert git(remote, "rev-parse", "refs/heads/codefactory/hello-1") == git(remote, "rev-parse", "main~1")
+    assert git(remote, "rev-parse", "refs/heads/codefactory/hello-1-2") == commit
+    again = await push_bundle(
+        path, repository="acme/web", base_sha=base, branch="codefactory/hello-1", token=None, git_url=str(root)
+    )
+    assert (again.branch, again.already_there) == ("codefactory/hello-1-2", True)
+
+
+async def test_an_existing_branch_still_at_the_start_is_fast_forwarded(
+    origin: tuple[Path, Path, str], tmp_path: Path
+) -> None:
+    """Work that continued on a branch (a pull request's) is added on top of it (1.7.0)."""
+    root, work, base = origin
+    path = await bundle(origin, tmp_path, branch="feature/pr")
+    commit = git(work, "rev-parse", "HEAD")
+    remote = root / "acme" / "web.git"
+    git(remote, "update-ref", "refs/heads/feature/pr", base)
+    outcome = await push_bundle(
+        path,
+        repository="acme/web",
+        base_sha=base,
+        branch="feature/pr",
+        token=None,
+        git_url=str(root),
+        expected_sha=commit,
+        updates_existing=True,
+    )
+    assert (outcome.branch, outcome.commit_sha, outcome.rebased_onto) == ("feature/pr", commit, None)
+    assert git(remote, "rev-parse", "refs/heads/feature/pr") == commit
+    assert git(remote, "rev-parse", "refs/heads/feature/pr~1") == base
+
+
+async def test_the_base_branch_itself_can_be_pushed_to(origin: tuple[Path, Path, str], tmp_path: Path) -> None:
+    """When the user asks to push straight to main, the commit goes on top of main (1.7.0)."""
+    root, work, base = origin
+    path = await bundle(origin, tmp_path, branch="main")
+    commit = git(work, "rev-parse", "HEAD")
+    outcome = await push_bundle(
+        path, repository="acme/web", base_sha=base, branch="main", token=None, git_url=str(root), updates_existing=True
+    )
+    assert outcome.commit_sha == commit
+    assert git(root / "acme" / "web.git", "rev-parse", "refs/heads/main") == commit
+
+
+async def test_a_branch_that_moved_gets_the_change_replayed_on_top(
+    origin: tuple[Path, Path, str], tmp_path: Path
+) -> None:
+    """Someone pushed to the branch after the task started: their commit stays, the change goes on top (1.7.0)."""
+    root, work, base = origin
+    path = await bundle(origin, tmp_path, branch="feature/pr")
+    commit = git(work, "rev-parse", "HEAD")
+    remote = root / "acme" / "web.git"
+    git(remote, "update-ref", "refs/heads/feature/pr", base)
+    theirs = other_commit(root, tmp_path, "feature/pr", {"NOTES.md": "their notes\n"})
+
+    outcome = await push_bundle(
+        path,
+        repository="acme/web",
+        base_sha=base,
+        branch="feature/pr",
+        token=None,
+        git_url=str(root),
+        expected_sha=commit,
+        updates_existing=True,
+    )
+    assert outcome.rebased_onto == theirs and outcome.already_there is False
+    assert outcome.commit_sha != commit
+    tip = git(remote, "rev-parse", "refs/heads/feature/pr")
+    assert tip == outcome.commit_sha
+    assert git(remote, "rev-parse", f"{tip}~1") == theirs, "their commit is kept, ours is on top"
+    files = set(git(remote, "ls-tree", "-r", "--name-only", tip).splitlines())
+    assert {"NOTES.md", "HELLO.md", "app.py"} <= files and ".cf-hidden/test_secret.py" not in files
+    assert git(remote, "show", f"{tip}:app.py") == "print(2)"
+    assert git(remote, "log", "-1", "--format=%an <%ae>", tip) == f"{AUTHOR_NAME} <{AUTHOR_EMAIL}>"
+    assert git(remote, "log", "-1", "--format=%B", tip) == git(work, "log", "-1", "--format=%B", commit)
+
+    again = await push_bundle(
+        path,
+        repository="acme/web",
+        base_sha=base,
+        branch="feature/pr",
+        token=None,
+        git_url=str(root),
+        expected_sha=commit,
+        updates_existing=True,
+    )
+    assert again.already_there is True and again.commit_sha == tip
+    assert git(remote, "rev-parse", "refs/heads/feature/pr") == tip, "a retry adds nothing"
+
+
+async def test_a_branch_that_moved_with_conflicting_lines_is_left_alone(
     origin: tuple[Path, Path, str], tmp_path: Path
 ) -> None:
     root, _, base = origin
-    path = await bundle(origin, tmp_path)
+    path = await bundle(origin, tmp_path, branch="feature/pr")
     remote = root / "acme" / "web.git"
-    git(remote, "update-ref", "refs/heads/codefactory/hello-1", git(remote, "rev-parse", "main~1"))
+    git(remote, "update-ref", "refs/heads/feature/pr", base)
+    theirs = other_commit(root, tmp_path, "feature/pr", {"app.py": "print(3)\n"})
     with pytest.raises(RepoError) as caught:
         await push_bundle(
-            path, repository="acme/web", base_sha=base, branch="codefactory/hello-1", token=None, git_url=str(root)
+            path,
+            repository="acme/web",
+            base_sha=base,
+            branch="feature/pr",
+            token=None,
+            git_url=str(root),
+            updates_existing=True,
         )
-    assert caught.value.code == "branch_exists"
-    assert git(remote, "rev-parse", "refs/heads/codefactory/hello-1") == git(remote, "rev-parse", "main~1")
+    assert caught.value.code == "branch_conflict"
+    assert "nothing was overwritten" in caught.value.message
+    assert git(remote, "rev-parse", "refs/heads/feature/pr") == theirs
+
+
+async def test_a_protected_branch_says_so(origin: tuple[Path, Path, str], tmp_path: Path) -> None:
+    root, _, base = origin
+    path = await bundle(origin, tmp_path, branch="main")
+    hook = root / "acme" / "web.git" / "hooks" / "pre-receive"
+    hook.write_text(
+        "#!/bin/sh\necho 'error: GH006: Protected branch update failed for refs/heads/main.' >&2\n"
+        "echo 'protected branch hook declined' >&2\nexit 1\n"
+    )
+    hook.chmod(0o755)
+    with pytest.raises(RepoError) as caught:
+        await push_bundle(
+            path, repository="acme/web", base_sha=base, branch="main", token=None, git_url=str(root),
+            updates_existing=True,
+        )  # fmt: skip
+    assert caught.value.code == "branch_protected"
+    assert git(root / "acme" / "web.git", "rev-parse", "refs/heads/main") == base
 
 
 async def test_push_rejects_wrong_base_and_missing_bundle(origin: tuple[Path, Path, str], tmp_path: Path) -> None:

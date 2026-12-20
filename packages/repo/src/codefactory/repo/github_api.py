@@ -73,6 +73,48 @@ class GitHubApi:
                 raise RepoError("pr_failed", "GitHub says a pull request exists for the branch, but it was not found.")
             raise _error(response, repository)
 
+    async def open_pull_request_for(self, token: SecretStr, repository: str, head: str) -> tuple[int, str] | None:
+        """The open pull request whose head is ``head`` in ``repository`` itself, as ``(number, html_url)``; None
+        when there is none (contracts 1.7.0: work continued on a pull request's branch updates that request)."""
+        check_repository(repository)
+        check_branch(head)
+        owner = repository.split("/", 1)[0]
+        async with self._client(token) as client:
+            found = await self._send(
+                client,
+                "GET",
+                f"/repos/{repository}/pulls",
+                params={"head": f"{owner}:{head}", "state": "open", "per_page": "1"},
+            )
+        if found.status_code != 200:
+            raise _error(found, repository)
+        items = _json(found)
+        if isinstance(items, list) and items:
+            return _pull(cast("list[object]", items)[0])
+        return None
+
+    async def default_branch(self, token: SecretStr, repository: str) -> str:
+        """The repository's default branch, e.g. ``main``."""
+        check_repository(repository)
+        async with self._client(token) as client:
+            response = await self._send(client, "GET", f"/repos/{repository}")
+        if response.status_code != 200:
+            raise _error(response, repository)
+        name = _as_dict(_json(response)).get("default_branch")
+        if not isinstance(name, str) or not name:
+            raise RepoError("github_unexpected", "GitHub did not say which branch is the default.")
+        return check_branch(name)
+
+    async def comment(self, token: SecretStr, repository: str, number: int, body: str) -> None:
+        """Adds a comment to pull request (or issue) ``number``. Best effort for the caller: raises on failure."""
+        check_repository(repository)
+        async with self._client(token) as client:
+            response = await self._send(
+                client, "POST", f"/repos/{repository}/issues/{number}/comments", json={"body": body[:MAX_BODY_CHARS]}
+            )
+        if response.status_code != 201:
+            raise _error(response, repository)
+
     def _client(self, token: SecretStr) -> httpx.AsyncClient:
         headers = {
             "Authorization": f"Bearer {token.get_secret_value()}",

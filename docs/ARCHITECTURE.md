@@ -59,7 +59,7 @@ Grouped by where they run. Numbers match the overview discussed with the team.
 |---|---|---|---|
 | 6 | Orchestrator | Drives one task through its states (§4). The core of Code Factory. | `codefactory.runner` |
 | 7 | Sandbox manager | Create, health-check, list, destroy sandboxes. Resource limits, network policy, labels for cleanup. | `codefactory.sandbox` |
-| 8 | Git service | Materialize the repo in the sandbox; later clone with a broker token, branch, commit, push, open PR. | `codefactory.repo` |
+| 8 | Git service | Clone with a broker token (or continue on an existing branch), commit, push on top of what GitHub has (fast-forward, or replay onto a branch that moved; never force), open or update the PR (D-15, D-18). | `codefactory.repo` |
 | 9 | Checks runner | Run build, lint and test commands in the sandbox and record results. | `codefactory.runner` |
 | 10 | Event collector | Turn agent events into Code Factory `TaskEvent`s, store them, publish them. | `codefactory.agent` (normalizing) + `codefactory.runner` (sinks) |
 
@@ -144,6 +144,9 @@ queued ─► provisioning ─► preparing_repo ─► running_agent ─► che
 - Terminal states always release the sandbox: destroy it, or park it for a follow-up (step 5+).
 - Only the orchestrator changes state. The agent never commits or pushes; it leaves changes in the working tree, and
   the orchestrator diffs, checks, commits and pushes.
+- Follow-ups (D-18): a task given an existing branch (a pull request's) starts from it and its change goes on top;
+  the open pull request is updated, not duplicated. GitHub events (CI, reviews, comments) reach the user through
+  Superfill, which notifies and discusses them; Code Factory only receives the resulting task.
 
 ## 5. Extension points
 

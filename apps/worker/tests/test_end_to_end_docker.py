@@ -127,11 +127,30 @@ def daemon(git_root: Path) -> Iterator[int]:
 def fake_github(requests: list[dict[str, Any]]) -> httpx.MockTransport:
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.headers["authorization"].endswith("fake-installation-token")
+        pr = {"number": 7, "html_url": "https://github.com/acme/web/pull/7"}
+        if request.method == "GET":  # "is there an open pull request for this branch?": once one was opened
+            head = request.url.params.get("head", "").partition(":")[2]
+            opened = any(r.get("head") == head for r in requests if r["path"].endswith("/pulls"))
+            return httpx.Response(200, json=[pr] if opened else [])
         body = json.loads(request.content)
         requests.append({"path": request.url.path, **body})
-        return httpx.Response(201, json={"number": 7, "html_url": "https://github.com/acme/web/pull/7"})
+        if request.url.path.endswith("/comments"):
+            return httpx.Response(201, json={"id": 1})
+        return httpx.Response(201, json=pr)
 
     return httpx.MockTransport(handle)
+
+
+def push_as(tmp_path: Path, remote: Path, branch: str, files: dict[str, str], name: str) -> str:
+    """Someone else commits ``files`` on ``branch`` straight into the remote; returns the new commit."""
+    clone = tmp_path / f"clone-{name}"
+    git(tmp_path, "clone", "-q", "--branch", branch, str(remote), str(clone))
+    for path, text in files.items():
+        (clone / path).write_text(text)
+    git(clone, "add", "-A")
+    git(clone, "commit", "-q", "-m", f"{name} was here")
+    git(clone, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+    return git(clone, "rev-parse", "HEAD")
 
 
 async def call_tool(client: httpx.AsyncClient, tool: str, payload: dict[str, Any], call_id: str) -> dict[str, Any]:
@@ -231,16 +250,62 @@ async def test_superfill_task_becomes_a_pull_request(
             assert await worker.drain() == 1  # the deliver job: push the bundle, open the PR
 
             done = await call_tool(client, "get_task", {"task_id": task_id}, "call-get-2")
+            first_pulls = list(pulls)
+
+            # --- Follow-up, like a developer on the pull request (contracts 1.7.0) ---------------------------------
+            record = await store.get_task(task_id)
+            assert record is not None and record.delivery is not None
+            pr_branch = record.delivery.branch
+            reviewer = push_as(tmp_path, remote, pr_branch, {"HELLO.md": "hello from a reviewer\n"}, "reviewer")
+            follow = await call_tool(
+                client,
+                "create_task",
+                {
+                    "repository": "acme/web",
+                    "branch": pr_branch,
+                    "task": "Address the review on HELLO.md.",
+                    "checks": ["grep -q hello HELLO.md"],
+                },
+                "call-follow",
+            )
+            follow_id = follow["data"]["task_id"]
+            assert await worker.drain() == 1
+            ready = await call_tool(client, "get_task", {"task_id": follow_id}, "call-follow-get")
+            assert f"on top of {pr_branch}" in ready["card"]["detail"], ready
+            # Someone else pushes to the branch while the change waits for approval.
+            other = push_as(tmp_path, remote, pr_branch, {"NOTES.md": "notes\n"}, "teammate")
+            await call_tool(client, "approve_task", {"task_id": follow_id}, "call-follow-approve")
+            assert await worker.drain() == 1
+            followed = await call_tool(client, "get_task", {"task_id": follow_id}, "call-follow-done")
     finally:
         server.shutdown()
+
+    assert followed["card"]["status"] == "succeeded", followed
+    assert followed["card"]["url"] == "https://github.com/acme/web/pull/7"
+    assert "Pull request #7 updated" in followed["card"]["detail"]
+    follow_record = await store.get_task(follow_id)
+    assert follow_record is not None and follow_record.delivery is not None
+    fd = follow_record.delivery
+    assert (fd.branch, fd.updates_existing, fd.pr_updated, fd.rebased_onto) == (pr_branch, True, True, other)
+    assert fd.base_sha == reviewer, "the work started from the branch as the reviewer left it"
+    tip = git(remote, "rev-parse", pr_branch)
+    assert tip == fd.commit_sha and git(remote, "rev-parse", f"{tip}~1") == other, "nobody's commit was lost"
+    assert git(remote, "show", f"{tip}:HELLO.md") == "hello from the agent"
+    assert git(remote, "show", f"{tip}:NOTES.md") == "notes"
+    assert git(remote, "rev-parse", "main") == base_sha
+    assert [r["path"] for r in pulls[len(first_pulls) :]] == ["/repos/acme/web/issues/7/comments"], (
+        "the open pull request got a comment, not a twin"
+    )
+    pulls[:] = first_pulls
 
     assert done["card"]["status"] == "succeeded", done
     assert done["card"]["url"] == "https://github.com/acme/web/pull/7"
     record = await store.get_task(task_id)
     assert record is not None and record.delivery is not None and record.delivery.pushed
     branch = record.delivery.branch
-    assert git(remote, "show", f"{branch}:HELLO.md") == "hello from the agent"
-    assert git(remote, "rev-parse", f"{branch}~1") == base_sha
+    first_commit = record.delivery.commit_sha  # the branch has moved on since (the follow-up above)
+    assert git(remote, "show", f"{first_commit}:HELLO.md") == "hello from the agent"
+    assert git(remote, "rev-parse", f"{first_commit}~1") == base_sha
     assert git(remote, "rev-parse", "main") == base_sha, "the base branch is never touched"
     assert pulls == [
         {
@@ -253,7 +318,7 @@ async def test_superfill_task_becomes_a_pull_request(
         }
     ]
     assert "Made by Code Factory" in pulls[0]["body"]
-    assert tokens.calls == ["pull", "push"]
+    assert tokens.calls == ["pull", "push", "pull", "push"], "a pull token to clone and a push token, per task"
     assert await provider.list(owner=owner) == []
     events = await store.list_events(task_id)
     assert [e.seq for e in events] == list(range(1, len(events) + 1))

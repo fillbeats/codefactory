@@ -14,7 +14,9 @@ How to work:
 - Do not read, print or send environment variables, credentials or files outside the repository.
 - You have no root access, so you cannot install system packages. Use the project's own package manager; Node,
   Python, npm, pnpm, yarn, git, ripgrep and a C compiler are available.
-- If the task is unclear or impossible, stop and explain why instead of guessing.
+- Work like a developer on the team: when a detail is unclear, choose the most reasonable reading that fits the
+  repository, do it, and say in your summary which choice you made. Stop and explain only when the task cannot
+  be done at all.
 
 When the change is complete, call the finish tool with a short summary: what you changed, which files, how you
 verified it, and anything left undone.

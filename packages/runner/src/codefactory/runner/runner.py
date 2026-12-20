@@ -95,6 +95,16 @@ class _Cancelled(Exception):
     """The caller set the cancel event before the agent started."""
 
 
+def continuing_note(branch: str) -> str:
+    """Told to the agent when the work continues on an existing branch (contracts 1.7.0)."""
+    return (
+        f"The repository is checked out on the existing branch {branch}, which already holds earlier work (for "
+        "example an open pull request). Build on it: read what is there first, keep what works, and make only the "
+        "change this task asks for (a fix, review feedback, a follow-up). Do not start over or undo earlier work "
+        "unless the task says so."
+    )
+
+
 @dataclass
 class _RunState:
     """Everything known about the run so far; read by the finally block whatever happened."""
@@ -290,6 +300,14 @@ class TaskRunner:
             )
             if spec.resume_from:
                 state.resume_note = await self._resume(spec.resume_from, state.opened.workspace, emitter)
+            work_branch = getattr(spec.repo, "work_branch", None)
+            if work_branch and baseline.branch == work_branch:
+                await emitter.emit(
+                    TaskEventKind.status,
+                    f"Continuing on the existing branch {work_branch}",
+                    {"stage": "continuing", "branch": work_branch, "commit": baseline.baseline_sha},
+                )
+                state.resume_note = "\n\n".join(p for p in (state.resume_note, continuing_note(work_branch)) if p)
 
             await emitter.status(TaskStatus.running_agent, f"Agent working ({profile.model.model})")
             await self._run_agent(spec, state, emitter, cancel, limits, profile)
@@ -396,8 +414,9 @@ class TaskRunner:
         if not base_branch:
             raise RepoError("delivery_failed", "The repository's base branch is not known.")
         branch = delivery.branch or default_branch(spec.prompt, spec.id)
-        if branch == base_branch:
-            raise RepoError("bad_branch", "The delivery branch must not be the base branch.")
+        # The clone started from this very branch (a pull request's branch the task continues on, or the base branch
+        # the user asked to push straight to): the commit goes on top of it (contracts 1.7.0).
+        updates_existing = baseline.branch is not None and branch == baseline.branch
         commit_sha = await commit_change(
             ws,
             workdir=WORKDIR,
@@ -411,6 +430,7 @@ class TaskRunner:
             base_sha=baseline.baseline_sha,
             commit_sha=commit_sha,
             bundle_artifact=BUNDLE_ARTIFACT,
+            updates_existing=updates_existing,
         )
 
     async def _run_checks(

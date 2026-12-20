@@ -174,6 +174,23 @@ async def test_create_task_defaults_to_a_pull_request_after_approval(
     assert record.spec.repo.kind == "github" and record.spec.repo.base_branch is None
 
 
+async def test_create_task_on_an_existing_branch_continues_and_pushes_there(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    """1.7.0: fixing a pull request: the work starts from its branch and the change is pushed back to it."""
+    record = await store.get_task(await created(superfill, payload={"branch": "feature/login"}))
+    assert record is not None
+    repo = record.spec.repo
+    assert repo.kind == "github" and repo.work_branch == "feature/login" and repo.base_branch is None
+    assert record.spec.delivery.branch == "feature/login"
+    assert record.spec.delivery.mode == "pull_request"
+
+
+async def test_create_task_refuses_a_bad_branch_name(superfill: Superfill) -> None:
+    response = await superfill.fail("create_task", {**CREATE, "branch": "../etc"})
+    assert response["code"] == "invalid_input" and "branch" in response["message"]
+
+
 async def test_create_task_title_is_the_first_line_cut_to_80_chars(
     superfill: Superfill, store: MemoryTaskStore
 ) -> None:
@@ -289,12 +306,18 @@ async def test_awaiting_approval_card_says_what_is_ready(superfill: Superfill, s
     task_id = await created(superfill)
     await store.update_task(task_id, status=TaskStatus.awaiting_approval, result=result(task_id, files=3))
     response = await superfill.ok("get_task", {"task_id": task_id})
-    assert response["card"]["detail"] == "Ready: 3 files changed, checks passed. Say 'approve' to push."
+    assert response["card"]["detail"] == (
+        "Ready: 3 files changed, checks passed. Approving pushes the new branch and opens a pull request. "
+        "Say 'approve' to push."
+    )
     assert "approve_task" in response["summary"]
 
     await store.update_task(task_id, result=result(task_id, files=1, checks_pass=False))
     response = await superfill.ok("get_task", {"task_id": task_id})
-    assert response["card"]["detail"] == "Ready: 1 file changed, some checks failed. Say 'approve' to push."
+    assert response["card"]["detail"] == (
+        "Ready: 1 file changed, some checks failed. Approving pushes the new branch and opens a pull request. "
+        "Say 'approve' to push."
+    )
 
 
 async def test_succeeded_card_links_the_pull_request(superfill: Superfill, store: MemoryTaskStore) -> None:

@@ -100,10 +100,12 @@ async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         repo=GitHubRepoSource(
             repository=payload.repository,
             base_branch=payload.base_branch,
+            # Work continues on the branch when it exists (a pull request's branch); otherwise it starts from base.
+            work_branch=payload.branch,
             user_id=request.user.id,
             connection_id=request.connection_id,
         ),
-        delivery=Delivery(mode=payload.deliver, require_approval=payload.require_approval),
+        delivery=Delivery(mode=payload.deliver, branch=payload.branch, require_approval=payload.require_approval),
         checks=list(payload.checks),
         profile=ctx.profile,
     )

@@ -110,6 +110,31 @@ async def test_clones_the_requested_base_branch(remote_root: Path, tmp_path: Pat
     assert (workdir / "DEV.md").is_file()
 
 
+async def test_continues_on_an_existing_work_branch(remote_root: Path, tmp_path: Path) -> None:
+    """1.7.0: a branch the work continues on (a pull request's) is cloned when it exists on GitHub."""
+    files = LocalFiles(tmp_path / "ws")
+    workdir = tmp_path / "ws" / "project"
+    baseline = await source(remote_root, tmp_path, Tokens(), work_branch="develop").materialize(
+        files, workdir=str(workdir)
+    )
+    assert baseline.branch == "develop"
+    assert baseline.baseline_sha == git(remote_root / "acme" / "web.git", "rev-parse", "develop")
+    assert (workdir / "DEV.md").is_file()
+    listing = next(c for c in files.commands if " ls-remote " in c)
+    assert "GIT_ASKPASS=" in listing and TOKEN not in listing
+    assert list((tmp_path / "sbx-tmp").iterdir()) == []
+
+
+async def test_a_missing_work_branch_starts_from_the_base(remote_root: Path, tmp_path: Path) -> None:
+    files = LocalFiles(tmp_path / "ws")
+    workdir = tmp_path / "ws" / "project"
+    baseline = await source(remote_root, tmp_path, Tokens(), work_branch="feature/new").materialize(
+        files, workdir=str(workdir)
+    )
+    assert baseline.branch == "main"
+    assert not (workdir / "DEV.md").exists()
+
+
 async def test_failed_clone_still_removes_the_credentials(remote_root: Path, tmp_path: Path) -> None:
     files = LocalFiles(tmp_path / "ws")
     with pytest.raises(RepoError) as caught:

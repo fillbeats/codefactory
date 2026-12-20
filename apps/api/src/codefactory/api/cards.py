@@ -117,7 +117,21 @@ def _ready_state(record: TaskRecord) -> str:
     return state if files is None else f"{files} file{'s' if files != 1 else ''} changed, {state}"
 
 
+def _push_plan(record: TaskRecord) -> str:
+    """What approving does on GitHub, in one phrase (contracts 1.7.0: existing branches get a commit on top)."""
+    delivery = record.delivery
+    if delivery is not None and delivery.updates_existing:
+        return f"adds the commit on top of {delivery.branch} (its open pull request, if any, updates)"
+    branch = f" {delivery.branch}" if delivery is not None else ""
+    if record.spec.delivery.mode == "pull_request":
+        return f"pushes the new branch{branch} and opens a pull request"
+    return f"pushes the new branch{branch}"
+
+
 def _pushing_detail(record: TaskRecord) -> str:
+    delivery = record.delivery
+    if delivery is not None and delivery.updates_existing:
+        return f"Approved. Adding the commit on top of {delivery.branch}."
     if record.spec.delivery.mode == "pull_request":
         return "Approved. Pushing the branch and opening the pull request."
     return "Approved. Pushing the branch."
@@ -126,11 +140,17 @@ def _pushing_detail(record: TaskRecord) -> str:
 def _succeeded_detail(record: TaskRecord) -> str:
     delivery = record.delivery
     if delivery and delivery.pushed:
+        moved = " The branch had new commits; the change went on top of them." if delivery.rebased_onto else ""
+        if delivery.pr_updated:
+            ref = f"#{delivery.pr_number}" if delivery.pr_number is not None else ""
+            return f"Pull request {ref} updated: new commit on {delivery.branch}.".replace("  ", " ") + moved
         if delivery.pr_number is not None:
-            return f"Pull request #{delivery.pr_number} opened from {delivery.branch}."
+            return f"Pull request #{delivery.pr_number} opened from {delivery.branch}." + moved
         if delivery.pr_url:
-            return f"Pull request opened from {delivery.branch}."
-        return f"Branch {delivery.branch} pushed."
+            return f"Pull request opened from {delivery.branch}." + moved
+        if delivery.updates_existing:
+            return f"Commit pushed on top of {delivery.branch}." + moved
+        return f"Branch {delivery.branch} pushed." + moved
     summary = record.result.summary if record.result else None
     return summary or "The task finished."
 
@@ -178,7 +198,7 @@ def detail(record: TaskRecord) -> str:
     elif record.cancel_requested:
         text = "Cancelling…"
     elif status is TaskStatus.awaiting_approval:
-        text = f"Ready: {_ready_state(record)}. Say 'approve' to push."
+        text = f"Ready: {_ready_state(record)}. Approving {_push_plan(record)}. Say 'approve' to push."
     elif status is TaskStatus.pushing:
         text = _pushing_detail(record)
     elif status is TaskStatus.running_agent and record.spec.expect == "answer":
@@ -232,7 +252,7 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
         text = f"{head} is queued and starts when a worker is free."
     elif status is TaskStatus.awaiting_approval:
         text = (
-            f"{head} is ready for review ({_ready_state(record)}). "
+            f"{head} is ready for review ({_ready_state(record)}). Approving {_push_plan(record)}. "
             "Nothing is pushed until the user approves; call approve_task only after they agree."
         )
     elif record.cancel_requested and not status.is_terminal:
@@ -296,6 +316,9 @@ def task_data(record: TaskRecord, *, git_url: str) -> dict[str, Any]:
     if record.delivery:
         data["branch"] = record.delivery.branch
         data["pr_number"] = record.delivery.pr_number
+        data["updates_existing_branch"] = record.delivery.updates_existing
+        if record.delivery.pr_updated:
+            data["pr_updated"] = True
     if record.error:
         data["error"] = {"code": record.error.code, "message": record.error.message}
     return data

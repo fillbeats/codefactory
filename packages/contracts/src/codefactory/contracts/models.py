@@ -26,7 +26,7 @@ from pydantic import (
     model_validator,
 )
 
-CONTRACT_VERSION = "1.6.0"
+CONTRACT_VERSION = "1.7.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
@@ -135,6 +135,12 @@ class GitHubRepoSource(_Input):
     base_branch: BranchName | None = Field(
         default=None, description="Branch to start from; None means the default branch."
     )
+    work_branch: BranchName | None = Field(
+        default=None,
+        description="A branch to continue on (1.7.0): when it exists on GitHub the clone starts from its latest commit "
+        "and the change is added on top of it, as a developer would on a pull request's branch. When it does not "
+        "exist the clone starts from base_branch.",
+    )
     user_id: str = Field(min_length=1, max_length=100, description="Superfill user the task acts for.")
     connection_id: str = Field(
         min_length=1, max_length=100, description="That user's Superfill GitHub connection (a UUID)."
@@ -160,7 +166,9 @@ class Delivery(_Input):
     )
     branch: BranchName | None = Field(
         default=None,
-        description='Branch to push. None means "codefactory/<slug>-<task id prefix>". Never the base branch.',
+        description='Branch to push. None means "codefactory/<slug>-<task id prefix>". It may be an existing branch '
+        "(the change is added on top of it and its open pull request updates) or the base branch itself (pushed "
+        "straight to it, when the user asked for that) (1.7.0).",
     )
     require_approval: bool = Field(
         default=True, description="Wait in awaiting_approval for the user to approve before pushing."
@@ -441,6 +449,21 @@ class DeliveryResult(_Value):
     pushed: bool = Field(default=False, description="Whether the branch is on GitHub.")
     pr_url: str | None = Field(default=None, description="The pull request, once opened.")
     pr_number: int | None = Field(default=None, description="The pull request number, once opened.")
+    updates_existing: bool = Field(
+        default=False,
+        description="The branch already existed on GitHub when the task started: the change goes on top of it (1.7.0).",
+    )
+    pr_updated: bool = Field(
+        default=False,
+        description="The branch already had an open pull request, which now carries the change (no new one was "
+        "opened) (1.7.0).",
+    )
+    rebased_onto: str | None = Field(
+        default=None,
+        description="The branch moved on GitHub after the task started (someone pushed): the change was replayed on "
+        "top of this commit before pushing, so nobody's work was overwritten. commit_sha is the replayed commit "
+        "(1.7.0).",
+    )
 
 
 class RunResult(_Value):

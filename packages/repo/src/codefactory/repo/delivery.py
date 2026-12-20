@@ -5,6 +5,14 @@ helpers switched off. On the host (``push_bundle``) git only ever works in a tem
 checked out, so no hook, filter or attribute from the repository runs here. The push token travels only in the
 environment of the git processes (``GIT_CONFIG_*``), scoped to the remote's URL: never in argv, config files, the
 remote URL, logs or error messages. Pushes never force.
+
+Like a developer, a push builds on whatever is on GitHub (contracts 1.7.0, D-18):
+- a branch that still points at the commit the task started from gets a plain fast-forward;
+- a branch the task continued on that moved since (someone pushed) gets the change replayed on top of its new tip
+  (``git merge-tree`` and ``git commit-tree`` in the bare repository: three-way, nothing checked out, built-in merge
+  drivers only); if both changed the same lines the push stops with ``branch_conflict``;
+- a new branch whose name was taken meanwhile is pushed under the next free name (``<branch>-2``, ``-3``…).
+Nobody's commits are ever overwritten.
 """
 
 from __future__ import annotations
@@ -17,6 +25,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -146,11 +155,20 @@ async def bundle_change(
 # --------------------------------------------------------------------------------------------- on the host
 
 
+MAX_NAME_TRIES = 20
+MAX_PUSH_TRIES = 3
+
+
 @dataclass(frozen=True, slots=True)
 class PushOutcome:
     commit_sha: str
+    """The commit now on the branch: the bundle's, or its replay on top of the branch's new tip."""
     already_there: bool
     """The branch already pointed at this commit on the remote (a retried push): nothing was sent."""
+    branch: str = ""
+    """The branch pushed to: the one asked for, or the next free name when that was taken by other work."""
+    rebased_onto: str | None = None
+    """The branch had moved: the change was replayed on top of this commit."""
 
 
 async def push_bundle(
@@ -163,14 +181,16 @@ async def push_bundle(
     git_url: str = "https://github.com",
     timeout_s: float = HOST_GIT_TIMEOUT_S,
     expected_sha: str | None = None,
+    updates_existing: bool = False,
 ) -> PushOutcome:
-    """Push ``branch`` from ``bundle`` to ``<git_url>/<repository>.git`` without a sandbox (D-15).
+    """Push ``branch`` from ``bundle`` to ``<git_url>/<repository>.git`` without a sandbox (D-15, D-18).
 
     In a temporary bare repository: fetch ``base_sha`` (depth 1), fetch the branch from the bundle, check it is a
-    descendant of ``base_sha``, then push it. Refuses (``branch_exists``) when the branch exists on the remote with a
-    different commit; never forces. A retried push of the same commit succeeds without sending anything. ``token``
-    may be None only for remotes that need no authentication (tests, local mirrors). The temporary repository is
-    always removed.
+    descendant of ``base_sha``, then push it on top of what the remote has (see the module docstring): a fast-forward,
+    a replay onto the branch's new tip when ``updates_existing`` (the task continued on that branch), or the next free
+    name for a new branch whose name was taken. Never forces. A retried push of the same change succeeds without
+    sending anything. ``token`` may be None only for remotes that need no authentication (tests, local mirrors). The
+    temporary repository is always removed.
     """
     check_repository(repository)
     check_sha(base_sha)
@@ -179,7 +199,9 @@ async def push_bundle(
     secret = token.get_secret_value() if token is not None else ""
     if expected_sha is not None:
         check_sha(expected_sha)
-    return await asyncio.to_thread(_push, bundle, remote, base_sha, branch, secret, timeout_s, expected_sha)
+    return await asyncio.to_thread(
+        _push, bundle, remote, base_sha, branch, secret, timeout_s, expected_sha, updates_existing
+    )
 
 
 def _git_env(home: Path, remote: str, token: str) -> dict[str, str]:
@@ -244,6 +266,7 @@ def _push(
     token: str,
     timeout_s: float,
     expected_sha: str | None = None,
+    updates_existing: bool = False,
 ) -> PushOutcome:
     if not bundle.is_file():
         raise RepoError("bundle_missing", "The change's bundle is missing.")
@@ -253,17 +276,21 @@ def _push(
     repo = workdir / "repo.git"
     env = _git_env(workdir, remote, token)
 
-    def git(*args: str, code: str, message: str) -> str:
+    def run(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 - fixed git argv; no shell, no secret in it
+            ["git", *args],  # noqa: S607
+            cwd=workdir,
+            env=env,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+
+    def git(*args: str, code: str, message: str, stdin: str | None = None) -> str:
         try:
-            done = subprocess.run(  # noqa: S603 - fixed git argv; no shell, no secret in it
-                ["git", *args],  # noqa: S607
-                cwd=workdir,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-                check=False,
-            )
+            done = run(*args, stdin=stdin)
         except subprocess.TimeoutExpired:
             raise RepoError(code, f"{message} (timed out)", retryable=True) from None
         if done.returncode != 0:
@@ -327,18 +354,106 @@ def _push(
             message="The bundle's branch does not start from the base commit.",
         )
 
-        listed = git(
-            *at, "ls-remote", "--heads", "origin", ref, code="push_failed", message="Could not list the branches."
-        )
-        existing = next((line.split()[0] for line in listed.splitlines() if line.endswith(f"\t{ref}")), None)
-        if existing == commit:
-            log.info("push_already_done", branch=branch, sha=commit)
-            return PushOutcome(commit_sha=commit, already_there=True)
-        if existing is not None:
-            raise RepoError("branch_exists", f"The branch {branch} already exists with other commits.")
-        # Never forced. Also refused if someone created the branch since ls-remote (not a fast-forward).
-        git(*at, "push", "-q", "--no-verify", "origin", f"{ref}:{ref}", code="push_failed", message="The push failed.")
-        log.info("pushed", branch=branch, sha=commit)
-        return PushOutcome(commit_sha=commit, already_there=False)
+        def tips(*refs: str) -> dict[str, str]:
+            listed = git(
+                *at, "ls-remote", "--heads", "origin", *refs, code="push_failed", message="Could not list the branches."
+            )
+            found: dict[str, str] = {}
+            for line in listed.splitlines():
+                sha, _, name = line.partition("\t")
+                if name in refs:
+                    found[name] = sha.strip()
+            return found
+
+        def tree_of(rev: str) -> str:
+            return git(
+                *at, "rev-parse", "--verify", f"{rev}^{{tree}}", code="push_failed", message="Could not read a commit."
+            ).strip()
+
+        def replay_onto(tip: str) -> str | None:
+            """The bundle's change (base_sha..commit) replayed on top of ``tip``; None when ``tip`` already holds it."""
+            git(
+                *at, "fetch", "-q", "--no-tags", "--depth", "1", "origin", tip,
+                code="push_fetch_failed", message="Could not fetch the branch's latest commit.",
+            )  # fmt: skip
+            merged = run(*at, "merge-tree", "--write-tree", "--no-messages", f"--merge-base={base_sha}", tip, commit)
+            if merged.returncode == 1:
+                raise RepoError(
+                    "branch_conflict",
+                    f"Someone pushed to {branch} after the task started and changed the same lines. Nothing was pushed "
+                    "and nothing was overwritten: ask Code Factory to redo the change on the branch as it is now.",
+                )
+            if merged.returncode != 0:
+                raise RepoError("push_failed", "Could not combine the change with the branch's latest commits.")
+            tree = merged.stdout.split()[0] if merged.stdout.split() else ""
+            if tree == tree_of(tip):
+                return None  # a retried push whose replay is already on the branch
+            meta = git(
+                *at, "show", "-s", "--format=%an%x00%ae%x00%aI%x00%B", commit,
+                code="push_failed", message="Could not read the change's commit.",
+            ).split("\x00", 3)  # fmt: skip
+            name, email, date, body = [*meta, "", "", "", ""][:4]
+            env_names = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME")
+            for key, value in zip(env_names, (name, email, date, name), strict=True):
+                env[key] = value
+            env["GIT_COMMITTER_EMAIL"] = email
+            replayed = git(
+                *at, "commit-tree", check_sha(tree), "-p", tip, "-F", "-",
+                code="push_failed", message="Could not record the combined change.", stdin=body,
+            ).strip()  # fmt: skip
+            return check_sha(replayed)
+
+        target_branch = branch
+        for attempt in range(MAX_PUSH_TRIES):
+            target_ref = f"refs/heads/{target_branch}"
+            existing = tips(target_ref).get(target_ref)
+            to_push, onto = commit, None
+            if existing == commit:
+                log.info("push_already_done", branch=target_branch, sha=commit)
+                return PushOutcome(commit_sha=commit, already_there=True, branch=target_branch)
+            if existing is not None and existing != base_sha:
+                if updates_existing:
+                    replayed = replay_onto(existing)
+                    if replayed is None:
+                        log.info("push_already_done", branch=target_branch, sha=existing)
+                        return PushOutcome(commit_sha=existing, already_there=True, branch=target_branch)
+                    to_push, onto = replayed, existing
+                else:
+                    target_branch = _free_name(branch, tips, commit)
+                    target_ref = f"refs/heads/{target_branch}"
+                    if tips(target_ref).get(target_ref) == commit:
+                        return PushOutcome(commit_sha=commit, already_there=True, branch=target_branch)
+            # Never forced: refused when the branch moved since it was listed; then list again and build on it.
+            pushed = run(*at, "push", "-q", "--no-verify", "origin", f"{to_push}:{target_ref}")
+            if pushed.returncode == 0:
+                log.info("pushed", branch=target_branch, sha=to_push, replayed=onto is not None)
+                return PushOutcome(commit_sha=to_push, already_there=False, branch=target_branch, rebased_onto=onto)
+            stderr = pushed.stderr.lower()
+            if "protected branch" in stderr or "protected-branch" in stderr:
+                raise RepoError(
+                    "branch_protected",
+                    f"GitHub's branch protection does not allow pushing straight to {target_branch}. Nothing was "
+                    "pushed: deliver it as a pull request instead.",
+                )
+            moved = "non-fast-forward" in stderr or "fetch first" in stderr
+            if not moved or attempt == MAX_PUSH_TRIES - 1:
+                detail = scrub(pushed.stderr.strip() or pushed.stdout.strip(), token).splitlines()[-3:]
+                suffix = f" ({' / '.join(detail)})" if detail else ""
+                raise RepoError("push_failed", f"The push failed.{suffix}"[:500], retryable=_transient(pushed.stderr))
+            log.info("push_branch_moved", branch=target_branch, attempt=attempt + 1)
+        raise RepoError("push_failed", "The push failed.")  # pragma: no cover - the loop returns or raises
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _free_name(branch: str, tips: Callable[..., dict[str, str]], commit: str) -> str:
+    """``branch`` is taken by other work: the first of ``<branch>-2`` … ``-20`` that is free or already holds
+    ``commit`` (a retried push)."""
+    names = [check_branch(f"{branch}-{n}") for n in range(2, MAX_NAME_TRIES + 1)]
+    taken = tips(*(f"refs/heads/{name}" for name in names))
+    for name in names:
+        sha = taken.get(f"refs/heads/{name}")
+        if sha is None or sha == commit:
+            log.info("branch_name_taken", branch=branch, using=name)
+            return name
+    raise RepoError("branch_exists", f"The branch {branch} and the next {MAX_NAME_TRIES - 1} names are all taken.")

@@ -144,6 +144,13 @@ class CreateTaskInput(_In):
     repository: str = Field(pattern=REPOSITORY_PATTERN, description="owner/name of a repository the user can push to.")
     task: str = Field(min_length=1, max_length=8000, description="What to change, in the user's words.")
     base_branch: BranchName | None = Field(default=None, description="Default: the default branch.")
+    branch: BranchName | None = Field(
+        default=None,
+        description="An existing branch to work on and push to, e.g. a pull request's head branch (1.7.0): the work "
+        "starts from its latest commit, the change is added on top and its open pull request updates (no new one). "
+        "A branch that does not exist yet is created from base_branch. The default branch only when the user asked "
+        "to push straight to it.",
+    )
     deliver: Literal["pull_request", "branch"] = Field(
         default="pull_request", description="Open a pull request (default) or only push a branch."
     )

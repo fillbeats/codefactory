@@ -1,4 +1,7 @@
-"""The deliver job: push the approved bundle and open the pull request (D-15, brief 02 §3 WS-G R-2)."""
+"""The deliver job: push the approved bundle and open the pull request (D-15, brief 02 §3 WS-G R-2).
+
+Work that continued on an existing branch (contracts 1.7.0, D-18) goes on top of it; when that branch already has an
+open pull request, the request carries the new commit and gets a comment saying what changed, instead of a new one."""
 
 from __future__ import annotations
 
@@ -32,6 +35,22 @@ def pull_request_body(record: TaskRecord) -> str:
         lines += [f"- {'✅' if c.passed else '❌'} `{c.command}`" for c in result.checks]
         lines.append("")
     lines += ["---", f"{PR_FOOTER} Task `{record.id}`."]
+    return "\n".join(lines)
+
+
+def update_comment(record: TaskRecord, delivery: DeliveryResult) -> str:
+    """The note left on a pull request that received a follow-up commit."""
+    lines = [f"Code Factory pushed {delivery.commit_sha[:10]} to this pull request.", "", "### Task", ""]
+    lines += [f"> {line}" for line in record.spec.prompt.strip().splitlines()[:40]]
+    result = record.result
+    if result is not None and result.summary:
+        lines += ["", "### What changed", "", result.summary.strip()[:4000]]
+    if result is not None and result.checks:
+        lines += ["", "### Checks", ""]
+        lines += [f"- {'✅' if c.passed else '❌'} `{c.command}`" for c in result.checks]
+    if delivery.rebased_onto:
+        lines += ["", f"The branch had new commits; the change was added on top of {delivery.rebased_onto[:10]}."]
+    lines += ["", "---", f"{PR_FOOTER} Task `{record.id}`."]
     return "\n".join(lines)
 
 
@@ -74,18 +93,59 @@ class GitHubDeliverer:
                 token=token.token,
                 git_url=self._git_url,
                 expected_sha=delivery.commit_sha,  # exactly the commit the user approved (review finding 1)
+                updates_existing=delivery.updates_existing,
+            )
+        branch = outcome.branch or delivery.branch
+        pushed = delivery.model_copy(
+            update={
+                "pushed": True,
+                "branch": branch,
+                "commit_sha": outcome.commit_sha,
+                "rebased_onto": outcome.rebased_onto,
+            }
+        )
+        if outcome.rebased_onto:
+            await emit(
+                TaskEventKind.status,
+                f"{branch} had new commits since the task started; the change was added on top of them",
+                {"stage": "rebased", "onto": outcome.rebased_onto, "commit": outcome.commit_sha},
+            )
+        if branch != delivery.branch:
+            await emit(
+                TaskEventKind.status,
+                f"The branch name {delivery.branch} was taken by other work; pushed as {branch}",
+                {"stage": "renamed", "branch": branch},
             )
         note = "was already pushed" if outcome.already_there else "pushed"
-        await emit(TaskEventKind.status, f"Branch {delivery.branch} {note}", {"stage": "pushed"})
-        pushed = delivery.model_copy(update={"pushed": True})
+        await emit(TaskEventKind.status, f"Branch {branch} {note}", {"stage": "pushed"})
         if record.spec.delivery.mode != "pull_request":
+            return pushed
+
+        existing = await self._github.open_pull_request_for(token.token, repo.repository, branch)
+        if existing is not None:
+            number, url = existing
+            if not outcome.already_there:
+                try:
+                    await self._github.comment(token.token, repo.repository, number, update_comment(record, pushed))
+                except RepoError as error:  # the commit is on the pull request; the note is a courtesy
+                    log.warning("pull_request_comment_failed", number=number, code=error.code)
+            await emit(TaskEventKind.status, f"Pull request #{number} updated", {"stage": "pull_request", "url": url})
+            return pushed.model_copy(update={"pr_url": url, "pr_number": number, "pr_updated": True})
+
+        # No pull request yet. A new branch targets the branch it started from; a branch the work continued on
+        # targets the requested base, or the repository's default branch.
+        target = delivery.base_branch
+        if delivery.updates_existing:
+            target = repo.base_branch or await self._github.default_branch(token.token, repo.repository)
+        if target == branch:
+            # Pushed straight to the target (the user asked for that): there is nothing to open a request for.
             return pushed
         title = record.spec.delivery.pr_title or record.title
         number, url = await self._github.create_pull_request(
             token.token,
             repo.repository,
-            delivery.branch,
-            delivery.base_branch,
+            branch,
+            target,
             title,
             pull_request_body(record),
             record.spec.delivery.draft,

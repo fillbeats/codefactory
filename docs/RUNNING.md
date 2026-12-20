@@ -91,8 +91,12 @@ Workspace secrets for checks (for example an npm token):
 Verified on this machine (macOS, Docker Desktop): every unit test, every Docker test (sandboxes, clone and
 delivery through a local git server, the model proxy, the network allow-list, Postgres), and the end-to-end test
 `apps/worker/tests/test_end_to_end_docker.py` (signed `create_task` → sandbox run → approval → push → pull request
-against a fake GitHub API), all with the scripted model.
+against a fake GitHub API, then a follow-up on the pull request's branch: a reviewer's commit, a teammate's commit
+while waiting for approval, the change replayed on top, the pull request commented on, not duplicated), all with the
+scripted model.
 
-Not verified yet, needs the credentials above: a real Vizhi model (`cf doctor`, `cf eval`), real GitHub (https
-clone with the installation token, push, pull request), Superfill calling the real API, Linux CI, and the
-Kubernetes provider on a real cluster.
+Verified with real services (2026-12-20): the Vizhi model `meta/muse-spark-1.2` (`cf doctor`, `cf eval`: 17/18), real
+GitHub through Superfill's broker (clone, push, pull request), and Superfill calling the API from chat.
+
+Not verified yet: follow-ups (D-18) against real GitHub and a real model (the Vizhi token's quota is used up), Linux
+CI, and the Kubernetes provider on a real cluster.

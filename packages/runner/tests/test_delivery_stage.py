@@ -13,6 +13,7 @@ from codefactory.contracts import Delivery, GitHubRepoSource, TaskEventKind, Tas
 from codefactory.core import Settings, new_id
 from codefactory.repo import AUTHOR_EMAIL, RepoSources, repo_source_for
 from codefactory.runner.composition import default_repo_sources
+from codefactory.runner.runner import continuing_note
 
 from .fakes import Rig, make_rig
 
@@ -115,12 +116,34 @@ async def test_custom_branch_and_message(tmp_path: Path) -> None:
     assert git(rig.local(), "log", "-1", "--format=%B", result.delivery.commit_sha) == "Say hello\n\nBody."
 
 
-async def test_delivery_branch_must_not_be_the_base_branch(tmp_path: Path) -> None:
+async def test_delivery_to_the_base_branch_goes_on_top_of_it(tmp_path: Path) -> None:
+    """1.7.0: the user asked to push straight to main: the commit is made on top of main."""
     rig = make_rig(tmp_path, Script(act=write_hello), branch="main")
     result = await rig.runner.run(gh_spec(delivery=Delivery(mode="branch", branch="main")))
-    assert result.status is TaskStatus.failed
-    assert result.error is not None and result.error.code == "bad_branch"
-    assert rig.sandboxes.alive == set()
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.delivery is not None
+    assert (result.delivery.branch, result.delivery.updates_existing) == ("main", True)
+
+
+async def test_work_continues_on_an_existing_branch(tmp_path: Path) -> None:
+    """1.7.0: the clone is the pull request's branch: the commit goes on top and the agent is told so."""
+    rig = make_rig(tmp_path, Script(act=write_hello), branch="feature/pr")
+    repo = GitHubRepoSource(repository="acme/web", user_id="u-1", connection_id="c-1", work_branch="feature/pr")
+    result = await rig.runner.run(gh_spec(repo=repo, delivery=Delivery(mode="pull_request", branch="feature/pr")))
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.delivery is not None
+    assert (result.delivery.branch, result.delivery.updates_existing) == ("feature/pr", True)
+    assert "continuing" in stages(rig)
+    assert continuing_note("feature/pr") in rig.engine.sessions[0].prompts[0]
+
+
+async def test_a_new_branch_is_not_marked_as_existing(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), branch="main")
+    repo = GitHubRepoSource(repository="acme/web", user_id="u-1", connection_id="c-1", work_branch="feature/new")
+    result = await rig.runner.run(gh_spec(repo=repo, delivery=Delivery(mode="pull_request", branch="feature/new")))
+    assert result.delivery is not None
+    assert (result.delivery.branch, result.delivery.updates_existing) == ("feature/new", False)
+    assert "continuing" not in stages(rig)
 
 
 async def test_without_delivery_nothing_is_committed(tmp_path: Path) -> None:

@@ -5,6 +5,9 @@ are deleted right after the clone, whether it worked or not, and before the agen
 credentials, and the token never appears in a command line (only the paths of the files do).
 
 The baseline is the cloned ``HEAD``: no extra commit, ``had_git=True``.
+
+With ``work_branch`` (contracts 1.7.0) the clone starts from that branch when it exists on GitHub (work continues on
+a pull request's branch, as a developer would); otherwise from ``base_branch``. The baseline's ``branch`` says which.
 """
 
 from __future__ import annotations
@@ -53,6 +56,8 @@ class GitHubRepoSource:
         self._secret_root = secret_root.rstrip("/")
         if spec.base_branch is not None:
             check_branch(spec.base_branch)
+        if spec.work_branch is not None:
+            check_branch(spec.work_branch)
 
     @property
     def remote(self) -> str:
@@ -78,10 +83,14 @@ class GitHubRepoSource:
             )
             if not ok(chmod):
                 raise failure(chmod, "clone_failed", "Could not prepare the clone in the sandbox.")
-            branch = f"--branch {q(spec.base_branch)} " if spec.base_branch else ""
+            auth = f"GIT_ASKPASS={q(askpass_path)} GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never "
+            wanted = spec.base_branch
+            work = spec.work_branch
+            if work and work != spec.base_branch and await self._branch_exists(target, auth, work, token):
+                wanted = work
+            branch = f"--branch {q(wanted)} " if wanted else ""
             cloned = await target.execute(
-                f"GIT_ASKPASS={q(askpass_path)} GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never "
-                f"{GIT} clone --quiet --no-tags --single-branch --depth {self._depth} {branch}"
+                f"{auth}{GIT} clone --quiet --no-tags --single-branch --depth {self._depth} {branch}"
                 f"-- {q(self._remote)} {q(workdir)}",
                 cwd="/",
                 timeout_s=CLONE_TIMEOUT_S,
@@ -96,11 +105,24 @@ class GitHubRepoSource:
         if not ok(head) or len(lines) != 2:
             raise failure(head, "baseline_failed", "Could not read the cloned commit.")
         sha, base_branch = check_sha(lines[0]), lines[1]
-        if spec.base_branch and base_branch != spec.base_branch:
+        if wanted and base_branch != wanted:
             raise RepoError("baseline_failed", "The clone is not on the requested branch.")
         check_branch(base_branch)
         log.info("repo_cloned", repository=spec.repository, branch=base_branch, sha=sha)
         return RepoBaseline(workdir=workdir, baseline_sha=sha, had_git=True, branch=base_branch)
+
+    async def _branch_exists(self, target: SandboxFiles, auth: str, branch: str, token: str) -> bool:
+        """Whether ``branch`` is on GitHub (``git ls-remote``, exit 2 means "no such ref")."""
+        listed = await target.execute(
+            f"{auth}{GIT} ls-remote --exit-code --heads -- {q(self._remote)} {q('refs/heads/' + branch)}",
+            cwd="/",
+            timeout_s=120,
+        )
+        if ok(listed):
+            return True
+        if listed.exit_code == 2:
+            return False
+        raise failure(listed, "clone_failed", f"Could not list the branches of {self.spec.repository}.", token)
 
 
 async def _remove_secrets(target: SandboxFiles, secret_dir: str) -> None:

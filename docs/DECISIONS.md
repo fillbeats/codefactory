@@ -195,3 +195,30 @@ model grant is revoked by its own token, so a stale clean-up cannot end a newer 
 
 **Why.** Each closes a confirmed path in the independent review: pushing content the user did not approve,
 leaking secrets to agent-written code, bypassing Superfill's confirmation by replay, reviving cancelled tasks.
+
+## D-18. Code Factory works on existing branches like a developer (contracts 1.7.0, 2026-12-20)
+
+**Decision.** A task can continue on an existing branch (`create_task.branch`, `GitHubRepoSource.work_branch`,
+`Delivery.branch`), typically a pull request's branch when CI failed or a reviewer asked for changes:
+- the clone starts from that branch's latest commit when it exists (else from the base branch, and the branch is new);
+- the agent is told the branch already holds earlier work and to build on it;
+- after approval the commit is pushed on top. If the branch moved meanwhile (someone pushed), the change is replayed on
+  its new tip with `git merge-tree --write-tree` + `git commit-tree` in the temporary bare repository. If both changed
+  the same lines the push stops (`branch_conflict`) and nothing is overwritten;
+- an open pull request for the branch is updated (it gets a comment saying what changed), not duplicated. Without one,
+  a pull request is opened into the requested base or the repository's default branch;
+- pushing straight to the base branch is allowed when the user asked for it (the approval card says so). GitHub's
+  branch protection still applies (`branch_protected`);
+- a new branch whose name was taken by other work is pushed as `<branch>-2`, `-3`… instead of failing.
+
+This replaces D-15's "a branch that exists with other commits is refused (`branch_exists`)" and the runner's "the
+delivery branch must not be the base branch" (`bad_branch`). Pushes still never force.
+
+**Why.** The user's product decision: GitHub events reach the user through Superfill, which discusses them. When the
+user says "fix it", Code Factory should behave like a developer on the team: update the pull request, build on
+teammates' commits, and say what it is about to do rather than refuse. Refusing existing branches made every follow-up
+a new branch and a duplicate pull request.
+
+**Safety kept.** Nothing is force-pushed or overwritten. The user approves every push and sees where it goes. The host
+still never checks out repository content: `merge-tree` works on objects only, with built-in merge drivers (git
+config comes only from the worker's environment, so a repository's `.gitattributes` cannot name a custom driver).
