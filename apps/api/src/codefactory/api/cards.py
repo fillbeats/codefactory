@@ -149,6 +149,8 @@ def detail(record: TaskRecord) -> str:
         text = f"Ready: {_ready_state(record)}. Say 'approve' to push."
     elif status is TaskStatus.pushing:
         text = _pushing_detail(record)
+    elif status is TaskStatus.running_agent and record.spec.expect == "answer":
+        text = "The agent is reading the code. The answer appears here when it is done."
     else:
         text = _RUNNING_DETAIL.get(status, STATUS_LABEL[status])
     return clip(text, 1000)
@@ -164,6 +166,11 @@ def task_card(record: TaskRecord, *, git_url: str) -> TaskCard:
 
 
 ANSWER_CARD_MAX = 4000
+
+NO_POLLING = (
+    "The card in the chat updates by itself until the task ends, so do not call get_task again to wait: "
+    "tell the user it is running and that the result will appear on the card."
+)
 
 
 def answer(record: TaskRecord) -> str | None:
@@ -189,7 +196,7 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
     status = record.status
     url = task_url(record, git_url=git_url)
     if status is TaskStatus.queued:
-        text = f"{head} is queued and starts when a worker is free."
+        text = f"{head} is queued and starts when a worker is free. {NO_POLLING}"
     elif status is TaskStatus.awaiting_approval:
         text = (
             f"{head} is ready for review ({_ready_state(record)}). "
@@ -200,7 +207,7 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
     elif status is TaskStatus.pushing:
         text = f"{head} was approved and is being pushed."
     elif not status.is_terminal:
-        text = f"{head} is running: {STATUS_LABEL[status].lower()}."
+        text = f"{head} is running: {STATUS_LABEL[status].lower()}. {NO_POLLING}"
     elif status is TaskStatus.succeeded and answer(record) is not None:
         text = f"{head} finished. The answer is on the card; its start: {clip(answer(record) or '', 1700)}"
     elif status is TaskStatus.succeeded:
