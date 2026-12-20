@@ -20,6 +20,7 @@ from typing import Any, TypeVar
 
 from codefactory.agent import (
     ANSWER_WRAP_UP,
+    CHANGE_WRAP_UP,
     AgentEngine,
     AgentOutcome,
     AgentSession,
@@ -250,9 +251,10 @@ class TaskRunner:
         await emitter.status(TaskStatus.provisioning, "Starting a sandbox")
         state.profile = profile = self._profiles.get(spec.profile)
         limits = profile.limits.with_overrides(spec.limits)
-        if spec.expect == "answer" and limits.max_iterations > self._settings.answer_max_iterations:
-            # A question needs far fewer steps than a change; every step re-sends the history, so this bounds cost.
-            limits = limits.model_copy(update={"max_iterations": self._settings.answer_max_iterations})
+        # Every step re-sends the history, so the step limit bounds cost; a question needs far fewer than a change.
+        cap = self._settings.answer_max_iterations if spec.expect == "answer" else self._settings.change_max_iterations
+        if limits.max_iterations > cap:
+            limits = limits.model_copy(update={"max_iterations": cap})
         sandbox_spec = SandboxSpec(
             image=self._settings.sandbox_image,
             ttl_seconds=limits.max_wall_seconds + 1800,
@@ -424,7 +426,7 @@ class TaskRunner:
         if cancel.is_set():
             raise _Cancelled
         state.agent_started_at = self._clock.monotonic()
-        await session.start(prompt=prompt, wrap_up=ANSWER_WRAP_UP if spec.expect == "answer" else None)
+        await session.start(prompt=prompt, wrap_up=ANSWER_WRAP_UP if spec.expect == "answer" else CHANGE_WRAP_UP)
         pump = asyncio.create_task(self._pump(session, emitter))
         waiter = asyncio.create_task(session.wait())
         stop = asyncio.create_task(cancel.wait())

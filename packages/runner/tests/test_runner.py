@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from codefactory.agent import ANSWER_WRAP_UP, AgentEvent, AgentWorkspace, OutcomeKind
+from codefactory.agent import ANSWER_WRAP_UP, CHANGE_WRAP_UP, AgentEvent, AgentWorkspace, OutcomeKind
 from codefactory.agent.testing import LocalAgentWorkspace, Script
 from codefactory.contracts import (
     ErrorInfo,
@@ -364,11 +364,20 @@ async def test_an_answer_task_keeps_a_lower_step_limit(tmp_path: Path) -> None:
     assert rig.engine.limits[0].max_iterations == 4
 
 
-async def test_a_change_task_keeps_its_step_limit_and_gets_no_wrap_up(tmp_path: Path) -> None:
+async def test_a_change_task_has_its_own_step_limit_and_a_stop_and_report_wrap_up(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello))
     await rig.runner.run(spec())
-    assert rig.engine.limits[0].max_iterations > Settings().answer_max_iterations
-    assert rig.engine.sessions[0].wrap_ups == [None]
+    steps = rig.engine.limits[0].max_iterations
+    assert steps <= Settings().change_max_iterations  # the profile's own lower limit wins
+    assert rig.engine.sessions[0].wrap_ups == [CHANGE_WRAP_UP]
+    assert f"at most {steps} steps" in rig.engine.sessions[0].prompts[0]
+
+
+async def test_a_change_task_is_capped_at_change_max_iterations(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello), settings=Settings(change_max_iterations=12))
+    await rig.runner.run(spec())
+    assert rig.engine.limits[0].max_iterations == 12
+    assert "Verify once" in rig.engine.sessions[0].prompts[0]
 
 
 async def test_an_answer_task_without_an_answer_fails(tmp_path: Path) -> None:

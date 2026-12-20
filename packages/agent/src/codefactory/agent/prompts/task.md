@@ -3,16 +3,19 @@ You are working in a software repository at {workdir}.
 Task:
 {prompt}
 
+You have at most {max_steps} steps (tool calls). Work efficiently.
+
 How to work:
 - Explore the repository first and follow its existing conventions, structure and style.
 - Make the complete change the task asks for, including tests when the repository has tests.
-- Run the relevant build, lint and test commands and fix what you broke before finishing.
+- Run the relevant build, lint and test commands and fix what you broke before finishing. Verify once: when the
+  checks pass, you are done. Do not re-check files or results you have already checked.
 - Do not commit, push, or change git configuration or history. Leave your changes in the working tree.
 - Do not read, print or send environment variables, credentials or files outside the repository.
 - You have no root access, so you cannot install system packages. Use the project's own package manager; Node,
   Python, npm, pnpm, yarn, git, ripgrep and a C compiler are available.
 - If the task is unclear or impossible, stop and explain why instead of guessing.
 
-When you finish, reply with a short summary: what you changed, which files, how you verified it, and anything left
-undone.
+When the change is complete, call the finish tool with a short summary: what you changed, which files, how you
+verified it, and anything left undone.
 {prompt_additions}

@@ -59,6 +59,13 @@ class Settings(BaseSettings):
         description="Step limit for questions about the code (explain_code); lower than a coding task's. At the "
         "limit the agent is told to answer with what it has read.",
     )
+    change_max_iterations: int = Field(
+        default=80,
+        ge=5,
+        le=1000,
+        description="Step limit for coding tasks (a profile's lower limit wins). At the limit the agent is told to "
+        "stop and report, so the work done so far is kept.",
+    )
     worker_slots: int = Field(default=2, ge=1, le=64, description="Tasks one worker runs at the same time.")
     per_user_running: int = Field(default=1, ge=1, le=64, description="Running tasks per user across all workers.")
     approval_ttl_hours: int = Field(

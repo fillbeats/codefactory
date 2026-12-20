@@ -3,7 +3,7 @@
 Import the engine from ``codefactory.agent.openhands_engine`` (it loads the SDK); everything here is SDK-free.
 """
 
-from codefactory.agent.prompt import ANSWER_WRAP_UP, render_task_prompt
+from codefactory.agent.prompt import ANSWER_WRAP_UP, CHANGE_WRAP_UP, render_task_prompt
 from codefactory.agent.types import (
     AgentEngine,
     AgentEvent,
@@ -18,6 +18,7 @@ from codefactory.agent.types import (
 
 __all__ = [
     "ANSWER_WRAP_UP",
+    "CHANGE_WRAP_UP",
     "AgentEngine",
     "AgentEvent",
     "AgentOutcome",

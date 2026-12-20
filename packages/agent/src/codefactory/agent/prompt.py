@@ -22,6 +22,13 @@ ANSWER_WRAP_UP = (
 )
 
 
+# Sent when a coding task reaches its step limit: the work so far is kept, so the agent must stop and report.
+CHANGE_WRAP_UP = (
+    "You have reached the step limit. Stop now and do not run any more commands. Call the finish tool with a short "
+    "summary of what you changed, which files, how you verified it, and anything left undone."
+)
+
+
 def render_task_prompt(
     *, prompt: str, workdir: str, prompt_additions: str = "", expect: str = "changes", max_steps: int | None = None
 ) -> str:
