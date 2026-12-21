@@ -80,6 +80,7 @@ async def test_the_first_step_opens_a_session_and_later_steps_send_only_new_mess
         "completion_tokens": 2,
         "total_tokens": 6,
         "prompt_tokens_details": {"cached_tokens": 3},
+        "cost": 0.5,  # what the ACP agent reported: the SDK's budget limit reads it
     }
 
 

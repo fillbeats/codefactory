@@ -254,12 +254,18 @@ class Bridge:
             if o.model and o.model not in stats.models:
                 stats.models.append(o.model)
         prompt = fresh + read + write
-        return {
+        usage: dict[str, Any] = {
             "prompt_tokens": prompt,
             "completion_tokens": out,
             "total_tokens": prompt + out,
             "prompt_tokens_details": {"cached_tokens": read},
         }
+        costs = [o.cost_usd for o in outcomes if o.cost_usd is not None]
+        if costs:
+            # What the ACP agent reports this reply cost. The OpenHands SDK reads usage.cost when the profile has no
+            # prices, so the task's cost and its max_budget_usd work without a price list (harness eval F5).
+            usage["cost"] = round(sum(costs), 8)
+        return usage
 
     def _record(
         self,
