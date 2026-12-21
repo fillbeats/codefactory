@@ -20,14 +20,14 @@ def test_a_reply_without_tool_calls_is_plain_content() -> None:
 def test_tool_calls_become_openai_tool_calls_and_text_after_them_is_dropped() -> None:
     text = (
         'Looking.\n<tool_call>\n{"name": "terminal", "arguments": {"command": "ls"}}\n</tool_call>\n'
-        '<tool_call>```json\n{"name": "finish", "arguments": "{\\"message\\": \\"ok\\"}"}\n```</tool_call>\n'
+        '<tool_call>```json\n{"name": "terminal", "arguments": "{\\"command\\": \\"pwd\\"}"}\n```</tool_call>\n'
         "[tool_result] invented output"
     )
     parsed = parse_reply(text, NAMES)
     assert parsed.content == "Looking."
-    assert [c["function"]["name"] for c in parsed.tool_calls] == ["terminal", "finish"]
+    assert [c["function"]["name"] for c in parsed.tool_calls] == ["terminal", "terminal"]
     assert json.loads(parsed.tool_calls[0]["function"]["arguments"]) == {"command": "ls"}
-    assert json.loads(parsed.tool_calls[1]["function"]["arguments"]) == {"message": "ok"}
+    assert json.loads(parsed.tool_calls[1]["function"]["arguments"]) == {"command": "pwd"}
     assert parsed.tool_calls[0]["id"] != parsed.tool_calls[1]["id"]
     assert parsed.dropped_tail == "[tool_result] invented output"
     assert parsed.errors == []
@@ -147,3 +147,24 @@ def test_call_markup_that_does_not_parse_is_an_error_never_a_message() -> None:
 def test_plain_prose_is_a_message() -> None:
     parsed = parse_reply("The task is done: I changed two files.", NAMES, SCHEMAS)
     assert parsed.errors == [] and parsed.tool_calls == []
+
+
+def test_a_finish_next_to_other_calls_is_dropped_until_the_results_are_seen() -> None:
+    text = (
+        call_block("terminal", {"command": "mkdir lib"})
+        + call_block("terminal", {"command": "npm test"})
+        + call_block("finish", {"message": "All tests pass."})
+    )
+    parsed = parse_reply(text, NAMES, SCHEMAS)
+    assert [c["function"]["name"] for c in parsed.tool_calls] == ["terminal", "terminal"]
+    alone = parse_reply(call_block("finish", {"message": "Done."}), NAMES, SCHEMAS)
+    assert [c["function"]["name"] for c in alone.tool_calls] == ["finish"]
+    invoked = (
+        '<invoke name="terminal"><parameter name="command">ls</parameter></invoke><invoke name="finish">'
+        '<parameter name="message">x</parameter></invoke>'
+    )
+    assert [c["function"]["name"] for c in parse_reply(invoked, NAMES, SCHEMAS).tool_calls] == ["terminal"]
+
+
+def call_block(name: str, args: dict[str, Any]) -> str:
+    return f"<tool_call>{json.dumps({'name': name, 'arguments': args})}</tool_call>\n"

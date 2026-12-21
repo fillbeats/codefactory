@@ -18,7 +18,7 @@ from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 
 import codefactory.agent.openhands_engine as engine_mod
-from codefactory.agent.openhands_engine import WRAP_UP_STEPS, OpenHandsSession
+from codefactory.agent.openhands_engine import CHECK_RESULTS, CHECK_STEPS, WRAP_UP_STEPS, OpenHandsSession
 from codefactory.agent.types import AgentEvent, AgentOutcome, OutcomeKind
 from codefactory.contracts import Limits
 from codefactory.core.testing import FakeClock
@@ -41,12 +41,14 @@ def user_message(text: str) -> object:
     return record("MessageEvent", source="user", llm_message={"content": [{"type": "text", "text": text}]})
 
 
-def step(command: str = "ls") -> object:
-    return record("ActionEvent", source="agent", tool_name="terminal", action={"command": command}, thought=[])
+def step(command: str = "ls", response: str | None = None) -> object:
+    extra = {"llm_response_id": response} if response else {}
+    return record("ActionEvent", source="agent", tool_name="terminal", action={"command": command}, thought=[], **extra)
 
 
-def finish(message: str) -> object:
-    return record("ActionEvent", source="agent", tool_name="finish", action={"message": message}, thought=[])
+def finish(message: str, response: str | None = None) -> object:
+    extra = {"llm_response_id": response} if response else {}
+    return record("ActionEvent", source="agent", tool_name="finish", action={"message": message}, thought=[], **extra)
 
 
 def run_error(code: str, detail: str = "") -> ConversationRunError:
@@ -247,3 +249,35 @@ async def test_the_conversation_gets_a_title_before_the_first_message(session: O
     conv = ScriptedConversation.last
     assert conv is not None and conv.title == "T 1"
     assert conv.calls[:2] == ["set_title", "send_message"]
+
+
+# --- A finish written before the results of the same step were seen (harness eval, after-fixes run P2) -------------
+
+
+async def test_a_finish_in_the_same_response_as_other_actions_gets_a_check_run(session: OpenHandsSession) -> None:
+    runs: list[Run] = [
+        ([step("create lib/a.ts", "r1"), step("npm test", "r1"), finish("All tests pass.", "r1")], "finished"),
+        ([step("mkdir -p lib", "r2"), finish("Created lib/ first; tests pass now.", "r3")], "finished"),
+    ]
+    outcome = await play(session, runs)
+    conv = ScriptedConversation.last
+    assert conv is not None and conv.messages[-1] == CHECK_RESULTS and conv.run_count == 2
+    assert outcome.kind is OutcomeKind.finished
+    assert outcome.summary == "Created lib/ first; tests pass now."
+
+
+async def test_a_finish_on_its_own_is_taken_as_it_is(session: OpenHandsSession) -> None:
+    outcome = await play(session, [([step("npm test", "r1"), finish("Done.", "r2")], "finished")])
+    conv = ScriptedConversation.last
+    assert conv is not None and conv.run_count == 1 and CHECK_RESULTS not in conv.messages
+    assert outcome.kind is OutcomeKind.finished and outcome.summary == "Done."
+
+
+async def test_a_check_run_that_never_confirms_is_unverified_not_finished(session: OpenHandsSession) -> None:
+    runs: list[Run] = [
+        ([step("x", "r1"), finish("All good.", "r1")], "finished"),
+        ([step(f"look {i}", f"s{i}") for i in range(CHECK_STEPS + 3)], "hang"),
+    ]
+    outcome = await asyncio.wait_for(play(session, runs), 10)
+    assert outcome.kind is OutcomeKind.error
+    assert outcome.error is not None and outcome.error.code == "unverified_finish"

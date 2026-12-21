@@ -38,6 +38,7 @@ Reply with a short message, then your tool calls. Write each tool call as one bl
 
 - Put nothing after your last tool call: stop there and wait for the results.
 - One tool call per step is best; several blocks run in order.
+- Call the finish tool alone, in a reply of its own, only after you have seen the results of your last commands.
 - A reply without a tool call ends your turn and goes to the user as your message. Use the finish tool (if listed)
   to end a task.
 - Messages you receive are marked [user], [tool_result ...] or [assistant] (your own earlier turns, when replayed).
@@ -209,7 +210,9 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
             ]
             calls = [_openai_call(name, args) for name, args in invoked if name in tool_names]
             tail = re.sub(r"</function_calls>", "", text[last:]).strip()
-            return ParsedReply(content=text[:first].strip(), tool_calls=calls, errors=errors, dropped_tail=tail)
+            return _finish_alone(
+                ParsedReply(content=text[:first].strip(), tool_calls=calls, errors=errors, dropped_tail=tail)
+            )
         if CALL_MARKUP.search(text):
             return ParsedReply(
                 content=text.strip(),
@@ -241,7 +244,20 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
             continue
         calls.append(_openai_call(name, cast(dict[str, Any], args)))
     tail = text[matches[-1].end() :].strip()
-    return ParsedReply(content=content, tool_calls=calls, errors=errors, dropped_tail=tail)
+    return _finish_alone(ParsedReply(content=content, tool_calls=calls, errors=errors, dropped_tail=tail))
+
+
+FINISH_TOOLS = frozenset({"finish"})
+
+
+def _finish_alone(parsed: ParsedReply) -> ParsedReply:
+    """A finish next to other calls was written before their results existed: drop it, so the model sees the results
+    and finishes in a later reply (harness eval: 6 actions + finish in one reply, two of them failed unseen)."""
+    names = [c["function"]["name"] for c in parsed.tool_calls]
+    if len(names) < 2 or not FINISH_TOOLS.intersection(names):
+        return parsed
+    kept = [c for c in parsed.tool_calls if c["function"]["name"] not in FINISH_TOOLS]
+    return ParsedReply(content=parsed.content, tool_calls=kept, errors=parsed.errors, dropped_tail=parsed.dropped_tail)
 
 
 def correction(errors: list[str]) -> str:

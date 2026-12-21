@@ -82,6 +82,15 @@ _LIMIT_CODES = {
 }
 # Steps the agent gets after the wrap-up message (step limit reached, "answer now"). Past this it is interrupted.
 WRAP_UP_STEPS = 3
+# A finish in the same model response as other actions was written before their results were seen (harness eval:
+# seven calls ending in finish, two file creations failed, the summary claimed "all tests pass"). The agent gets one
+# more run, of at most CHECK_STEPS steps, to look at the results, fix what failed and finish again.
+CHECK_STEPS = 15
+CHECK_RESULTS = (
+    "You called the finish tool in the same step as other commands, so you have not seen their results yet. Read "
+    "those results now. If anything failed, fix it and verify. Then call the finish tool again, on its own, with a "
+    "summary that matches what actually happened."
+)
 
 # Model errors the SDK reports (its LLM exception class names), as codes and messages a user can act on.
 _MODEL_ERRORS: dict[str, tuple[str, str]] = {
@@ -247,6 +256,9 @@ class OpenHandsSession:
         self._wrap_up: str | None = None
         self._wrap_up_steps: int | None = None  # steps left after the wrap-up message; None when not wrapping up
         self._wrapped_up = False
+        self._actions_per_response: dict[str, int] = {}  # agent actions per model response (llm_response_id)
+        self._finish_response: str | None = None  # the model response that held the last finish
+        self._checking = False  # the extra run after a blind finish is going on
         self._cancel_requested = False
         self._closed = False
         self._ended = False  # the end-of-events marker was queued
@@ -304,9 +316,35 @@ class OpenHandsSession:
                     end = second
             except Exception as e:
                 log.warning("agent_wrap_up_failed", error=type(e).__name__)
+        if self._finished_blind(end) and not self._cancel_requested:
+            end = self._check_results(end)
         loop = self._loop
         if loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(self._resolve, end)
+
+    def _finished_blind(self, end: _RunEnd) -> bool:
+        """The run finished with a finish that shared its model response with other actions."""
+        with self._lock:
+            rid = self._finish_response
+            blind = rid is not None and self._actions_per_response.get(rid, 0) > 1
+        return blind and not end.failed and self._status() == "finished"
+
+    def _check_results(self, end: _RunEnd) -> _RunEnd:
+        """One more run in which the agent reads the results it finished without. If it does not finish again
+        properly, the run is reported as unverified, never as a clean finish."""
+        try:
+            with self._lock:
+                self._checking = True
+                self._wrap_up_steps = CHECK_STEPS
+                self._finish_response = None
+            log.info("agent_blind_finish_rechecked")
+            self._conv.send_message(CHECK_RESULTS)
+            second = self._run_once()
+            if self._cancel_requested or (not second.failed and self._status() == "finished"):
+                return second
+        except Exception as e:
+            log.warning("agent_recheck_failed", error=type(e).__name__)
+        return _RunEnd(failed=True, error_code="UnverifiedFinish")
 
     def _run_once(self) -> _RunEnd:
         end = _RunEnd()
@@ -403,6 +441,7 @@ class OpenHandsSession:
             reply = agent_reply(raw)
             interrupt = False
             with self._lock:
+                self._note_action(raw)
                 if is_agent_step(raw):
                     self._iterations += 1
                     if self._wrap_up_steps is not None:
@@ -434,6 +473,17 @@ class OpenHandsSession:
         for ev in events:
             loop.call_soon_threadsafe(self._put, ev)
 
+    def _note_action(self, raw: dict[str, Any]) -> None:
+        """Count agent actions per model response; remember which response held the finish. Under the lock."""
+        if raw.get("_class") != "ActionEvent" or raw.get("source") != "agent":
+            return
+        rid = raw.get("llm_response_id")
+        if not isinstance(rid, str) or not rid:
+            return
+        self._actions_per_response[rid] = self._actions_per_response.get(rid, 0) + 1
+        if raw.get("tool_name") == "finish":
+            self._finish_response = rid
+
     def _interrupt_quietly(self) -> None:
         try:
             self._conv.interrupt()
@@ -460,6 +510,12 @@ class OpenHandsSession:
                 else ("The step limit for this task was reached.")
             )
             return kind, ErrorInfo(code=kind.value, message=message)
+        if end.error_code == "UnverifiedFinish":
+            return OutcomeKind.error, ErrorInfo(
+                code="unverified_finish",
+                message="The agent finished without looking at the results of its last commands and did not confirm "
+                "them when asked. The work so far is saved.",
+            )
         if self._cancel_requested and (end.failed or status in ("paused", None)):
             return OutcomeKind.cancelled, ErrorInfo(code="cancelled", message="The agent was stopped.")
         if status == "stuck":
