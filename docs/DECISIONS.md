@@ -266,5 +266,17 @@ The evaluation (testfactory `evals/REPORT.md`) found these; each fix has a test 
 - **File editor and missing folders (F8).** Fixed in beats (`file-editor-create-parents`, 75f25e9b, local); until that
   is pinned, the task prompt tells the agent to `mkdir -p` first.
 
+Found while re-running the evaluation after these fixes:
+
+- **A finish is never taken blind.** When the finish shares its model response with other actions, it was written
+  before their results existed (seven calls ending in finish; two file creations failed unseen; "all tests pass").
+  The engine gives the agent one more run of at most 15 steps to read the results and finish again, else the
+  outcome is `unverified_finish`. The ACP bridge also drops a finish that comes with other calls.
+- **Runaway replies are stopped.** One model response may carry at most 20 actions in the engine (then: stop, "one
+  step at a time", continue once, else `runaway_actions`); the ACP bridge cancels a reply while streaming past 8
+  tool calls or 60k characters and runs identical calls once (a reply had repeated one command 146 times).
+- **Native `<invoke>` markup is understood** by the ACP bridge, and any call markup that does not parse is corrected,
+  never passed on as a plain message (a misread reply had ended a task after one step).
+
 **Revisit when** the beats fix is pinned: drop the prompt line, bump `sandbox-image/VERSION` and the SDK sources.
 
