@@ -16,6 +16,9 @@ is being built as described in [`docs/briefs/01-foundation-and-agent-runner.md`]
 | [`AGENTS.md`](AGENTS.md) | Rules for coding agents working in this repository |
 
 Turning on the whole product (API, worker, Superfill, GitHub App, Vizhi): [`docs/RUNNING.md`](docs/RUNNING.md).
+
+Without Vizhi, Claude can be the model through the Agent Client Protocol: start `scripts/acp_bridge.sh` and use
+`--profile claude-acp` (see D-19 in DECISIONS.md and `packages/acpmodel`).
 Deployment: [`deploy/README.md`](deploy/README.md).
 
 ## Setup
@@ -110,6 +113,7 @@ packages/sandbox     codefactory.sandbox     SandboxProvider and the Docker driv
 packages/repo        codefactory.repo        RepoSource: getting the repository into the sandbox
 packages/agent       codefactory.agent       the OpenHands adapter (only package that imports openhands)
 packages/runner      codefactory.runner      TaskRunner: composes sandbox, repo, agent, checks, artifacts
+packages/acpmodel    codefactory.acpmodel    model over ACP: chat completions answered by an ACP agent (claude-acp profile)
 apps/cli             codefactory.cli         the `cf` command
 profiles/            agent profiles (YAML)
 sandbox-image/       sandbox image; VERSION holds the beats pin

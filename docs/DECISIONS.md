@@ -222,3 +222,22 @@ a new branch and a duplicate pull request.
 **Safety kept.** Nothing is force-pushed or overwritten. The user approves every push and sees where it goes. The host
 still never checks out repository content: `merge-tree` works on objects only, with built-in merge drivers (git
 config comes only from the worker's environment, so a repository's `.gitattributes` cannot name a custom driver).
+
+## D-19. A model over the Agent Client Protocol, besides Vizhi (2026-12-22)
+
+**Decision.** `codefactory.acpmodel` is an OpenAI-compatible chat-completions bridge whose replies come from an ACP
+agent (by default `@agentclientprotocol/claude-agent-acp`, i.e. Claude), with the `claude-acp` profile pointing at it.
+Code Factory does not change: the agent still sees an OpenAI endpoint with native tool calls. The ACP agent runs with
+no tools, no settings files and no MCP servers (`tools: []`, `settingSources: []`, `strictMcpConfig`, claude.ai
+connectors off), and the coding agent's system prompt replaces its own; tools are described in the system prompt and
+called as `<tool_call>` JSON blocks, which the bridge turns into tool calls (a bad block is sent back for a corrected
+reply, at most twice). One ACP session per conversation, found by a fingerprint of the history, so a step sends only
+the new messages and the prompt cache does the rest.
+
+**Why.** Evals and development without a Vizhi token, and a second, strong model to compare against. The bridge is
+the same kind of seam as the model proxy (D-16): nothing above `agent` knows where replies come from.
+
+**Limits, accepted for now.** Local use only (the bridge key is a local secret; it listens on 127.0.0.1). Cost is
+what the ACP agent reports (`GET /stats`), not LiteLLM's, so `max_budget_usd` cannot stop a run on this profile.
+Model names avoid "claude" (`acp-opus`, …) so the SDK sends plain OpenAI requests.
+
