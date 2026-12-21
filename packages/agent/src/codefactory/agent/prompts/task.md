@@ -15,6 +15,7 @@ How to work:
 - Never run commands that wait for input: use non-interactive flags (`--yes`, `--no-install`, `CI=true`), no watch
   modes and no dev servers in the foreground. If a command's output ends with a question or a menu, stop it (C-c) and
   find a non-interactive way, or skip it and say so.
+- The file editor does not create folders: make a missing folder first (`mkdir -p`).
 - You have no root access, so you cannot install system packages. Use the project's own package manager; Node,
   Python, npm, pnpm, yarn, git, ripgrep and a C compiler are available.
 - Work like a developer on the team: when a detail is unclear, choose the most reasonable reading that fits the

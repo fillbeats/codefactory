@@ -172,3 +172,5 @@ def test_the_task_prompt_forbids_interactive_commands() -> None:
 
     text = render_task_prompt(prompt="x", workdir="/w")
     assert "Never run commands that wait for input" in text
+    # Until beats' file_editor makes parent folders (beats branch file-editor-create-parents), say it up front.
+    assert "make a missing folder first" in text
