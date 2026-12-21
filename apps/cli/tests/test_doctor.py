@@ -5,7 +5,15 @@ from pathlib import Path
 import httpx
 import pytest
 
-from codefactory.cli.doctor import CheckLine, DoctorContext, Status, is_placeholder_model, print_doctor, run_doctor
+from codefactory.cli.doctor import (
+    CheckLine,
+    DoctorContext,
+    Status,
+    host_side_url,
+    is_placeholder_model,
+    print_doctor,
+    run_doctor,
+)
 from codefactory.cli.testing import Captured, FakeDiagnostics, FakeProfiles, FakeServices, FakeToolCall, FakeToolChecker
 from codefactory.contracts import AgentProfile, Limits, ModelRef
 from codefactory.core import Settings
@@ -65,7 +73,7 @@ async def test_everything_passes(env: None) -> None:
         "Image matches SDK version",
         "Profile 'default'",
         "Budget can be enforced",
-        "Vizhi reachable with the key",
+        "Model endpoint reachable with the key",
         "Model answers",
         "Native tool call round-trips",
     ]
@@ -141,12 +149,12 @@ async def test_no_budget_means_no_budget_line(env: None) -> None:
 async def test_unknown_profile(env: None) -> None:
     lines = await doctor(FakeServices(profiles_=FakeProfiles([priced().model_copy(update={"name": "other"})])))
     assert lines["Profile 'default'"].status is Status.failed
-    assert lines["Vizhi reachable with the key"].status is Status.skipped
+    assert lines["Model endpoint reachable with the key"].status is Status.skipped
 
 
 async def test_missing_vizhi_settings() -> None:
     lines = await doctor(FakeServices(profiles_=FakeProfiles([priced()])))
-    line = lines["Vizhi reachable with the key"]
+    line = lines["Model endpoint reachable with the key"]
     assert line.status is Status.failed
     assert "CF_VIZHI_BASE_URL and CF_VIZHI_API_KEY not set" in line.detail
     assert lines["Model answers"].status is Status.skipped
@@ -155,12 +163,12 @@ async def test_missing_vizhi_settings() -> None:
 async def test_vizhi_settings_from_env_file(isolated: Path) -> None:
     (isolated / ".env").write_text("CF_VIZHI_BASE_URL=https://vizhi.test\nCF_VIZHI_API_KEY=cf-key\n")
     lines = await doctor(FakeServices(profiles_=FakeProfiles([priced()])))
-    assert lines["Vizhi reachable with the key"].status is Status.passed
+    assert lines["Model endpoint reachable with the key"].status is Status.passed
 
 
 async def test_rejected_key(env: None) -> None:
     lines = await doctor(FakeServices(profiles_=FakeProfiles([priced()])), vizhi(models_status=401))
-    assert "key rejected" in lines["Vizhi reachable with the key"].detail
+    assert "key rejected" in lines["Model endpoint reachable with the key"].detail
     assert lines["Model answers"].status is Status.skipped
 
 
@@ -199,3 +207,30 @@ async def test_key_never_printed(env: None) -> None:
     captured = Captured()
     print_doctor(list((await doctor(services)).values()), captured.output)
     assert "cf-key" not in captured.out + captured.err
+
+
+async def test_an_endpoint_that_reports_cost_makes_the_budget_enforceable(env: None) -> None:
+    # Harness eval F5/F6: the ACP bridge reports usage.cost; the SDK uses it when the profile has no prices.
+    profile = AgentProfile(name="default", model=ModelRef(model="code-model"))  # budget 2.0, no prices
+    body = {
+        "choices": [{"message": {"content": "OK"}}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 1, "cost": 0.0021},
+    }
+    services = FakeServices(profiles_=FakeProfiles([profile]), diagnostics_=FakeDiagnostics(labels=GOOD_LABELS))
+    lines = await doctor(services, vizhi(chat_body=body))
+    assert lines["Budget can be enforced"].status is Status.passed
+    assert "cost the endpoint reports" in lines["Budget can be enforced"].detail
+
+
+def test_a_sandbox_facing_url_is_checked_on_loopback() -> None:
+    # Harness eval F6: CF_ACP_BRIDGE_URL=http://host.docker.internal:8791 failed "reachable" on the host.
+    assert host_side_url("http://host.docker.internal:8791") == "http://127.0.0.1:8791"
+    assert host_side_url("http://host.docker.internal:8791/v1") == "http://127.0.0.1:8791/v1"
+    assert host_side_url("https://api.vizhiops.gtools.in") == "https://api.vizhiops.gtools.in"
+
+
+async def test_missing_settings_name_the_profiles_own_variables(env: None) -> None:
+    profile = AgentProfile(name="default", model=ModelRef(model="m", base_url_env="CF_X_URL", api_key_env="CF_X_KEY"))
+    lines = await doctor(FakeServices(profiles_=FakeProfiles([profile])))
+    line = lines["Model endpoint reachable with the key"]
+    assert "CF_X_URL and CF_X_KEY not set" in line.detail
