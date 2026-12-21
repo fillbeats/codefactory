@@ -142,7 +142,9 @@ def _load_call(raw: str) -> dict[str, Any]:
     fenced = _FENCE.match(body)
     if fenced:
         body = fenced.group(1)
-    value = json.loads(body)
+    # strict=False: control characters (raw newlines, tabs) inside strings are allowed. Models write multi-line
+    # shell commands that way; the intent is unambiguous, so asking again would only cost a turn.
+    value = json.loads(body, strict=False)
     if not isinstance(value, dict):
         raise ValueError("a tool call must be a JSON object")
     return cast(dict[str, Any], value)
@@ -168,7 +170,7 @@ def parse_reply(text: str, tool_names: set[str]) -> ParsedReply:
         args = call.get("arguments", {})
         if isinstance(args, str):
             try:
-                args = json.loads(args)
+                args = json.loads(args, strict=False)
             except ValueError:
                 errors.append(f"arguments of {name!r} are not a JSON object")
                 continue

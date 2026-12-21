@@ -93,3 +93,16 @@ def test_fingerprints_ignore_tool_call_ids_but_not_content() -> None:
     assert a == b
     assert a[:2] == c[:2] and a[2] != c[2]
     assert fingerprint(history("x", "out"), [])[0] != a[0]  # different tools, different conversation
+
+
+def test_raw_newlines_inside_json_strings_are_accepted() -> None:
+    # The model often writes a heredoc with literal newlines inside the "command" string: invalid strict JSON.
+    text = (
+        '<tool_call>\n{"name": "terminal", "arguments": '
+        '{"command": "cat > a.txt <<\'EOF\'\nhello\n\tworld\nEOF"}}\n</tool_call>'
+    )
+    parsed = parse_reply(text, NAMES)
+    assert parsed.errors == []
+    assert json.loads(parsed.tool_calls[0]["function"]["arguments"]) == {
+        "command": "cat > a.txt <<'EOF'\nhello\n\tworld\nEOF"
+    }
