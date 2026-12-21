@@ -136,9 +136,9 @@ class Bridge:
         stats = self.stats.setdefault(task, TaskStats())
         stats.requests += 1
         started = self._clock()
-        tool_names = {
-            str(cast(dict[str, Any], t.get("function") or {}).get("name")) for t in tools if t.get("function")
-        }
+        functions = [cast(dict[str, Any], t.get("function") or {}) for t in tools if t.get("function")]
+        tool_names = {str(f.get("name")) for f in functions}
+        schemas = {str(f.get("name")): cast(dict[str, Any], f.get("parameters") or {}) for f in functions}
 
         session, prompt_text, mode = await self._session_for(messages, tools, model)
         stats.new_sessions += mode == "new"
@@ -147,7 +147,7 @@ class Bridge:
         try:
             outcome = await self._prompt(session, prompt_text)
             outcomes.append(outcome)
-            parsed = parse_reply(outcome.text, tool_names)
+            parsed = parse_reply(outcome.text, tool_names, schemas)
             for _ in range(MAX_CORRECTIONS):
                 if not parsed.errors or not tools:
                     break
@@ -155,7 +155,7 @@ class Bridge:
                 log.info("acp reply unusable; asking again", task=task, errors=parsed.errors[:3])
                 outcome = await self._prompt(session, correction(parsed.errors))
                 outcomes.append(outcome)
-                parsed = parse_reply(outcome.text, tool_names)
+                parsed = parse_reply(outcome.text, tool_names, schemas)
         except BaseException:
             await self._forget(session)
             raise

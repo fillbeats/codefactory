@@ -15,6 +15,12 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 TOOL_CALL = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+# Claude's native function-call markup, which a model sometimes falls back to in long sessions (harness eval: a reply
+# of <invoke> blocks was taken as a plain message and the agent "finished" after one step with no change).
+INVOKE = re.compile(r'<invoke\s+name="([^"]+)"\s*>(.*?)</invoke>', re.DOTALL)
+PARAMETER = re.compile(r'<parameter\s+name="([^"]+)"\s*>(.*?)</parameter>', re.DOTALL)
+# Any of these in a reply means the model meant to call a tool; if nothing parses, the reply must be corrected.
+CALL_MARKUP = re.compile(r"<tool_call>|<invoke\b|<function_calls>")
 _FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
 
 PROTOCOL = """\
@@ -150,13 +156,66 @@ def _load_call(raw: str) -> dict[str, Any]:
     return cast(dict[str, Any], value)
 
 
-def parse_reply(text: str, tool_names: set[str]) -> ParsedReply:
-    """Split a reply into content and OpenAI tool calls. Problems go to ``errors`` (empty when the reply is usable)."""
+def _typed(value: str, schema: dict[str, Any] | None) -> object:
+    """A <parameter> value (always text) as the type the tool's schema asks for; text when unsure."""
+    kind = (schema or {}).get("type")
+    if kind in (None, "string") or (isinstance(kind, list) and "string" in kind):
+        return value
+    try:
+        return json.loads(value, strict=False)
+    except ValueError:
+        return value
+
+
+def _invoke_calls(text: str, schemas: dict[str, dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for match in INVOKE.finditer(text):
+        name = match.group(1)
+        props = cast(dict[str, Any], (schemas.get(name) or {}).get("properties") or {})
+        args: dict[str, Any] = {}
+        for param in PARAMETER.finditer(match.group(2)):
+            key, raw = param.group(1), param.group(2)
+            raw = raw[1:] if raw.startswith("\n") else raw
+            raw = raw[:-1] if raw.endswith("\n") else raw
+            args[key] = _typed(raw, cast(dict[str, Any] | None, props.get(key)))
+        calls.append((name, args))
+    return calls
+
+
+def _openai_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": f"call_{uuid.uuid4().hex[:24]}",
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+    }
+
+
+def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, Any]] | None = None) -> ParsedReply:
+    """Split a reply into content and OpenAI tool calls. Problems go to ``errors`` (empty when the reply is usable).
+
+    ``<tool_call>`` JSON blocks are the asked-for format; ``<invoke>``/``<parameter>`` blocks are accepted too
+    (``schemas``, the tools' parameter schemas, type their values). A reply that contains call markup but yields no
+    call is an error, never a plain message."""
     matches = list(TOOL_CALL.finditer(text))
     if not matches:
-        stray = "<tool_call>" in text
-        errors = ["a <tool_call> block is not closed with </tool_call>"] if stray else []
-        return ParsedReply(content=text.strip(), errors=errors)
+        invoked = _invoke_calls(text, schemas or {})
+        if invoked:
+            first = min(m.start() for m in (INVOKE.search(text), re.search(r"<function_calls>", text)) if m)
+            last = max(m.end() for m in INVOKE.finditer(text))
+            errors = [
+                f"unknown tool {name!r}; the tools are: {', '.join(sorted(tool_names))}"
+                for name, _ in invoked
+                if name not in tool_names
+            ]
+            calls = [_openai_call(name, args) for name, args in invoked if name in tool_names]
+            tail = re.sub(r"</function_calls>", "", text[last:]).strip()
+            return ParsedReply(content=text[:first].strip(), tool_calls=calls, errors=errors, dropped_tail=tail)
+        if CALL_MARKUP.search(text):
+            return ParsedReply(
+                content=text.strip(),
+                errors=["the reply has tool-call markup but no complete <tool_call> block with valid JSON"],
+            )
+        return ParsedReply(content=text.strip())
     content = text[: matches[0].start()].strip()
     calls: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -180,13 +239,7 @@ def parse_reply(text: str, tool_names: set[str]) -> ParsedReply:
         if not isinstance(args, dict):
             errors.append(f"arguments of {name!r} must be a JSON object")
             continue
-        calls.append(
-            {
-                "id": f"call_{uuid.uuid4().hex[:24]}",
-                "type": "function",
-                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
-            }
-        )
+        calls.append(_openai_call(name, cast(dict[str, Any], args)))
     tail = text[matches[-1].end() :].strip()
     return ParsedReply(content=content, tool_calls=calls, errors=errors, dropped_tail=tail)
 

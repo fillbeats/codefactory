@@ -106,3 +106,44 @@ def test_raw_newlines_inside_json_strings_are_accepted() -> None:
     assert json.loads(parsed.tool_calls[0]["function"]["arguments"]) == {
         "command": "cat > a.txt <<'EOF'\nhello\n\tworld\nEOF"
     }
+
+
+SCHEMAS: dict[str, dict[str, Any]] = {
+    "terminal": {
+        "type": "object",
+        "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}, "is_input": {"type": "boolean"}},
+    },
+    "finish": {"type": "object", "properties": {"message": {"type": "string"}}},
+}
+
+
+def test_native_invoke_markup_is_understood_and_typed_by_the_schema() -> None:
+    # Harness eval (after-fixes run, P2): this reply was taken as a plain message and the task "finished" empty.
+    text = (
+        'Looking around.\n<invoke name="terminal">\n<parameter name="command">cd /w && ls "a b"\n</parameter>\n'
+        '<parameter name="timeout">30</parameter>\n<parameter name="is_input">false</parameter>\n</invoke>\n\n'
+        '<invoke name="terminal">\n<parameter name="command">git status</parameter>\n</invoke>'
+    )
+    parsed = parse_reply(text, NAMES, SCHEMAS)
+    assert parsed.errors == []
+    assert parsed.content == "Looking around."
+    args = [json.loads(c["function"]["arguments"]) for c in parsed.tool_calls]
+    assert args == [{"command": 'cd /w && ls "a b"', "timeout": 30, "is_input": False}, {"command": "git status"}]
+
+
+def test_invoke_inside_function_calls_and_unknown_tools() -> None:
+    text = '<function_calls>\n<invoke name="browser"><parameter name="url">x</parameter></invoke>\n</function_calls>'
+    parsed = parse_reply(text, NAMES, SCHEMAS)
+    assert parsed.tool_calls == [] and "unknown tool 'browser'" in parsed.errors[0]
+    assert parsed.content == ""
+
+
+def test_call_markup_that_does_not_parse_is_an_error_never_a_message() -> None:
+    for text in ("<function_calls>\n<invoke name=", 'I will run it.\n<invoke name="terminal">\n<parameter'):
+        parsed = parse_reply(text, NAMES, SCHEMAS)
+        assert parsed.tool_calls == [] and parsed.errors, text
+
+
+def test_plain_prose_is_a_message() -> None:
+    parsed = parse_reply("The task is done: I changed two files.", NAMES, SCHEMAS)
+    assert parsed.errors == [] and parsed.tool_calls == []
