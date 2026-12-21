@@ -335,7 +335,13 @@ class TaskRunner:
                 },
             )
 
-            finished = state.outcome is not None and state.outcome.agent_finished and not state.cancelled
+            # A question for the user (QUESTION:) is not a finished change: nothing is committed or checked.
+            finished = (
+                state.outcome is not None
+                and state.outcome.agent_finished
+                and not state.cancelled
+                and question_for_user(state.outcome) is None
+            )
             if finished and spec.delivery.mode != "none" and diff.stats.files_changed > 0:
                 # The index holds exactly the agent's change now; the checks run after this and must not add to it.
                 await emitter.emit(TaskEventKind.status, "Committing the change", {"stage": "committing"})
@@ -639,6 +645,10 @@ class TaskRunner:
             return _LIMIT_STATUS[outcome.kind], outcome.error
         if not outcome.agent_finished:
             return TaskStatus.failed, outcome.error or ErrorInfo(code="agent_error", message="The agent stopped early.")
+        question = None if state.expects_answer else question_for_user(outcome)
+        if question is not None:
+            # The task needs a fact only the user has (harness eval R1): ask, deliver nothing. Saved work is kept.
+            return TaskStatus.failed, ErrorInfo(code=NEEDS_INPUT, message=question[:QUESTION_MAX_CHARS])
         if state.expects_answer:
             # A question about the code: the answer is the result. Any stray edit is ignored and never delivered.
             if not (outcome.summary or "").strip():
@@ -669,6 +679,21 @@ NONINTERACTIVE_ENV: dict[str, str] = {
     "PIP_NO_INPUT": "1",
     "DEBIAN_FRONTEND": "noninteractive",
 }
+
+NEEDS_INPUT = "needs_input"
+QUESTION_PREFIX = "QUESTION:"
+QUESTION_MAX_CHARS = 1000
+
+
+def question_for_user(outcome: AgentOutcome) -> str | None:
+    """The agent's question when it finished by asking the user (its summary starts with ``QUESTION:``), else None."""
+    if not outcome.agent_finished:
+        return None
+    text = (outcome.summary or "").strip()
+    if not text.upper().startswith(QUESTION_PREFIX):
+        return None
+    return text[len(QUESTION_PREFIX) :].strip() or None
+
 
 STEP_LIMIT_UNFINISHED = (
     "The step limit was reached before the work was finished. The work so far is saved and can be resumed."

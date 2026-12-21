@@ -415,3 +415,21 @@ async def test_the_sandbox_never_waits_for_a_person(tmp_path: Path) -> None:
     assert sandbox_spec.env["npm_config_yes"] == "false"
     assert sandbox_spec.env["CI"] == "true"
     assert sandbox_spec.env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+async def test_a_change_task_that_asks_the_user_delivers_nothing(tmp_path: Path) -> None:
+    # Harness eval R1: "match our brand theme" got an unrequested refactor marked succeeded. Now the agent asks.
+    question = "QUESTION: Which brand colours should I use? None are defined in the repository."
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary=question))
+    result = await rig.runner.run(spec(checks=["true"]))
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "needs_input"
+    assert result.error.message == "Which brand colours should I use? None are defined in the repository."
+    assert result.checks == [] and result.delivery is None
+
+
+async def test_a_question_is_never_delivered_even_with_changes(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="question: which colours?"))
+    result = await rig.runner.run(spec(checks=["true"]))
+    assert result.status is TaskStatus.failed and result.error is not None and result.error.code == "needs_input"
+    assert result.checks == []

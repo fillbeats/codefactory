@@ -277,6 +277,11 @@ async def resume_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         return ToolFailure(code="already_succeeded", message="That task already finished. Start a new task instead.")
     if previous.spec.expect == "answer":
         return ToolFailure(code="not_resumable", message="Questions are not resumed: ask the question again.")
+    if cards.needs_input(previous) is not None:
+        return ToolFailure(
+            code="needs_input",
+            message="That task is waiting for an answer from the user: start it again (create_task) with the answer.",
+        )
     repo = previous.spec.repo
     if not isinstance(repo, GitHubRepoSource):
         return ToolFailure(code="not_resumable", message="Only tasks on GitHub repositories can be resumed.")

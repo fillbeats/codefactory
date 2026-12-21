@@ -155,6 +155,16 @@ def _succeeded_detail(record: TaskRecord) -> str:
     return summary or "The task finished."
 
 
+NEEDS_INPUT = "needs_input"  # the runner's error code when the agent asks the user a question (QUESTION:)
+
+
+def needs_input(record: TaskRecord) -> str | None:
+    """The agent's question when the task stopped to ask the user something, else None."""
+    if record.error is not None and record.error.code == NEEDS_INPUT and record.status.is_terminal:
+        return record.error.message
+    return None
+
+
 def failure_message(record: TaskRecord) -> str:
     return record.error.message if record.error else _FAILED_DEFAULT.get(record.status, "The task did not succeed.")
 
@@ -179,6 +189,7 @@ def resumable(record: TaskRecord) -> bool:
         and status is not TaskStatus.succeeded
         and record.spec.expect != "answer"
         and record.spec.repo.kind == "github"
+        and needs_input(record) is None  # running the same request again cannot answer the question
     )
 
 
@@ -189,7 +200,10 @@ def _saved_note(record: TaskRecord) -> str:
 
 def detail(record: TaskRecord) -> str:
     status = record.status
-    if status.is_terminal:
+    question = needs_input(record)
+    if question is not None:
+        text = f"Needs your answer: {question} Reply in the chat and the work continues with your answer."
+    elif status.is_terminal:
         text = (
             _succeeded_detail(record)
             if status is TaskStatus.succeeded
@@ -261,6 +275,12 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
         text = f"{head} was approved and is being pushed."
     elif not status.is_terminal:
         text = f"{head} is running: {STATUS_LABEL[status].lower()}."
+    elif needs_input(record) is not None:
+        text = (
+            f"{head} needs the user's answer before it can go on. The agent asks: {needs_input(record)} Ask the user "
+            "this question. When they answer, call create_task again with the original task plus their answer (same "
+            "repository and branch); do not call resume_task."
+        )
     elif status is TaskStatus.succeeded and answer(record) is not None:
         text = f"{head} finished. {ANSWER_GUIDANCE}"
     elif status is TaskStatus.succeeded:
@@ -308,6 +328,9 @@ def task_data(record: TaskRecord, *, git_url: str) -> dict[str, Any]:
             data["saved_work"] = {"files": saved[0], "insertions": saved[1]}
     if record.spec.resume_from:
         data["resumed_from"] = record.spec.resume_from
+    question = needs_input(record)
+    if question is not None:
+        data["needs_input"] = question
     text = answer(record)
     if text is not None:
         data["answer"] = clip(text, 20_000)

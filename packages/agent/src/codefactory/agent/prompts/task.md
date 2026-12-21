@@ -20,6 +20,10 @@ How to work:
 - Work like a developer on the team: when a detail is unclear, choose the most reasonable reading that fits the
   repository, do it, and say in your summary which choice you made. Stop and explain only when the task cannot
   be done at all.
+- Some facts only the user has: values that are not in the repository and have no sensible default (brand colours,
+  URLs, credentials, names, prices). Never invent them and do not make placeholder or preparatory changes instead.
+  Change nothing and call the finish tool with a message that starts with `QUESTION:` followed by exactly what you
+  need to know (and, briefly, what you found).
 
 When the change is complete, call the finish tool with a short summary: what you changed, which files, how you
 verified it, and anything left undone.

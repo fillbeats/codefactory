@@ -706,3 +706,22 @@ async def test_resume_task_refuses_what_cannot_be_resumed(superfill: Superfill, 
     assert (await superfill.fail("resume_task", {"task_id": stopped_id}, connection_id=None))[
         "code"
     ] == "github_not_connected"
+
+
+# --- needs_input: the agent asked the user for a fact only they have (harness eval R1) -----------------------------
+
+
+async def test_a_task_that_asks_the_user_shows_the_question_and_is_not_resumed(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    task_id = await created(superfill)
+    question = "Which brand colours should I use? Only the current blue (#0a84ff) is defined."
+    await store.update_task(task_id, status=TaskStatus.failed, error=ErrorInfo(code="needs_input", message=question))
+    got = await superfill.ok("get_task", {"task_id": task_id})
+    assert got["card"]["detail"].startswith(f"Needs your answer: {question}")
+    assert "Ask the user this question" in got["summary"] and "create_task" in got["summary"]
+    assert "do not call resume_task" in got["summary"]
+    assert "resumable" not in got["data"]
+    assert got["data"]["needs_input"] == question
+    refused = await superfill.fail("resume_task", {"task_id": task_id})
+    assert refused["code"] == "needs_input"
