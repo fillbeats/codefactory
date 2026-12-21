@@ -1,0 +1,197 @@
+"""Between OpenAI chat completions and an ACP agent's plain text.
+
+An ACP agent takes text prompts and answers with text. The coding agent (OpenHands) speaks OpenAI chat completions
+with native tool calls. This module renders the agent's system message and tools into an ACP system prompt, renders
+history messages into prompt text, and parses the reply's ``<tool_call>`` blocks back into OpenAI tool calls.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, cast
+
+TOOL_CALL = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
+
+PROTOCOL = """\
+# How you work here
+
+You are the language model behind a coding agent. You have no tools of your own: the only way to act is to call one
+of the tools listed below, and the agent runs it and sends you the result in the next message. Never claim you ran
+something you did not.
+
+Reply with a short message, then your tool calls. Write each tool call as one block:
+
+<tool_call>
+{"name": "<tool name>", "arguments": {<arguments as JSON, valid against the tool's parameters>}}
+</tool_call>
+
+- Put nothing after your last tool call: stop there and wait for the results.
+- One tool call per step is best; several blocks run in order.
+- A reply without a tool call ends your turn and goes to the user as your message. Use the finish tool (if listed)
+  to end a task.
+- Messages you receive are marked [user], [tool_result ...] or [assistant] (your own earlier turns, when replayed).
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedReply:
+    """A model reply split into the text for the user and the tool calls (OpenAI shape, ``arguments`` a string)."""
+
+    content: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=lambda: [])
+    errors: list[str] = field(default_factory=lambda: [])
+    dropped_tail: str = ""
+
+
+def _text(content: object) -> str:
+    """The text of an OpenAI message ``content``: a string, or a list of parts (images are left out)."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in cast(list[object], content):
+            if isinstance(part, dict):
+                item = cast(dict[str, Any], part)
+                if item.get("type") == "text":
+                    parts.append(str(item.get("text", "")))
+                elif item.get("type") in ("image_url", "image"):
+                    parts.append("[image omitted]")
+            elif isinstance(part, str):
+                parts.append(part)
+        return "\n".join(parts)
+    return str(content)
+
+
+def _call_parts(call: object) -> tuple[str, str, str]:
+    """``(id, name, canonical arguments)`` of an OpenAI tool call."""
+    item = cast(dict[str, Any], call) if isinstance(call, dict) else {}
+    function = cast(dict[str, Any], item.get("function") or {})
+    raw = function.get("arguments", "")
+    try:
+        args = json.dumps(json.loads(raw) if isinstance(raw, str) else raw, sort_keys=True, ensure_ascii=False)
+    except ValueError:
+        args = str(raw)
+    return str(item.get("id", "")), str(function.get("name", "")), args
+
+
+def system_prompt(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> str:
+    """The ACP session's system prompt: the agent's own system message, then the tools and the reply format."""
+    own = "\n\n".join(_text(m.get("content")) for m in messages if m.get("role") in ("system", "developer"))
+    listed = [
+        {
+            "name": cast(dict[str, Any], t.get("function") or {}).get("name"),
+            "description": cast(dict[str, Any], t.get("function") or {}).get("description", ""),
+            "parameters": cast(dict[str, Any], t.get("function") or {}).get("parameters", {}),
+        }
+        for t in tools
+    ]
+    tool_text = (
+        "# Tools\n\n" + "\n\n".join(json.dumps(t, ensure_ascii=False) for t in listed)
+        if listed
+        else "# Tools\n\nNo tools are available in this conversation: answer in plain text, with no tool calls."
+    )
+    return "\n\n".join(p for p in (own.strip(), tool_text, PROTOCOL if listed else "") if p)
+
+
+def render(message: dict[str, Any]) -> str:
+    """One history message as prompt text."""
+    role = message.get("role")
+    text = _text(message.get("content")).strip()
+    if role == "tool":
+        name = message.get("name") or ""
+        return f"[tool_result id={message.get('tool_call_id', '')} name={name}]\n{text}"
+    if role == "assistant":
+        blocks = [text] if text else []
+        for call in cast(list[object], message.get("tool_calls") or []):
+            _, name, args = _call_parts(call)
+            blocks.append(f'<tool_call>\n{{"name": {json.dumps(name)}, "arguments": {args}}}\n</tool_call>')
+        return "[assistant]\n" + "\n".join(blocks)
+    return f"[{role}]\n{text}"
+
+
+def render_all(messages: list[dict[str, Any]]) -> str:
+    return "\n\n".join(render(m) for m in messages if m.get("role") not in ("system", "developer"))
+
+
+def fingerprint(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[str]:
+    """A rolling hash per prefix: ``result[i]`` identifies ``messages[: i + 1]`` (with the tools).
+
+    Tool call ids are left out (the agent may renumber them), so a replayed history matches the turns it came from.
+    """
+    digest = hashlib.sha256(json.dumps(tools, sort_keys=True, ensure_ascii=False).encode())
+    out: list[str] = []
+    for message in messages:
+        calls = [_call_parts(c)[1:] for c in cast(list[object], message.get("tool_calls") or [])]
+        record = [message.get("role"), _text(message.get("content")).strip(), calls]
+        if message.get("role") == "tool":
+            record.append(message.get("name") or "")
+        digest.update(json.dumps(record, ensure_ascii=False).encode())
+        out.append(digest.copy().hexdigest())
+    return out
+
+
+def _load_call(raw: str) -> dict[str, Any]:
+    body = raw.strip()
+    fenced = _FENCE.match(body)
+    if fenced:
+        body = fenced.group(1)
+    value = json.loads(body)
+    if not isinstance(value, dict):
+        raise ValueError("a tool call must be a JSON object")
+    return cast(dict[str, Any], value)
+
+
+def parse_reply(text: str, tool_names: set[str]) -> ParsedReply:
+    """Split a reply into content and OpenAI tool calls. Problems go to ``errors`` (empty when the reply is usable)."""
+    matches = list(TOOL_CALL.finditer(text))
+    if not matches:
+        stray = "<tool_call>" in text
+        errors = ["a <tool_call> block is not closed with </tool_call>"] if stray else []
+        return ParsedReply(content=text.strip(), errors=errors)
+    content = text[: matches[0].start()].strip()
+    calls: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for match in matches:
+        try:
+            call = _load_call(match.group(1))
+        except ValueError as error:
+            errors.append(f"tool call is not valid JSON ({error}): {match.group(1)[:200]}")
+            continue
+        name = call.get("name")
+        args = call.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                errors.append(f"arguments of {name!r} are not a JSON object")
+                continue
+        if not isinstance(name, str) or name not in tool_names:
+            errors.append(f"unknown tool {name!r}; the tools are: {', '.join(sorted(tool_names))}")
+            continue
+        if not isinstance(args, dict):
+            errors.append(f"arguments of {name!r} must be a JSON object")
+            continue
+        calls.append(
+            {
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            }
+        )
+    tail = text[matches[-1].end() :].strip()
+    return ParsedReply(content=content, tool_calls=calls, errors=errors, dropped_tail=tail)
+
+
+def correction(errors: list[str]) -> str:
+    return (
+        "[harness]\nYour last reply could not be used:\n- "
+        + "\n- ".join(errors)
+        + "\nReply again, complete, in the required format: a short message, then <tool_call> blocks with valid JSON."
+    )

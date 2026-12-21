@@ -1,0 +1,296 @@
+"""Chat completions answered by an ACP agent, with one ACP session per conversation.
+
+The coding agent re-sends its whole history on every step. The bridge remembers which ACP session produced each
+reply (by a fingerprint of the history up to and including that reply), so the next step sends the session only
+the new messages (tool results, user messages). A history that matches no session (the first step, a condensed
+history, a different conversation) starts a new session with the whole transcript.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+import tempfile
+import time
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol, cast
+
+from codefactory.acpmodel.client import AcpError, PromptOutcome
+from codefactory.acpmodel.protocol import (
+    ParsedReply,
+    correction,
+    fingerprint,
+    parse_reply,
+    render,
+    render_all,
+    system_prompt,
+)
+from codefactory.core import get_logger
+
+log = get_logger(__name__)
+
+MAX_SESSIONS = 32
+MAX_CORRECTIONS = 2
+PROMPT_TIMEOUT_S = 900.0
+
+
+class AcpBackend(Protocol):
+    async def new_session(self, *, cwd: str, system_prompt: str, model: str | None) -> str: ...
+    async def prompt(self, session_id: str, text: str, *, timeout_s: float) -> PromptOutcome: ...
+    async def close_session(self, session_id: str) -> None: ...
+
+
+class BridgeError(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+@dataclass(slots=True)
+class _Session:
+    id: str
+    model: str | None
+    busy: bool = False
+
+
+@dataclass(slots=True)
+class TaskStats:
+    """What one task (the ``task-…`` tag) cost through the bridge."""
+
+    requests: int = 0
+    new_sessions: int = 0
+    continued: int = 0
+    corrections: int = 0
+    unusable_replies: int = 0
+    tool_calls: int = 0
+    plain_replies: int = 0
+    dropped_tails: int = 0
+    input_tokens: int = 0
+    cached_read_tokens: int = 0
+    cached_write_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    seconds: float = 0.0
+    models: list[str] = field(default_factory=lambda: [])
+
+    def as_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+def task_of(tags: str | None) -> str:
+    for tag in (tags or "").split(","):
+        tag = tag.strip()
+        if tag.startswith("task-"):
+            return tag.removeprefix("task-")
+    return "untagged"
+
+
+MODEL_ALIASES = {"acp-opus": "opus", "acp-sonnet": "sonnet", "acp-haiku": "haiku", "acp-fable": "fable"}
+
+
+def acp_model(requested: str) -> str | None:
+    """The ACP model value for a requested model name; ``acp-default`` keeps the agent's default."""
+    name = requested.removeprefix("openai/")
+    if name in MODEL_ALIASES:
+        return MODEL_ALIASES[name]
+    if name in ("acp-default", ""):
+        return None
+    return name.removeprefix("acp-")
+
+
+class Bridge:
+    def __init__(
+        self,
+        backend: AcpBackend,
+        *,
+        max_sessions: int = MAX_SESSIONS,
+        prompt_timeout_s: float = PROMPT_TIMEOUT_S,
+        transcripts: Path | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._backend = backend
+        self._max_sessions = max_sessions
+        self._timeout = prompt_timeout_s
+        self._transcripts = transcripts
+        self._clock = clock
+        self._by_prefix: OrderedDict[str, _Session] = OrderedDict()
+        self._lock = asyncio.Lock()
+        self._cwd = tempfile.mkdtemp(prefix="cf-acpmodel-")
+        self.stats: dict[str, TaskStats] = {}
+
+    async def complete(self, body: dict[str, Any], *, tags: str | None = None) -> dict[str, Any]:
+        """An OpenAI ``chat.completion`` for an OpenAI request body."""
+        messages = cast(list[dict[str, Any]], body.get("messages") or [])
+        tools = cast(list[dict[str, Any]], body.get("tools") or [])
+        if not messages:
+            raise BridgeError(400, "invalid_request", "messages is empty")
+        requested = str(body.get("model", "acp-default"))
+        model = acp_model(requested)
+        task = task_of(tags)
+        stats = self.stats.setdefault(task, TaskStats())
+        stats.requests += 1
+        started = self._clock()
+        tool_names = {
+            str(cast(dict[str, Any], t.get("function") or {}).get("name")) for t in tools if t.get("function")
+        }
+
+        session, prompt_text, mode = await self._session_for(messages, tools, model)
+        stats.new_sessions += mode == "new"
+        stats.continued += mode == "continue"
+        outcomes: list[PromptOutcome] = []
+        try:
+            outcome = await self._prompt(session, prompt_text)
+            outcomes.append(outcome)
+            parsed = parse_reply(outcome.text, tool_names)
+            for _ in range(MAX_CORRECTIONS):
+                if not parsed.errors or not tools:
+                    break
+                stats.corrections += 1
+                log.info("acp reply unusable; asking again", task=task, errors=parsed.errors[:3])
+                outcome = await self._prompt(session, correction(parsed.errors))
+                outcomes.append(outcome)
+                parsed = parse_reply(outcome.text, tool_names)
+        except BaseException:
+            await self._forget(session)
+            raise
+        if parsed.errors and not parsed.tool_calls:
+            stats.unusable_replies += 1
+        reply = self._message(parsed)
+        self._remember(messages, tools, reply, session)
+
+        usage = self._account(stats, outcomes, started)
+        stats.tool_calls += len(parsed.tool_calls)
+        stats.plain_replies += not parsed.tool_calls
+        stats.dropped_tails += bool(parsed.dropped_tail)
+        self._record(task, mode, messages, prompt_text, outcomes, parsed)
+        return {
+            "id": f"chatcmpl-{uuid.uuid4().hex}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": requested,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": reply,
+                    "finish_reason": "tool_calls" if parsed.tool_calls else "stop",
+                }
+            ],
+            "usage": usage,
+        }
+
+    @staticmethod
+    def _message(parsed: ParsedReply) -> dict[str, Any]:
+        message: dict[str, Any] = {"role": "assistant", "content": parsed.content or None}
+        if parsed.tool_calls:
+            message["tool_calls"] = parsed.tool_calls
+        elif not parsed.content:
+            message["content"] = "(no reply)"
+        return message
+
+    async def _session_for(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], model: str | None
+    ) -> tuple[_Session, str, str]:
+        prints = fingerprint(messages, tools)
+        async with self._lock:
+            for i in range(len(messages) - 1, -1, -1):
+                if messages[i].get("role") != "assistant":
+                    continue
+                session = self._by_prefix.get(prints[i])
+                if session is not None and not session.busy and session.model == model:
+                    rest = [m for m in messages[i + 1 :] if m.get("role") not in ("system", "developer")]
+                    if not rest:
+                        break
+                    session.busy = True
+                    del self._by_prefix[prints[i]]
+                    return session, "\n\n".join(render(m) for m in rest), "continue"
+        session_id = await self._backend.new_session(
+            cwd=self._cwd, system_prompt=system_prompt(messages, tools), model=model
+        )
+        session = _Session(id=session_id, model=model, busy=True)
+        text = render_all(messages) or "[user]\n(continue)"
+        return session, text, "new"
+
+    async def _prompt(self, session: _Session, text: str) -> PromptOutcome:
+        try:
+            return await self._backend.prompt(session.id, text, timeout_s=self._timeout)
+        except TimeoutError as error:
+            raise BridgeError(504, "model_timeout", "The ACP agent did not answer in time.") from error
+        except AcpError as error:
+            raise BridgeError(502, "acp_error", f"The ACP agent failed: {error}") from error
+
+    def _remember(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], reply: dict[str, Any], session: _Session
+    ) -> None:
+        key = fingerprint([*messages, reply], tools)[-1]
+        session.busy = False
+        self._by_prefix[key] = session
+        while len(self._by_prefix) > self._max_sessions:
+            _, old = self._by_prefix.popitem(last=False)
+            if old is not session:
+                asyncio.get_running_loop().create_task(self._backend.close_session(old.id))
+
+    async def _forget(self, session: _Session) -> None:
+        session.busy = False
+        await self._backend.close_session(session.id)
+
+    def _account(self, stats: TaskStats, outcomes: list[PromptOutcome], started: float) -> dict[str, Any]:
+        fresh = sum(o.input_tokens for o in outcomes)
+        read = sum(o.cached_read_tokens for o in outcomes)
+        write = sum(o.cached_write_tokens for o in outcomes)
+        out = sum(o.output_tokens for o in outcomes)
+        stats.input_tokens += fresh
+        stats.cached_read_tokens += read
+        stats.cached_write_tokens += write
+        stats.output_tokens += out
+        stats.cost_usd += sum(o.cost_usd or 0.0 for o in outcomes)
+        stats.seconds += self._clock() - started
+        for o in outcomes:
+            if o.model and o.model not in stats.models:
+                stats.models.append(o.model)
+        prompt = fresh + read + write
+        return {
+            "prompt_tokens": prompt,
+            "completion_tokens": out,
+            "total_tokens": prompt + out,
+            "prompt_tokens_details": {"cached_tokens": read},
+        }
+
+    def _record(
+        self,
+        task: str,
+        mode: str,
+        messages: list[dict[str, Any]],
+        prompt_text: str,
+        outcomes: list[PromptOutcome],
+        parsed: ParsedReply,
+    ) -> None:
+        if self._transcripts is None:
+            return
+        self._transcripts.mkdir(parents=True, exist_ok=True)
+        record = {
+            "at": time.time(),
+            "mode": mode,
+            "history_messages": len(messages),
+            "prompt": prompt_text,
+            "replies": [o.text for o in outcomes],
+            "tool_calls": [c["function"]["name"] for c in parsed.tool_calls],
+            "errors": parsed.errors,
+            "dropped_tail": parsed.dropped_tail,
+            "usage": [
+                {
+                    "in": o.input_tokens,
+                    "read": o.cached_read_tokens,
+                    "write": o.cached_write_tokens,
+                    "out": o.output_tokens,
+                }
+                for o in outcomes
+            ],
+        }
+        with (self._transcripts / f"{task}.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")

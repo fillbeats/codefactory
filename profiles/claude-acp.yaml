@@ -1,0 +1,15 @@
+# Claude through the Agent Client Protocol instead of Vizhi: the model is the ACP model bridge
+# (`python -m codefactory.acpmodel`, packages/acpmodel), which asks an ACP agent (claude-agent-acp, no tools of its
+# own) for each reply. Model names: acp-opus, acp-sonnet, acp-haiku, acp-fable, acp-default. No prices: cost comes
+# from the bridge's GET /stats (what the ACP agent reports), so max_budget_usd cannot stop a run on this profile.
+name: claude-acp
+model:
+  model: acp-opus
+  base_url_env: CF_ACP_BRIDGE_URL
+  api_key_env: CF_ACP_BRIDGE_KEY
+tools: [terminal, file_editor, task_tracker]
+condenser: true
+limits:
+  max_iterations: 120
+  max_budget_usd: 5.0
+  max_wall_seconds: 2400

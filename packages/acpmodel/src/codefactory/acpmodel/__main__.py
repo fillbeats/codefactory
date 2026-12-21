@@ -1,0 +1,60 @@
+"""``python -m codefactory.acpmodel``: serve chat completions answered by an ACP agent.
+
+    CF_ACP_BRIDGE_KEY=<any local secret> uv run python -m codefactory.acpmodel \\
+        --agent "npx -y @agentclientprotocol/claude-agent-acp@0.119.0" --port 8791
+
+Then point a profile at it (``profiles/claude-acp.yaml``): ``CF_ACP_BRIDGE_URL=http://host.docker.internal:8791``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import shlex
+import sys
+from pathlib import Path
+
+import uvicorn
+
+from codefactory.acpmodel.app import create_app
+from codefactory.acpmodel.bridge import Bridge
+from codefactory.acpmodel.client import AcpClient
+
+DEFAULT_AGENT = "npx -y @agentclientprotocol/claude-agent-acp@0.119.0"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m codefactory.acpmodel", description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("--agent", default=os.environ.get("CF_ACP_AGENT", DEFAULT_AGENT), help="ACP agent command")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8791)
+    parser.add_argument("--key-env", default="CF_ACP_BRIDGE_KEY", help="environment variable holding the bearer key")
+    parser.add_argument("--max-sessions", type=int, default=32)
+    parser.add_argument("--timeout", type=float, default=900.0, help="seconds per model reply")
+    parser.add_argument("--transcripts", type=Path, default=None, help="write prompts and replies per task (debug)")
+    args = parser.parse_args(argv)
+
+    key = os.environ.get(args.key_env, "")
+    if not key:
+        sys.stderr.write(f"{args.key_env} is not set: the bridge needs a bearer key.\n")
+        return 2
+    client = AcpClient(shlex.split(args.agent))
+    bridge = Bridge(client, max_sessions=args.max_sessions, prompt_timeout_s=args.timeout, transcripts=args.transcripts)
+    app = create_app(bridge, api_key=key)
+
+    async def serve() -> None:
+        await client.start()
+        server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning"))
+        try:
+            await server.serve()
+        finally:
+            await client.aclose()
+
+    sys.stderr.write(f"ACP model bridge on http://{args.host}:{args.port}/v1 (agent: {args.agent})\n")
+    asyncio.run(serve())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -36,6 +36,7 @@ dev = [
     "codefactory-cli",
     "codefactory-store",
     "codefactory-modelproxy",
+    "codefactory-acpmodel",
     "codefactory-api",
     "codefactory-worker",
     "ruff>=0.14",
@@ -56,6 +57,7 @@ codefactory-runner = { workspace = true }
 codefactory-cli = { workspace = true }
 codefactory-store = { workspace = true }
 codefactory-modelproxy = { workspace = true }
+codefactory-acpmodel = { workspace = true }
 codefactory-api = { workspace = true }
 codefactory-worker = { workspace = true }
 
@@ -121,12 +123,12 @@ root_packages = ["codefactory"]
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: (cli | worker | api) > runner > (agent | sandbox | repo | store | modelproxy) > core > contracts"
+name = "Layers: (cli | worker | api) > runner > (agent | sandbox | repo | store | modelproxy | acpmodel) > core > contracts"
 type = "layers"
 layers = [
     "codefactory.cli | codefactory.worker | codefactory.api",
     "codefactory.runner",
-    "codefactory.agent | codefactory.sandbox | codefactory.repo | codefactory.store | codefactory.modelproxy",
+    "codefactory.agent | codefactory.sandbox | codefactory.repo | codefactory.store | codefactory.modelproxy | codefactory.acpmodel",
     "codefactory.core",
     "codefactory.contracts",
 ]
@@ -156,6 +158,7 @@ source_modules = [
     "codefactory.cli",
     "codefactory.store",
     "codefactory.modelproxy",
+    "codefactory.acpmodel",
     "codefactory.api",
     "codefactory.worker",
 ]
@@ -174,6 +177,7 @@ source_modules = [
     "codefactory.cli",
     "codefactory.store",
     "codefactory.modelproxy",
+    "codefactory.acpmodel",
     "codefactory.api",
     "codefactory.worker",
 ]
