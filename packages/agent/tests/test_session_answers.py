@@ -158,6 +158,12 @@ async def test_step_limit_gets_a_wrap_up_run_that_answers(session: OpenHandsSess
     assert conv is not None and conv.messages == ["Summarize the repository.", "Answer now."]
     assert outcome.kind is OutcomeKind.finished
     assert outcome.summary == "Best answer from what I read."
+    assert outcome.wrapped_up, "the runner must know the finish came from the wrap-up"
+
+
+async def test_a_normal_finish_is_not_a_wrap_up(session: OpenHandsSession) -> None:
+    outcome = await play(session, [([finish("Done.")], "finished")], wrap_up="Answer now.")
+    assert outcome.kind is OutcomeKind.finished and not outcome.wrapped_up
 
 
 async def test_without_wrap_up_the_step_limit_stands(session: OpenHandsSession) -> None:

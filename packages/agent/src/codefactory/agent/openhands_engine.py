@@ -316,8 +316,15 @@ class OpenHandsSession:
             # The finish tool's message is the answer; models that reply in plain text instead are taken at their word.
             summary = self._finish_summary if (self._finish_summary or "").strip() else self._last_reply
             iterations = self._iterations
+            wrapped_up = self._wrapped_up and kind is OutcomeKind.finished
         return AgentOutcome(
-            kind=kind, summary=summary, error=error, model=self._model, iterations=iterations, **metrics
+            kind=kind,
+            summary=summary,
+            error=error,
+            model=self._model,
+            iterations=iterations,
+            wrapped_up=wrapped_up,
+            **metrics,
         )
 
     async def cancel(self) -> None:

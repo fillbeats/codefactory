@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -270,6 +271,7 @@ class TaskRunner:
             limits = limits.model_copy(update={"max_iterations": cap})
         sandbox_spec = SandboxSpec(
             image=self._settings.sandbox_image,
+            env=dict(NONINTERACTIVE_ENV),
             ttl_seconds=limits.max_wall_seconds + 1800,
             labels={"codefactory.profile": profile.name},
             network=sandbox_network_policy(self._settings),
@@ -504,7 +506,7 @@ class TaskRunner:
                 except TimeoutError:
                     log.warning("agent_did_not_stop_in_time")
             if waiter.done() and not waiter.cancelled():
-                state.outcome = waiter.result()
+                state.outcome = unfinished_at_step_limit(waiter.result(), expects_answer=state.expects_answer)
         finally:
             state.agent_ended_at = self._clock.monotonic()
             stop.cancel()
@@ -652,6 +654,38 @@ class TaskRunner:
                 code="checks_failed", message=f"{len(failed)} check(s) failed: {failed[0].command}"
             )
         return TaskStatus.succeeded, None
+
+
+# Tools in the sandbox must never wait for a person: a prompt nobody answers holds the agent until its command
+# timeout (harness eval: `npx tsc` waited 240 s at "Ok to proceed?"). npm_config_yes=false makes npx refuse to install
+# a missing package instead of asking; CI=true turns off watch modes and most setup wizards.
+NONINTERACTIVE_ENV: dict[str, str] = {
+    "CI": "true",
+    "npm_config_yes": "false",
+    "npm_config_fund": "false",
+    "npm_config_update_notifier": "false",
+    "NEXT_TELEMETRY_DISABLED": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+    "PIP_NO_INPUT": "1",
+    "DEBIAN_FRONTEND": "noninteractive",
+}
+
+STEP_LIMIT_UNFINISHED = (
+    "The step limit was reached before the work was finished. The work so far is saved and can be resumed."
+)
+
+
+def unfinished_at_step_limit(outcome: AgentOutcome, *, expects_answer: bool) -> AgentOutcome:
+    """A change the agent "finished" only in the step-limit wrap-up is unfinished work: it is not committed, checked
+    or delivered, the task fails with ``max_iterations`` (resumable from the saved diff) and the agent's report stays
+    the summary. A question's wrap-up answer is a real answer and is kept as it is."""
+    if not outcome.wrapped_up or expects_answer or outcome.kind is not OutcomeKind.finished:
+        return outcome
+    return dataclasses.replace(
+        outcome,
+        kind=OutcomeKind.max_iterations,
+        error=ErrorInfo(code="max_iterations", message=STEP_LIMIT_UNFINISHED),
+    )
 
 
 def _diff_summary(stats: DiffStats, truncated: bool) -> str:

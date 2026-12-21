@@ -385,3 +385,33 @@ async def test_an_answer_task_without_an_answer_fails(tmp_path: Path) -> None:
     result = await rig.runner.run(spec(checks=[]).model_copy(update={"expect": "answer"}))
     assert result.status is TaskStatus.failed
     assert result.error is not None and result.error.code == "no_answer"
+
+
+async def test_a_change_finished_only_in_the_step_limit_wrap_up_is_unfinished_and_resumable(tmp_path: Path) -> None:
+    # Harness eval P5: the wrap-up said "the screen does not have the memory keys yet" and the task was succeeded.
+    report = "Memory logic and tests done; the calculator screen does not have the keys yet."
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary=report, wrapped_up=True))
+    result = await rig.runner.run(spec(checks=["true"]))
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "max_iterations"
+    assert result.summary == report, "the agent's report is kept for the user"
+    assert not result.agent_finished
+    assert result.checks == [], "unfinished work is not checked"
+    assert result.diff_stats is not None and result.diff_stats.files == ["HELLO.md"], "the work is saved for resume"
+
+
+async def test_an_answer_given_in_the_step_limit_wrap_up_is_still_the_answer(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary="Best answer from what I read.", wrapped_up=True))
+    result = await rig.runner.run(spec(checks=[]).model_copy(update={"expect": "answer"}))
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.summary == "Best answer from what I read."
+
+
+async def test_the_sandbox_never_waits_for_a_person(tmp_path: Path) -> None:
+    # Harness eval P3: `npx tsc` waited 240 s at "Ok to proceed? (y)"; npm_config_yes=false makes npx refuse instead.
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello))
+    await rig.runner.run(spec())
+    (sandbox_spec,) = rig.sandboxes.specs
+    assert sandbox_spec.env["npm_config_yes"] == "false"
+    assert sandbox_spec.env["CI"] == "true"
+    assert sandbox_spec.env["GIT_TERMINAL_PROMPT"] == "0"

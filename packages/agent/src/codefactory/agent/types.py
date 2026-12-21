@@ -52,6 +52,9 @@ class AgentOutcome:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     cost_usd: float | None = None
+    # The step limit was reached and the agent finished only in the wrap-up run ("stop now and report"). For a
+    # question the wrap-up answer is the result; for a change the work is unfinished (the runner decides).
+    wrapped_up: bool = False
 
     @property
     def agent_finished(self) -> bool:

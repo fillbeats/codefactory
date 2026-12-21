@@ -22,6 +22,12 @@ CONDENSE_AT_EVENTS = 30
 CONDENSE_AT_TOKENS = 40_000
 CONDENSE_KEEP_FIRST = 4  # the system prompt and the task message are never summarized away
 
+# The longest one terminal call waits before it returns what the screen shows, even when the model asked for a longer
+# timeout (a long timeout turns off the SDK's own "no new output" check). A command waiting for input (a setup wizard,
+# "Ok to proceed?") then costs a minute instead of the whole timeout; a long build keeps running and the agent checks
+# on it again.
+TERMINAL_MAX_WAIT_SECONDS = 60.0
+
 _TOOL_NAMES = {
     "terminal": TerminalTool.name,
     "file_editor": FileEditorTool.name,
@@ -91,10 +97,13 @@ def build_llm(
     )
 
 
+_TOOL_PARAMS: dict[str, dict[str, object]] = {"terminal": {"max_observation_wait_seconds": TERMINAL_MAX_WAIT_SECONDS}}
+
+
 def build_agent(profile: AgentProfile, llm: LLM) -> Agent:
     """The default OpenHands coding agent, restricted to the profile's tools, without a browser (brief §2, §4.4)."""
     register_default_tools(enable_browser=False)
-    tools = [Tool(name=_TOOL_NAMES[name]) for name in profile.tools]
+    tools = [Tool(name=_TOOL_NAMES[name], params=_TOOL_PARAMS.get(name, {})) for name in profile.tools]
     condenser = build_condenser(llm) if profile.condenser else None
     return Agent(llm=llm, tools=tools, system_prompt_kwargs={"cli_mode": True}, condenser=condenser)
 

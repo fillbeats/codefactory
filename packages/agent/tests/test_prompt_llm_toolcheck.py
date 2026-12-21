@@ -152,3 +152,23 @@ def test_http_error_fails_without_leaking_the_key() -> None:
     assert not result.ok
     assert "401" in result.detail
     assert "secret-key" not in result.detail
+
+
+def test_a_terminal_call_returns_within_a_minute_whatever_timeout_the_model_asks_for() -> None:
+    # Harness eval P2: with timeout=300 a `next lint` setup menu held the agent for 300 s.
+    from codefactory.agent.llm import TERMINAL_MAX_WAIT_SECONDS, build_agent, build_llm
+    from codefactory.contracts import AgentProfile, ModelRef
+
+    profile = AgentProfile(name="p", model=ModelRef(model="m"), tools=["terminal", "file_editor"])
+    agent = build_agent(profile, build_llm(profile, task_id="t", base_url="http://x", api_key=SecretStr("k")))
+    params = {t.name: t.params for t in agent.tools}
+    assert params["terminal"] == {"max_observation_wait_seconds": TERMINAL_MAX_WAIT_SECONDS}
+    assert TERMINAL_MAX_WAIT_SECONDS <= 60
+    assert params["file_editor"] == {}
+
+
+def test_the_task_prompt_forbids_interactive_commands() -> None:
+    from codefactory.agent.prompt import render_task_prompt
+
+    text = render_task_prompt(prompt="x", workdir="/w")
+    assert "Never run commands that wait for input" in text

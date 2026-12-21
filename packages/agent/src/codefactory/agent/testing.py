@@ -106,6 +106,8 @@ class Script:
     cost_usd: float | None = 0.01
     prompt_tokens: int | None = 1000
     completion_tokens: int | None = 100
+    # Finished only in the step-limit wrap-up run (AgentOutcome.wrapped_up).
+    wrapped_up: bool = False
 
 
 @dataclass
@@ -180,6 +182,7 @@ class ScriptedSession:
             prompt_tokens=s.prompt_tokens,
             completion_tokens=s.completion_tokens,
             cost_usd=s.cost_usd,
+            wrapped_up=s.wrapped_up,
         )
 
     async def cancel(self) -> None:
