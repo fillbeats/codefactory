@@ -46,6 +46,7 @@ class PromptOutcome:
     cached_write_tokens: int = 0
     cost_usd: float | None = None
     model: str | None = None
+    cut_short: bool = False  # the reply ran past its ReplyLimits and was cancelled; ``text`` is its first part
 
 
 @dataclass(slots=True)
@@ -53,6 +54,25 @@ class _Collector:
     chunks: list[str] = field(default_factory=lambda: [])
     cost_total: float | None = None
     model: str | None = None
+    limits: ReplyLimits | None = None
+    chars: int = 0
+    closes: int = 0
+    tail: str = ""
+    stopped: bool = False  # the reply ran past its limits and was cancelled
+
+
+# Closing tags of a tool call in either markup the bridge understands.
+_CALL_CLOSE = ("</tool_call>", "</invoke>")
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyLimits:
+    """When to cut a reply short (harness eval: one reply repeated the same command 146 times, 42k tokens, 269 s).
+    The reply is cancelled once it holds more than ``max_calls`` complete tool calls or ``max_chars`` characters; the
+    complete part is kept."""
+
+    max_calls: int = 8
+    max_chars: int = 60_000
 
 
 def agent_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -235,8 +255,28 @@ class AcpClient:
             return
         if kind == "agent_message_chunk":
             content = cast(dict[str, Any], update.get("content") or {})
-            if content.get("type") == "text":
-                collector.chunks.append(str(content.get("text", "")))
+            if content.get("type") == "text" and not collector.stopped:
+                chunk = str(content.get("text", ""))
+                collector.chunks.append(chunk)
+                if self._past_limits(collector, chunk):
+                    collector.stopped = True
+                    asyncio.get_running_loop().create_task(self._cancel_quietly(session_id))
+
+    @staticmethod
+    def _past_limits(collector: _Collector, chunk: str) -> bool:
+        limits = collector.limits
+        if limits is None:
+            return False
+        window = collector.tail + chunk
+        collector.closes += sum(window.count(t) - collector.tail.count(t) for t in _CALL_CLOSE)
+        collector.tail = window[-16:]
+        collector.chars += len(chunk)
+        return collector.closes > limits.max_calls or collector.chars > limits.max_chars
+
+    async def _cancel_quietly(self, session_id: str) -> None:
+        with contextlib.suppress(AcpError, OSError):
+            await self.notify("session/cancel", {"sessionId": session_id})
+        log.warning("acp reply cut short: past its limits", session=session_id)
 
     async def new_session(self, *, cwd: str, system_prompt: str, model: str | None) -> str:
         await self.start()
@@ -258,8 +298,10 @@ class AcpClient:
         self._session_cost[session_id] = 0.0
         return session_id
 
-    async def prompt(self, session_id: str, text: str, *, timeout_s: float) -> PromptOutcome:
-        collector = _Collector()
+    async def prompt(
+        self, session_id: str, text: str, *, timeout_s: float, limits: ReplyLimits | None = None
+    ) -> PromptOutcome:
+        collector = _Collector(limits=limits)
         self._collectors[session_id] = collector
         cost_before = self._session_cost.get(session_id, 0.0)
         try:
@@ -278,6 +320,7 @@ class AcpClient:
             return PromptOutcome(
                 text="".join(collector.chunks),
                 stop_reason=str(result.get("stopReason", "")),
+                cut_short=collector.stopped,
                 input_tokens=int(usage.get("inputTokens") or 0),
                 output_tokens=int(usage.get("outputTokens") or 0),
                 cached_read_tokens=int(usage.get("cachedReadTokens") or 0),

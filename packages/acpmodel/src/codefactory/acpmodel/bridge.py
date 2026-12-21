@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from codefactory.acpmodel.client import AcpError, PromptOutcome
+from codefactory.acpmodel.client import AcpError, PromptOutcome, ReplyLimits
 from codefactory.acpmodel.protocol import (
     ParsedReply,
     correction,
@@ -41,7 +41,9 @@ PROMPT_TIMEOUT_S = 900.0
 
 class AcpBackend(Protocol):
     async def new_session(self, *, cwd: str, system_prompt: str, model: str | None) -> str: ...
-    async def prompt(self, session_id: str, text: str, *, timeout_s: float) -> PromptOutcome: ...
+    async def prompt(
+        self, session_id: str, text: str, *, timeout_s: float, limits: ReplyLimits | None = None
+    ) -> PromptOutcome: ...
     async def close_session(self, session_id: str) -> None: ...
 
 
@@ -71,6 +73,7 @@ class TaskStats:
     tool_calls: int = 0
     plain_replies: int = 0
     dropped_tails: int = 0
+    cut_short: int = 0
     input_tokens: int = 0
     cached_read_tokens: int = 0
     cached_write_tokens: int = 0
@@ -168,6 +171,7 @@ class Bridge:
         stats.tool_calls += len(parsed.tool_calls)
         stats.plain_replies += not parsed.tool_calls
         stats.dropped_tails += bool(parsed.dropped_tail)
+        stats.cut_short += sum(o.cut_short for o in outcomes)
         self._record(task, mode, messages, prompt_text, outcomes, parsed)
         return {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
@@ -218,7 +222,7 @@ class Bridge:
 
     async def _prompt(self, session: _Session, text: str) -> PromptOutcome:
         try:
-            return await self._backend.prompt(session.id, text, timeout_s=self._timeout)
+            return await self._backend.prompt(session.id, text, timeout_s=self._timeout, limits=ReplyLimits())
         except TimeoutError as error:
             raise BridgeError(504, "model_timeout", "The ACP agent did not answer in time.") from error
         except AcpError as error:

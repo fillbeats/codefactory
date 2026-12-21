@@ -82,6 +82,14 @@ _LIMIT_CODES = {
 }
 # Steps the agent gets after the wrap-up message (step limit reached, "answer now"). Past this it is interrupted.
 WRAP_UP_STEPS = 3
+# A model response that carries more actions than this is a runaway (harness eval: one reply repeated the same
+# command 146 times and every copy ran). The agent is stopped, told to take one step at a time, and continues once;
+# a second runaway ends the run with runaway_actions.
+MAX_ACTIONS_PER_RESPONSE = 20
+ONE_STEP_AT_A_TIME = (
+    "Your last reply asked for too many commands at once (many of them the same), so they were stopped. Work one "
+    "step at a time: run a command, read its result, then decide the next one."
+)
 # A finish in the same model response as other actions was written before their results were seen (harness eval:
 # seven calls ending in finish, two file creations failed, the summary claimed "all tests pass"). The agent gets one
 # more run, of at most CHECK_STEPS steps, to look at the results, fix what failed and finish again.
@@ -259,6 +267,7 @@ class OpenHandsSession:
         self._actions_per_response: dict[str, int] = {}  # agent actions per model response (llm_response_id)
         self._finish_response: str | None = None  # the model response that held the last finish
         self._checking = False  # the extra run after a blind finish is going on
+        self._runaway = False  # a model response exceeded MAX_ACTIONS_PER_RESPONSE; the run was interrupted
         self._cancel_requested = False
         self._closed = False
         self._ended = False  # the end-of-events marker was queued
@@ -301,6 +310,14 @@ class OpenHandsSession:
     def _run(self) -> None:
         """The run thread. Always resolves ``_done`` and ends the event stream, whatever happens."""
         end = self._run_once()
+        if self._take_runaway() and not self._cancel_requested:
+            try:
+                self._conv.send_message(ONE_STEP_AT_A_TIME)
+                end = self._run_once()
+            except Exception as e:
+                log.warning("agent_runaway_retry_failed", error=type(e).__name__)
+            if self._take_runaway() or self._status() == "paused":
+                end = _RunEnd(failed=True, error_code="RunawayActions")
         if end.error_code == "MaxIterationsReached" and self._wrap_up is not None and not self._cancel_requested:
             # Step limit reached: one short extra run in which the agent must answer from what it has read. It is
             # interrupted after WRAP_UP_STEPS steps; if it still gives nothing, the step-limit outcome stands.
@@ -321,6 +338,11 @@ class OpenHandsSession:
         loop = self._loop
         if loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(self._resolve, end)
+
+    def _take_runaway(self) -> bool:
+        with self._lock:
+            runaway, self._runaway = self._runaway, False
+        return runaway
 
     def _finished_blind(self, end: _RunEnd) -> bool:
         """The run finished with a finish that shared its model response with other actions."""
@@ -480,9 +502,13 @@ class OpenHandsSession:
         rid = raw.get("llm_response_id")
         if not isinstance(rid, str) or not rid:
             return
-        self._actions_per_response[rid] = self._actions_per_response.get(rid, 0) + 1
+        count = self._actions_per_response[rid] = self._actions_per_response.get(rid, 0) + 1
         if raw.get("tool_name") == "finish":
             self._finish_response = rid
+        if count == MAX_ACTIONS_PER_RESPONSE + 1:
+            self._runaway = True
+            # Never block the SDK's thread: interrupt from a short-lived one.
+            threading.Thread(target=self._interrupt_quietly, name="codefactory-runaway-stop", daemon=True).start()
 
     def _interrupt_quietly(self) -> None:
         try:
@@ -510,6 +536,12 @@ class OpenHandsSession:
                 else ("The step limit for this task was reached.")
             )
             return kind, ErrorInfo(code=kind.value, message=message)
+        if end.error_code == "RunawayActions":
+            return OutcomeKind.error, ErrorInfo(
+                code="runaway_actions",
+                message="The model kept asking for far too many commands at once and was stopped. The work so far is "
+                "saved.",
+            )
         if end.error_code == "UnverifiedFinish":
             return OutcomeKind.error, ErrorInfo(
                 code="unverified_finish",

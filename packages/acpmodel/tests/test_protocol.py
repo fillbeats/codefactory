@@ -168,3 +168,11 @@ def test_a_finish_next_to_other_calls_is_dropped_until_the_results_are_seen() ->
 
 def call_block(name: str, args: dict[str, Any]) -> str:
     return f"<tool_call>{json.dumps({'name': name, 'arguments': args})}</tool_call>\n"
+
+
+def test_at_most_eight_distinct_calls_are_kept() -> None:
+    text = "".join(call_block("terminal", {"command": f"echo {i}"}) for i in range(20))
+    parsed = parse_reply(text, NAMES, SCHEMAS)
+    assert [json.loads(c["function"]["arguments"])["command"] for c in parsed.tool_calls] == [
+        f"echo {i}" for i in range(8)
+    ]

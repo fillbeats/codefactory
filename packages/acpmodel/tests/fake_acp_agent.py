@@ -86,6 +86,8 @@ while True:
         )
         usage = {"inputTokens": 3, "outputTokens": 5, "cachedReadTokens": 7, "cachedWriteTokens": 11}
         send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": usage}})
+    elif method == "session/cancel":
+        log({"cancel": params})
     elif method == "session/close":
         sessions.pop(params["sessionId"], None)
         send({"jsonrpc": "2.0", "id": rid, "result": {}})

@@ -18,7 +18,14 @@ from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 
 import codefactory.agent.openhands_engine as engine_mod
-from codefactory.agent.openhands_engine import CHECK_RESULTS, CHECK_STEPS, WRAP_UP_STEPS, OpenHandsSession
+from codefactory.agent.openhands_engine import (
+    CHECK_RESULTS,
+    CHECK_STEPS,
+    MAX_ACTIONS_PER_RESPONSE,
+    ONE_STEP_AT_A_TIME,
+    WRAP_UP_STEPS,
+    OpenHandsSession,
+)
 from codefactory.agent.types import AgentEvent, AgentOutcome, OutcomeKind
 from codefactory.contracts import Limits
 from codefactory.core.testing import FakeClock
@@ -89,6 +96,7 @@ class ScriptedConversation:
 
     def run(self, blocking: bool = True, timeout: float = 0) -> None:
         self.run_count += 1
+        self.interrupted.clear()  # like the SDK: an interrupt stops the run it happened in
         records, end = self._runs.pop(0)
         for r in records:
             if self.interrupted.is_set():
@@ -281,3 +289,28 @@ async def test_a_check_run_that_never_confirms_is_unverified_not_finished(sessio
     outcome = await asyncio.wait_for(play(session, runs), 10)
     assert outcome.kind is OutcomeKind.error
     assert outcome.error is not None and outcome.error.code == "unverified_finish"
+
+
+# --- One model response with far too many actions (harness eval: the same command 146 times) ----------------------
+
+
+def runaway(response: str) -> list[object]:
+    return [step("ls", response) for _ in range(MAX_ACTIONS_PER_RESPONSE + 30)]
+
+
+async def test_a_runaway_response_is_stopped_and_the_agent_continues_one_step_at_a_time(
+    session: OpenHandsSession,
+) -> None:
+    runs: list[Run] = [(runaway("r1"), "hang"), ([step("ls", "r2"), finish("Done.", "r3")], "finished")]
+    outcome = await asyncio.wait_for(play(session, runs), 10)
+    conv = ScriptedConversation.last
+    assert conv is not None and ONE_STEP_AT_A_TIME in conv.messages and conv.run_count == 2
+    assert outcome.kind is OutcomeKind.finished and outcome.summary == "Done."
+    assert outcome.iterations is not None and outcome.iterations < MAX_ACTIONS_PER_RESPONSE + 5
+
+
+async def test_a_second_runaway_ends_the_run(session: OpenHandsSession) -> None:
+    runs: list[Run] = [(runaway("r1"), "hang"), (runaway("r2"), "hang")]
+    outcome = await asyncio.wait_for(play(session, runs), 10)
+    assert outcome.kind is OutcomeKind.error
+    assert outcome.error is not None and outcome.error.code == "runaway_actions"

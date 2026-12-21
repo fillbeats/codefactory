@@ -248,9 +248,32 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
 
 
 FINISH_TOOLS = frozenset({"finish"})
+MAX_CALLS_PER_REPLY = 8
+
+
+def _dedupe_and_cap(parsed: ParsedReply, max_calls: int = MAX_CALLS_PER_REPLY) -> ParsedReply:
+    """Identical calls in one reply run once, and at most ``max_calls`` run (harness eval: one reply repeated the same
+    command 146 times)."""
+    seen: set[tuple[str, str]] = set()
+    kept: list[dict[str, Any]] = []
+    for call in parsed.tool_calls:
+        key = (call["function"]["name"], call["function"]["arguments"])
+        if key not in seen:
+            seen.add(key)
+            kept.append(call)
+    if len(kept) == len(parsed.tool_calls) and len(kept) <= max_calls:
+        return parsed
+    return ParsedReply(
+        content=parsed.content, tool_calls=kept[:max_calls], errors=parsed.errors, dropped_tail=parsed.dropped_tail
+    )
 
 
 def _finish_alone(parsed: ParsedReply) -> ParsedReply:
+    parsed = _dedupe_and_cap(parsed)
+    return _drop_blind_finish(parsed)
+
+
+def _drop_blind_finish(parsed: ParsedReply) -> ParsedReply:
     """A finish next to other calls was written before their results existed: drop it, so the model sees the results
     and finishes in a later reply (harness eval: 6 actions + finish in one reply, two of them failed unseen)."""
     names = [c["function"]["name"] for c in parsed.tool_calls]

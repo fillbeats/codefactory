@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from codefactory.acpmodel import Bridge, BridgeError, PromptOutcome, acp_model, create_app
-from codefactory.acpmodel.client import AcpError
+from codefactory.acpmodel.client import AcpError, ReplyLimits
 
 TOOLS = [
     {"type": "function", "function": {"name": "terminal", "description": "Run", "parameters": {"type": "object"}}},
@@ -27,6 +27,7 @@ class FakeBackend:
         self.sessions: list[dict[str, Any]] = []
         self.prompts: list[tuple[str, str]] = []
         self.closed: list[str] = []
+        self.limits: list[ReplyLimits | None] = []
         self.fail_with: BaseException | None = None
 
     async def new_session(self, *, cwd: str, system_prompt: str, model: str | None) -> str:
@@ -34,8 +35,11 @@ class FakeBackend:
         self.sessions.append({"id": session_id, "system": system_prompt, "model": model})
         return session_id
 
-    async def prompt(self, session_id: str, text: str, *, timeout_s: float) -> PromptOutcome:
+    async def prompt(
+        self, session_id: str, text: str, *, timeout_s: float, limits: ReplyLimits | None = None
+    ) -> PromptOutcome:
         self.prompts.append((session_id, text))
+        self.limits.append(limits)
         if self.fail_with is not None:
             raise self.fail_with
         reply = self.replies(session_id, text) if callable(self.replies) else self.replies.pop(0)
@@ -181,3 +185,13 @@ async def test_http_surface_needs_the_key_and_streams() -> None:
         assert "acp-opus" in [m["id"] for m in models.json()["data"]]
         stats = await client.get("/stats", headers=auth)
         assert stats.json()["h1"]["requests"] == 2
+
+
+async def test_every_reply_is_limited_and_repeated_calls_run_once() -> None:
+    # Harness eval: one reply repeated the same command 146 times (42k tokens, 269 s), and all of them ran.
+    same = call("terminal", {"command": "ls"})
+    backend = FakeBackend([same * 146])
+    bridge = Bridge(backend)
+    result = await bridge.complete(body(START), tags="task-run")
+    assert [c["function"]["name"] for c in result["choices"][0]["message"]["tool_calls"]] == ["terminal"]
+    assert backend.limits == [ReplyLimits()]
