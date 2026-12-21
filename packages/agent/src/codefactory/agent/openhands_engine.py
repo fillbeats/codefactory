@@ -143,6 +143,7 @@ class OpenHandsEngine:
             limits=limits,
             model=profile.model.model,
             clock=self._clock,
+            title=conversation_title(task_id),
         )
         return OpenedAgent(session=session, workspace=RemoteAgentWorkspace(remote, workdir))
 
@@ -158,6 +159,10 @@ class OpenHandsEngine:
                 f"The sandbox runs agent-server {server} but Code Factory uses SDK {client}. Rebuild the sandbox image "
                 "(see sandbox-image/README.md) or set CF_ALLOW_VERSION_MISMATCH=true.",
             )
+
+
+def conversation_title(task_id: str) -> str:
+    return f"Code Factory task {task_id}"[:50]
 
 
 class RemoteAgentWorkspace:
@@ -214,7 +219,17 @@ class _RunEnd:
 class OpenHandsSession:
     """``AgentSession`` for one RemoteConversation. Not reusable: one task, one session."""
 
-    def __init__(self, *, workspace: RemoteWorkspace, agent: Agent, limits: Limits, model: str, clock: Clock) -> None:
+    def __init__(
+        self,
+        *,
+        workspace: RemoteWorkspace,
+        agent: Agent,
+        limits: Limits,
+        model: str,
+        clock: Clock,
+        title: str | None = None,
+    ) -> None:
+        self._title = title
         self._workspace = workspace
         self._agent = agent
         self._limits = limits
@@ -261,6 +276,13 @@ class OpenHandsSession:
             max_budget_per_run=self._limits.max_budget_usd,
             visualizer=None,
         )
+        if self._title:
+            # The agent-server asks the model for a title on the first message unless the conversation has one: an
+            # extra model call per task that nobody reads (harness eval F7). Setting one first skips it.
+            try:
+                conv.set_title(self._title)
+            except Exception as e:
+                log.warning("conversation_title_failed", error=type(e).__name__)
         conv.send_message(prompt)
         return conv
 

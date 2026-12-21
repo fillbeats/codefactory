@@ -65,6 +65,8 @@ class ScriptedConversation:
     def __init__(self, **kwargs: Any) -> None:
         self.callback: Callable[[object], None] = kwargs["callbacks"][0]
         self.messages: list[str] = []
+        self.calls: list[str] = []  # set_title and send_message, in order
+        self.title: str | None = None
         self.interrupted = threading.Event()
         self.state = SimpleNamespace(execution_status="idle")
         metrics = SimpleNamespace(
@@ -77,6 +79,11 @@ class ScriptedConversation:
 
     def send_message(self, message: str) -> None:
         self.messages.append(message)
+        self.calls.append("send_message")
+
+    def set_title(self, title: str) -> None:
+        self.title = title
+        self.calls.append("set_title")
 
     def run(self, blocking: bool = True, timeout: float = 0) -> None:
         self.run_count += 1
@@ -105,7 +112,8 @@ class ScriptedConversation:
 def session(monkeypatch: pytest.MonkeyPatch) -> OpenHandsSession:
     monkeypatch.setattr(engine_mod, "Conversation", ScriptedConversation)
     limits = Limits(max_iterations=5, max_budget_usd=1.0, max_wall_seconds=60)
-    return OpenHandsSession(workspace=object(), agent=object(), limits=limits, model="m", clock=FakeClock())  # type: ignore[arg-type]
+    fake: Any = object()  # the scripted Conversation never touches the workspace or the agent
+    return OpenHandsSession(workspace=fake, agent=fake, limits=limits, model="m", clock=FakeClock(), title="T 1")
 
 
 async def collect(s: OpenHandsSession) -> list[AgentEvent]:
@@ -231,3 +239,11 @@ async def test_quota_message_says_what_to_do(session: OpenHandsSession) -> None:
 async def test_other_errors_keep_the_generic_message(session: OpenHandsSession) -> None:
     outcome = await play(session, [([], run_error("SomethingElse", "odd"))])
     assert outcome.error is not None and outcome.error.code == "agent_error"
+
+
+async def test_the_conversation_gets_a_title_before_the_first_message(session: OpenHandsSession) -> None:
+    # Harness eval F7: without a title the agent-server spends a model call per task generating one.
+    await play(session, [([finish("Done.")], "finished")])
+    conv = ScriptedConversation.last
+    assert conv is not None and conv.title == "T 1"
+    assert conv.calls[:2] == ["set_title", "send_message"]
