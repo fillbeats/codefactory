@@ -202,7 +202,7 @@ def render_results(
     prices = (
         f"${ref.input_cost_per_mtok}/${ref.output_cost_per_mtok} per Mtok"
         if ref.input_cost_per_mtok is not None and ref.output_cost_per_mtok is not None
-        else "no prices in profile (costs may read $0)"
+        else "no prices in profile: cost is what the endpoint reports, $0 if it reports none"
     )
     lines = [
         f"# Eval results: {profile.name}, {today.isoformat()}",
