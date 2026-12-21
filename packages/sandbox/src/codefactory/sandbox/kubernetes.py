@@ -52,7 +52,7 @@ from codefactory.sandbox.base import (
     LABEL_TASK_ID,
     SandboxInfo,
 )
-from codefactory.sandbox.docker_provider import DEFAULT_ENV, build_labels
+from codefactory.sandbox.docker_provider import DEFAULT_ENV, build_labels, session_key_hash
 from codefactory.sandbox.kubernetes_config import KubeConfig, load_kube_config
 
 log = get_logger(__name__)
@@ -60,7 +60,10 @@ log = get_logger(__name__)
 PROVIDER_NAME = "kubernetes"
 CONTAINER_NAME = "agent-server"
 AGENT_SERVER_PORT = 8000
-SESSION_KEY_NAME = "SESSION_API_KEY"
+# The Secret holds only the session key's SHA-256 (the agent-server's OH_SESSION_API_KEY_HASHES_0): neither the pod's
+# environment nor the agent-server's memory holds the key itself (harness eval F2).
+SESSION_KEY_NAME = "OH_SESSION_API_KEY_HASHES_0"
+_SESSION_KEY_VARS = ("SESSION_API_KEY", "OH_SESSION_API_KEYS_", "OH_SESSION_API_KEY_HASHES_")
 SANDBOX_UID = 10001
 """The ``openhands`` user of the agent-server image (sandbox-image/README.md)."""
 
@@ -216,7 +219,7 @@ def owner_reference(pod_name: str, pod_uid: str) -> dict[str, Any]:
 
 
 def build_secret(name: str, namespace: str, labels: Mapping[str, str], session_key: str) -> dict[str, Any]:
-    encoded = base64.b64encode(session_key.encode("utf-8")).decode("ascii")
+    encoded = base64.b64encode(session_key_hash(session_key).encode("utf-8")).decode("ascii")
     return {
         "apiVersion": "v1",
         "kind": "Secret",
@@ -293,9 +296,13 @@ def build_pod(
     docker_labels: Mapping[str, str],
     options: KubernetesOptions,
 ) -> dict[str, Any]:
-    """The hardened Pod. ``SESSION_API_KEY`` comes from the sandbox's Secret; ``spec.env`` may not override it."""
-    env_values = {**DEFAULT_ENV, **spec.env, **proxy_env(spec.network, options)}
-    env_values.pop(SESSION_KEY_NAME, None)
+    """The hardened Pod. The session key's hash comes from the sandbox's Secret; ``spec.env`` may not set any session
+    key variable."""
+    env_values = {
+        **DEFAULT_ENV,
+        **{k: v for k, v in spec.env.items() if not k.startswith(_SESSION_KEY_VARS)},
+        **proxy_env(spec.network, options),
+    }
     env: list[dict[str, Any]] = [{"name": key, "value": value} for key, value in env_values.items()]
     env.append({"name": SESSION_KEY_NAME, "valueFrom": {"secretKeyRef": {"name": name, "key": SESSION_KEY_NAME}}})
 

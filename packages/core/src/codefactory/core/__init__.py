@@ -21,9 +21,11 @@ from codefactory.core.logging import (
 )
 from codefactory.core.settings import Settings, lookup_env, lookup_secret
 from codefactory.core.text import printable
+from codefactory.core.urls import SANDBOX_HOST_ALIAS, host_side_url
 
 __all__ = [
     "REDACTED",
+    "SANDBOX_HOST_ALIAS",
     "AgentError",
     "Clock",
     "CodeFactoryError",
@@ -35,6 +37,7 @@ __all__ = [
     "SystemClock",
     "configure_logging",
     "get_logger",
+    "host_side_url",
     "log_context",
     "lookup_env",
     "lookup_secret",

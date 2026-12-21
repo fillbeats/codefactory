@@ -76,9 +76,17 @@ class GrantState:
         cost_out = (self.model.output_cost_per_mtok or 0.0) * completion_tokens / 1_000_000
         return cost_in + cost_out
 
-    def charge(self, prompt_tokens: int, completion_tokens: int) -> float:
-        """Add one call's cost; returns it. Thread-safe."""
-        amount = self.cost(max(prompt_tokens, 0), max(completion_tokens, 0))
+    @property
+    def priced(self) -> bool:
+        return self.model.input_cost_per_mtok is not None or self.model.output_cost_per_mtok is not None
+
+    def charge(self, prompt_tokens: int, completion_tokens: int, reported_usd: float | None = None) -> float:
+        """Add one call's cost; returns it. Thread-safe. The profile's prices win; without them, the cost the endpoint
+        reported (``usage.cost``, e.g. the ACP bridge) is charged, so the budget still holds (harness eval F5)."""
+        if not self.priced and reported_usd is not None and reported_usd >= 0:
+            amount = reported_usd
+        else:
+            amount = self.cost(max(prompt_tokens, 0), max(completion_tokens, 0))
         with self._lock:
             self.spent_usd += amount
             self.calls += 1
@@ -122,6 +130,7 @@ class ModelGrants:
             self._by_task[task_id] = state
             self._by_digest[_digest(token)] = state
         if budget_usd is not None and model.input_cost_per_mtok is None and model.output_cost_per_mtok is None:
+            # Only a warning: an endpoint that reports usage.cost is still charged correctly.
             log.warning("model_proxy_prices_unknown", task_id=task_id, model=model.model)
         log.info("model_grant_created", task_id=task_id, model=model.model, budget_usd=budget_usd)
         return Grant(task_id=task_id, model=model.model, base_url=self._base_url, api_key=SecretStr(token))

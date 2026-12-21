@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import secrets
 import threading
 import time
@@ -82,6 +83,15 @@ def build_labels(
     }
 
 
+# Variables through which an agent-server takes session keys; a spec may not set any of them.
+_SESSION_KEY_VARS = ("SESSION_API_KEY", "OH_SESSION_API_KEYS_", "OH_SESSION_API_KEY_HASHES_")
+
+
+def session_key_hash(session_key: str) -> str:
+    """The agent-server's ``OH_SESSION_API_KEY_HASHES_0`` value for a session key."""
+    return "sha256:" + hashlib.sha256(session_key.encode()).hexdigest()
+
+
 def build_run_kwargs(
     spec: SandboxSpec,
     *,
@@ -94,8 +104,10 @@ def build_run_kwargs(
 ) -> dict[str, Any]:
     """Arguments for ``containers.run``: resource limits and hardening from brief §4.2.
 
-    The session key goes into the environment, never onto a command line. ``SandboxSpec.env`` may override the
-    defaults but never ``SESSION_API_KEY``. ``extra_hosts`` is added only when given (see ``DockerSandboxProvider``).
+    Only the session key's SHA-256 goes into the sandbox (``OH_SESSION_API_KEY_HASHES_0``): the agent-server checks
+    requests against it, so neither its environment nor its memory holds the key itself (harness eval F2).
+    ``SandboxSpec.env`` may override the defaults but never set a session key variable. ``extra_hosts`` is added
+    only when given (see ``DockerSandboxProvider``).
 
     In ``allowlist`` network mode (step 5, ``codefactory.sandbox.network``) the container joins only the internal
     ``network``, publishes no port (an internal network cannot) and gets the egress proxy at ``proxy_url`` in its
@@ -112,9 +124,9 @@ def build_run_kwargs(
         "auto_remove": True,
         "environment": {
             **DEFAULT_ENV,
-            **spec.env,
+            **{k: v for k, v in spec.env.items() if not k.startswith(_SESSION_KEY_VARS)},
             **(proxy_env(proxy_url) if allowlist and proxy_url else {}),
-            "SESSION_API_KEY": session_key,
+            "OH_SESSION_API_KEY_HASHES_0": session_key_hash(session_key),
         },
         "labels": dict(labels),
         "nano_cpus": int(spec.cpus * 1_000_000_000),

@@ -45,6 +45,14 @@ RUN git config --system user.name "Code Factory" \
     && git config --system init.defaultBranch main \
     && git config --system --add safe.directory /workspace/project
 
+# The agent-server runs non-dumpable, so the agent's commands (same user) cannot read its memory, where it holds the
+# model key (nodump/nodump.c; harness eval F2). The library acts only in the agent-server process.
+COPY nodump/nodump.c /tmp/nodump.c
+RUN gcc -O2 -shared -fPIC -o /usr/local/lib/codefactory-nodump.so /tmp/nodump.c \
+    && rm /tmp/nodump.c \
+    && chmod 0755 /usr/local/lib/codefactory-nodump.so
+ENV LD_PRELOAD=/usr/local/lib/codefactory-nodump.so
+
 # Read by `cf doctor` to compare the image with the installed SDK without starting a container.
 LABEL org.opencontainers.image.title="codefactory-sandbox" \
       org.opencontainers.image.description="Code Factory sandbox: beats agent-server plus coding toolchains" \

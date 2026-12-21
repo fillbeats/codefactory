@@ -116,7 +116,11 @@ def test_allowlist_mode_joins_only_the_internal_network() -> None:
     env = kwargs["environment"]
     assert env["HTTPS_PROXY"] == "http://codefactory-egress-abc:3128"  # the spec cannot point it elsewhere
     assert env["http_proxy"] == "http://codefactory-egress-abc:3128"
-    assert env["FOO"] == "bar" and env["SESSION_API_KEY"] == "k"
+    assert (
+        env["FOO"] == "bar"
+        and "SESSION_API_KEY" not in env
+        and env["OH_SESSION_API_KEY_HASHES_0"].startswith("sha256:")
+    )
     # hardening is the same as in open mode
     assert kwargs["cap_drop"] == ["ALL"] and kwargs["security_opt"] == ["no-new-privileges"]
 

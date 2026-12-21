@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pydantic import SecretStr
 
 from codefactory.contracts import ModelRef
-from codefactory.core import ConfigError, lookup_env, lookup_secret
+from codefactory.core import ConfigError, host_side_url, lookup_env, lookup_secret
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,4 +34,5 @@ def upstream_from_env(model: ModelRef) -> Upstream:
             "model_not_configured",
             f"The model proxy needs {model.base_url_env} and {model.api_key_env} to be set.",
         )
-    return Upstream(base_url=base_url, api_key=api_key)
+    # The proxy runs on the host: a profile URL written for sandboxes (host.docker.internal) is reached on loopback.
+    return Upstream(base_url=host_side_url(base_url), api_key=api_key)

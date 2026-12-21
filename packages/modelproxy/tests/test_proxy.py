@@ -444,3 +444,40 @@ async def test_failed_grant_resolution_starts_nothing() -> None:
         await proxy.grant(task_id="t", owner="u", model=MODEL, budget_usd=None)
     assert not proxy.server.running and len(proxy.grants) == 0
     await proxy.close()
+
+
+async def test_an_unpriced_model_is_charged_what_the_endpoint_reports(make_rig: Callable[..., Rig]) -> None:
+    # Harness eval F5: the ACP bridge reports usage.cost; without profile prices the budget used to read $0.
+    def reply(request: httpx.Request) -> httpx.Response:
+        usage = {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.6}
+        return httpx.Response(
+            200, json={"id": "c", "choices": [{"index": 0, "message": {"content": "hi"}}], "usage": usage}
+        )
+
+    rig = make_rig(reply)
+    token = rig.grant(budget=1.0, model=ModelRef(model=MODEL.model))  # no prices
+    assert (await rig.chat(token)).status_code == 200
+    assert (await rig.chat(token)).status_code == 200  # 0.6 spent < 1.0
+    assert (await rig.chat(token)).status_code == 402
+    assert len(rig.upstream.requests) == 2
+
+
+async def test_profile_prices_win_over_a_reported_cost(make_rig: Callable[..., Rig]) -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        usage = {"prompt_tokens": 1_000_000, "completion_tokens": 0, "cost": 99.0}
+        return httpx.Response(
+            200, json={"id": "c", "choices": [{"index": 0, "message": {"content": "hi"}}], "usage": usage}
+        )
+
+    rig = make_rig(reply)
+    token = rig.grant(budget=10.0)  # MODEL: $1 per million input tokens
+    for _ in range(3):
+        assert (await rig.chat(token)).status_code == 200  # 3 × $1, never the reported $99
+
+
+def test_a_sandbox_facing_upstream_is_reached_on_loopback(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CF_ACP_BRIDGE_URL", "http://host.docker.internal:8791")
+    monkeypatch.setenv("CF_ACP_BRIDGE_KEY", "k")
+    ref = ModelRef(model="acp-opus", base_url_env="CF_ACP_BRIDGE_URL", api_key_env="CF_ACP_BRIDGE_KEY")
+    assert upstream_from_env(ref).base_url == "http://127.0.0.1:8791"

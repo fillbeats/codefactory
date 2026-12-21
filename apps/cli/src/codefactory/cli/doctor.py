@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from enum import StrEnum
 from importlib.metadata import PackageNotFoundError, version
 from typing import cast
-from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import typer
@@ -23,7 +22,7 @@ from pydantic import SecretStr
 from codefactory.cli.output import Output
 from codefactory.cli.ports import Services
 from codefactory.contracts import AgentProfile
-from codefactory.core import CodeFactoryError, Settings, lookup_env, lookup_secret, redact_text
+from codefactory.core import CodeFactoryError, Settings, host_side_url, lookup_env, lookup_secret, redact_text
 
 IMAGE_VERSION_LABEL = "codefactory.agent_server_version"
 SDK_PACKAGE = "openhands-sdk"
@@ -68,19 +67,8 @@ def api_base(base_url: str) -> str:
     return base if base.endswith("/v1") else f"{base}/v1"
 
 
-# The name a sandbox uses for the host; the doctor runs on the host itself, where it may not resolve.
-SANDBOX_HOST_ALIAS = "host.docker.internal"
 REACH = "Model endpoint reachable with the key"
 BUDGET = "Budget can be enforced"
-
-
-def host_side_url(base_url: str) -> str:
-    """The profile's URL as seen from this machine: a sandbox-facing ``host.docker.internal`` becomes 127.0.0.1."""
-    parts = urlsplit(base_url)
-    if parts.hostname != SANDBOX_HOST_ALIAS:
-        return base_url
-    netloc = "127.0.0.1" + (f":{parts.port}" if parts.port else "")
-    return urlunsplit(parts._replace(netloc=netloc))
 
 
 def is_placeholder_model(model: str) -> bool:
@@ -101,7 +89,22 @@ async def run_doctor(ctx: DoctorContext) -> list[CheckLine]:
             else line
             for line in lines
         ]
-    return lines + model_lines
+    return [*lines, *model_lines, _key_isolation(ctx.settings)]
+
+
+KEY_ISOLATION = "Model key stays out of sandboxes"
+
+
+def _key_isolation(settings: Settings) -> CheckLine:
+    """Without the model proxy the profile's long-lived key is sent into every sandbox (harness eval F2)."""
+    if settings.model_proxy:
+        return CheckLine(KEY_ISOLATION, Status.passed, "sandboxes get a per-task model-proxy token (D-16)")
+    return CheckLine(
+        KEY_ISOLATION,
+        Status.warning,
+        "CF_MODEL_PROXY is off: the profile's model key goes into each sandbox",
+        "Set CF_MODEL_PROXY=true so each sandbox gets a short-lived, budget-capped token instead (D-16).",
+    )
 
 
 async def _docker_checks(ctx: DoctorContext) -> list[CheckLine]:

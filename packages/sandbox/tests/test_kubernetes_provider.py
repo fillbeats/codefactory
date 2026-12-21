@@ -17,6 +17,7 @@ from codefactory.contracts import SandboxSpec
 from codefactory.core import SandboxError, Settings
 from codefactory.core.testing import FakeClock
 from codefactory.sandbox import LABEL_EXPIRES_AT, LABEL_MANAGED, LABEL_OWNER, LABEL_TASK_ID, SandboxProvider
+from codefactory.sandbox.docker_provider import session_key_hash
 from codefactory.sandbox.kubernetes import (
     ANNOTATION_LABELS,
     LABEL_SANDBOX,
@@ -183,19 +184,24 @@ async def test_session_key_lives_only_in_the_secret() -> None:
 
     secret = kube.requests_of("POST", "secrets")[0].body
     assert secret is not None
-    assert base64.b64decode(secret["data"]["SESSION_API_KEY"]).decode() == key
+    # Only the key's hash is stored and given to the pod (harness eval F2).
+    assert base64.b64decode(secret["data"]["OH_SESSION_API_KEY_HASHES_0"]).decode() == session_key_hash(key)
+    assert key not in json.dumps(secret)
     pod = kube.requests_of("POST", "pods")[0].body
     assert key not in json.dumps(pod)
     env = pod["spec"]["containers"][0]["env"] if pod else []
     assert {"name": "FOO", "value": "bar"} in env
     assert {"name": "OH_ENABLE_VSCODE", "value": "false"} in env
-    session_entries = [item for item in env if item["name"] == "SESSION_API_KEY"]
+    assert not [item for item in env if item["name"] == "SESSION_API_KEY"]
+    session_entries = [item for item in env if item["name"] == "OH_SESSION_API_KEY_HASHES_0"]
     assert session_entries == [
-        {"name": "SESSION_API_KEY", "valueFrom": {"secretKeyRef": {"name": handle.id, "key": "SESSION_API_KEY"}}}
+        {
+            "name": "OH_SESSION_API_KEY_HASHES_0",
+            "valueFrom": {"secretKeyRef": {"name": handle.id, "key": "OH_SESSION_API_KEY_HASHES_0"}},
+        }
     ]
     for call in kube.calls:
-        if call.kind != "secrets" or call.method != "POST":
-            assert key not in json.dumps(call.body)
+        assert key not in json.dumps(call.body)
 
 
 async def test_labels_mirror_docker_and_annotation_keeps_exact_values() -> None:

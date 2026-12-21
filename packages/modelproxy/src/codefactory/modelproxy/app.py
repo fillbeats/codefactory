@@ -69,8 +69,12 @@ def merged_tags(state: GrantState, client_value: str | None) -> str:
     return ",".join(tags)
 
 
-def _usage(payload: object) -> tuple[int, int] | None:
-    """``(prompt_tokens, completion_tokens)`` from a completion or chunk, when it reports usage."""
+Usage = tuple[int, int, float | None]
+
+
+def _usage(payload: object) -> Usage | None:
+    """``(prompt_tokens, completion_tokens, reported cost or None)`` from a completion or chunk, when it reports
+    usage."""
     if not isinstance(payload, dict):
         return None
     usage = cast(dict[str, Any], payload).get("usage")
@@ -80,7 +84,9 @@ def _usage(payload: object) -> tuple[int, int] | None:
     prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
     if not isinstance(prompt, int) or not isinstance(completion, int):
         return None
-    return prompt, completion
+    cost = fields.get("cost")
+    reported = float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) else None
+    return prompt, completion, reported
 
 
 class _SseUsage:
@@ -88,7 +94,7 @@ class _SseUsage:
 
     def __init__(self) -> None:
         self._buffer = b""
-        self.usage: tuple[int, int] | None = None
+        self.usage: Usage | None = None
         self.bytes_seen = 0
 
     def feed(self, chunk: bytes) -> None:
@@ -184,10 +190,10 @@ class ModelProxyApp:
                 raise _TooLarge
         return bytes(body)
 
-    def _charge(self, state: GrantState, usage: tuple[int, int] | None, *, sent: int, received: int) -> None:
+    def _charge(self, state: GrantState, usage: Usage | None, *, sent: int, received: int) -> None:
         estimated = usage is None
-        prompt, completion = usage or (sent // BYTES_PER_TOKEN, received // BYTES_PER_TOKEN)
-        cost = state.charge(prompt, completion)
+        prompt, completion, reported = usage or (sent // BYTES_PER_TOKEN, received // BYTES_PER_TOKEN, None)
+        cost = state.charge(prompt, completion, reported)
         log.info(
             "model_proxy_call",
             task_id=state.task_id,
@@ -279,7 +285,7 @@ class ModelProxyApp:
             finally:
                 await upstream.aclose()
             if upstream.status_code < 400:
-                usage: tuple[int, int] | None = None
+                usage: Usage | None = None
                 with contextlib.suppress(ValueError):
                     usage = _usage(json.loads(data))
                 self._charge(state, usage, sent=len(content), received=len(data))

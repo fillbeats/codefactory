@@ -21,7 +21,7 @@ from codefactory.sandbox import (
     LABEL_TASK_ID,
     DockerSandboxProvider,
 )
-from codefactory.sandbox.docker_provider import build_run_kwargs, info_from_attrs
+from codefactory.sandbox.docker_provider import build_run_kwargs, info_from_attrs, session_key_hash
 
 from .fake_docker import FakeClient, FakeContainer, api_error
 
@@ -83,7 +83,12 @@ async def test_create_hardens_the_container_and_returns_a_handle() -> None:
     assert handle.url == "http://127.0.0.1:49999"
     assert handle.created_at == START
     assert handle.expires_at == START + timedelta(seconds=600)
-    assert kwargs["environment"]["SESSION_API_KEY"] == handle.session_key.get_secret_value()
+    # Only the key's hash enters the sandbox (harness eval F2); the handle keeps the key for the runner.
+    assert "SESSION_API_KEY" not in kwargs["environment"]
+    assert kwargs["environment"]["OH_SESSION_API_KEY_HASHES_0"] == session_key_hash(
+        handle.session_key.get_secret_value()
+    )
+    assert handle.session_key.get_secret_value() not in str(kwargs)
     assert len(handle.session_key.get_secret_value()) >= 40
     assert handle.session_key.get_secret_value() not in repr(handle)
 
@@ -103,12 +108,20 @@ async def test_labels_are_set_and_cannot_be_overridden_by_the_spec() -> None:
 
 def test_environment_defaults_and_overrides() -> None:
     kwargs = build_run_kwargs(spec(env={"FOO": "1"}), labels={}, session_key="k", name="n")
-    assert kwargs["environment"] == {"OH_ENABLE_VSCODE": "false", "FOO": "1", "SESSION_API_KEY": "k"}
+    assert kwargs["environment"] == {
+        "OH_ENABLE_VSCODE": "false",
+        "FOO": "1",
+        "OH_SESSION_API_KEY_HASHES_0": session_key_hash("k"),
+    }
     kwargs = build_run_kwargs(
-        spec(env={"OH_ENABLE_VSCODE": "true", "SESSION_API_KEY": "x"}), labels={}, session_key="k", name="n"
+        spec(env={"OH_ENABLE_VSCODE": "true", "SESSION_API_KEY": "x", "OH_SESSION_API_KEYS_0": "y"}),
+        labels={},
+        session_key="k",
+        name="n",
     )
+    assert "SESSION_API_KEY" not in kwargs["environment"] and "OH_SESSION_API_KEYS_0" not in kwargs["environment"]
     assert kwargs["environment"]["OH_ENABLE_VSCODE"] == "true"
-    assert kwargs["environment"]["SESSION_API_KEY"] == "k"
+    assert kwargs["environment"]["OH_SESSION_API_KEY_HASHES_0"] == session_key_hash("k")
 
 
 async def test_missing_image_is_a_clear_error() -> None:

@@ -9,14 +9,13 @@ from codefactory.cli.doctor import (
     CheckLine,
     DoctorContext,
     Status,
-    host_side_url,
     is_placeholder_model,
     print_doctor,
     run_doctor,
 )
 from codefactory.cli.testing import Captured, FakeDiagnostics, FakeProfiles, FakeServices, FakeToolCall, FakeToolChecker
 from codefactory.contracts import AgentProfile, Limits, ModelRef
-from codefactory.core import Settings
+from codefactory.core import Settings, host_side_url
 
 GOOD_LABELS = {"codefactory.agent_server_version": "1.73.1"}
 
@@ -48,9 +47,11 @@ def env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CF_VIZHI_API_KEY", "cf-key")
 
 
-async def doctor(services: FakeServices, transport: httpx.MockTransport | None = None) -> dict[str, CheckLine]:
+async def doctor(
+    services: FakeServices, transport: httpx.MockTransport | None = None, *, model_proxy: bool = False
+) -> dict[str, CheckLine]:
     ctx = DoctorContext(
-        Settings(_env_file=None),  # type: ignore[call-arg]
+        Settings(_env_file=None, model_proxy=model_proxy),  # type: ignore[call-arg]
         services,
         "default",
         http_transport=transport or vizhi(),
@@ -65,7 +66,7 @@ def statuses(lines: dict[str, CheckLine]) -> dict[str, str]:
 
 async def test_everything_passes(env: None) -> None:
     services = FakeServices(profiles_=FakeProfiles([priced()]), diagnostics_=FakeDiagnostics(labels=GOOD_LABELS))
-    lines = await doctor(services)
+    lines = await doctor(services, model_proxy=True)
     assert set(statuses(lines).values()) == {"pass"}, statuses(lines)
     assert list(lines) == [
         "Docker reachable",
@@ -76,6 +77,7 @@ async def test_everything_passes(env: None) -> None:
         "Model endpoint reachable with the key",
         "Model answers",
         "Native tool call round-trips",
+        "Model key stays out of sandboxes",
     ]
     assert services.tool_checker_ is not None and services.tool_checker_.calls == ["code-model"]
 
@@ -234,3 +236,9 @@ async def test_missing_settings_name_the_profiles_own_variables(env: None) -> No
     lines = await doctor(FakeServices(profiles_=FakeProfiles([profile])))
     line = lines["Model endpoint reachable with the key"]
     assert "CF_X_URL and CF_X_KEY not set" in line.detail
+
+
+async def test_the_doctor_warns_when_the_model_key_would_enter_sandboxes(env: None) -> None:
+    lines = await doctor(FakeServices(profiles_=FakeProfiles([priced()])))
+    line = lines["Model key stays out of sandboxes"]
+    assert line.status is Status.warning and "CF_MODEL_PROXY" in line.hint
