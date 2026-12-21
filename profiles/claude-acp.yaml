@@ -1,7 +1,7 @@
 # Claude through the Agent Client Protocol instead of Vizhi: the model is the ACP model bridge
 # (`python -m codefactory.acpmodel`, packages/acpmodel), which asks an ACP agent (claude-agent-acp, no tools of its
-# own) for each reply. Model names: acp-opus, acp-sonnet, acp-haiku, acp-fable, acp-default. No prices: cost comes
-# from the bridge's GET /stats (what the ACP agent reports), so max_budget_usd cannot stop a run on this profile.
+# own) for each reply. Model names: acp-opus, acp-sonnet, acp-haiku, acp-fable, acp-default. No prices: the bridge
+# reports each reply's cost (usage.cost, what the ACP agent reports), which the agent's budget and the model proxy use.
 name: claude-acp
 model:
   model: acp-opus

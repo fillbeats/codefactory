@@ -238,6 +238,33 @@ the new messages and the prompt cache does the rest.
 the same kind of seam as the model proxy (D-16): nothing above `agent` knows where replies come from.
 
 **Limits, accepted for now.** Local use only (the bridge key is a local secret; it listens on 127.0.0.1). Cost is
-what the ACP agent reports (`GET /stats`), not LiteLLM's, so `max_budget_usd` cannot stop a run on this profile.
-Model names avoid "claude" (`acp-opus`, …) so the SDK sends plain OpenAI requests.
+what the ACP agent reports; the bridge returns it as `usage.cost`, which the SDK and the model proxy charge when the
+profile has no prices (D-20), so `max_budget_usd` works. Model names avoid "claude" (`acp-opus`, …) so the SDK sends
+plain OpenAI requests.
+
+## D-20. Fixes from the harness evaluation with Claude over ACP (2026-12-22)
+
+The evaluation (testfactory `evals/REPORT.md`) found these; each fix has a test that fails without it.
+
+- **Unfinished work is never delivered (F1).** `AgentOutcome.wrapped_up` marks a run that finished only in the
+  step-limit wrap-up. For a change, the runner turns it into `max_iterations`: not committed, not checked, `failed`,
+  diff saved, resumable, the agent's report kept as the summary. A question's wrap-up answer is unchanged.
+- **The model key cannot be read inside a sandbox (F2).** The agent-server runs non-dumpable (`sandbox-image/nodump`),
+  so the agent's commands (same user) cannot read its memory or environ. Sandboxes get only the session key's SHA-256
+  (`OH_SESSION_API_KEY_HASHES_0`). `cf doctor` warns while `CF_MODEL_PROXY` is off; the proxy now works with any
+  endpoint profile (sandbox-facing URLs are reached on loopback; reported `usage.cost` is charged without prices).
+- **Nothing waits for a person (F3).** Sandboxes get `CI=true`, `npm_config_yes=false`, `GIT_TERMINAL_PROMPT=0` and
+  friends; a terminal call returns after at most 60 s whatever timeout the model asks for
+  (`max_observation_wait_seconds`); the task prompt forbids interactive commands.
+- **Ask instead of guessing (F4).** D-18's "choose the most reasonable reading" stays for unclear details. For facts
+  only the user has (colours, URLs, credentials, names), the agent changes nothing and finishes with `QUESTION: …`;
+  the task fails with error code `needs_input` (status values unchanged), the card and `data.needs_input` carry the
+  question, and `resume_task` refuses it (start again with the answer).
+- **Cost is real for every endpoint (F5)** and **`cf doctor` is provider-neutral (F6)**, see above.
+- **No title model call (F7).** The engine titles the conversation before the first message, which stops the
+  agent-server's per-task title generation.
+- **File editor and missing folders (F8).** Fixed in beats (`file-editor-create-parents`, 75f25e9b, local); until that
+  is pinned, the task prompt tells the agent to `mkdir -p` first.
+
+**Revisit when** the beats fix is pinned: drop the prompt line, bump `sandbox-image/VERSION` and the SDK sources.
 
