@@ -11,6 +11,7 @@ import pytest
 from codefactory.agent.testing import LocalAgentWorkspace, Script
 from codefactory.contracts import LocalRepoSource, TaskEventKind, TaskSpec
 from codefactory.core import new_id
+from codefactory.core.logging import redact_patch
 from codefactory.runner.artifacts import LocalArtifactStore
 from codefactory.runner.workspace_ops import RESUME_PATCH_NAME, apply_previous_work, collect_diff
 
@@ -155,3 +156,18 @@ async def test_without_usable_saved_work_the_task_starts_fresh(tmp_path: Path) -
 def test_a_question_cannot_be_resumed() -> None:
     with pytest.raises(ValueError, match="resume_from"):
         task(resume_from=new_id(), expect="answer")
+
+
+async def test_saved_work_next_to_prose_about_tokens_still_applies(repo: LocalAgentWorkspace) -> None:
+    """Review of D-21: the saved diff went through redact_tokens whole, so a context line such as "# the token
+    returned by the API" became "# the token [REDACTED] by the API", `git apply` refused the patch and the resumed
+    task silently started from scratch."""
+    await sh(
+        repo,
+        "printf '# the token returned by the API is cached\\nCACHE = {}\\n' > auth.py && "
+        "git add -A && git commit -qm auth",
+    )
+    patch = await saved_patch(repo, "sed -i.bak 's/^CACHE = {}/CACHE: dict = {}/' auth.py && rm auth.py.bak")
+    applied = await apply_previous_work(repo, redact_patch(patch))
+    assert applied is not None and applied.files == ["auth.py"]
+    assert "CACHE: dict = {}" in repo.local_path("/workspace/project/auth.py").read_text()

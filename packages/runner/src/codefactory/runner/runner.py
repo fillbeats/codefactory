@@ -59,8 +59,8 @@ from codefactory.core import (
     SystemClock,
     get_logger,
     log_context,
+    redact_patch,
     redact_record,
-    redact_tokens,
 )
 from codefactory.repo import RepoBaseline, bundle_change, commit_change, default_branch, default_commit_message
 from codefactory.runner.artifacts import ArtifactStore
@@ -333,8 +333,9 @@ class TaskRunner:
             await emitter.emit(TaskEventKind.status, "Collecting changes", {"stage": "collecting"})
             diff = await collect_diff(ws, baseline.baseline_sha)
             state.diff_stats = diff.stats
-            # The agent's code, stored so it can be applied again (resume): only token-shaped values are replaced.
-            await self._artifacts.write_bytes(spec.id, DIFF_ARTIFACT, redact_tokens(diff.patch).encode("utf-8"))
+            # The agent's code, stored so it can be applied again (resume): only token-shaped values in added lines
+            # are replaced, so the patch still applies.
+            await self._artifacts.write_bytes(spec.id, DIFF_ARTIFACT, redact_patch(diff.patch).encode("utf-8"))
             await emitter.emit(
                 TaskEventKind.metric,
                 _diff_summary(diff.stats, diff.truncated),

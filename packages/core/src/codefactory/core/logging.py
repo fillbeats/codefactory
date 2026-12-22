@@ -23,13 +23,24 @@ REDACTED = "[REDACTED]"
 _SECRET_KEY = re.compile(r"key|token|secret|password|authorization", re.IGNORECASE)
 # Values that are tokens by their shape alone: safe to replace anywhere, source code included.
 _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?i)\b(bearer|token|basic)(\s+)[A-Za-z0-9\-._~+/]{8,}=*"), rf"\1\2{REDACTED}"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"), REDACTED),
+    (re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"), REDACTED),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), REDACTED),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), REDACTED),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), REDACTED),
+    (re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{10,}"), REDACTED),
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), REDACTED),
 )
+_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_PRIVATE_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 _SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
+    # The word before the value says it is a credential. In free text only: in code the next word is often just
+    # code ("token returned by", "var token interface{}").
+    (re.compile(r"(?i)\b(bearer|token|basic)(\s+)[A-Za-z0-9\-._~+/]{8,}=*"), rf"\1\2{REDACTED}"),
+    (
+        re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
+        REDACTED,
+    ),
     *_TOKEN_SHAPES,
     # name=value / name: value where the name looks secret (WS-2 R-6), e.g. SESSION_API_KEY=..., "api_key": "...".
     # The value needs 8+ characters and at least one letter, so "max_tokens=4096" or "tokens: 400" stay readable.
@@ -45,12 +56,30 @@ _LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
 
 
 def redact_tokens(text: str) -> str:
-    """Replace only values that are tokens by their shape (bearer values, sk-, gh*_ and github_pat_ keys, JWTs).
-    For source code, such as a saved diff: the ``name = value`` rule of redact_text would also replace ordinary
-    code (``const key = code.trim()`` became ``const key = [REDACTED]``, and the saved work no longer ran)."""
+    """Replace only values that are tokens by their shape (sk-, sk_live_, gh*_, github_pat_, AKIA, xox*-, JWTs).
+    For source code: the ``name = value`` rule of redact_text would also replace ordinary code (``const key =
+    code.trim()`` became ``const key = [REDACTED]``), and its bearer rule prose (``the token [REDACTED] by``)."""
     for pattern, replacement in _TOKEN_SHAPES:
         text = pattern.sub(replacement, text)
     return text
+
+
+def redact_patch(patch: str) -> str:
+    """``redact_tokens`` for a unified diff that must still apply: only added lines are changed (context and removed
+    lines are the repository's own text, which ``git apply`` matches exactly), and a private key's lines are each
+    replaced, so the hunk keeps its line count. Binary hunks never start with ``+`` and stay as they are."""
+    lines = patch.splitlines(keepends=True)
+    in_key = False
+    for i, line in enumerate(lines):
+        if not line.startswith("+") or line.startswith("+++ "):
+            in_key = False
+            continue
+        if in_key or _PRIVATE_KEY_BEGIN.search(line):
+            in_key = not _PRIVATE_KEY_END.search(line)
+            lines[i] = "+" + REDACTED + ("\n" if line.endswith("\n") else "")
+            continue
+        lines[i] = redact_tokens(line)
+    return "".join(lines)
 
 
 def redact_text(text: str) -> str:

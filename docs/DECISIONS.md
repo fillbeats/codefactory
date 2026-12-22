@@ -372,3 +372,21 @@ image. OpenHands' own browser tool would show screenshots only to the model, and
 - **Approve from the card.** A task waiting for approval has `actions: ["approve"]` on its card. Superfill shows an
   "Approve and push" button and asks once more before calling `approve_task`. Empty `previews` and `actions` are left
   out of the card, so cards look as before 1.8.0.
+
+## D-25. The saved diff still applies: redaction touches only added lines, and no prose rule (2026-12-24)
+
+A fresh review of D-21 found that `redact_tokens`, applied to the whole saved diff, kept the log scrubber's
+bearer/token/basic rule. That rule takes the word after "token", "basic" or "bearer" for a credential, so ordinary
+code and comments changed: `# the token returned by the API` became `# the token [REDACTED] by the API`, and `var
+token interface{}` became `var token [REDACTED]{}`. On a context or removed line, `git apply` (and `--3way`) then
+refused the whole patch, and a resumed task silently started from scratch, losing all saved work. On an added line
+the resumed code was broken. Delivered pull requests were never affected; they come from git in the sandbox.
+
+- `redact_patch` replaces token shapes only in added lines. Context and removed lines are the repository's own
+  text. A private key block in an added file is replaced line by line, so the hunk keeps its line count.
+- `redact_tokens` (code) has only shapes that cannot be ordinary code: `sk-`, `sk_live_`/`sk_test_`, `gh*_`,
+  `github_pat_`, `AKIA`/`ASIA`, `xox*-`, JWTs. The bearer/token/basic rule and a private-key rule are in
+  `redact_text` (logs, events, free text) only.
+
+Tests: `packages/core/tests/test_redact_patch.py`; `test_resume.py::test_saved_work_next_to_prose_about_tokens_still_applies`
+(on the old code the same patch fails `git apply` and `--3way`: "patch failed: auth.py:1").
