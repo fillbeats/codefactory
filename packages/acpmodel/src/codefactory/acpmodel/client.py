@@ -347,6 +347,11 @@ class AcpClient:
                 collector.model = cast(str, meta["_claude/model"])
             return
         if collector is None:
+            if kind in ("tool_call", "tool_call_update"):
+                # No prompt is running, so no reply to fail: stop the tool and say so.
+                name = update.get("name") or update.get("title") or update.get("kind") or "a tool"
+                asyncio.get_running_loop().create_task(self._cancel_quietly(session_id))
+                log.warning("acp agent started a tool call between prompts; cancelled", tool=str(name)[:80])
             return
         if kind in ("tool_call", "tool_call_update") and collector.tool_attempt is None:
             # The model must only write text; an agent that runs a tool of its own is stopped (OpenCode runs tools

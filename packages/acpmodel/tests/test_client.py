@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -177,3 +178,18 @@ async def test_a_free_usage_limit_keeps_its_status_and_wait(tmp_path: Path) -> N
     finally:
         await client.aclose()
     assert caught.value.status == 429 and caught.value.retry_after_s == 4003.0
+
+
+async def test_a_tool_call_between_prompts_is_cancelled_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review of D-23: the guard sat after `if collector is None: return`, so a tool call the agent started while no
+    prompt was running was ignored without even a log line."""
+    client = AcpClient(["opencode", "acp"], kind="opencode")
+    cancelled: list[str] = []
+
+    async def record(session_id: str) -> None:
+        cancelled.append(session_id)
+
+    monkeypatch.setattr(client, "_cancel_quietly", record)
+    client._on_update({"sessionId": "s-idle", "update": {"sessionUpdate": "tool_call", "title": "read"}})  # pyright: ignore[reportPrivateUsage]
+    await asyncio.sleep(0)
+    assert cancelled == ["s-idle"]

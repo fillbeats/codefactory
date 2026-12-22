@@ -472,3 +472,11 @@ wrong way: the model name was fine. The wait ("Try again in about 75 min") exist
 
 Tests: `test_bridge.py::test_the_http_429_says_when_to_retry`, `test_doctor.py::test_a_usage_limit_says_wait_not_check_the_model_name`
 (all failed before). A running bridge needs a restart to send the header.
+
+## D-31. The OpenCode guard also stops a tool call between prompts (2026-12-24)
+
+The review of D-23 found the guard (an agent-started tool call cancels the reply) placed after "no prompt running →
+ignore the update". A tool call that OpenCode started while no prompt was running passed with no log line. Now it is
+cancelled (`session/cancel`) and logged as a warning. The lockdown config stays the real protection: cancelling is
+asynchronous, so a tool may already have run. Test: `test_client.py::test_a_tool_call_between_prompts_is_cancelled_too`
+(failed before).
