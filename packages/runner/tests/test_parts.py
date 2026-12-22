@@ -10,7 +10,7 @@ from codefactory.agent.testing import LocalAgentWorkspace
 from codefactory.contracts import TaskEvent, TaskEventKind
 from codefactory.core import ConfigError, RepoError
 from codefactory.runner import ConsoleSink, LocalArtifactStore, ProfileStore
-from codefactory.runner.workspace_ops import collect_diff, run_check
+from codefactory.runner.workspace_ops import apply_previous_work, collect_diff, exclude_build_output, run_check
 
 REPO_PROFILES = Path(__file__).resolve().parents[3] / "profiles"
 
@@ -110,8 +110,40 @@ async def test_diff_counts_new_changed_deleted_and_binary_files(tmp_path: Path) 
     diff = await collect_diff(ws, base)
     assert sorted(diff.stats.files) == ["a.txt", "bin.dat", "new.txt"]
     assert (diff.stats.insertions, diff.stats.deletions) == (2, 0)
-    assert "Binary files" in diff.patch
+    assert "GIT binary patch" in diff.patch  # the bytes themselves, so the saved work can be restored
     assert not diff.truncated
+
+
+async def test_saved_work_with_a_binary_file_can_be_restored(tmp_path: Path) -> None:
+    """Review finding: without --binary the patch only said "Binary files differ", so resuming dropped all the
+    earlier attempt's work as soon as it held one image."""
+    ws, base = await _repo(tmp_path)
+    await ws.execute("echo b >> a.txt && printf '\\x89PNG\\x00\\x01\\xff' > logo.png")
+    diff = await collect_diff(ws, base)
+    await ws.execute("git reset -q --hard HEAD && git clean -fdq")
+    applied = await apply_previous_work(ws, diff.patch)
+    assert applied is not None
+    assert sorted(applied.files) == ["a.txt", "logo.png"]
+    assert (ws.local_path(f"{ws.workdir}/logo.png")).read_bytes() == b"\x89PNG\x00\x01\xff"
+
+
+async def test_build_output_never_becomes_part_of_the_change(tmp_path: Path) -> None:
+    """Review finding: in a repository without a .gitignore, running the tests put __pycache__/ (or npm install put
+    node_modules/) into the commit. A tracked file in such a folder is still a change."""
+    ws, _ = await _repo(tmp_path)
+    await ws.execute(
+        "mkdir -p vendor/node_modules/x && echo keep > vendor/node_modules/x/index.js && git add -A && "
+        "git -c user.name=t -c user.email=t@t commit -qm vendored"
+    )
+    base = (await ws.execute("git rev-parse HEAD")).stdout.strip()
+    await exclude_build_output(ws)
+    await ws.execute(
+        "mkdir -p pkg/__pycache__ node_modules/left-pad .pytest_cache && echo x > pkg/__pycache__/m.cpython-312.pyc "
+        "&& echo x > node_modules/left-pad/index.js && echo x > .pytest_cache/v && echo 'def f(): ...' > pkg/m.py "
+        "&& echo changed > vendor/node_modules/x/index.js"
+    )
+    diff = await collect_diff(ws, base)
+    assert sorted(diff.stats.files) == ["pkg/m.py", "vendor/node_modules/x/index.js"]
 
 
 async def test_diff_rejects_a_bad_baseline(tmp_path: Path) -> None:

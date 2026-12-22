@@ -117,6 +117,7 @@ class ScriptedSession:
     model: str
     prompts: list[str] = field(default_factory=lambda: [])
     wrap_ups: list[str | None] = field(default_factory=lambda: [])
+    require_finish: list[bool] = field(default_factory=lambda: [])
     cancelled: bool = False
     closed: bool = False
     _queue: asyncio.Queue[AgentEvent | None] = field(default_factory=lambda: asyncio.Queue())
@@ -124,11 +125,12 @@ class ScriptedSession:
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
     _emitted: int = 0
 
-    async def start(self, *, prompt: str, wrap_up: str | None = None) -> None:
+    async def start(self, *, prompt: str, wrap_up: str | None = None, require_finish: bool = False) -> None:
         if self.script.start_error is not None:
             raise self.script.start_error
         self.prompts.append(prompt)
         self.wrap_ups.append(wrap_up)
+        self.require_finish.append(require_finish)
         self._task = asyncio.create_task(self._play())
 
     async def _play(self) -> None:

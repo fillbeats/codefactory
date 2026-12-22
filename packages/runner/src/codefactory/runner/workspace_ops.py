@@ -49,12 +49,43 @@ async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
         files.append(path)
         insertions += int(added) if added.isdigit() else 0  # "-" for binary files
         deletions += int(removed) if removed.isdigit() else 0
-    patch_r = await ws.execute(f"{_GIT} diff --cached --no-renames {baseline_sha}", timeout_s=300)
+    # --binary: the bytes of binary files too, so the saved work can be applied again on resume (a plain diff only
+    # says "Binary files differ", and then the whole patch is refused).
+    patch_r = await ws.execute(f"{_GIT} diff --cached --no-renames --binary {baseline_sha}", timeout_s=300)
     if patch_r.exit_code != 0:
         raise RepoError("diff_failed", "Could not produce the patch.")
     patch, truncated = _cap(patch_r.stdout, DIFF_MAX_BYTES)
     stats = DiffStats(files_changed=len(files), insertions=insertions, deletions=deletions, files=files)
     return CollectedDiff(stats=stats, patch=patch, truncated=truncated)
+
+
+# Build and tool output that is never part of a change, even in a repository whose .gitignore forgets it (review
+# finding: pytest or npm install in such a repository put __pycache__/ or node_modules/ into the pull request). In
+# .git/info/exclude: it applies to new files only (a tracked file is still a change) and is never committed.
+BUILD_OUTPUT_EXCLUDES = (
+    "node_modules/",
+    "__pycache__/",
+    "*.py[cod]",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ruff_cache/",
+    ".tox/",
+    ".venv/",
+    "*.egg-info/",
+    ".next/",
+    ".turbo/",
+    ".DS_Store",
+)
+
+
+async def exclude_build_output(ws: AgentWorkspace) -> None:
+    """Keep build and tool output out of the change (see BUILD_OUTPUT_EXCLUDES)."""
+    lines = "\n".join(["# Code Factory: build and tool output is never part of a change", *BUILD_OUTPUT_EXCLUDES])
+    r = await ws.execute(
+        f"mkdir -p .git/info && printf '%s\\n' {shlex.quote(lines)} >> .git/info/exclude", timeout_s=30
+    )
+    if r.exit_code != 0:
+        raise RepoError("workspace_failed", "Could not prepare the repository's ignore rules.")
 
 
 # ---------------------------------------------------------------------------------------------------- resuming

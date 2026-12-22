@@ -31,6 +31,7 @@ from codefactory.agent import (
     render_task_prompt,
 )
 from codefactory.contracts import (
+    HIDDEN_CHECKS_DIRNAME,
     AgentProfile,
     CheckResult,
     DeliveryResult,
@@ -56,6 +57,7 @@ from codefactory.core import (
     get_logger,
     log_context,
     redact_record,
+    redact_tokens,
 )
 from codefactory.repo import RepoBaseline, bundle_change, commit_change, default_branch, default_commit_message
 from codefactory.runner.artifacts import ArtifactStore
@@ -66,6 +68,7 @@ from codefactory.runner.sinks import EventSink
 from codefactory.runner.workspace_ops import (
     apply_previous_work,
     collect_diff,
+    exclude_build_output,
     read_hidden_checks,
     remove_check_env,
     run_check,
@@ -300,6 +303,7 @@ class TaskRunner:
             baseline = await self._unless_cancelled(
                 self._repo_sources(spec.repo).materialize(state.opened.workspace, workdir=WORKDIR), cancel
             )
+            await exclude_build_output(state.opened.workspace)
             if spec.resume_from:
                 state.resume_note = await self._resume(spec.resume_from, state.opened.workspace, emitter)
             work_branch = getattr(spec.repo, "work_branch", None)
@@ -323,7 +327,8 @@ class TaskRunner:
             await emitter.emit(TaskEventKind.status, "Collecting changes", {"stage": "collecting"})
             diff = await collect_diff(ws, baseline.baseline_sha)
             state.diff_stats = diff.stats
-            await self._artifacts.write_text(spec.id, DIFF_ARTIFACT, diff.patch)
+            # The agent's code, stored so it can be applied again (resume): only token-shaped values are replaced.
+            await self._artifacts.write_bytes(spec.id, DIFF_ARTIFACT, redact_tokens(diff.patch).encode("utf-8"))
             await emitter.emit(
                 TaskEventKind.metric,
                 _diff_summary(diff.stats, diff.truncated),
@@ -410,11 +415,32 @@ class TaskRunner:
             f"Continuing from the earlier attempt: {len(applied.files)} file(s) already done",
             {"stage": "resumed", "files": applied.files[:200], "three_way": applied.three_way},
         )
-        return (
+        note = (
             "An earlier attempt at this task stopped before it finished (for example at a usage, time or step limit). "
             f"Its work is already in the working tree: {shown}. Do not start over: first check what is there and "
             "whether it works, then finish what is missing, fix what is broken, and verify."
         )
+        failed = await self._failed_checks(previous)
+        return f"{note}\n\n{failed}" if failed else note
+
+    async def _failed_checks(self, previous: str) -> str:
+        """The earlier attempt's failed checks with their output, when that is why it failed (review finding: a
+        resumed task was never told which check failed, so it tended to fail the same way)."""
+        try:
+            earlier = RunResult.model_validate_json(await self._artifacts.read_bytes(previous, "result.json"))
+        except Exception:
+            return ""
+        if earlier.error is None or earlier.error.code != "checks_failed":
+            return ""
+        parts = [
+            f"- `{c.command}` ({'timed out' if c.timed_out else f'exit {c.exit_code}'}):\n"
+            f"```\n{c.output_tail[-FAILED_CHECK_TAIL_CHARS:].strip()}\n```"
+            for c in earlier.checks
+            if not c.passed and HIDDEN_CHECKS_DIRNAME not in c.command
+        ]
+        if not parts:
+            return ""
+        return "It failed because these checks failed after it finished. Make them pass:\n" + "\n".join(parts)
 
     async def _commit(self, spec: TaskSpec, baseline: RepoBaseline, ws: AgentWorkspace) -> DeliveryResult:
         delivery = spec.delivery
@@ -479,17 +505,22 @@ class TaskRunner:
         if state.opened is None:
             raise RuntimeError("agent not opened")
         session = state.opened.session
+        checks = checks_note(spec.checks) if spec.expect != "answer" else ""
         prompt = render_task_prompt(
             prompt=spec.prompt,
             workdir=WORKDIR,
-            prompt_additions="\n\n".join(p for p in (profile.prompt_additions.strip(), state.resume_note) if p),
+            prompt_additions="\n\n".join(p for p in (profile.prompt_additions.strip(), checks, state.resume_note) if p),
             expect=spec.expect,
             max_steps=limits.max_iterations,
         )
         if cancel.is_set():
             raise _Cancelled
         state.agent_started_at = self._clock.monotonic()
-        await session.start(prompt=prompt, wrap_up=ANSWER_WRAP_UP if spec.expect == "answer" else CHANGE_WRAP_UP)
+        await session.start(
+            prompt=prompt,
+            wrap_up=ANSWER_WRAP_UP if spec.expect == "answer" else CHANGE_WRAP_UP,
+            require_finish=spec.expect != "answer",
+        )
         pump = asyncio.create_task(self._pump(session, emitter))
         waiter = asyncio.create_task(session.wait())
         stop = asyncio.create_task(cancel.wait())
@@ -710,6 +741,21 @@ def unfinished_at_step_limit(outcome: AgentOutcome, *, expects_answer: bool) -> 
         outcome,
         kind=OutcomeKind.max_iterations,
         error=ErrorInfo(code="max_iterations", message=STEP_LIMIT_UNFINISHED),
+    )
+
+
+FAILED_CHECK_TAIL_CHARS = 1500
+
+
+def checks_note(checks: Sequence[str]) -> str:
+    """Tells the agent the task's checks (review finding: it was never told them, so a check it did not think of
+    failed after it finished, with no chance to fix it). Hidden benchmark checks stay hidden."""
+    shown = [c for c in checks if HIDDEN_CHECKS_DIRNAME not in c]
+    if not shown:
+        return ""
+    return (
+        "These commands must pass. They run in the repository after you finish and the task fails if any of them "
+        "fails, so run them yourself before you finish and fix what fails:\n" + "\n".join(f"- `{c}`" for c in shown)
     )
 
 

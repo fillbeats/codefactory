@@ -280,3 +280,32 @@ Found while re-running the evaluation after these fixes:
 
 **Revisit when** the beats fix is pinned: drop the prompt line, bump `sandbox-image/VERSION` and the SDK sources.
 
+
+## D-21. Coding-path fixes from a code review and the coding evals (2026-12-23)
+
+A read-only review of the coding path, and four new coding scenarios in testfactory (`evals/harness.py` C1–C4:
+debugging a red CI, a feature across modules, a refactor across callers, a feature full of edge cases, each checked
+with hidden tests in a throwaway container) found these. Each fix has a test that fails without it.
+
+- **The agent is told the checks.** `spec.checks` (minus hidden benchmark checks under `.cf-hidden`) go into the
+  prompt: "these commands must pass … run them yourself before you finish". Before, a check the agent did not think
+  of failed after it finished, with no chance to fix it. A resumed task after `checks_failed` is told which checks
+  failed and their output.
+- **A plain reply is not a finish for a change task.** A run that ends without the finish tool gets one reminder
+  (`NO_FINISH`) with the steps it has left; running out of them is the step limit. After that a plain reply is taken
+  at its word, as before, because some models never call finish. Questions are unchanged.
+- **Build output never enters the change.** Standard build and tool folders (`node_modules/`, `__pycache__/`,
+  `.pytest_cache/`, …) go into `.git/info/exclude` before the agent starts. This applies to new files only. Seen in
+  C1 and C4: running the tests put `*.pyc` files into the commit.
+- **The saved diff keeps binary files** (`git diff --binary`). Without it, resuming dropped all saved work as soon as
+  one binary file was in it.
+- **The saved diff is the agent's code, not a log.** Only token-shaped values are replaced (`redact_tokens`). The
+  log scrubber's `name = value` rule had turned `const key = String(code).trim()` into `const key = [REDACTED]`, so
+  the saved work did not run (C2). The pushed commit was never affected: it comes from git in the sandbox.
+- **The ACP bridge tells the model which calls did not run.** These are calls past the cap, repeated calls, and a
+  finish next to other calls. The model's own session still holds its reply as written. A `[harness]` note now heads
+  the next prompt, and `/stats` counts these as `calls_not_run`.
+
+Not changed (low impact, noted): local sources skip folders named like build output at any depth (`src/build/`),
+and a requeue after a lost lease starts fresh instead of from the saved diff. A check killed by the agent-server's
+own timeout reports `exit -1` instead of "timed out".

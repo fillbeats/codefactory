@@ -25,6 +25,7 @@ from codefactory.acpmodel.protocol import (
     ParsedReply,
     correction,
     fingerprint,
+    harness_note,
     parse_reply,
     render,
     render_all,
@@ -59,6 +60,9 @@ class _Session:
     id: str
     model: str | None
     busy: bool = False
+    # Notes about the last reply (calls the bridge did not run), told to the model with the next prompt: its own
+    # session still holds the reply as it wrote it.
+    notes: list[str] = field(default_factory=lambda: [])
 
 
 @dataclass(slots=True)
@@ -74,6 +78,7 @@ class TaskStats:
     plain_replies: int = 0
     dropped_tails: int = 0
     cut_short: int = 0
+    calls_not_run: int = 0  # replies with calls the bridge dropped (capped, repeated, a finish next to others)
     input_tokens: int = 0
     cached_read_tokens: int = 0
     cached_write_tokens: int = 0
@@ -165,6 +170,8 @@ class Bridge:
         if parsed.errors and not parsed.tool_calls:
             stats.unusable_replies += 1
         reply = self._message(parsed)
+        session.notes = list(parsed.notes)
+        stats.calls_not_run += len(parsed.notes)
         self._remember(messages, tools, reply, session)
 
         usage = self._account(stats, outcomes, started)
@@ -212,7 +219,9 @@ class Bridge:
                         break
                     session.busy = True
                     del self._by_prefix[prints[i]]
-                    return session, "\n\n".join(render(m) for m in rest), "continue"
+                    text = "\n\n".join(p for p in (harness_note(session.notes), *(render(m) for m in rest)) if p)
+                    session.notes = []
+                    return session, text, "continue"
         session_id = await self._backend.new_session(
             cwd=self._cwd, system_prompt=system_prompt(messages, tools), model=model
         )

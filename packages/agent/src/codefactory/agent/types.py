@@ -93,9 +93,10 @@ class AgentWorkspace(Protocol):
 class AgentSession(Protocol):
     """One agent run in one sandbox. ``start`` once, consume ``events`` while awaiting ``wait``, then ``close``."""
 
-    async def start(self, *, prompt: str, wrap_up: str | None = None) -> None:
+    async def start(self, *, prompt: str, wrap_up: str | None = None, require_finish: bool = False) -> None:
         """Start the run. ``wrap_up``: when the step limit is reached, this message is sent and the agent gets a
-        few more steps to finish (answer tasks: "answer now with what you have read")."""
+        few more steps to finish (answer tasks: "answer now with what you have read"). ``require_finish`` (change
+        tasks): a run that ends on a plain reply, without the finish tool, gets one reminder to continue or finish."""
         ...
 
     def events(self) -> AsyncIterator[AgentEvent]:

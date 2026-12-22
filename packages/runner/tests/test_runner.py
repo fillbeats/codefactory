@@ -353,6 +353,7 @@ async def test_an_answer_task_has_a_low_step_limit_a_wrap_up_and_no_checks(tmp_p
     assert rig.engine.limits[0].max_iterations == Settings().answer_max_iterations
     session = rig.engine.sessions[0]
     assert session.wrap_ups == [ANSWER_WRAP_UP]
+    assert session.require_finish == [False]  # an answer is a plain reply
     assert f"at most {Settings().answer_max_iterations} steps" in session.prompts[0]
     assert result.checks == []  # a question runs no checks (the failing one above would fail a change task)
 
@@ -370,6 +371,7 @@ async def test_a_change_task_has_its_own_step_limit_and_a_stop_and_report_wrap_u
     steps = rig.engine.limits[0].max_iterations
     assert steps <= Settings().change_max_iterations  # the profile's own lower limit wins
     assert rig.engine.sessions[0].wrap_ups == [CHANGE_WRAP_UP]
+    assert rig.engine.sessions[0].require_finish == [True]  # a plain reply gets one reminder to continue or finish
     assert f"at most {steps} steps" in rig.engine.sessions[0].prompts[0]
 
 
@@ -433,3 +435,57 @@ async def test_a_question_is_never_delivered_even_with_changes(tmp_path: Path) -
     result = await rig.runner.run(spec(checks=["true"]))
     assert result.status is TaskStatus.failed and result.error is not None and result.error.code == "needs_input"
     assert result.checks == []
+
+
+async def test_the_agent_is_told_the_checks_but_not_the_hidden_ones(tmp_path: Path) -> None:
+    """Review finding: the agent never saw the task's checks, so one it did not think of failed after it finished."""
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
+    await rig.runner.run(spec(checks=["npm run typecheck", 'node --test ".cf-hidden/*.test.js"']))
+    prompt = rig.engine.sessions[0].prompts[0]
+    assert "These commands must pass" in prompt and "- `npm run typecheck`" in prompt
+    assert ".cf-hidden" not in prompt
+
+
+async def test_a_question_is_not_told_about_checks(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary="## Overview"))
+    await rig.runner.run(spec(checks=["npm test"]).model_copy(update={"expect": "answer"}))
+    assert "These commands must pass" not in rig.engine.sessions[0].prompts[0]
+
+
+async def write_hello_and_build_output(ws: AgentWorkspace) -> None:
+    await write_hello(ws)
+    await ws.upload(b"\x00", f"{ws.workdir}/__pycache__/m.cpython-312.pyc")
+    await ws.upload(b"x", f"{ws.workdir}/node_modules/left-pad/index.js")
+
+
+async def test_build_output_the_agent_left_is_not_part_of_the_change(tmp_path: Path) -> None:
+    """Review finding: in a repository without a .gitignore, __pycache__/ or node_modules/ went into the commit."""
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello_and_build_output, summary="Added HELLO.md"))
+    result = await rig.runner.run(spec())
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.diff_stats is not None and result.diff_stats.files == ["HELLO.md"]
+
+
+async def write_code_with_key_names(ws: AgentWorkspace) -> None:
+    code = (
+        "export function discountFor(code) {\n"
+        "  const key = String(code).trim().toUpperCase();\n"
+        "  const apiKey = process.env.SHOP_API_KEY;\n"
+        "  return { key, apiKey };\n"
+        "}\n"
+        "const leaked = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';\n"
+    )
+    await ws.upload(code.encode(), f"{ws.workdir}/src/pricing.js")
+
+
+async def test_the_saved_diff_keeps_the_agents_code_and_still_hides_tokens(tmp_path: Path) -> None:
+    """Harness eval C2: the saved diff went through the log scrubber, whose name=value rule turned
+    `const key = String(code).trim().toUpperCase();` into `const key = [REDACTED];`, so resuming (or anyone
+    applying the saved work) got code that does not run."""
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_code_with_key_names, summary="Added pricing"))
+    s = spec()
+    await rig.runner.run(s)
+    patch = (rig.artifacts_root / s.id / "diff.patch").read_text()
+    assert "+  const key = String(code).trim().toUpperCase();" in patch
+    assert "+  const apiKey = process.env.SHOP_API_KEY;" in patch
+    assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in patch  # a real token shape is still replaced

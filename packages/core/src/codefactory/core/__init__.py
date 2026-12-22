@@ -17,6 +17,7 @@ from codefactory.core.logging import (
     log_context,
     redact_record,
     redact_text,
+    redact_tokens,
     redact_value,
 )
 from codefactory.core.settings import Settings, lookup_env, lookup_secret
@@ -45,5 +46,6 @@ __all__ = [
     "printable",
     "redact_record",
     "redact_text",
+    "redact_tokens",
     "redact_value",
 ]

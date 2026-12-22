@@ -100,6 +100,16 @@ CHECK_RESULTS = (
     "summary that matches what actually happened."
 )
 
+# A change task whose run ended on a plain reply, without the finish tool (review finding): models stop mid-task
+# with "Now I'll update the tests." and no tool call, and the ACP bridge returns a reply it could not use as plain
+# text; both used to count as a clean finish. The agent gets one reminder, with the steps it has left (at least
+# NO_FINISH_MIN_STEPS); after that a plain reply is taken at its word, as before (some models never call finish).
+NO_FINISH_MIN_STEPS = 10
+NO_FINISH = (
+    "Your last reply had no tool call, so nothing ran and the task is not finished. If the change is complete and "
+    "verified, call the finish tool with your summary. If not, continue working on it, one step at a time."
+)
+
 # Model errors the SDK reports (its LLM exception class names), as codes and messages a user can act on.
 _MODEL_ERRORS: dict[str, tuple[str, str]] = {
     "LLMAuthenticationError": ("model_auth_failed", "The model gateway rejected the API key."),
@@ -267,6 +277,8 @@ class OpenHandsSession:
         self._actions_per_response: dict[str, int] = {}  # agent actions per model response (llm_response_id)
         self._finish_response: str | None = None  # the model response that held the last finish
         self._checking = False  # the extra run after a blind finish is going on
+        self._require_finish = False  # change task: a plain reply instead of finish gets one reminder
+        self._reminded = False
         self._runaway = False  # a model response exceeded MAX_ACTIONS_PER_RESPONSE; the run was interrupted
         self._cancel_requested = False
         self._closed = False
@@ -274,10 +286,11 @@ class OpenHandsSession:
 
     # ------------------------------------------------------------------------------------------- lifecycle
 
-    async def start(self, *, prompt: str, wrap_up: str | None = None) -> None:
+    async def start(self, *, prompt: str, wrap_up: str | None = None, require_finish: bool = False) -> None:
         if self._loop is not None:
             raise AgentError("session_reused", "An agent session can only be started once.")
         self._wrap_up = wrap_up.strip() if wrap_up and wrap_up.strip() else None
+        self._require_finish = require_finish
         self._loop = asyncio.get_running_loop()
         self._done = self._loop.create_future()
         try:
@@ -333,6 +346,8 @@ class OpenHandsSession:
                     end = second
             except Exception as e:
                 log.warning("agent_wrap_up_failed", error=type(e).__name__)
+        if self._ended_without_finish(end) and not self._cancel_requested:
+            end = self._remind_to_finish(end)
         if self._finished_blind(end) and not self._cancel_requested:
             end = self._check_results(end)
         loop = self._loop
@@ -350,6 +365,32 @@ class OpenHandsSession:
             rid = self._finish_response
             blind = rid is not None and self._actions_per_response.get(rid, 0) > 1
         return blind and not end.failed and self._status() == "finished"
+
+    def _ended_without_finish(self, end: _RunEnd) -> bool:
+        """A change task's run ended cleanly on a plain reply: the finish tool was never called."""
+        with self._lock:
+            pending = self._require_finish and not self._reminded and not self._wrapped_up
+            no_finish = self._finish_summary is None
+        return pending and no_finish and not end.failed and self._status() == "finished"
+
+    def _remind_to_finish(self, end: _RunEnd) -> _RunEnd:
+        """One more run after a plain reply: the agent continues or calls finish. Its steps count against the task's
+        limit; running out of them is the step limit, not a finish."""
+        try:
+            with self._lock:
+                self._reminded = True
+                self._wrap_up_steps = max(self._limits.max_iterations - self._iterations, NO_FINISH_MIN_STEPS)
+            log.info("agent_reminded_to_finish")
+            self._conv.send_message(NO_FINISH)
+            second = self._run_once()
+            with self._lock:
+                self._wrap_up_steps = None
+            if self._cancel_requested or second.failed or self._status() == "finished":
+                return second
+            return _RunEnd(failed=True, error_code="MaxIterationsReached")  # interrupted: out of steps
+        except Exception as e:
+            log.warning("agent_reminder_failed", error=type(e).__name__)
+            return end
 
     def _check_results(self, end: _RunEnd) -> _RunEnd:
         """One more run in which the agent reads the results it finished without. If it does not finish again

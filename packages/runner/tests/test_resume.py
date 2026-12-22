@@ -3,6 +3,7 @@ repositories, and the runner restoring the work and telling the agent about it."
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -121,6 +122,26 @@ async def test_the_runner_restores_saved_work_and_tells_the_agent(tmp_path: Path
     assert "Do not start over" in prompt and "NOTES.md" in prompt
     stages = [e.data.get("stage") for e in rig.sink.events if e.kind is TaskEventKind.status]
     assert "resuming" in stages and "resumed" in stages
+
+
+async def test_a_resume_after_failed_checks_is_told_which_check_failed_and_why(tmp_path: Path) -> None:
+    """Review finding: the resumed attempt only heard "stopped at a limit", never which check failed."""
+    first = make_rig(tmp_path, Script(act=write_hello, summary="Finished"))
+    failing = "sh -c 'echo src/a.ts: error TS2304 >&2; exit 2'"
+    earlier = await first.runner.run(task(checks=["true", failing, "test -d .cf-hidden/never"]))
+    assert earlier.error is not None and earlier.error.code == "checks_failed"
+
+    (tmp_path / "again").mkdir()
+    rig = make_rig(tmp_path / "again", Script(act=write_hello, summary="Finished"))  # a fresh sandbox
+    shutil.copytree(first.artifacts_root / earlier.task_id, rig.artifacts_root / earlier.task_id)
+    await rig.runner.run(task(resume_from=earlier.task_id))
+    prompt = rig.engine.sessions[0].prompts[0]
+    assert "Do not start over" in prompt
+    assert "these checks failed" in prompt
+    failed_part = prompt.split("these checks failed")[1]
+    assert f"`{failing}` (exit 2)" in failed_part and "error TS2304" in failed_part
+    assert "`true`" not in failed_part
+    assert ".cf-hidden" not in prompt
 
 
 async def test_without_usable_saved_work_the_task_starts_fresh(tmp_path: Path) -> None:

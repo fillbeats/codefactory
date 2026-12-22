@@ -53,6 +53,8 @@ class ParsedReply:
     tool_calls: list[dict[str, Any]] = field(default_factory=lambda: [])
     errors: list[str] = field(default_factory=lambda: [])
     dropped_tail: str = ""
+    # What the bridge did to the reply that the model must hear about (calls it did not run), for the next prompt.
+    notes: list[str] = field(default_factory=lambda: [])
 
 
 def _text(content: object) -> str:
@@ -263,9 +265,34 @@ def _dedupe_and_cap(parsed: ParsedReply, max_calls: int = MAX_CALLS_PER_REPLY) -
             kept.append(call)
     if len(kept) == len(parsed.tool_calls) and len(kept) <= max_calls:
         return parsed
+    notes = list(parsed.notes)
+    repeats = len(parsed.tool_calls) - len(kept)
+    if repeats:
+        notes.append(f"{repeats} repeated identical call(s) in your last reply ran only once.")
+    if len(kept) > max_calls:
+        skipped = ", ".join(_describe(c) for c in kept[max_calls:])
+        notes.append(
+            f"Only the first {max_calls} calls of your last reply ran; these did NOT run: {skipped}. "
+            "Run what is still needed, at most a few calls per reply."
+        )
     return ParsedReply(
-        content=parsed.content, tool_calls=kept[:max_calls], errors=parsed.errors, dropped_tail=parsed.dropped_tail
+        content=parsed.content,
+        tool_calls=kept[:max_calls],
+        errors=parsed.errors,
+        dropped_tail=parsed.dropped_tail,
+        notes=notes,
     )
+
+
+def _describe(call: dict[str, Any]) -> str:
+    """A short name for a call in a note: the tool and its first argument."""
+    name = str(call["function"]["name"])
+    try:
+        args: object = json.loads(call["function"]["arguments"])
+    except ValueError:
+        return name
+    values = list(cast(dict[str, object], args).values()) if isinstance(args, dict) else []
+    return f"{name}({str(values[0])[:60]!r})" if values else name
 
 
 def _finish_alone(parsed: ParsedReply) -> ParsedReply:
@@ -280,7 +307,22 @@ def _drop_blind_finish(parsed: ParsedReply) -> ParsedReply:
     if len(names) < 2 or not FINISH_TOOLS.intersection(names):
         return parsed
     kept = [c for c in parsed.tool_calls if c["function"]["name"] not in FINISH_TOOLS]
-    return ParsedReply(content=parsed.content, tool_calls=kept, errors=parsed.errors, dropped_tail=parsed.dropped_tail)
+    note = (
+        "Your finish call did NOT run: it came in the same reply as other calls, before their results existed. "
+        "Read the results below; when everything works, call finish again, alone."
+    )
+    return ParsedReply(
+        content=parsed.content,
+        tool_calls=kept,
+        errors=parsed.errors,
+        dropped_tail=parsed.dropped_tail,
+        notes=[*parsed.notes, note],
+    )
+
+
+def harness_note(notes: list[str]) -> str:
+    """The notes about the model's last reply, as the head of the next prompt in its session."""
+    return "[harness]\n" + "\n".join(f"- {n}" for n in notes) if notes else ""
 
 
 def correction(errors: list[str]) -> str:

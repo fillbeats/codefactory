@@ -195,3 +195,46 @@ async def test_every_reply_is_limited_and_repeated_calls_run_once() -> None:
     result = await bridge.complete(body(START), tags="task-run")
     assert [c["function"]["name"] for c in result["choices"][0]["message"]["tool_calls"]] == ["terminal"]
     assert backend.limits == [ReplyLimits()]
+
+
+async def test_the_model_hears_which_calls_did_not_run() -> None:
+    """Review finding: capped calls and a finish next to other calls were dropped silently. The model's own session
+    still held its reply, so it believed all 11 files existed, or that it had already finished."""
+    many = "".join(call("terminal", {"command": f"touch f{i}"}) for i in range(11))
+    backend = FakeBackend(
+        [many, f"Checked.{call('terminal', {'command': 'ls'})}{call('finish', {'message': 'ok'})}", "x"]
+    )
+    bridge = Bridge(backend)
+    first = (await bridge.complete(body(START), tags="task-n"))["choices"][0]["message"]
+    assert len(first["tool_calls"]) == 8
+    results = [
+        {"role": "tool", "tool_call_id": c["id"], "name": "terminal", "content": ""} for c in first["tool_calls"]
+    ]
+    history = [*START, first, *results]
+    second = (await bridge.complete(body(history), tags="task-n"))["choices"][0]["message"]
+    prompt = backend.prompts[1][1]
+    assert prompt.startswith("[harness]\n- Only the first 8 calls of your last reply ran; these did NOT run:")
+    assert "touch f8" in prompt and "touch f10" in prompt and "touch f7" not in prompt
+    assert [c["function"]["name"] for c in second["tool_calls"]] == ["terminal"]  # the finish was dropped
+    third_history = [
+        *history,
+        second,
+        {"role": "tool", "tool_call_id": second["tool_calls"][0]["id"], "name": "terminal", "content": "f0"},
+    ]
+    await bridge.complete(body(third_history), tags="task-n")
+    assert "Your finish call did NOT run" in backend.prompts[2][1]
+    assert "Only the first 8" not in backend.prompts[2][1]  # each note is told once
+    assert bridge.stats["n"].calls_not_run == 2
+
+
+async def test_a_reply_that_ran_as_written_carries_no_note() -> None:
+    backend = FakeBackend([call("terminal", {"command": "ls"}), call("finish", {"message": "ok"})])
+    bridge = Bridge(backend)
+    first = (await bridge.complete(body(START)))["choices"][0]["message"]
+    history = [
+        *START,
+        first,
+        {"role": "tool", "tool_call_id": first["tool_calls"][0]["id"], "name": "terminal", "content": "a"},
+    ]
+    await bridge.complete(body(history))
+    assert "[harness]" not in backend.prompts[1][1]

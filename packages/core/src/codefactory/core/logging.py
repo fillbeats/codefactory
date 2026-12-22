@@ -21,12 +21,16 @@ from codefactory.core.settings import Settings
 REDACTED = "[REDACTED]"
 
 _SECRET_KEY = re.compile(r"key|token|secret|password|authorization", re.IGNORECASE)
-_SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
+# Values that are tokens by their shape alone: safe to replace anywhere, source code included.
+_TOKEN_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b(bearer|token|basic)(\s+)[A-Za-z0-9\-._~+/]{8,}=*"), rf"\1\2{REDACTED}"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"), REDACTED),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), REDACTED),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), REDACTED),
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), REDACTED),
+)
+_SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
+    *_TOKEN_SHAPES,
     # name=value / name: value where the name looks secret (WS-2 R-6), e.g. SESSION_API_KEY=..., "api_key": "...".
     # The value needs 8+ characters and at least one letter, so "max_tokens=4096" or "tokens: 400" stay readable.
     (
@@ -38,6 +42,15 @@ _SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 _LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
+
+
+def redact_tokens(text: str) -> str:
+    """Replace only values that are tokens by their shape (bearer values, sk-, gh*_ and github_pat_ keys, JWTs).
+    For source code, such as a saved diff: the ``name = value`` rule of redact_text would also replace ordinary
+    code (``const key = code.trim()`` became ``const key = [REDACTED]``, and the saved work no longer ran)."""
+    for pattern, replacement in _TOKEN_SHAPES:
+        text = pattern.sub(replacement, text)
+    return text
 
 
 def redact_text(text: str) -> str:

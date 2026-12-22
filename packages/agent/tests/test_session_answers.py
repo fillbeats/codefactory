@@ -22,6 +22,8 @@ from codefactory.agent.openhands_engine import (
     CHECK_RESULTS,
     CHECK_STEPS,
     MAX_ACTIONS_PER_RESPONSE,
+    NO_FINISH,
+    NO_FINISH_MIN_STEPS,
     ONE_STEP_AT_A_TIME,
     WRAP_UP_STEPS,
     OpenHandsSession,
@@ -130,9 +132,11 @@ async def collect(s: OpenHandsSession) -> list[AgentEvent]:
     return [ev async for ev in s.events()]
 
 
-async def play(session: OpenHandsSession, runs: list[Run], *, wrap_up: str | None = None) -> AgentOutcome:
+async def play(
+    session: OpenHandsSession, runs: list[Run], *, wrap_up: str | None = None, require_finish: bool = False
+) -> AgentOutcome:
     ScriptedConversation.runs = runs
-    await session.start(prompt="Summarize the repository.", wrap_up=wrap_up)
+    await session.start(prompt="Summarize the repository.", wrap_up=wrap_up, require_finish=require_finish)
     _, outcome = await asyncio.gather(collect(session), session.wait())
     await session.close()
     return outcome
@@ -314,3 +318,56 @@ async def test_a_second_runaway_ends_the_run(session: OpenHandsSession) -> None:
     outcome = await asyncio.wait_for(play(session, runs), 10)
     assert outcome.kind is OutcomeKind.error
     assert outcome.error is not None and outcome.error.code == "runaway_actions"
+
+
+# --- A change task that ends on a plain reply, without the finish tool (review finding) ----------------------------
+
+
+async def test_a_change_task_that_stops_on_a_plain_reply_is_reminded_and_continues(session: OpenHandsSession) -> None:
+    runs: list[Run] = [
+        ([step("edit src/pricing.js", "r1"), agent_message("Now I'll update the tests.")], "finished"),
+        (
+            [step("edit tests/pricing.test.js", "r2"), step("npm test", "r3"), finish("Added codes and tests.", "r4")],
+            "finished",
+        ),
+    ]
+    outcome = await play(session, runs, require_finish=True)
+    conv = ScriptedConversation.last
+    assert conv is not None and conv.messages[-1] == NO_FINISH and conv.run_count == 2
+    assert outcome.kind is OutcomeKind.finished
+    assert outcome.summary == "Added codes and tests."
+
+
+async def test_after_one_reminder_a_plain_reply_is_taken_at_its_word(session: OpenHandsSession) -> None:
+    runs: list[Run] = [
+        ([step("edit", "r1"), agent_message("Done: added the endpoint.")], "finished"),
+        ([agent_message("It is done; nothing else to change.")], "finished"),
+    ]
+    outcome = await play(session, runs, require_finish=True)
+    conv = ScriptedConversation.last
+    assert conv is not None and conv.run_count == 2 and conv.messages.count(NO_FINISH) == 1
+    assert outcome.kind is OutcomeKind.finished
+    assert outcome.summary == "It is done; nothing else to change."
+
+
+async def test_a_finish_tool_needs_no_reminder(session: OpenHandsSession) -> None:
+    outcome = await play(session, [([step("edit", "r1"), finish("Done.", "r2")], "finished")], require_finish=True)
+    conv = ScriptedConversation.last
+    assert conv is not None and conv.run_count == 1 and NO_FINISH not in conv.messages
+    assert outcome.kind is OutcomeKind.finished
+
+
+async def test_a_question_is_never_reminded(session: OpenHandsSession) -> None:
+    outcome = await play(session, [([agent_message("## Overview")], "finished")])
+    conv = ScriptedConversation.last
+    assert conv is not None and conv.run_count == 1 and NO_FINISH not in conv.messages
+    assert outcome.summary == "## Overview"
+
+
+async def test_a_reminder_run_that_runs_out_of_steps_is_the_step_limit(session: OpenHandsSession) -> None:
+    runs: list[Run] = [
+        ([step("edit", "r1"), agent_message("Next I will run the tests.")], "finished"),
+        ([step(f"work {i}", f"s{i}") for i in range(NO_FINISH_MIN_STEPS + 5)], "hang"),
+    ]
+    outcome = await asyncio.wait_for(play(session, runs, require_finish=True), 10)
+    assert outcome.kind is OutcomeKind.max_iterations
