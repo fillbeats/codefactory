@@ -14,9 +14,9 @@ plain text only, https links only, at most 20 list items.
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer
 
 from codefactory.contracts.models import REPOSITORY_PATTERN, BranchName
 
@@ -101,6 +101,21 @@ class TaskCard(_Out):
     status: CardTaskStatus
     url: str | None = Field(default=None, description="https only: the pull request or branch, once pushed.")
     detail: str | None = Field(default=None, max_length=1000)
+    previews: list[str] = Field(
+        default_factory=lambda: [],
+        max_length=8,
+        description="Screenshot names of the UI (1.8.0); the images come from get_preview.",
+    )
+    actions: list[Literal["approve"]] = Field(
+        default_factory=lambda: [],
+        description="What the user can do from the card itself (1.8.0): approve a task waiting for approval.",
+    )
+
+    @model_serializer(mode="wrap")
+    def _without_empty_lists(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Cards without screenshots or actions look exactly as before 1.8.0."""
+        data = cast(dict[str, Any], handler(self))
+        return {k: v for k, v in data.items() if not (k in ("previews", "actions") and v == [])}
 
 
 class TextCard(_Out):
@@ -194,6 +209,13 @@ class ResumeTaskInput(TaskRefInput):
     limit, time or step limit, error), starting from the work the earlier attempt saved instead of from scratch."""
 
 
+class GetPreviewInput(TaskRefInput):
+    """``get_preview`` (read; contracts 1.8.0): one screenshot of a task, by its name in the task card's ``previews``.
+    For Superfill to show the image; never offered to the model."""
+
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.(jpg|jpeg|png)$")
+
+
 class ListTasksInput(_In):
     """``list_tasks`` (read): the user's recent tasks, newest first."""
 
@@ -202,7 +224,7 @@ class ListTasksInput(_In):
 
 
 ToolName = Literal[
-    "create_task", "explain_code", "get_task", "list_tasks", "approve_task", "cancel_task", "resume_task"
+    "create_task", "explain_code", "get_task", "list_tasks", "approve_task", "cancel_task", "resume_task", "get_preview"
 ]
 
 TOOL_INPUTS: dict[str, type[BaseModel]] = {
@@ -213,4 +235,5 @@ TOOL_INPUTS: dict[str, type[BaseModel]] = {
     "approve_task": TaskRefInput,
     "cancel_task": TaskRefInput,
     "resume_task": ResumeTaskInput,
+    "get_preview": GetPreviewInput,
 }

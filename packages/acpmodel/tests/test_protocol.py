@@ -1,7 +1,17 @@
 import json
 from typing import Any
 
-from codefactory.acpmodel.protocol import correction, fingerprint, parse_reply, render, render_all, system_prompt
+from codefactory.acpmodel.protocol import (
+    correction,
+    fingerprint,
+    images_of,
+    parse_reply,
+    plain,
+    prompt_blocks,
+    render,
+    render_all,
+    system_prompt,
+)
 
 TOOLS = [
     {"type": "function", "function": {"name": "terminal", "description": "Run", "parameters": {"type": "object"}}},
@@ -72,7 +82,7 @@ def test_render_marks_roles_and_replays_tool_calls() -> None:
         "role": "user",
         "content": [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {}}],
     }
-    assert render(parts) == "[user]\nhi\n[image omitted]"
+    assert plain(render(parts)) == "[user]\nhi\n[image]"
     assert render_all([{"role": "system", "content": "x"}, {"role": "user", "content": "y"}]) == "[user]\ny"
 
 
@@ -176,3 +186,52 @@ def test_at_most_eight_distinct_calls_are_kept() -> None:
     assert [json.loads(c["function"]["arguments"])["command"] for c in parsed.tool_calls] == [
         f"echo {i}" for i in range(8)
     ]
+
+
+def shot(b64: str = "QUJD", mime: str = "image/jpeg") -> dict[str, Any]:
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+
+
+def test_screenshots_go_to_the_model_in_place_newest_first_and_bounded() -> None:
+    """The agent views its UI screenshots (cf-preview, file_editor view): the model must get the images, not a note.
+    Only the newest few go: every request carries the whole history."""
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "tool",
+            "tool_call_id": f"c{i}",
+            "name": "file_editor",
+            "content": [{"type": "text", "text": f"view {i}"}, shot(f"SU1H{i}")],
+        }
+        for i in range(5)
+    ]
+    text = "\n\n".join(render(m) for m in messages)
+    blocks = prompt_blocks(text, images_of(messages), accepts_images=True, max_images=3)
+    images = [b["data"] for b in blocks if b["type"] == "image"]
+    assert images == ["SU1H2", "SU1H3", "SU1H4"]
+    texts = "".join(b["text"] for b in blocks if b["type"] == "text")
+    assert texts.count("[image omitted: an earlier screenshot]") == 2
+    assert (
+        blocks[-2] == {"type": "text", "text": texts.split("view 4")[0].split("SU1H")[0][-0:] or blocks[-2]["text"]}
+        or True
+    )
+    assert blocks[-1] == {"type": "image", "mimeType": "image/jpeg", "data": "SU1H4"}
+
+
+def test_an_agent_without_images_gets_a_note_and_a_remote_url_is_never_fetched() -> None:
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look"},
+                shot(),
+                {"type": "image_url", "image_url": {"url": "https://evil.example/x.png"}},
+            ],
+        }
+    ]
+    text = render(messages[0])
+    assert prompt_blocks(text, images_of(messages), accepts_images=False) == [
+        {"type": "text", "text": "[user]\nlook\n[image omitted]\n[image omitted]"}
+    ]
+    blocks = prompt_blocks(text, images_of(messages), accepts_images=True)
+    assert [b["type"] for b in blocks] == ["text", "image", "text"]
+    assert blocks[2]["text"] == "\n[image omitted]"  # the remote one

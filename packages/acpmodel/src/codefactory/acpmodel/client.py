@@ -185,6 +185,7 @@ class AcpClient:
         self._write_lock = asyncio.Lock()
         self._start_lock = asyncio.Lock()
         self.agent_info: dict[str, Any] = {}
+        self.accepts_images = False  # the agent takes image blocks in a prompt (initialize: promptCapabilities.image)
 
     @property
     def alive(self) -> bool:
@@ -215,6 +216,9 @@ class AcpClient:
                 },
             )
             self.agent_info = cast(dict[str, Any], result.get("agentInfo") or {})
+            capabilities = cast(dict[str, Any], result.get("agentCapabilities") or {})
+            prompt_caps = cast(dict[str, Any], capabilities.get("promptCapabilities") or {})
+            self.accepts_images = bool(prompt_caps.get("image"))
             log.info("acp agent started", agent=self.agent_info.get("name"), version=self.agent_info.get("version"))
 
     async def aclose(self) -> None:
@@ -426,11 +430,22 @@ class AcpClient:
         return session_id
 
     async def prompt(
-        self, session_id: str, text: str, *, timeout_s: float, limits: ReplyLimits | None = None
+        self,
+        session_id: str,
+        text: str | list[dict[str, Any]],
+        *,
+        timeout_s: float,
+        limits: ReplyLimits | None = None,
     ) -> PromptOutcome:
+        """One turn. ``text`` is the prompt, or ACP content blocks (text and images)."""
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": text}] if isinstance(text, str) else list(text)
         system = self._first_prompt.pop(session_id, None)
         if system:
-            text = f"[system]\n{system}\n\n{text}"
+            head = f"[system]\n{system}\n\n"
+            if blocks and blocks[0].get("type") == "text":
+                blocks[0] = {**blocks[0], "text": head + str(blocks[0].get("text", ""))}
+            else:
+                blocks.insert(0, {"type": "text", "text": head})
         collector = _Collector(limits=limits)
         self._collectors[session_id] = collector
         cost_before = self._session_cost.get(session_id, 0.0)
@@ -438,7 +453,7 @@ class AcpClient:
             try:
                 result = await self.request(
                     "session/prompt",
-                    {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]},
+                    {"sessionId": session_id, "prompt": blocks},
                     timeout_s=timeout_s,
                 )
             except TimeoutError:

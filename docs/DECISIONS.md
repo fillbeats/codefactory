@@ -344,3 +344,31 @@ scripts/acp_bridge.sh --port 8792`, with profile `opencode-acp` (`CF_OPENCODE_BR
 - **Free models have a usage limit, shared across them.** It surfaced as a 429 with `retryAfterMs` (about 70
   minutes) after a few prompts. The bridge passes it on as HTTP 429 `rate_limited` with the wait, so a task fails
   as a usage limit, not as a broken model. `opencode auth login` connects a provider of the user's own.
+
+## D-24. The agent looks at the UI it builds; the user sees it with the task (contracts 1.8.0, 2026-12-23)
+
+The user asked for this. Without it, a web task's UI was seen by nobody until someone ran it locally: not by the
+agent, so it could not improve the design, and not by the user in Superfill. Chromium was already in the sandbox
+image. OpenHands' own browser tool would show screenshots only to the model, and the ACP bridge dropped images.
+
+- **`cf-preview <url>` in the sandbox image** (`sandbox-image/preview/`, playwright-core 1.66.1 driving the image's
+  Chromium, WebGL through SwiftShader). It saves desktop (1440×900) and mobile (390×844) JPEGs; `--full` adds the
+  whole page, scrolled through first so scroll animations play. Files go to `/workspace/.cf-previews`, outside the
+  repository. It also prints what a picture can't show: horizontal overflow against the device's width (a phone
+  zooms a too-wide page out, so `innerWidth` alone hides it) with the elements causing it, console errors, page
+  errors and failed requests.
+- **The agent looks.** The task prompt tells it to start the app, run `cf-preview`, view the screenshots with
+  `file_editor view` and fix what looks wrong, then check again. `ModelRef.vision` (profile `vision: true`;
+  `claude-acp` has it) sets the SDK's `supports_vision` override; LiteLLM doesn't know gateway names, so without
+  the override the SDK strips every image.
+- **The bridge passes images.** An image part becomes an ACP image block at its place in the prompt, if the agent
+  says in `initialize` that it takes images. Only the newest 3 per prompt go through, because every request carries
+  the whole history; older ones become a note. Only inline data URLs are sent; a remote URL is never fetched.
+- **The user sees them.** After the agent stops, the runner keeps the newest 8 screenshots as artifacts
+  (`previews/`; signature-checked, at most 3 MB each, never failing a run). `RunResult.previews` lists them and the
+  task card's `previews` names them. The new tool `get_preview` (task owner only, listed names only) returns one,
+  and Superfill shows them as thumbnails on the card. The API reads the artifact files itself (`ArtifactFiles`),
+  because it never imports the runner.
+- **Approve from the card.** A task waiting for approval has `actions: ["approve"]` on its card. Superfill shows an
+  "Approve and push" button and asks once more before calling `approve_task`. Empty `previews` and `actions` are left
+  out of the card, so cards look as before 1.8.0.

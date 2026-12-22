@@ -26,7 +26,10 @@ from codefactory.acpmodel.protocol import (
     correction,
     fingerprint,
     harness_note,
+    images_of,
     parse_reply,
+    plain,
+    prompt_blocks,
     render,
     render_all,
     system_prompt,
@@ -43,7 +46,12 @@ PROMPT_TIMEOUT_S = 900.0
 class AcpBackend(Protocol):
     async def new_session(self, *, cwd: str, system_prompt: str, model: str | None) -> str: ...
     async def prompt(
-        self, session_id: str, text: str, *, timeout_s: float, limits: ReplyLimits | None = None
+        self,
+        session_id: str,
+        text: str | list[dict[str, Any]],
+        *,
+        timeout_s: float,
+        limits: ReplyLimits | None = None,
     ) -> PromptOutcome: ...
     async def close_session(self, session_id: str) -> None: ...
 
@@ -157,12 +165,15 @@ class Bridge:
         tool_names = {str(f.get("name")) for f in functions}
         schemas = {str(f.get("name")): cast(dict[str, Any], f.get("parameters") or {}) for f in functions}
 
-        session, prompt_text, mode = await self._session_for(messages, tools, model)
+        session, prompt_text, mode, sent = await self._session_for(messages, tools, model)
+        content = prompt_blocks(
+            prompt_text, images_of(sent), accepts_images=bool(getattr(self._backend, "accepts_images", False))
+        )
         stats.new_sessions += mode == "new"
         stats.continued += mode == "continue"
         outcomes: list[PromptOutcome] = []
         try:
-            outcome = await self._prompt(session, prompt_text)
+            outcome = await self._prompt(session, content)
             outcomes.append(outcome)
             parsed = parse_reply(outcome.text, tool_names, schemas)
             for _ in range(MAX_CORRECTIONS):
@@ -188,7 +199,7 @@ class Bridge:
         stats.plain_replies += not parsed.tool_calls
         stats.dropped_tails += bool(parsed.dropped_tail)
         stats.cut_short += sum(o.cut_short for o in outcomes)
-        self._record(task, mode, messages, prompt_text, outcomes, parsed)
+        self._record(task, mode, messages, plain(prompt_text), outcomes, parsed)
         return {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
             "object": "chat.completion",
@@ -215,7 +226,8 @@ class Bridge:
 
     async def _session_for(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], model: str | None
-    ) -> tuple[_Session, str, str]:
+    ) -> tuple[_Session, str, str, list[dict[str, Any]]]:
+        """The session for this history, the prompt text, ``new`` or ``continue``, and the messages the text holds."""
         prints = fingerprint(messages, tools)
         async with self._lock:
             for i in range(len(messages) - 1, -1, -1):
@@ -230,7 +242,7 @@ class Bridge:
                     del self._by_prefix[prints[i]]
                     text = "\n\n".join(p for p in (harness_note(session.notes), *(render(m) for m in rest)) if p)
                     session.notes = []
-                    return session, text, "continue"
+                    return session, text, "continue", rest
         try:
             session_id = await self._backend.new_session(
                 cwd=self._cwd, system_prompt=system_prompt(messages, tools), model=model
@@ -239,9 +251,9 @@ class Bridge:
             raise _bridge_error(error) from error
         session = _Session(id=session_id, model=model, busy=True)
         text = render_all(messages) or "[user]\n(continue)"
-        return session, text, "new"
+        return session, text, "new", messages
 
-    async def _prompt(self, session: _Session, text: str) -> PromptOutcome:
+    async def _prompt(self, session: _Session, text: str | list[dict[str, Any]]) -> PromptOutcome:
         try:
             return await self._backend.prompt(session.id, text, timeout_s=self._timeout, limits=ReplyLimits())
         except TimeoutError as error:

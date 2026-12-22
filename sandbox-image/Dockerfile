@@ -14,6 +14,7 @@ ARG AGENT_SERVER_VERSION
 ARG BEATS_COMMIT=unknown
 ARG PNPM_VERSION=12.30.1
 ARG YARN_VERSION=1.22.22
+ARG PLAYWRIGHT_CORE_VERSION=1.66.1
 
 USER root
 
@@ -52,6 +53,17 @@ RUN gcc -O2 -shared -fPIC -o /usr/local/lib/codefactory-nodump.so /tmp/nodump.c 
     && rm /tmp/nodump.c \
     && chmod 0755 /usr/local/lib/codefactory-nodump.so
 ENV LD_PRELOAD=/usr/local/lib/codefactory-nodump.so
+
+# cf-preview: screenshots of a web page (desktop and mobile) plus overflow, console and request problems, so the agent
+# can look at the UI it builds and the user can see it with the task. playwright-core drives the base image's
+# Chromium; WebGL renders in software. Screenshots go to /workspace/.cf-previews, outside the repository.
+COPY preview/cf-preview.mjs /usr/local/lib/codefactory-preview/cf-preview.mjs
+RUN cd /usr/local/lib/codefactory-preview \
+    && npm init -y >/dev/null \
+    && npm install --no-audit --no-fund --loglevel=error "playwright-core@${PLAYWRIGHT_CORE_VERSION}" \
+    && printf '#!/bin/sh\nexec node /usr/local/lib/codefactory-preview/cf-preview.mjs "$@"\n' > /usr/local/bin/cf-preview \
+    && chmod 0755 /usr/local/bin/cf-preview \
+    && command -v chromium
 
 # Read by `cf doctor` to compare the image with the installed SDK without starting a container.
 LABEL org.opencontainers.image.title="codefactory-sandbox" \

@@ -176,3 +176,12 @@ def test_the_task_prompt_forbids_interactive_commands() -> None:
     assert "make a missing folder first" in text
     # Harness eval (final run, P5): a step was lost to "Cannot execute multiple commands at once" (several heredocs).
     assert "One terminal call runs one command line" in text
+
+
+def test_vision_is_on_only_when_the_profile_says_so() -> None:
+    """LiteLLM does not know gateway model names, so without the override the SDK strips every screenshot (1.8.0)."""
+    plain = build_llm(PROFILE, task_id="t1", base_url="https://v", api_key=SecretStr("k"))
+    assert not plain.vision_is_active()
+    seeing = PROFILE.model_copy(update={"model": PROFILE.model.model_copy(update={"vision": True})})
+    llm = build_llm(seeing, task_id="t1", base_url="https://v", api_key=SecretStr("k"))
+    assert llm.vision_is_active()

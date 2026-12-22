@@ -23,6 +23,13 @@ How to work:
 - Work like a developer on the team: when a detail is unclear, choose the most reasonable reading that fits the
   repository, do it, and say in your summary which choice you made. Stop and explain only when the task cannot
   be done at all.
+- When the change has a user interface (web pages), look at it before you finish, like a designer would: build and
+  start the app in the background (for example `npm run build && (npx next start -p 3000 > /tmp/app.log 2>&1 &)`),
+  then run `cf-preview http://localhost:3000` (add `--full` for the whole page, or a path for another page). It saves
+  desktop and mobile screenshots in /workspace/.cf-previews and lists problems it found (overflow, console errors,
+  failed requests). View each screenshot with the file editor (`view` on the .jpg) and fix what looks wrong: layout,
+  overlap, overflow, spacing, contrast, broken images, the mobile layout. Check again after fixing. The screenshots you
+  take last are shown to the user with the task, so take them after your final change.
 - Some facts only the user has: values that are not in the repository and have no sensible default (brand colours,
   URLs, credentials, names, prices). Never invent them and do not make placeholder or preparatory changes instead.
   Change nothing and call the finish tool with a message that starts with `QUESTION:` followed by exactly what you

@@ -222,12 +222,20 @@ def detail(record: TaskRecord) -> str:
     return clip(text, 1000)
 
 
+def previews(record: TaskRecord) -> list[str]:
+    """The task's screenshots of the UI it built (1.8.0), by name."""
+    return list(record.result.previews) if record.result else []
+
+
 def task_card(record: TaskRecord, *, git_url: str) -> TaskCard:
     return TaskCard(
         title=clip(record.title, 200) or "Coding task",
         status=CARD_STATUS[record.status],
         url=task_url(record, git_url=git_url),
         detail=detail(record),
+        previews=previews(record),
+        # Approve from the card itself (Superfill still asks the user to confirm); no chat round trip needed.
+        actions=["approve"] if record.status is TaskStatus.awaiting_approval else [],
     )
 
 
@@ -336,6 +344,9 @@ def task_data(record: TaskRecord, *, git_url: str) -> dict[str, Any]:
         data["answer"] = clip(text, 20_000)
     if result and result.diff_stats and record.spec.expect != "answer":
         data["files_changed"] = result.diff_stats.files_changed
+    if previews(record):
+        # The user sees these screenshots on the card; the model only needs to know they are there.
+        data["previews"] = previews(record)
     if record.delivery:
         data["branch"] = record.delivery.branch
         data["pr_number"] = record.delivery.pr_number

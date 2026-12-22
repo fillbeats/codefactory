@@ -511,3 +511,27 @@ async def test_incomplete_in_an_answer_is_just_text(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary="INCOMPLETE: docs are thin, here is what I found"))
     result = await rig.runner.run(spec(checks=[]).model_copy(update={"expect": "answer"}))
     assert result.status is TaskStatus.succeeded
+
+
+async def write_hello_and_screenshots(ws: AgentWorkspace) -> None:
+    await write_hello(ws)
+    await ws.upload(b"\xff\xd8\xff\xe0desktop", "/workspace/.cf-previews/home-desktop.jpg")
+    await ws.upload(b"\x89PNGmobile", "/workspace/.cf-previews/home-mobile.png")
+    await ws.upload(b"not an image", "/workspace/.cf-previews/fake.jpg")
+    await ws.upload(b"notes", "/workspace/.cf-previews/notes.txt")
+
+
+async def test_the_agents_last_screenshots_are_kept_with_the_task(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello_and_screenshots, summary="Added HELLO.md"))
+    s = spec()
+    result = await rig.runner.run(s)
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.previews == ["home-desktop.jpg", "home-mobile.png"]  # only real images, by name
+    assert (rig.artifacts_root / s.id / "previews" / "home-desktop.jpg").read_bytes() == b"\xff\xd8\xff\xe0desktop"
+    assert result.diff_stats is not None and result.diff_stats.files == ["HELLO.md"]  # outside the repository
+    assert "cf-preview http://localhost:3000" in rig.engine.sessions[0].prompts[0]
+
+
+async def test_a_task_without_screenshots_has_none(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
+    assert (await rig.runner.run(spec())).previews == []

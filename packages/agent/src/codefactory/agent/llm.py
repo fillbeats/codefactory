@@ -94,6 +94,8 @@ def build_llm(
         input_cost_per_token=cost_in,
         output_cost_per_token=cost_out,
         extra_headers={"X-Vizhi-Tags": vizhi_tags(task_id=task_id, profile=profile.name)},
+        # LiteLLM doesn't know gateway model names, so the SDK would strip every image: the profile says (1.8.0).
+        capability_overrides={"supports_vision": True} if ref.vision else {},
     )
 
 

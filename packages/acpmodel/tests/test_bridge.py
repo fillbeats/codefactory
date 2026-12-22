@@ -26,6 +26,8 @@ class FakeBackend:
         self.replies = replies
         self.sessions: list[dict[str, Any]] = []
         self.prompts: list[tuple[str, str]] = []
+        self.blocks: list[list[dict[str, Any]]] = []
+        self.accepts_images = True
         self.closed: list[str] = []
         self.limits: list[ReplyLimits | None] = []
         self.fail_with: BaseException | None = None
@@ -36,8 +38,11 @@ class FakeBackend:
         return session_id
 
     async def prompt(
-        self, session_id: str, text: str, *, timeout_s: float, limits: ReplyLimits | None = None
+        self, session_id: str, text: Any, *, timeout_s: float, limits: ReplyLimits | None = None
     ) -> PromptOutcome:
+        if not isinstance(text, str):  # content blocks: the text, with each image as <image:mime>
+            self.blocks.append(text)
+            text = "".join(b["text"] if b["type"] == "text" else f"<image:{b['mimeType']}>" for b in text)
         self.prompts.append((session_id, text))
         self.limits.append(limits)
         if self.fail_with is not None:
@@ -262,3 +267,19 @@ async def test_an_unknown_model_is_reported_not_crashed() -> None:
     with pytest.raises(BridgeError) as caught:
         await Bridge(NoSuchModel([])).complete(body(START, model="acp-opus"))
     assert caught.value.status == 502 and "no model 'opus'" in str(caught.value)
+
+
+async def test_a_screenshot_in_a_tool_result_reaches_the_model_as_an_image() -> None:
+    backend = FakeBackend([call("terminal", {"command": "cf-preview http://localhost:3000"}), "Looks fine."])
+    bridge = Bridge(backend)
+    first = (await bridge.complete(body(START)))["choices"][0]["message"]
+    shot = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}}
+    result = {
+        "role": "tool",
+        "tool_call_id": first["tool_calls"][0]["id"],
+        "name": "terminal",
+        "content": [{"type": "text", "text": "home-desktop.jpg"}, shot],
+    }
+    await bridge.complete(body([*START, first, result]))
+    assert backend.blocks[-1][-1] == {"type": "image", "mimeType": "image/jpeg", "data": "/9j/4AAQ"}
+    assert "/9j/4AAQ" not in backend.prompts[-1][1]  # the transcript text never holds image data

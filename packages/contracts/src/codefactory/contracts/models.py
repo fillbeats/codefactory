@@ -26,10 +26,15 @@ from pydantic import (
     model_validator,
 )
 
-CONTRACT_VERSION = "1.7.0"
+CONTRACT_VERSION = "1.8.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
+PREVIEWS_MAX = 8
+PREVIEWS_ARTIFACT_DIR = "previews"
+"""The task's screenshots among its artifacts: ``previews/<name>`` (1.8.0)."""
+PREVIEWS_DIR = "/workspace/.cf-previews"
+"""Where cf-preview saves screenshots in the sandbox: outside the repository, never part of the change (1.8.0)."""
 
 HIDDEN_CHECKS_DIRNAME = ".cf-hidden"
 """Directory inside the workdir where ``TaskSpec.hidden_checks_dir`` is staged for the check stage."""
@@ -261,6 +266,11 @@ class ModelRef(_Input):
     output_cost_per_mtok: float | None = Field(
         default=None, ge=0, description="USD per million output tokens. None means unknown."
     )
+    vision: bool = Field(
+        default=False,
+        description="The model reads images (1.8.0): screenshots the agent takes of the UI it builds (cf-preview) "
+        "reach it. Off for models that only read text; LiteLLM does not know the gateway's model names.",
+    )
 
 
 class AgentProfile(_Input):
@@ -480,6 +490,12 @@ class RunResult(_Value):
     artifacts_path: str = Field(description="Where the run's artifacts are stored.")
     delivery: DeliveryResult | None = Field(
         default=None, description="The committed change, when the task asked for delivery and the run succeeded."
+    )
+    previews: list[str] = Field(
+        default_factory=lambda: [],
+        max_length=PREVIEWS_MAX,
+        description="Screenshots of the UI the agent took last (1.8.0), as artifact names under previews/: what the "
+        "user sees with the task.",
     )
 
     @model_validator(mode="after")

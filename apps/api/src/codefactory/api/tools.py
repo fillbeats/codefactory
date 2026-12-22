@@ -8,9 +8,13 @@ the same as an id that does not exist.
 
 from __future__ import annotations
 
+import asyncio
+import base64
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+from typing import Protocol
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
@@ -18,13 +22,22 @@ from pydantic import BaseModel, ValidationError
 
 from codefactory.api import cards
 from codefactory.api.signing import SignatureError, tool_message, verify
-from codefactory.contracts import Delivery, GitHubRepoSource, TaskEventKind, TaskRecord, TaskSpec, TaskStatus
+from codefactory.contracts import (
+    PREVIEWS_ARTIFACT_DIR,
+    Delivery,
+    GitHubRepoSource,
+    TaskEventKind,
+    TaskRecord,
+    TaskSpec,
+    TaskStatus,
+)
 from codefactory.contracts.tools import (
     SIGNATURE_HEADER,
     TIMESTAMP_HEADER,
     TOOL_INPUTS,
     CreateTaskInput,
     ExplainCodeInput,
+    GetPreviewInput,
     GetTaskInput,
     ListTasksInput,
     ResumeTaskInput,
@@ -67,12 +80,34 @@ def _input_errors(error: ValidationError) -> str:
 ANSWER_REUSE_SECONDS = 30 * 60
 
 
+class PreviewReader(Protocol):
+    async def read_bytes(self, task_id: str, name: str) -> bytes: ...
+
+
+class ArtifactFiles:
+    """Reads a run's artifacts from the worker's artifacts folder (``<root>/<task id>/<name>``), the layout the
+    runner's LocalArtifactStore writes. The API never imports the runner, so it reads the files itself."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+
+    async def read_bytes(self, task_id: str, name: str) -> bytes:
+        if not task_id or "/" in task_id or "\\" in task_id or task_id in (".", ".."):
+            raise ValueError("invalid task id")
+        base = (self._root / task_id).resolve()
+        path = (base / name).resolve()
+        if not path.is_relative_to(base):
+            raise ValueError("artifact name escapes the task directory")
+        return await asyncio.to_thread(path.read_bytes)
+
+
 @dataclass(frozen=True, slots=True)
 class ToolContext:
     store: TaskStore
     git_url: str
     profile: str = "default"
     clock: Clock | None = None
+    artifacts: PreviewReader | None = None  # where the runs' screenshots are (1.8.0)
 
     def success(self, record: TaskRecord, summary: str | None = None) -> ToolSuccess:
         return ToolSuccess(
@@ -309,6 +344,32 @@ async def resume_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
     return ctx.success(record)
 
 
+PREVIEW_MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png"}
+
+
+async def get_preview(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    """One screenshot of the user's own task, for Superfill to show (never offered to the model)."""
+    if not isinstance(payload, GetPreviewInput):
+        raise TypeError("get_preview needs GetPreviewInput")
+    record = await ctx.own_task(payload.task_id, request.user.id)
+    if record is None:
+        return _not_found()
+    if payload.name not in cards.previews(record) or ctx.artifacts is None:
+        return ToolFailure(code="preview_not_found", message="That task has no such screenshot.")
+    try:
+        data = await ctx.artifacts.read_bytes(record.id, f"{PREVIEWS_ARTIFACT_DIR}/{payload.name}")
+    except (OSError, ValueError):
+        return ToolFailure(code="preview_not_found", message="That screenshot is no longer stored.")
+    return ToolSuccess(
+        data={
+            "name": payload.name,
+            "mime": PREVIEW_MIME[payload.name.rsplit(".", 1)[1].lower()],
+            "base64": base64.b64encode(data).decode("ascii"),
+        },
+        summary=f"Screenshot {payload.name}.",
+    )
+
+
 HANDLERS: dict[str, Handler] = {
     "create_task": create_task,
     "explain_code": explain_code,
@@ -317,15 +378,24 @@ HANDLERS: dict[str, Handler] = {
     "approve_task": approve_task,
     "cancel_task": cancel_task,
     "resume_task": resume_task,
+    "get_preview": get_preview,
 }
 
 
 # ---------------------------------------------------------------------------------------------------------------- route
 
 
-def tools_router(*, store: TaskStore, secret: str, git_url: str, clock: Clock, profile: str = "default") -> APIRouter:
+def tools_router(
+    *,
+    store: TaskStore,
+    secret: str,
+    git_url: str,
+    clock: Clock,
+    profile: str = "default",
+    artifacts: PreviewReader | None = None,
+) -> APIRouter:
     router = APIRouter()
-    ctx = ToolContext(store=store, git_url=git_url, profile=profile, clock=clock)
+    ctx = ToolContext(store=store, git_url=git_url, profile=profile, clock=clock, artifacts=artifacts)
 
     @router.post("/tools/{tool_name}", response_model=None)
     async def call_tool(tool_name: str, request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]

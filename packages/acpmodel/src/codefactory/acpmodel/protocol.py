@@ -57,8 +57,15 @@ class ParsedReply:
     notes: list[str] = field(default_factory=lambda: [])
 
 
+# Where an image was in a message's content: the bridge puts the image itself there (``prompt_blocks``) when the agent
+# takes images, else a note. A control character, so it never collides with text the model or a tool wrote.
+IMAGE_MARK = "\x00image\x00"
+MAX_IMAGES_PER_PROMPT = 3  # only the newest screenshots go to the model: every request carries the whole history
+_DATA_URL = re.compile(r"^data:(image/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$")
+
+
 def _text(content: object) -> str:
-    """The text of an OpenAI message ``content``: a string, or a list of parts (images are left out)."""
+    """The text of an OpenAI message ``content``: a string, or a list of parts (an image becomes IMAGE_MARK)."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -71,7 +78,7 @@ def _text(content: object) -> str:
                 if item.get("type") == "text":
                     parts.append(str(item.get("text", "")))
                 elif item.get("type") in ("image_url", "image"):
-                    parts.append("[image omitted]")
+                    parts.append(IMAGE_MARK)
             elif isinstance(part, str):
                 parts.append(part)
         return "\n".join(parts)
@@ -123,6 +130,62 @@ def render(message: dict[str, Any]) -> str:
             blocks.append(f'<tool_call>\n{{"name": {json.dumps(name)}, "arguments": {args}}}\n</tool_call>')
         return "[assistant]\n" + "\n".join(blocks)
     return f"[{role}]\n{text}"
+
+
+def images_of(messages: list[dict[str, Any]]) -> list[tuple[str, str] | None]:
+    """The images in these messages, in the order their IMAGE_MARKs appear in ``render``: ``(mime type, base64)``, or
+    None for one that is not an inline data URL (a remote URL is never fetched)."""
+    out: list[tuple[str, str] | None] = []
+    for message in messages:
+        if message.get("role") in ("system", "developer"):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in cast(list[object], content):
+            if not isinstance(part, dict):
+                continue
+            item = cast(dict[str, Any], part)
+            if item.get("type") not in ("image_url", "image"):
+                continue
+            raw = item.get("image_url")
+            url = cast(dict[str, Any], raw).get("url") if isinstance(raw, dict) else raw
+            found = _DATA_URL.match(url.strip()) if isinstance(url, str) else None
+            out.append((found.group(1), re.sub(r"\s+", "", found.group(2))) if found else None)
+    return out
+
+
+def prompt_blocks(
+    text: str, images: list[tuple[str, str] | None], *, accepts_images: bool, max_images: int = MAX_IMAGES_PER_PROMPT
+) -> list[dict[str, Any]]:
+    """ACP prompt content: the text with each IMAGE_MARK replaced by its image (the newest ``max_images`` when the
+    agent accepts images) or by a short note."""
+    pieces = text.split(IMAGE_MARK)
+    if len(pieces) - 1 != len(images):  # should not happen; never send a wrong image
+        images = [None] * (len(pieces) - 1)
+    keep = {i for i, img in enumerate(images) if img is not None} if accepts_images else set[int]()
+    keep = set(sorted(keep)[-max_images:]) if keep else keep
+    blocks: list[dict[str, Any]] = []
+    buffer = pieces[0]
+    for i, image in enumerate(images):
+        if i in keep and image is not None:
+            if buffer.strip():
+                blocks.append({"type": "text", "text": buffer})
+            blocks.append({"type": "image", "mimeType": image[0], "data": image[1]})
+            buffer = ""
+        else:
+            buffer += (
+                "[image omitted: an earlier screenshot]" if image is not None and accepts_images else "[image omitted]"
+            )
+        buffer += pieces[i + 1]
+    if buffer.strip() or not blocks:
+        blocks.append({"type": "text", "text": buffer})
+    return blocks
+
+
+def plain(text: str) -> str:
+    """Prompt text for logs and transcripts: image marks as a short note."""
+    return text.replace(IMAGE_MARK, "[image]")
 
 
 def render_all(messages: list[dict[str, Any]]) -> str:

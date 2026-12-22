@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from fastapi import FastAPI, Request, Response
 
 from codefactory.api.ops import ops_router
-from codefactory.api.tools import tools_router
+from codefactory.api.tools import ArtifactFiles, tools_router
 from codefactory.api.v1 import StreamSettings, v1_router
 from codefactory.contracts import CONTRACT_VERSION
 from codefactory.core import Clock, ConfigError, Settings, SystemClock, get_logger
@@ -42,6 +42,7 @@ def create_app(
             git_url=settings.github_git_url,
             clock=used_clock,
             profile=settings.default_profile,
+            artifacts=ArtifactFiles(settings.artifacts_dir),
         )
     )
     app.include_router(v1_router(store=store, secret=secret, clock=used_clock, stream=stream or StreamSettings()))

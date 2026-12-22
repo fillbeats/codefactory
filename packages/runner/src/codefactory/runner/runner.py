@@ -32,6 +32,9 @@ from codefactory.agent import (
 )
 from codefactory.contracts import (
     HIDDEN_CHECKS_DIRNAME,
+    PREVIEWS_ARTIFACT_DIR,
+    PREVIEWS_DIR,
+    PREVIEWS_MAX,
     AgentProfile,
     CheckResult,
     DeliveryResult,
@@ -85,6 +88,7 @@ CANCEL_GRACE_S = 30.0
 EVENT_DRAIN_S = 10.0
 SANDBOX_LOG_TAIL = 500
 BUNDLE_ARTIFACT = "delivery.bundle"
+PREVIEW_MAX_BYTES = 3 * 1024 * 1024
 DIFF_ARTIFACT = "diff.patch"  # the agent's change, saved even when a run stops early (resume_from reads it)
 
 T = TypeVar("T")
@@ -128,6 +132,7 @@ class _RunState:
     commit: DeliveryResult | None = None
     """The committed change (``pushed=False``), set right after the diff when delivery was asked for."""
     delivery: DeliveryResult | None = None
+    previews: list[str] = dataclasses.field(default_factory=lambda: [])  # screenshot artifact names (1.8.0)
     """Set once the bundle is saved, only for a run that succeeded."""
     model_granted: bool = False  # a model grant may exist; clean-up revokes it
     model_endpoint: ModelEndpoint | None = None
@@ -319,6 +324,7 @@ class TaskRunner:
             await self._run_agent(spec, state, emitter, cancel, limits, profile)
             # The agent is done: its model token ends now, before the checks run (agent-written code runs there).
             await self._revoke_model(spec, state)
+            state.previews = await self._collect_previews(spec, state.opened.workspace)
             if state.expects_answer:
                 # A question: the answer is the result. No change is collected, checked or delivered.
                 return
@@ -441,6 +447,28 @@ class TaskRunner:
         if not parts:
             return ""
         return "It failed because these checks failed after it finished. Make them pass:\n" + "\n".join(parts)
+
+    async def _collect_previews(self, spec: TaskSpec, ws: AgentWorkspace) -> list[str]:
+        """The screenshots the agent took last of the UI it built (cf-preview), kept with the task so the user sees
+        them. Never fails the run: previews are a view of the work, not part of it."""
+        try:
+            listed = await ws.execute(
+                f"ls -1t {PREVIEWS_DIR} 2>/dev/null | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]{{0,99}}\\.(jpg|jpeg|png)$' "
+                f"| head -n {PREVIEWS_MAX}",
+                timeout_s=30,
+            )
+            names = [n.strip() for n in listed.stdout.splitlines() if n.strip()]
+            kept: list[str] = []
+            for name in names:
+                data = await ws.download(f"{PREVIEWS_DIR}/{name}")
+                if not data or len(data) > PREVIEW_MAX_BYTES or not data.startswith((b"\xff\xd8", b"\x89PNG")):
+                    continue
+                await self._artifacts.write_bytes(spec.id, f"{PREVIEWS_ARTIFACT_DIR}/{name}", data)
+                kept.append(name)
+            return sorted(kept)
+        except Exception as error:
+            log.warning("previews_not_collected", error=type(error).__name__)
+            return []
 
     async def _commit(self, spec: TaskSpec, baseline: RepoBaseline, ws: AgentWorkspace) -> DeliveryResult:
         delivery = spec.delivery
@@ -662,6 +690,7 @@ class TaskRunner:
             error=error,
             artifacts_path=self._artifacts.location(spec.id),
             delivery=state.delivery if status is TaskStatus.succeeded else None,
+            previews=state.previews,
         )
 
     @staticmethod
