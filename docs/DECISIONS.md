@@ -309,3 +309,16 @@ with hidden tests in a throwaway container) found these. Each fix has a test tha
 Not changed (low impact, noted): local sources skip folders named like build output at any depth (`src/build/`),
 and a requeue after a lost lease starts fresh instead of from the saved diff. A check killed by the agent-server's
 own timeout reports `exit -1` instead of "timed out".
+
+## D-22. The agent can report unfinished work: `INCOMPLETE:` (2026-12-23)
+
+Harness eval P5 (4-step limit, a seven-file task): on its last step the agent called finish with "npm test fails and
+npm run build did not run". A finish was always taken as done, so with no checks configured the change was committed
+and offered for push. Unfinished work at the step limit was already handled (D-20 F1). An agent that knows it isn't
+done had no way to say so, except to ask a `QUESTION:`.
+
+- The prompt asks for a finish message starting with `INCOMPLETE:` when the change could not be completed or its
+  tests or build still fail.
+- The runner treats it like unfinished work at the step limit (`unfinished_by_agent`). Nothing is committed,
+  checked or delivered. The task fails with `incomplete`, it is resumable from the saved diff, and the agent's
+  report, without the prefix, is the summary. Questions about the code are unchanged.

@@ -489,3 +489,25 @@ async def test_the_saved_diff_keeps_the_agents_code_and_still_hides_tokens(tmp_p
     assert "+  const key = String(code).trim().toUpperCase();" in patch
     assert "+  const apiKey = process.env.SHOP_API_KEY;" in patch
     assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in patch  # a real token shape is still replaced
+
+
+async def test_a_change_the_agent_reports_as_incomplete_is_not_delivered_and_can_be_resumed(tmp_path: Path) -> None:
+    """Harness eval P5: on its last step the agent called finish saying "npm test fails and npm run build did not
+    run", and with no checks configured the change was committed and offered for push."""
+    summary = "INCOMPLETE: the keys are wired, but npm test fails (memory.test.mjs) and the build did not run."
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary=summary))
+    s = spec()
+    result = await rig.runner.run(s)
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "incomplete"
+    assert result.delivery is None and result.checks == []
+    assert result.summary is not None and result.summary.startswith("the keys are wired")
+    assert result.diff_stats is not None and result.diff_stats.files == ["HELLO.md"]  # saved for a resume
+    assert "+hello" in (rig.artifacts_root / s.id / "diff.patch").read_text()
+    assert "INCOMPLETE:" in rig.engine.sessions[0].prompts[0]  # the agent is told how to say so
+
+
+async def test_incomplete_in_an_answer_is_just_text(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary="INCOMPLETE: docs are thin, here is what I found"))
+    result = await rig.runner.run(spec(checks=[]).model_copy(update={"expect": "answer"}))
+    assert result.status is TaskStatus.succeeded

@@ -543,7 +543,10 @@ class TaskRunner:
                 except TimeoutError:
                     log.warning("agent_did_not_stop_in_time")
             if waiter.done() and not waiter.cancelled():
-                state.outcome = unfinished_at_step_limit(waiter.result(), expects_answer=state.expects_answer)
+                state.outcome = unfinished_by_agent(
+                    unfinished_at_step_limit(waiter.result(), expects_answer=state.expects_answer),
+                    expects_answer=state.expects_answer,
+                )
         finally:
             state.agent_ended_at = self._clock.monotonic()
             stop.cancel()
@@ -741,6 +744,32 @@ def unfinished_at_step_limit(outcome: AgentOutcome, *, expects_answer: bool) -> 
         outcome,
         kind=OutcomeKind.max_iterations,
         error=ErrorInfo(code="max_iterations", message=STEP_LIMIT_UNFINISHED),
+    )
+
+
+INCOMPLETE = "incomplete"
+INCOMPLETE_PREFIX = "INCOMPLETE:"
+
+
+def unfinished_by_agent(outcome: AgentOutcome, *, expects_answer: bool) -> AgentOutcome:
+    """A change the agent itself reports as not done (its finish message starts with ``INCOMPLETE:``) is handled
+    like unfinished work at the step limit: not committed, checked or delivered, failed with ``incomplete``,
+    resumable from the saved diff, the agent's report kept as the summary. Harness eval P5: on its last step the agent
+    called finish with "npm test fails and npm run build did not run", and the change was offered for push."""
+    if expects_answer or outcome.kind is not OutcomeKind.finished:
+        return outcome
+    text = (outcome.summary or "").strip()
+    if not text.upper().startswith(INCOMPLETE_PREFIX):
+        return outcome
+    reason = text[len(INCOMPLETE_PREFIX) :].strip()
+    return dataclasses.replace(
+        outcome,
+        kind=OutcomeKind.max_iterations,
+        summary=reason or text,
+        error=ErrorInfo(
+            code=INCOMPLETE,
+            message="The agent reported the work as not finished. The work so far is saved and can be resumed.",
+        ),
     )
 
 

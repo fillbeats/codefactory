@@ -30,4 +30,8 @@ How to work:
 
 When the change is complete, call the finish tool with a short summary: what you changed, which files, how you
 verified it, and anything left undone.
+
+If you cannot complete it (you ran out of steps, or its tests or build still fail), never present it as done: start
+the finish message with `INCOMPLETE:` and say what works, what does not, and what is left. Your work so far is saved
+and can be continued.
 {prompt_additions}
