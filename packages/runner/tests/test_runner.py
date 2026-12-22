@@ -532,6 +532,28 @@ async def test_the_agents_last_screenshots_are_kept_with_the_task(tmp_path: Path
     assert "cf-preview http://localhost:3000" in rig.engine.sessions[0].prompts[0]
 
 
+async def write_hello_and_awkward_previews(ws: AgentWorkspace) -> None:
+    await write_hello(ws)
+    await ws.upload(b"\xff\xd8\xff\xe0desktop", "/workspace/.cf-previews/home-desktop.jpg")
+    await ws.upload(b"\xff\xd8\xff\xe0secret", "/workspace/outside.jpg")
+    result = await ws.execute(
+        "cd /workspace/.cf-previews && sleep 0.05 && mkdir dir.png && ln -s ../outside.jpg link.jpg && "
+        "printf '\\377\\330\\377' > big.jpg && head -c 3145728 /dev/zero >> big.jpg"
+    )
+    assert result.exit_code == 0, result.stderr
+
+
+async def test_one_odd_entry_does_not_lose_the_screenshots(tmp_path: Path) -> None:
+    """Review of D-24: a directory named x.png made the download raise and every preview was lost; a symlink was
+    followed out of the folder; a huge file was downloaded whole before the size check."""
+    rig = make_rig(
+        tmp_path, Script(events=AGENT_EVENTS, act=write_hello_and_awkward_previews, summary="Added HELLO.md")
+    )
+    result = await rig.runner.run(spec())
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.previews == ["home-desktop.jpg"]
+
+
 async def test_a_task_without_screenshots_has_none(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
     assert (await rig.runner.run(spec())).previews == []

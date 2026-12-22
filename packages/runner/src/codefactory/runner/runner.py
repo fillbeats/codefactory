@@ -454,23 +454,30 @@ class TaskRunner:
         """The screenshots the agent took last of the UI it built (cf-preview), kept with the task so the user sees
         them. Never fails the run: previews are a view of the work, not part of it."""
         try:
+            # Chosen in the sandbox: only regular files (not a symlink out of the folder, not a directory) within the
+            # size limit, newest first, so nothing big is ever copied out.
             listed = await ws.execute(
-                f"ls -1t {PREVIEWS_DIR} 2>/dev/null | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]{{0,99}}\\.(jpg|jpeg|png)$' "
-                f"| head -n {PREVIEWS_MAX}",
+                f"cd {PREVIEWS_DIR} 2>/dev/null && ls -1t "
+                "| grep -E '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\\.(jpg|jpeg|png)$' "
+                f'| while IFS= read -r n; do [ -f "$n" ] && [ ! -L "$n" ] '
+                f'&& [ "$(wc -c < "$n")" -le {PREVIEW_MAX_BYTES} ] && echo "$n"; done | head -n {PREVIEWS_MAX}',
                 timeout_s=30,
             )
             names = [n.strip() for n in listed.stdout.splitlines() if n.strip()]
-            kept: list[str] = []
-            for name in names:
+        except Exception as error:
+            log.warning("previews_not_collected", error=type(error).__name__)
+            return []
+        kept: list[str] = []
+        for name in names:
+            try:  # one file going wrong costs that file, not the others
                 data = await ws.download(f"{PREVIEWS_DIR}/{name}")
                 if not data or len(data) > PREVIEW_MAX_BYTES or not data.startswith((b"\xff\xd8", b"\x89PNG")):
                     continue
                 await self._artifacts.write_bytes(spec.id, f"{PREVIEWS_ARTIFACT_DIR}/{name}", data)
                 kept.append(name)
-            return sorted(kept)
-        except Exception as error:
-            log.warning("previews_not_collected", error=type(error).__name__)
-            return []
+            except Exception as error:
+                log.warning("preview_not_collected", error=type(error).__name__)
+        return sorted(kept)
 
     async def _commit(self, spec: TaskSpec, baseline: RepoBaseline, ws: AgentWorkspace) -> DeliveryResult:
         delivery = spec.delivery

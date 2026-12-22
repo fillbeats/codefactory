@@ -444,3 +444,17 @@ and rebuilt with 3 images.
 
 Tests: `packages/acpmodel/tests/test_protocol.py` (7 new cases failed before). A running bridge keeps its old code
 until it is restarted.
+
+## D-29. Previews are chosen in the sandbox, one file at a time (2026-12-24)
+
+The review of D-24 found that collecting the agent's screenshots listed `.cf-previews` by name and downloaded each
+entry before checking it. A directory named `x.png` made the download raise, and the outer handler then dropped
+**every** preview. A symlink (`link.jpg` → a file elsewhere in the sandbox; repository content is untrusted) was
+followed out of the folder. A huge file was copied to the worker whole before the 3 MB check.
+
+- The sandbox picks the candidates: only regular files, not symlinks, at most 3 MB, newest first, at most 8.
+- Each file is downloaded on its own. One failure costs that file, not the others. Collecting previews still never
+  fails a run.
+
+Test: `test_runner.py::test_one_odd_entry_does_not_lose_the_screenshots` (failed before: `IsADirectoryError`, no
+previews).
