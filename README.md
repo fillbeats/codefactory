@@ -20,7 +20,8 @@ Turning on the whole product (API, worker, Superfill, GitHub App, Vizhi): [`docs
 Without Vizhi, Claude can be the model through the Agent Client Protocol: start `scripts/acp_bridge.sh` and use
 `--profile claude-acp` (see D-19 in DECISIONS.md and `packages/acpmodel`). Without a Claude account, OpenCode's free
 models work the same way: `CF_ACP_AGENT="opencode acp" scripts/acp_bridge.sh --port 8792` and `--profile
-opencode-acp` (D-23; OpenCode is started locked down, and free models have a usage limit).
+opencode-acp` (D-23; OpenCode is started locked down, and free models have a usage limit: the bridge answers 429
+with `Retry-After`, and `cf doctor` says how long to wait, D-30).
 Deployment: [`deploy/README.md`](deploy/README.md).
 
 ## Setup
