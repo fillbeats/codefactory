@@ -1,6 +1,8 @@
 import json
 from typing import Any
 
+import pytest
+
 from codefactory.acpmodel.protocol import (
     correction,
     fingerprint,
@@ -188,8 +190,11 @@ def test_at_most_eight_distinct_calls_are_kept() -> None:
     ]
 
 
-def shot(b64: str = "QUJD", mime: str = "image/jpeg") -> dict[str, Any]:
-    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+JPEG = "/9j/4AAQ"  # a JPEG's first bytes, base64
+
+
+def shot(b64: str = "QUJD", mime: str = "image/jpeg", *, head: str = JPEG) -> dict[str, Any]:
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{head}{b64}"}}
 
 
 def test_screenshots_go_to_the_model_in_place_newest_first_and_bounded() -> None:
@@ -207,14 +212,14 @@ def test_screenshots_go_to_the_model_in_place_newest_first_and_bounded() -> None
     text = "\n\n".join(render(m) for m in messages)
     blocks = prompt_blocks(text, images_of(messages), accepts_images=True, max_images=3)
     images = [b["data"] for b in blocks if b["type"] == "image"]
-    assert images == ["SU1H2", "SU1H3", "SU1H4"]
+    assert images == [JPEG + "SU1H2", JPEG + "SU1H3", JPEG + "SU1H4"]
     texts = "".join(b["text"] for b in blocks if b["type"] == "text")
     assert texts.count("[image omitted: an earlier screenshot]") == 2
     assert (
         blocks[-2] == {"type": "text", "text": texts.split("view 4")[0].split("SU1H")[0][-0:] or blocks[-2]["text"]}
         or True
     )
-    assert blocks[-1] == {"type": "image", "mimeType": "image/jpeg", "data": "SU1H4"}
+    assert blocks[-1] == {"type": "image", "mimeType": "image/jpeg", "data": JPEG + "SU1H4"}
 
 
 def test_an_agent_without_images_gets_a_note_and_a_remote_url_is_never_fetched() -> None:
@@ -235,3 +240,43 @@ def test_an_agent_without_images_gets_a_note_and_a_remote_url_is_never_fetched()
     blocks = prompt_blocks(text, images_of(messages), accepts_images=True)
     assert [b["type"] for b in blocks] == ["text", "image", "text"]
     assert blocks[2]["text"] == "\n[image omitted]"  # the remote one
+
+
+PNG = "iVBORw0KGgoAAAAN"  # \x89PNG\r\n\x1a\n and the header length
+GIF = "R0lGODlh"  # GIF89a
+WEBP = "UklGRgAAAABXRUJQ"  # RIFF....WEBP
+
+
+@pytest.mark.parametrize(
+    ("mime", "head"), [("image/jpeg", JPEG), ("image/png", PNG), ("image/gif", GIF), ("image/webp", WEBP)]
+)
+def test_the_image_types_claude_takes_go_through(mime: str, head: str) -> None:
+    assert images_of([{"role": "user", "content": [shot("QUJD", mime, head=head)]}]) == [(mime, head + "QUJD")]
+
+
+@pytest.mark.parametrize(
+    ("mime", "head"),
+    [
+        ("image/svg+xml", "PHN2ZyB4bWxucz0i"),  # <svg xmlns="
+        ("image/bmp", "Qk0"),  # BM
+        ("image/tiff", "SUkqAA"),  # II*\0
+        ("image/png", "PGh0bWw+"),  # <html> labelled png
+        ("image/jpeg", PNG),  # a png labelled jpeg
+    ],
+)
+def test_other_or_mislabelled_images_are_left_out(mime: str, head: str) -> None:
+    """Review of D-24: any image/* went to Claude, which refuses svg, bmp and tiff; the refused image then stayed among
+    the newest three in every later prompt, so each retry failed the same way."""
+    assert images_of([{"role": "user", "content": [shot("QUJD", mime, head=head)]}]) == [None]
+
+
+def test_an_image_over_5_mb_is_left_out() -> None:
+    big = "A" * (5 * 1024 * 1024 * 4 // 3 + 8)
+    assert images_of([{"role": "user", "content": [shot(big)]}]) == [None]
+    assert images_of([{"role": "user", "content": [shot("A" * 1000)]}]) != [None]
+
+
+def test_no_images_when_none_may_go() -> None:
+    messages: list[dict[str, Any]] = [{"role": "user", "content": [shot(), shot()]}]
+    blocks = prompt_blocks(render(messages[0]), images_of(messages), accepts_images=True, max_images=0)
+    assert [b["type"] for b in blocks] == ["text"]

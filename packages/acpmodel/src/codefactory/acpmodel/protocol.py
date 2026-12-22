@@ -7,10 +7,13 @@ history messages into prompt text, and parses the reply's ``<tool_call>`` blocks
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -62,6 +65,27 @@ class ParsedReply:
 IMAGE_MARK = "\x00image\x00"
 MAX_IMAGES_PER_PROMPT = 3  # only the newest screenshots go to the model: every request carries the whole history
 _DATA_URL = re.compile(r"^data:(image/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$")
+# What Claude takes: these four types, at most 5 MB each. Anything else is refused by the API, and a refused image
+# stays among the newest in every later prompt, so it is left out here (the model gets "[image omitted]").
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_IMAGE_SIGNATURES: dict[str, Callable[[bytes], bool]] = {
+    "image/jpeg": lambda head: head.startswith(b"\xff\xd8\xff"),
+    "image/png": lambda head: head.startswith(b"\x89PNG\r\n\x1a\n"),
+    "image/gif": lambda head: head.startswith((b"GIF87a", b"GIF89a")),
+    "image/webp": lambda head: head[:4] == b"RIFF" and head[8:12] == b"WEBP",
+}
+
+
+def _usable_image(mime: str, data: str) -> bool:
+    """An image Claude takes: a supported type whose first bytes say so, at most MAX_IMAGE_BYTES decoded."""
+    looks_right = _IMAGE_SIGNATURES.get(mime)
+    if looks_right is None or len(data) * 3 // 4 > MAX_IMAGE_BYTES:
+        return False
+    try:
+        head = base64.b64decode(data[: min(16, len(data) - len(data) % 4)], validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    return looks_right(head)
 
 
 def _text(content: object) -> str:
@@ -134,7 +158,8 @@ def render(message: dict[str, Any]) -> str:
 
 def images_of(messages: list[dict[str, Any]]) -> list[tuple[str, str] | None]:
     """The images in these messages, in the order their IMAGE_MARKs appear in ``render``: ``(mime type, base64)``, or
-    None for one that is not an inline data URL (a remote URL is never fetched)."""
+    None for one that is not an inline data URL (a remote URL is never fetched) or not one Claude takes (a jpeg,
+    png, gif or webp whose bytes match, at most 5 MB)."""
     out: list[tuple[str, str] | None] = []
     for message in messages:
         if message.get("role") in ("system", "developer"):
@@ -151,7 +176,8 @@ def images_of(messages: list[dict[str, Any]]) -> list[tuple[str, str] | None]:
             raw = item.get("image_url")
             url = cast(dict[str, Any], raw).get("url") if isinstance(raw, dict) else raw
             found = _DATA_URL.match(url.strip()) if isinstance(url, str) else None
-            out.append((found.group(1), re.sub(r"\s+", "", found.group(2))) if found else None)
+            data = re.sub(r"\s+", "", found.group(2)) if found else ""
+            out.append((found.group(1), data) if found and _usable_image(found.group(1), data) else None)
     return out
 
 
@@ -164,7 +190,7 @@ def prompt_blocks(
     if len(pieces) - 1 != len(images):  # should not happen; never send a wrong image
         images = [None] * (len(pieces) - 1)
     keep = {i for i, img in enumerate(images) if img is not None} if accepts_images else set[int]()
-    keep = set(sorted(keep)[-max_images:]) if keep else keep
+    keep = set(sorted(keep)[-max_images:]) if keep and max_images > 0 else set[int]()
     blocks: list[dict[str, Any]] = []
     buffer = pieces[0]
     for i, image in enumerate(images):

@@ -425,3 +425,22 @@ save as `home-*`. Use `--name`.
 
 Tests: `packages/sandbox/tests/test_preview_docker.py` (docker). On the image before this change, 2 of its 5 tests
 failed (the favicon test and `--only tablet`). The sandbox image must be rebuilt (`sandbox-image/build.sh`).
+
+## D-28. The bridge sends only images Claude takes (2026-12-24)
+
+The review of D-24 found that the bridge passed any `image/*` data URL of any size. Claude refuses svg, bmp and
+tiff, and images over 5 MB. The SDK's file editor views `.bmp` files and reads images with no size limit. A refused
+image stayed among the newest three in every rebuilt prompt, so each retry failed the same way until three newer
+images arrived.
+
+- `images_of` keeps an image only if it is jpeg, png, gif or webp, its first bytes match its declared type (a
+  mislabelled file is left out), and it is at most 5 MB decoded. Anything else becomes `[image omitted]` at its
+  place, as a remote URL already did.
+- `max_images=0` sends no image (`sorted(...)[-0:]` used to keep all of them).
+
+Not changed: the 3-per-prompt cap does not bound what a continued Claude session has already seen. Past 20 images,
+the API wants each image at most 2000 px, and full-page shots are 1440×6000. If that happens, the session is dropped
+and rebuilt with 3 images.
+
+Tests: `packages/acpmodel/tests/test_protocol.py` (7 new cases failed before). A running bridge keeps its old code
+until it is restarted.
