@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import re
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -749,14 +750,19 @@ QUESTION_PREFIX = "QUESTION:"
 QUESTION_MAX_CHARS = 1000
 
 
+def _after_marker(text: str | None, prefix: str) -> str | None:
+    """What follows a finish marker such as ``INCOMPLETE:`` at the start of ``text``, else None. Any case, and the
+    markdown models put around it (``**INCOMPLETE:**``, `` `INCOMPLETE:` ``, ``## INCOMPLETE:``, ``INCOMPLETE :``)."""
+    word = re.escape(prefix.rstrip(":"))
+    found = re.match(rf"[\s>#*_`]*{word}[\s*_`]*:[\s*_`]*", text or "", re.IGNORECASE)
+    return None if found is None else (text or "")[found.end() :].strip()
+
+
 def question_for_user(outcome: AgentOutcome) -> str | None:
     """The agent's question when it finished by asking the user (its summary starts with ``QUESTION:``), else None."""
     if not outcome.agent_finished:
         return None
-    text = (outcome.summary or "").strip()
-    if not text.upper().startswith(QUESTION_PREFIX):
-        return None
-    return text[len(QUESTION_PREFIX) :].strip() or None
+    return _after_marker(outcome.summary, QUESTION_PREFIX) or None
 
 
 STEP_LIMIT_UNFINISHED = (
@@ -788,14 +794,13 @@ def unfinished_by_agent(outcome: AgentOutcome, *, expects_answer: bool) -> Agent
     called finish with "npm test fails and npm run build did not run", and the change was offered for push."""
     if expects_answer or outcome.kind is not OutcomeKind.finished:
         return outcome
-    text = (outcome.summary or "").strip()
-    if not text.upper().startswith(INCOMPLETE_PREFIX):
+    reason = _after_marker(outcome.summary, INCOMPLETE_PREFIX)
+    if reason is None:
         return outcome
-    reason = text[len(INCOMPLETE_PREFIX) :].strip()
     return dataclasses.replace(
         outcome,
         kind=OutcomeKind.max_iterations,
-        summary=reason or text,
+        summary=reason or (outcome.summary or "").strip(),
         error=ErrorInfo(
             code=INCOMPLETE,
             message="The agent reported the work as not finished. The work so far is saved and can be resumed.",

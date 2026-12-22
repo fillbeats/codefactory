@@ -390,3 +390,16 @@ the resumed code was broken. Delivered pull requests were never affected; they c
 
 Tests: `packages/core/tests/test_redact_patch.py`; `test_resume.py::test_saved_work_next_to_prose_about_tokens_still_applies`
 (on the old code the same patch fails `git apply` and `--3way`: "patch failed: auth.py:1").
+
+## D-26. Finish markers are found with markdown around them (2026-12-24)
+
+The review of D-22 found that `INCOMPLETE:` and `QUESTION:` were matched with `startswith` on the upper-cased
+summary. So `**INCOMPLETE:** npm test fails`, `` `INCOMPLETE:` … `` (task.md itself shows the marker in backticks)
+and `## INCOMPLETE: …` were taken as a finished change: committed, checked and offered for push, which is exactly
+what D-22 was meant to stop. The same applied to `QUESTION:`.
+
+- A marker is found at the start of the finish message, in any case, with the markdown that models put around it
+  (`*`, `_`, `` ` ``, `#`, `>`), and with spaces before the colon (`**INCOMPLETE**:`). It must still come first and
+  have its colon, so "Incomplete orders are now cancelled" or "Done. INCOMPLETE: …" are not markers.
+
+Tests: `packages/runner/tests/test_finish_markers.py` (12 of its 22 cases failed before).
