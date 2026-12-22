@@ -480,3 +480,21 @@ ignore the update". A tool call that OpenCode started while no prompt was runnin
 cancelled (`session/cancel`) and logged as a warning. The lockdown config stays the real protection: cancelling is
 asynchronous, so a tool may already have run. Test: `test_client.py::test_a_tool_call_between_prompts_is_cancelled_too`
 (failed before).
+
+## D-32. A sandbox whose port Docker never shows is replaced once (2026-12-24)
+
+Final harness run, P4: `create_task` failed with `sandbox_create_failed` ("Docker did not publish the sandbox's
+port"), while the sandboxes before and after it started in under 5 s. Docker Desktop's log shows the container was
+created and started at once, but each inspect then took about 3 s and never showed the published port. About 30
+large downloads (other tasks' `npm ci`) were in flight through Docker Desktop's network forwarder. `_read_url` counted
+20 attempts, meant as 2 s, which took 62 s. Then one transient Docker hiccup failed the whole task.
+
+- The wait for the port is a deadline (`PORT_WAIT_S`, 20 s), not a number of attempts.
+- A container that exited is reported as `sandbox_exited` with its exit code, not as a missing port. It is not
+  retried.
+- When the port never appears, the container is removed and started once more under the same name. Only a second
+  miss fails the task (`sandbox_create_failed`, "twice").
+
+Tests: `test_docker_provider.py::test_a_port_docker_never_published_is_retried_once_with_a_new_container`,
+`test_a_container_that_exited_is_reported_as_exited_not_retried`, and the adapted
+`test_unpublished_port_removes_the_container` (all three failed before).

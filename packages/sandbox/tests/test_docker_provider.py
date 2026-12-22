@@ -205,9 +205,55 @@ async def test_unpublished_port_removes_the_container(monkeypatch: pytest.Monkey
 
     client.containers.run = run_without_port  # type: ignore[method-assign]
     monkeypatch.setattr("codefactory.sandbox.docker_provider.PORT_POLL_S", 0)
+    monkeypatch.setattr("codefactory.sandbox.docker_provider.PORT_WAIT_S", 0)
     with pytest.raises(SandboxError) as caught:
         await provider.create(spec(), owner="a", task_id="t")
     assert caught.value.code == "sandbox_create_failed"
+    assert len(client.containers.by_id) == 2  # tried once more with a new container
+    assert all(c.removed for c in client.containers.by_id.values())
+
+
+async def test_a_port_docker_never_published_is_retried_once_with_a_new_container(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Harness run 2026-12-24 (P4): Docker Desktop answered each inspect in about 3 s and never showed the published
+    port; after 20 attempts the task failed with sandbox_create_failed while the next sandbox started fine."""
+    provider, client, _ = make()
+    original_run = client.containers.run
+    calls: list[str] = []
+
+    def first_without_port(**kwargs: object) -> FakeContainer:
+        container = original_run(**kwargs)
+        calls.append(container.id)
+        if len(calls) == 1:
+            container.host_port = None
+        return container
+
+    client.containers.run = first_without_port  # type: ignore[method-assign]
+    monkeypatch.setattr("codefactory.sandbox.docker_provider.PORT_POLL_S", 0)
+    monkeypatch.setattr("codefactory.sandbox.docker_provider.PORT_WAIT_S", 0)
+    handle = await provider.create(spec(), owner="a", task_id="t")
+    assert handle.url == "http://127.0.0.1:49999"
+    assert len(calls) == 2
+    assert client.containers.by_id[calls[0]].removed and not client.containers.by_id[calls[1]].removed
+
+
+async def test_a_container_that_exited_is_reported_as_exited_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, client, _ = make()
+    original_run = client.containers.run
+
+    def exits(**kwargs: object) -> FakeContainer:
+        container = original_run(**kwargs)
+        container.host_port = None
+        container.status = "exited"
+        return container
+
+    client.containers.run = exits  # type: ignore[method-assign]
+    monkeypatch.setattr("codefactory.sandbox.docker_provider.PORT_POLL_S", 0)
+    with pytest.raises(SandboxError) as caught:
+        await provider.create(spec(), owner="a", task_id="t")
+    assert caught.value.code == "sandbox_exited"
+    assert len(client.containers.by_id) == 1
     assert all(c.removed for c in client.containers.by_id.values())
 
 

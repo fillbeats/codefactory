@@ -18,7 +18,7 @@ import urllib.request
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import docker
 import docker.errors
@@ -48,6 +48,14 @@ NOFILE_LIMIT = 65536
 READY_LOG_LINES = 50
 PROBE_TIMEOUT_S = 2.0
 PORT_POLL_S = 0.1
+# How long Docker may take to show a started container's published port. A deadline, not a count of attempts: on a
+# busy Docker Desktop one inspect took 3 s (harness run 2026-12-24, P4).
+PORT_WAIT_S = 20.0
+
+
+class _PortNotPublished(Exception):
+    """The container runs, but Docker shows no published port (or network address) for it in time."""
+
 
 DEFAULT_ENV: dict[str, str] = {
     # The base image starts a VS Code server Code Factory never uses: about 70 MB and 30 processes per sandbox.
@@ -324,6 +332,23 @@ class DockerSandboxProvider:
             raise SandboxError(
                 "image_not_found", f"The sandbox image {image} is not on this machine. Build it: sandbox-image/build.sh"
             ) from error
+        # A container whose port Docker never shows is replaced once: on a busy Docker Desktop the port forwarder can
+        # miss one while the next container starts fine.
+        for attempt in (1, 2):
+            try:
+                return self._start_container(client, kwargs, image, abandoned)
+            except _PortNotPublished:
+                if attempt == 2:
+                    raise SandboxError(
+                        "sandbox_create_failed",
+                        "Docker did not publish the sandbox's port on 127.0.0.1 (or give it an address), twice.",
+                    ) from None
+                log.warning("sandbox_port_not_published", name=kwargs.get("name"), retrying=True)
+        raise AssertionError("unreachable")
+
+    def _start_container(
+        self, client: docker.DockerClient, kwargs: dict[str, Any], image: str, abandoned: threading.Event | None
+    ) -> tuple[str, str]:
         try:
             container: Container = client.containers.run(**kwargs)
         except docker.errors.ImageNotFound as error:
@@ -344,23 +369,29 @@ class DockerSandboxProvider:
             self._remove_sync(container.id or "")
             raise
 
-    def _read_url(self, container: Container, attempts: int = 20) -> str:
+    def _read_url(self, container: Container) -> str:
         """The published 127.0.0.1 port, read back from Docker (it can lag the start by a moment)."""
-        for attempt in range(attempts):
+        deadline = time.monotonic() + PORT_WAIT_S
+        while True:
             try:
                 container.reload()
             except docker.errors.NotFound:
                 raise SandboxError(
                     "sandbox_exited", "The sandbox stopped right after starting. Run sandbox-image/smoke.sh."
                 ) from None
+            state = cast(dict[str, Any], container.attrs.get("State") or {})
+            if state.get("Status") in ("exited", "dead"):
+                raise SandboxError(
+                    "sandbox_exited",
+                    f"The sandbox stopped right after starting (exit code {state.get('ExitCode', '?')}). "
+                    "Run sandbox-image/smoke.sh.",
+                )
             url = published_url(container.attrs) or network_url(container.attrs, self._egress.network)
             if url:
                 return url
-            if attempt < attempts - 1:
-                time.sleep(PORT_POLL_S)
-        raise SandboxError(
-            "sandbox_create_failed", "Docker did not publish the sandbox's port on 127.0.0.1 (or give it an address)."
-        )
+            if time.monotonic() >= deadline:
+                raise _PortNotPublished
+            time.sleep(PORT_POLL_S)
 
     def _remove_abandoned(self, work: asyncio.Future[tuple[str, str]]) -> None:
         if work.cancelled() or work.exception() is not None:
