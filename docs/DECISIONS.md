@@ -403,3 +403,25 @@ what D-22 was meant to stop. The same applied to `QUESTION:`.
   have its colon, so "Incomplete orders are now cancelled" or "Done. INCOMPLETE: …" are not markers.
 
 Tests: `packages/runner/tests/test_finish_markers.py` (12 of its 22 cases failed before).
+
+## D-27. cf-preview names what failed, ignores the browser's own favicon request, never hangs (2026-12-24)
+
+Building coding eval C10 (a UI task judged by cf-preview reporting no problems) showed that Chromium asks every site
+for `/favicon.ico` by itself, on the desktop page. cf-preview reported the 404 as `console error: Failed to load
+resource: … 404 (Not Found)`, without a URL. So the agent was told about a problem it could not find and did not need
+to fix, and no site without a favicon could ever look clean. The review of D-24 found the rest.
+
+- A "Failed to load resource" console message is reported with its URL (`failed to load <url> (…)`), and dropped when
+  the same URL already has its `HTTP <status>` line.
+- The favicon request is a `note:` line, not a problem.
+- `--only` must be `desktop` or `mobile`. Anything else prints the usage and exits 2 (it used to do nothing and exit
+  0).
+- Every `page.evaluate` (measuring, scrolling, the overflow probe) has a 15 s limit. If one viewport fails, cf-preview
+  says so and still does the other; the exit code is 1.
+- `ignoreHTTPSErrors`: a local https dev server with a self-signed certificate can be previewed.
+
+Not changed: the default file name comes from the path only, so two servers' home pages (`:3000/` and `:8000/`) both
+save as `home-*`. Use `--name`.
+
+Tests: `packages/sandbox/tests/test_preview_docker.py` (docker). On the image before this change, 2 of its 5 tests
+failed (the favicon test and `--only tablet`). The sandbox image must be rebuilt (`sandbox-image/build.sh`).
