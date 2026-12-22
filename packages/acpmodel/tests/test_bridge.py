@@ -259,6 +259,22 @@ async def test_a_usage_limit_is_a_429_with_the_wait_and_other_failures_a_502() -
     assert broken.value.status == 502
 
 
+async def test_the_http_429_says_when_to_retry() -> None:
+    """OpenCode's free limit: the wait was only in the message text ("Try again in about 75 min"), so neither the
+    SDK's retry nor `cf doctor` could read it. Retry-After is the standard place."""
+    backend = FakeBackend(["unused"])
+    backend.fail_with = AcpError("Free usage limit reached.", -32603, status=429, retry_after_s=4003.2)
+    app = create_app(Bridge(backend), api_key="k1")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+        limited = await client.post("/v1/chat/completions", json=body(START), headers={"Authorization": "Bearer k1"})
+        assert limited.status_code == 429
+        assert limited.headers["retry-after"] == "4004"
+        assert limited.json()["error"]["code"] == "rate_limited"
+        backend.fail_with = AcpError("Free usage limit reached.", -32603, status=429)  # no wait known
+        unknown = await client.post("/v1/chat/completions", json=body(START), headers={"Authorization": "Bearer k1"})
+        assert unknown.status_code == 429 and "retry-after" not in unknown.headers
+
+
 async def test_an_unknown_model_is_reported_not_crashed() -> None:
     class NoSuchModel(FakeBackend):
         async def new_session(self, *, cwd: str, system_prompt: str, model: str | None) -> str:

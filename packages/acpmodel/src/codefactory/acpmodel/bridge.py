@@ -57,10 +57,11 @@ class AcpBackend(Protocol):
 
 
 class BridgeError(Exception):
-    def __init__(self, status: int, code: str, message: str) -> None:
+    def __init__(self, status: int, code: str, message: str, *, retry_after_s: float | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.code = code
+        self.retry_after_s = retry_after_s  # a usage limit's wait, when the agent said it (HTTP Retry-After)
 
 
 @dataclass(slots=True)
@@ -125,7 +126,12 @@ def _bridge_error(error: AcpError) -> BridgeError:
     caller sees a rate limit it can wait out, not a broken model."""
     if error.status == 429:
         wait = f" Try again in about {max(1, round(error.retry_after_s / 60))} min." if error.retry_after_s else ""
-        return BridgeError(429, "rate_limited", f"The model's usage limit is reached: {error}.{wait}")
+        return BridgeError(
+            429,
+            "rate_limited",
+            f"The model's usage limit is reached: {error}.{wait}",
+            retry_after_s=error.retry_after_s,
+        )
     return BridgeError(502, "acp_error", f"The ACP agent failed: {error}")
 
 

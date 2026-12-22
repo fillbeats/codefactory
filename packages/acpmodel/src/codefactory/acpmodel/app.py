@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import time
 from collections.abc import AsyncIterator
 from typing import Any, cast
@@ -25,8 +26,11 @@ log = get_logger(__name__)
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 
 
-def _error(status: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse({"error": {"message": message, "type": code, "code": code}}, status_code=status)
+def _error(status: int, code: str, message: str, *, retry_after_s: float | None = None) -> JSONResponse:
+    headers = {"Retry-After": str(math.ceil(retry_after_s))} if retry_after_s else None
+    return JSONResponse(
+        {"error": {"message": message, "type": code, "code": code}}, status_code=status, headers=headers
+    )
 
 
 def _authorized(request: Request, key: str) -> bool:
@@ -74,7 +78,7 @@ def create_app(bridge: Bridge, *, api_key: str) -> Starlette:
             completion = await bridge.complete(payload, tags=request.headers.get("x-vizhi-tags"))
         except BridgeError as error:
             log.warning("acp completion failed", code=error.code, status=error.status)
-            return _error(error.status, error.code, str(error))
+            return _error(error.status, error.code, str(error), retry_after_s=error.retry_after_s)
         log.info(
             "acp completion",
             model=payload.get("model"),

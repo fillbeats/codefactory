@@ -458,3 +458,17 @@ followed out of the folder. A huge file was copied to the worker whole before th
 
 Test: `test_runner.py::test_one_odd_entry_does_not_lose_the_screenshots` (failed before: `IsADirectoryError`, no
 previews).
+
+## D-30. A usage limit says when to retry, and the doctor says to wait (2026-12-24)
+
+Overnight, `cf doctor --profile opencode-acp` failed "Model answers" with OpenCode's free-model limit (HTTP 429), and
+its hint said "Check the model name in the profile against the endpoint's model list". That sends the user the
+wrong way: the model name was fine. The wait ("Try again in about 75 min") existed only in the error text.
+
+- The ACP bridge's 429 carries `Retry-After` (seconds, rounded up) when the agent said how long to wait (D-23's
+  `retryAfterMs`). Clients that honour the header (the OpenAI SDK, LiteLLM) can read it.
+- `cf doctor` answers a 429 with "The model's usage limit is reached. Try again in about N min, or use a model or
+  provider with quota left." It uses `Retry-After` when it is there. Other failures keep the model-name hint.
+
+Tests: `test_bridge.py::test_the_http_429_says_when_to_retry`, `test_doctor.py::test_a_usage_limit_says_wait_not_check_the_model_name`
+(all failed before). A running bridge needs a restart to send the header.

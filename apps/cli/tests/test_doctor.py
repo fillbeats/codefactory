@@ -28,14 +28,19 @@ def priced(model: str = "code-model", **limits: object) -> AgentProfile:
     )
 
 
-def vizhi(models_status: int = 200, chat_status: int = 200, chat_body: object = None) -> httpx.MockTransport:
+def vizhi(
+    models_status: int = 200,
+    chat_status: int = 200,
+    chat_body: object = None,
+    chat_headers: dict[str, str] | None = None,
+) -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == "Bearer cf-key"
         if request.url.path == "/v1/models":
             return httpx.Response(models_status, json={"data": []})
         if request.url.path == "/v1/chat/completions":
             body = chat_body if chat_body is not None else {"choices": [{"message": {"content": "OK"}}]}
-            return httpx.Response(chat_status, json=body)
+            return httpx.Response(chat_status, json=body, headers=chat_headers)
         return httpx.Response(404)
 
     return httpx.MockTransport(handler)
@@ -181,6 +186,20 @@ async def test_model_error_is_shown_redacted(env: None) -> None:
     assert line.status is Status.failed
     assert "abcdefghijklmnop" not in line.detail
     assert lines["Native tool call round-trips"].status is Status.skipped
+
+
+@pytest.mark.parametrize(("headers", "wait"), [({"Retry-After": "4004"}, "about 67 min"), (None, "")])
+async def test_a_usage_limit_says_wait_not_check_the_model_name(
+    env: None, headers: dict[str, str] | None, wait: str
+) -> None:
+    """Overnight 2026-12-23: OpenCode's free limit (HTTP 429) got the hint "Check the model name in the profile", which
+    sends the user the wrong way; the model name was fine."""
+    body = {"error": {"message": "The model's usage limit is reached", "code": "rate_limited"}}
+    transport = vizhi(chat_status=429, chat_body=body, chat_headers=headers)
+    line = (await doctor(FakeServices(profiles_=FakeProfiles([priced()])), transport))["Model answers"]
+    assert line.status is Status.failed
+    assert "model name" not in line.hint
+    assert "usage limit" in line.hint and wait in line.hint
 
 
 async def test_tool_call_failure(env: None) -> None:

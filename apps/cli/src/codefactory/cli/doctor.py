@@ -249,6 +249,15 @@ async def _reach(client: httpx.AsyncClient, url_env: str, key_env: str) -> Check
     return CheckLine(name, Status.passed, str(client.base_url))
 
 
+def _answer_hint(response: httpx.Response) -> str:
+    """What to do about a model that did not answer. A usage limit (HTTP 429) is waited out: the profile is fine."""
+    if response.status_code != 429:
+        return "Check the model name in the profile against the endpoint's model list."
+    retry = response.headers.get("retry-after", "")
+    wait = f" Try again in about {max(1, round(int(retry) / 60))} min," if retry.isdigit() else " Wait,"
+    return f"The model's usage limit is reached.{wait} or use a model or provider with quota left."
+
+
 async def _answers(client: httpx.AsyncClient, model: str) -> tuple[CheckLine, bool]:
     name = "Model answers"
     body = {"model": model, "messages": [{"role": "user", "content": "Reply with: OK"}], "max_tokens": 10}
@@ -259,8 +268,7 @@ async def _answers(client: httpx.AsyncClient, model: str) -> tuple[CheckLine, bo
         return CheckLine(name, Status.failed, f"request failed ({type(error).__name__})"), False
     if response.status_code != 200:
         detail = redact_text(response.text[:160]).replace("\n", " ")
-        return CheckLine(name, Status.failed, f"HTTP {response.status_code}: {detail}",
-                         "Check the model name in the profile against the endpoint's model list."), False  # fmt: skip
+        return CheckLine(name, Status.failed, f"HTTP {response.status_code}: {detail}", _answer_hint(response)), False
     try:
         payload = response.json()
         payload["choices"][0]["message"]
