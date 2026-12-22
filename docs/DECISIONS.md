@@ -322,3 +322,25 @@ done had no way to say so, except to ask a `QUESTION:`.
 - The runner treats it like unfinished work at the step limit (`unfinished_by_agent`). Nothing is committed,
   checked or delivered. The task fails with `incomplete`, it is resumable from the saved diff, and the agent's
   report, without the prefix, is the summary. Questions about the code are unchanged.
+
+## D-23. OpenCode as a second ACP agent (2026-12-23)
+
+The user asked for OpenCode alongside Claude Code. OpenCode has free models and needs no Claude account, so anyone
+can run Code Factory and ResearchFactory. The same bridge serves it: `CF_ACP_AGENT="opencode acp"
+scripts/acp_bridge.sh --port 8792`, with profile `opencode-acp` (`CF_OPENCODE_BRIDGE_URL`). Claude stays on 8791.
+
+- **The agent kind comes from the command** (`agent_kind`). Everything Claude-specific is unchanged.
+- **OpenCode runs its own tools without asking the client.** A probe saw it read the working folder unprompted.
+  So it is started locked down by the config it gets (`OPENCODE_LOCKDOWN` in `OPENCODE_CONFIG_CONTENT`):
+  - Policies deny `tool.use`, `mcp.use`, `skill.use`, `plugin.use` and `websearch.use`, and every permission is denied.
+  - A text-only primary agent, `cf-model`, is the default and is selected per session.
+  - The project config, Claude Code's files (`OPENCODE_DISABLE_CLAUDE_CODE*`) and the user's own `OPENCODE_*`
+    settings stay out. Only `OPENCODE_API_KEY` comes in.
+  - `integration.use` must stay allowed: the free models come through an integration.
+- **Whatever the agent, a reply in which it starts a tool call of its own is cancelled and fails** (502). This is
+  the last line behind the config.
+- **The system prompt cannot be replaced over ACP**, so it leads the session's first prompt. The model is chosen
+  with `session/set_config_option`, and an unknown model is a clear error listing the available ones.
+- **Free models have a usage limit, shared across them.** It surfaced as a 429 with `retryAfterMs` (about 70
+  minutes) after a few prompts. The bridge passes it on as HTTP 429 `rate_limited` with the wait, so a task fails
+  as a usage limit, not as a broken model. `opencode auth login` connects a provider of the user's own.

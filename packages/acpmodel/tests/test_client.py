@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from codefactory.acpmodel.client import AcpClient, AcpError, ReplyLimits, agent_env
+from codefactory.acpmodel.client import OPENCODE_AGENT, AcpClient, AcpError, ReplyLimits, agent_env, agent_kind
 
 FAKE = Path(__file__).with_name("fake_acp_agent.py")
 
@@ -83,3 +84,96 @@ async def test_a_reply_past_its_limits_is_cancelled_and_kept_in_part(tmp_path: P
     assert outcome.cut_short and outcome.text.count("</invoke>") < 30
     assert any("cancel" in json.dumps(e) for e in entries(log))
     assert not normal.cut_short and normal.text == "b a"
+
+
+# ---------------------------------------------------------------------------------------------------- OpenCode
+
+OPENCODE = Path(__file__).with_name("fake_opencode_agent.py")
+
+
+def opencode_client(log: Path) -> AcpClient:
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "FAKE_ACP_LOG": str(log),
+        "OPENCODE_CONFIG": "/home/me/.config/opencode/opencode.json",  # the user's own config: must not come in
+        "OPENCODE_API_KEY": "zen-key",
+        "CLAUDE_CODE_ENTRYPOINT": "x",
+    }
+    return AcpClient([sys.executable, str(OPENCODE)], env=env, kind="opencode")
+
+
+def logged(log: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def test_the_agent_kind_comes_from_the_program() -> None:
+    assert agent_kind(["opencode", "acp"]) == "opencode"
+    assert agent_kind(["/usr/local/bin/opencode", "acp"]) == "opencode"
+    assert agent_kind(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.119.0"]) == "claude"
+    assert agent_kind(["/x/node_modules/.bin/claude-agent-acp"]) == "claude"
+
+
+def test_opencode_is_started_locked_down_without_the_users_own_settings() -> None:
+    env = agent_env(
+        {"PATH": "/bin", "OPENCODE_CONFIG": "/u/oc.json", "OPENCODE_API_KEY": "k", "HOME": "/h"}, "opencode"
+    )
+    assert "OPENCODE_CONFIG" not in env and env["OPENCODE_API_KEY"] == "k"
+    assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == env["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"
+    config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+    denied = {p["action"] for p in config["policies"] if p["effect"] == "deny" and p["resource"] == "*"}
+    assert {"tool.use", "mcp.use", "skill.use", "plugin.use", "websearch.use"} <= denied
+    assert config["permissions"] == [{"action": "*", "resource": "*", "effect": "deny"}]
+    assert config["default_agent"] == OPENCODE_AGENT and OPENCODE_AGENT in config["agents"]
+    assert "OPENCODE_CONFIG_CONTENT" not in agent_env({"PATH": "/bin"}, "claude")
+
+
+async def test_an_opencode_session_uses_the_text_only_agent_the_model_and_the_system_prompt(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    client = opencode_client(log)
+    try:
+        session = await client.new_session(cwd=str(tmp_path), system_prompt="SYSTEM RULES", model="opencode/big-pickle")
+        first = await client.prompt(session, "[user]\nFix it.", timeout_s=20)
+        second = await client.prompt(session, "[tool_result id=1]\nok", timeout_s=20)
+    finally:
+        await client.aclose()
+    assert first.text == "echo:[system]\nSYSTEM RULES\n\n[user]\nFix it."  # thoughts are not part of the reply
+    assert second.text == "echo:[tool_result id=1]\nok"  # the system prompt only once
+    assert first.cost_usd == 0.0 and first.input_tokens == 7
+    entries = logged(log)
+    env = entries[0]["env"]
+    assert "OPENCODE_CONFIG" not in env and "CLAUDE_CODE_ENTRYPOINT" not in env and env["OPENCODE_API_KEY"] == "zen-key"
+    assert next(e["session_new"] for e in entries if "session_new" in e) == {"cwd": str(tmp_path), "mcpServers": []}
+    sets = [e["set"] for e in entries if "set" in e]
+    assert sets == [{"sessionId": session, "configId": "model", "value": "opencode/big-pickle"}]  # mode is the default
+
+
+async def test_an_unknown_opencode_model_is_a_clear_error(tmp_path: Path) -> None:
+    client = opencode_client(tmp_path / "log.jsonl")
+    try:
+        with pytest.raises(AcpError, match=r"no model .opus.*opencode/big-pickle"):
+            await client.new_session(cwd=str(tmp_path), system_prompt="x", model="opus")
+    finally:
+        await client.aclose()
+
+
+async def test_a_tool_call_the_agent_starts_on_its_own_is_cancelled_and_fails(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    client = opencode_client(log)
+    try:
+        session = await client.new_session(cwd=str(tmp_path), system_prompt="x", model=None)
+        with pytest.raises(AcpError, match=r"tool call of its own \(read\)"):
+            await client.prompt(session, "USE_TOOL please", timeout_s=20)
+    finally:
+        await client.aclose()
+    assert {"cancel": "session/cancel"} in logged(log)
+
+
+async def test_a_free_usage_limit_keeps_its_status_and_wait(tmp_path: Path) -> None:
+    client = opencode_client(tmp_path / "log.jsonl")
+    try:
+        session = await client.new_session(cwd=str(tmp_path), system_prompt="x", model=None)
+        with pytest.raises(AcpError) as caught:
+            await client.prompt(session, "FREE_LIMIT", timeout_s=20)
+    finally:
+        await client.aclose()
+    assert caught.value.status == 429 and caught.value.retry_after_s == 4003.0

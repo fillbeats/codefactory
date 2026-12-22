@@ -4,6 +4,19 @@ It speaks the parts of ACP v1 a "model over ACP" needs: ``initialize``, ``sessio
 replaces the agent's own and no tools of its own), ``session/prompt``, ``session/cancel`` and ``session/close``. It
 collects ``agent_message_chunk`` text and ``usage_update`` cost for each prompt, refuses every permission request and
 every client-side capability (files, terminals), so the agent can only answer in text.
+
+Two agents are supported (``AgentKind``):
+
+- ``claude``: Claude Code through claude-agent-acp. Its tools, settings files and MCP servers are turned off per
+  session (``_meta.claudeCode.options``) and the system prompt is replaced.
+- ``opencode``: OpenCode (``opencode acp``), with free models and any provider the user connected. OpenCode runs its
+  own tools without asking the client, so it is locked down by the config it is started with (``OPENCODE_LOCKDOWN``:
+  every tool, MCP server, skill and plugin denied, no project config, no Claude Code files, a text-only primary
+  agent). Its system prompt cannot be replaced over ACP, so it leads the session's first prompt. The model is chosen
+  with ``session/set_config_option``.
+
+Whatever the agent, a reply in which it starts a tool call of its own is cancelled and fails: the model must only
+write text.
 """
 
 from __future__ import annotations
@@ -14,7 +27,7 @@ import json
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from codefactory.core import get_logger
 
@@ -29,11 +42,67 @@ STRIPPED_ENV_PREFIXES = ("CLAUDE", "ANTHROPIC", "CF_")
 
 
 class AcpError(Exception):
-    """The agent answered with an error, or the connection failed. ``code`` is the JSON-RPC code when there is one."""
+    """The agent answered with an error, or the connection failed. ``code`` is the JSON-RPC code when there is one;
+    ``status`` an HTTP-like status the agent reported (OpenCode: 429 when a free model's limit is reached) and
+    ``retry_after_s`` when it said how long to wait."""
 
-    def __init__(self, message: str, code: int | None = None) -> None:
+    def __init__(
+        self, message: str, code: int | None = None, *, status: int | None = None, retry_after_s: float | None = None
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.status = status
+        self.retry_after_s = retry_after_s
+
+
+AgentKind = Literal["claude", "opencode"]
+
+
+def agent_kind(command: Sequence[str]) -> AgentKind:
+    """Which agent a command starts: ``opencode`` when the program is OpenCode, else Claude Code's adapter."""
+    program = os.path.basename(command[0]) if command else ""
+    return "opencode" if program.startswith("opencode") else "claude"
+
+
+# The text-only primary agent OpenCode sessions use (selected with the "mode" config option).
+OPENCODE_AGENT = "cf-model"
+# OpenCode's config for a model endpoint: nothing it can run, read or reach on this machine. ``integration.use`` is
+# not denied: OpenCode's free models come through an integration.
+OPENCODE_LOCKDOWN: dict[str, Any] = {
+    "$schema": "https://opencode.ai/config.json",
+    "policies": [
+        {"action": action, "resource": "*", "effect": "deny"}
+        for action in ("tool.use", "mcp.use", "skill.use", "plugin.use", "websearch.use")
+    ],
+    "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+    "agents": {
+        OPENCODE_AGENT: {
+            "mode": "primary",
+            "description": "A text-only model endpoint",
+            "system": (
+                "You are a text-only model endpoint. You have no tools and cannot run, read or fetch anything. "
+                "Answer in plain text, following the instructions in the first message exactly."
+            ),
+            "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+        }
+    },
+    "default_agent": OPENCODE_AGENT,
+    "share": "disabled",
+    "snapshots": False,
+    "lsp": False,
+    "formatter": False,
+    "instructions": [],
+    "warming": False,
+}
+_OPENCODE_SWITCHES = {
+    "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+    "OPENCODE_DISABLE_CLAUDE_CODE": "1",  # never read ~/.claude (CLAUDE.md, skills) into these sessions
+    "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT": "1",
+    "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS": "1",
+    "OPENCODE_DISABLE_AUTOUPDATE": "1",
+}
+# The user's own OpenCode settings stay out (their config could re-enable tools); a Zen/Go API key may come in.
+_OPENCODE_KEPT = ("OPENCODE_API_KEY",)
 
 
 @dataclass(slots=True)
@@ -59,6 +128,7 @@ class _Collector:
     closes: int = 0
     tail: str = ""
     stopped: bool = False  # the reply ran past its limits and was cancelled
+    tool_attempt: str | None = None  # the agent started a tool call of its own: the reply was cancelled
 
 
 # Closing tags of a tool call in either markup the bridge understands.
@@ -75,21 +145,35 @@ class ReplyLimits:
     max_chars: int = 60_000
 
 
-def agent_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+def agent_env(base: Mapping[str, str] | None = None, kind: AgentKind = "claude") -> dict[str, str]:
     """The agent's environment: no Claude, Anthropic or Code Factory variables, and no claude.ai connectors (they
-    would add the user's own MCP tools, and ~17k tokens of their definitions, from the second turn on)."""
+    would add the user's own MCP tools, and ~17k tokens of their definitions, from the second turn on). For OpenCode:
+    none of the user's own OpenCode settings, and the lockdown config."""
     source = os.environ if base is None else base
     env = {k: v for k, v in source.items() if not k.startswith(STRIPPED_ENV_PREFIXES)}
     env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
+    if kind == "opencode":
+        env = {k: v for k, v in env.items() if not k.startswith("OPENCODE_") or k in _OPENCODE_KEPT}
+        env.update(_OPENCODE_SWITCHES)
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(OPENCODE_LOCKDOWN)
     return env
 
 
 class AcpClient:
     """One agent process. Safe for concurrent prompts on different sessions."""
 
-    def __init__(self, command: Sequence[str], *, env: Mapping[str, str] | None = None, cwd: str | None = None) -> None:
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: str | None = None,
+        kind: AgentKind | None = None,
+    ) -> None:
         self._command = list(command)
-        self._env = agent_env(env)
+        self.kind: AgentKind = kind or agent_kind(self._command)
+        self._env = agent_env(env, self.kind)
+        self._first_prompt: dict[str, str] = {}  # OpenCode: the system prompt, sent ahead of a session's first prompt
         self._cwd = cwd
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task[None] | None = None
@@ -214,8 +298,15 @@ class AcpClient:
                 return
             if "error" in message:
                 error = cast(dict[str, Any], message["error"] or {})
+                data = cast(dict[str, Any], error.get("data") if isinstance(error.get("data"), dict) else {})
+                status, retry_ms = data.get("status"), data.get("retryAfterMs")
                 future.set_exception(
-                    AcpError(str(error.get("message", "ACP error")), cast(int | None, error.get("code")))
+                    AcpError(
+                        str(error.get("message", "ACP error")),
+                        cast(int | None, error.get("code")),
+                        status=status if isinstance(status, int) else None,
+                        retry_after_s=retry_ms / 1000 if isinstance(retry_ms, int | float) else None,
+                    )
                 )
             else:
                 future.set_result(message.get("result") or {})
@@ -253,6 +344,15 @@ class AcpClient:
             return
         if collector is None:
             return
+        if kind in ("tool_call", "tool_call_update") and collector.tool_attempt is None:
+            # The model must only write text; an agent that runs a tool of its own is stopped (OpenCode runs tools
+            # without asking the client, so this is the last line behind its lockdown config).
+            name = update.get("name") or update.get("title") or update.get("kind") or "a tool"
+            collector.tool_attempt = str(name)[:80]
+            collector.stopped = True
+            asyncio.get_running_loop().create_task(self._cancel_quietly(session_id))
+            log.warning("acp agent started a tool call of its own; reply cancelled", tool=collector.tool_attempt)
+            return
         if kind == "agent_message_chunk":
             content = cast(dict[str, Any], update.get("content") or {})
             if content.get("type") == "text" and not collector.stopped:
@@ -280,6 +380,8 @@ class AcpClient:
 
     async def new_session(self, *, cwd: str, system_prompt: str, model: str | None) -> str:
         await self.start()
+        if self.kind == "opencode":
+            return await self._new_opencode_session(cwd=cwd, system_prompt=system_prompt, model=model)
         # No tools, no settings files, and only the MCP servers given here (none): the model can act only through
         # the tool calls it writes as text.
         options: dict[str, Any] = {"tools": [], "settingSources": [], "strictMcpConfig": True}
@@ -298,9 +400,37 @@ class AcpClient:
         self._session_cost[session_id] = 0.0
         return session_id
 
+    async def _new_opencode_session(self, *, cwd: str, system_prompt: str, model: str | None) -> str:
+        result = await self.request("session/new", {"cwd": cwd, "mcpServers": []})
+        session_id = str(result["sessionId"])
+        options = {
+            str(o.get("id")): o
+            for o in cast(list[object], result.get("configOptions") or [])
+            if isinstance(o, dict)
+            for o in [cast(dict[str, Any], o)]
+        }
+        wanted = {"mode": OPENCODE_AGENT, **({"model": model} if model else {})}
+        for config_id, value in wanted.items():
+            option = options.get(config_id)
+            values = [str(v.get("value")) for v in cast(list[dict[str, Any]], (option or {}).get("options") or [])]
+            if option is None or value not in values:
+                await self.close_session(session_id)
+                what = "agent" if config_id == "mode" else "model"
+                raise AcpError(f"OpenCode has no {what} {value!r}; available: {', '.join(values) or 'none'}")
+            if option.get("currentValue") != value:
+                await self.request(
+                    "session/set_config_option", {"sessionId": session_id, "configId": config_id, "value": value}
+                )
+        self._first_prompt[session_id] = system_prompt
+        self._session_cost[session_id] = 0.0
+        return session_id
+
     async def prompt(
         self, session_id: str, text: str, *, timeout_s: float, limits: ReplyLimits | None = None
     ) -> PromptOutcome:
+        system = self._first_prompt.pop(session_id, None)
+        if system:
+            text = f"[system]\n{system}\n\n{text}"
         collector = _Collector(limits=limits)
         self._collectors[session_id] = collector
         cost_before = self._session_cost.get(session_id, 0.0)
@@ -315,6 +445,8 @@ class AcpClient:
                 with contextlib.suppress(AcpError):
                     await self.notify("session/cancel", {"sessionId": session_id})
                 raise
+            if collector.tool_attempt is not None:
+                raise AcpError(f"the ACP agent started a tool call of its own ({collector.tool_attempt}); refused")
             usage = cast(dict[str, Any], result.get("usage") or {})
             cost_after = self._session_cost.get(session_id)
             return PromptOutcome(
@@ -333,6 +465,7 @@ class AcpClient:
 
     async def close_session(self, session_id: str) -> None:
         self._session_cost.pop(session_id, None)
+        self._first_prompt.pop(session_id, None)
         if not self.alive:
             return
         try:

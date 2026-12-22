@@ -112,6 +112,15 @@ def acp_model(requested: str) -> str | None:
     return name.removeprefix("acp-")
 
 
+def _bridge_error(error: AcpError) -> BridgeError:
+    """An ACP failure as an HTTP error. A usage limit (OpenCode free models: 429 with a wait) stays a 429, so the
+    caller sees a rate limit it can wait out, not a broken model."""
+    if error.status == 429:
+        wait = f" Try again in about {max(1, round(error.retry_after_s / 60))} min." if error.retry_after_s else ""
+        return BridgeError(429, "rate_limited", f"The model's usage limit is reached: {error}.{wait}")
+    return BridgeError(502, "acp_error", f"The ACP agent failed: {error}")
+
+
 class Bridge:
     def __init__(
         self,
@@ -222,9 +231,12 @@ class Bridge:
                     text = "\n\n".join(p for p in (harness_note(session.notes), *(render(m) for m in rest)) if p)
                     session.notes = []
                     return session, text, "continue"
-        session_id = await self._backend.new_session(
-            cwd=self._cwd, system_prompt=system_prompt(messages, tools), model=model
-        )
+        try:
+            session_id = await self._backend.new_session(
+                cwd=self._cwd, system_prompt=system_prompt(messages, tools), model=model
+            )
+        except AcpError as error:
+            raise _bridge_error(error) from error
         session = _Session(id=session_id, model=model, busy=True)
         text = render_all(messages) or "[user]\n(continue)"
         return session, text, "new"
@@ -235,7 +247,7 @@ class Bridge:
         except TimeoutError as error:
             raise BridgeError(504, "model_timeout", "The ACP agent did not answer in time.") from error
         except AcpError as error:
-            raise BridgeError(502, "acp_error", f"The ACP agent failed: {error}") from error
+            raise _bridge_error(error) from error
 
     def _remember(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], reply: dict[str, Any], session: _Session

@@ -4,6 +4,9 @@
         --agent "npx -y @agentclientprotocol/claude-agent-acp@0.119.0" --port 8791
 
 Then point a profile at it (``profiles/claude-acp.yaml``): ``CF_ACP_BRIDGE_URL=http://host.docker.internal:8791``.
+
+With OpenCode as the agent (``--agent "opencode acp"``, profile ``opencode-acp``, its own port such as 8792), the
+agent is started locked down; see ``client.py``.
 """
 
 from __future__ import annotations
@@ -51,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             await client.aclose()
 
-    sys.stderr.write(f"ACP model bridge on http://{args.host}:{args.port}/v1 (agent: {args.agent})\n")
+    sys.stderr.write(f"ACP model bridge on http://{args.host}:{args.port}/v1 (agent: {args.agent}, {client.kind})\n")
     asyncio.run(serve())
     return 0
 

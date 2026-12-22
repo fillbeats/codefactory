@@ -238,3 +238,27 @@ async def test_a_reply_that_ran_as_written_carries_no_note() -> None:
     ]
     await bridge.complete(body(history))
     assert "[harness]" not in backend.prompts[1][1]
+
+
+async def test_a_usage_limit_is_a_429_with_the_wait_and_other_failures_a_502() -> None:
+    backend = FakeBackend(["unused"])
+    backend.fail_with = AcpError("Free usage limit reached.", -32603, status=429, retry_after_s=4003.0)
+    bridge = Bridge(backend)
+    with pytest.raises(BridgeError) as limited:
+        await bridge.complete(body(START))
+    assert limited.value.status == 429 and limited.value.code == "rate_limited"
+    assert "about 67 min" in str(limited.value)
+    backend.fail_with = AcpError("the ACP agent started a tool call of its own (read); refused")
+    with pytest.raises(BridgeError) as broken:
+        await bridge.complete(body(START))
+    assert broken.value.status == 502
+
+
+async def test_an_unknown_model_is_reported_not_crashed() -> None:
+    class NoSuchModel(FakeBackend):
+        async def new_session(self, *, cwd: str, system_prompt: str, model: str | None) -> str:
+            raise AcpError("OpenCode has no model 'opus'; available: opencode/big-pickle")
+
+    with pytest.raises(BridgeError) as caught:
+        await Bridge(NoSuchModel([])).complete(body(START, model="acp-opus"))
+    assert caught.value.status == 502 and "no model 'opus'" in str(caught.value)
