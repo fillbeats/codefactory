@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import dataclasses
 import hashlib
 import json
 import re
@@ -25,6 +26,16 @@ PARAMETER = re.compile(r'<parameter\s+name="([^"]+)"\s*>(.*?)</parameter>', re.D
 # Any of these in a reply means the model meant to call a tool; if nothing parses, the reply must be corrected.
 CALL_MARKUP = re.compile(r"<tool_call>|<invoke\b|<function_calls>")
 _FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
+# A line starting like the bridge's own rendering of a tool result. A model never receives one inside its own reply,
+# so writing one means it is inventing the results of calls nobody ran (coding eval C11: a whole task simulated in
+# one 118 s reply, then "finished" with "18 tests pass"). Everything from there on is fiction.
+INVENTED_RESULT = re.compile(r"^[ \t]*\[tool_result\b", re.MULTILINE)
+# A tool call written as bare JSON, without the <tool_call> tags: meant as a call, never a message to the user.
+_BARE_CALL = re.compile(r'^[ \t]*\{\s*"name"\s*:\s*"([^"]+)"\s*,\s*"arguments"\s*:', re.MULTILINE)
+INVENTED_NOTE = (
+    "Your last reply went on to write a [tool_result ...] itself. Tool results come only from the agent, after it runs "
+    "your calls: everything from that line on was dropped, and no call in it ran."
+)
 
 PROTOCOL = """\
 # How you work here
@@ -287,7 +298,10 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
 
     ``<tool_call>`` JSON blocks are the asked-for format; ``<invoke>``/``<parameter>`` blocks are accepted too
     (``schemas``, the tools' parameter schemas, type their values). A reply that contains call markup but yields no
-    call is an error, never a plain message."""
+    call is an error, never a plain message. Anything from an invented ``[tool_result`` line on is dropped unrun."""
+    invented = _invented_result(text)
+    if invented is not None:
+        return _cut_at_invented(text, invented, tool_names, schemas)
     matches = list(TOOL_CALL.finditer(text))
     if not matches:
         invoked = _invoke_calls(text, schemas or {})
@@ -308,6 +322,12 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
             return ParsedReply(
                 content=text.strip(),
                 errors=["the reply has tool-call markup but no complete <tool_call> block with valid JSON"],
+            )
+        bare = next((m for m in _BARE_CALL.finditer(text) if m.group(1) in tool_names), None)
+        if bare is not None:
+            return ParsedReply(
+                content=text[: bare.start()].strip(),
+                errors=[f"the {bare.group(1)!r} call has no <tool_call> tags around it, so it was not run"],
             )
         return ParsedReply(content=text.strip())
     content = text[: matches[0].start()].strip()
@@ -336,6 +356,36 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
         calls.append(_openai_call(name, cast(dict[str, Any], args)))
     tail = text[matches[-1].end() :].strip()
     return _finish_alone(ParsedReply(content=content, tool_calls=calls, errors=errors, dropped_tail=tail))
+
+
+def _invented_result(text: str) -> int | None:
+    """Where the first invented tool result starts, outside any <tool_call> block (a heredoc inside a call may hold
+    such a line as data), or None."""
+    blocks = [(m.start(), m.end()) for m in TOOL_CALL.finditer(text)]
+    for found in INVENTED_RESULT.finditer(text):
+        if not any(start <= found.start() < end for start, end in blocks):
+            return found.start()
+    return None
+
+
+def _cut_at_invented(
+    text: str, at: int, tool_names: set[str], schemas: dict[str, dict[str, Any]] | None
+) -> ParsedReply:
+    """The calls before an invented result run (they were written before any fiction), with a note that the rest was
+    dropped. Without any, the reply is unusable and the model is asked again."""
+    head = parse_reply(text[:at], tool_names, schemas)
+    tail = text[at:].strip()
+    if head.tool_calls and not head.errors:
+        return dataclasses.replace(head, dropped_tail=tail, notes=[*head.notes, INVENTED_NOTE])
+    return ParsedReply(
+        content=head.content,
+        errors=[
+            "the reply writes a [tool_result ...] itself: tool results come only from the agent, after it runs your "
+            "calls. Make your calls in <tool_call> blocks and stop; the real results come in the next message.",
+            *head.errors,
+        ],
+        dropped_tail=tail,
+    )
 
 
 FINISH_TOOLS = frozenset({"finish"})

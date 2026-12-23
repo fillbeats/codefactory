@@ -69,6 +69,8 @@ while True:
             )
             answer = read()
             reply = json.dumps(answer.get("result"))
+        elif text.startswith("ECHO:"):
+            reply = text[5:]  # the reply is the rest of the prompt, verbatim (newlines kept)
         else:
             reply = " ".join(reversed(text.split()))
         for i in range(0, len(reply), 7):

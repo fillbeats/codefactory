@@ -87,6 +87,26 @@ async def test_a_reply_past_its_limits_is_cancelled_and_kept_in_part(tmp_path: P
     assert not normal.cut_short and normal.text == "b a"
 
 
+async def test_a_reply_that_starts_writing_tool_results_itself_is_cancelled(tmp_path: Path) -> None:
+    """Coding eval C11: after a tool call without tags the model wrote "[tool_result ...]" and went on inventing a
+    whole session for 118 s (16,945 tokens). The reply is stopped at the fabricated result."""
+    log = tmp_path / "log.jsonl"
+    client = AcpClient([sys.executable, str(FAKE)], env={"PATH": "/usr/bin:/bin", "FAKE_ACP_LOG": str(log)})
+    invented = "\n".join(f"invented line {i}" for i in range(400))
+    reply = (
+        'Exploring.\n\n{"name": "terminal", "arguments": {"command": "ls"}}\n[tool_result id=call_1 name=terminal]\n'
+    )
+    try:
+        session = await client.new_session(cwd=str(tmp_path), system_prompt="x", model=None)
+        outcome = await client.prompt(session, "ECHO:" + reply + invented, timeout_s=10, limits=ReplyLimits())
+        inline = await client.prompt(session, "ECHO:a [tool_result in prose stays", timeout_s=10, limits=ReplyLimits())
+    finally:
+        await client.aclose()
+    assert outcome.cut_short
+    assert "invented line 50" not in outcome.text
+    assert not inline.cut_short and inline.text == "a [tool_result in prose stays"
+
+
 # ---------------------------------------------------------------------------------------------------- OpenCode
 
 OPENCODE = Path(__file__).with_name("fake_opencode_agent.py")

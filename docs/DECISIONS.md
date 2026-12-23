@@ -554,3 +554,26 @@ Test: `test_parts.py::test_profiles_on_the_acp_bridge_do_not_condense` (failed b
 both). Live: C9 twice after the change, PASS both times, in one session each, at $0.37 and $0.38. Before the change
 the three C9 runs took 3 sessions each and cost $0.58, $0.54 and $0.44 (testfactory
 `evals/results/2026-12-23-c9-no-condenser-1`, `-2`).
+
+## D-35. A reply that invents tool results is never used (2026-12-23)
+
+In the final harness run, C11's second model reply took 118 s and 16,945 output tokens. The model wrote a tool call
+as bare JSON, without `<tool_call>` tags, then a `[tool_result id=… name=terminal]` line (the bridge's own format for
+real results) with invented output, and went on simulating the whole task: edits, test runs, "18 tests pass". The
+bridge found no call and passed it on as a message. After the finish reminder, the agent finished with that summary.
+The task failed only because the diff was empty (`no_changes`), and the summary said the work was done. Worse: a
+`<tool_call>` written after an invented result would have run, chosen on the strength of output that never existed.
+
+- `protocol.parse_reply`: a line starting with `[tool_result` outside any `<tool_call>` block marks invented results.
+  Everything from that line on is dropped and never run. Calls before it run, and the model hears that the rest was
+  dropped (a `[harness]` note). With no call before it, the reply is unusable and the model is asked again with the
+  reason.
+- A tool call to a known tool written as bare JSON, without tags, is an error that gets a correction, never a message.
+- `client.AcpClient`: the streamed reply is cancelled as soon as such a line starts outside an open call, so the model
+  does not spend minutes on fiction.
+- The bridge on :8791 must be restarted to use this.
+
+Tests: `test_protocol.py::test_a_reply_that_writes_its_own_tool_results_is_never_used` (the C11 reply's shape),
+`test_calls_before_an_invented_result_run_and_the_rest_is_dropped_with_a_note`, `…_without_tags_is_an_error…`, and
+`test_client.py::test_a_reply_that_starts_writing_tool_results_itself_is_cancelled`. All failed before; two cases
+that must not trigger (the line inside a call's heredoc, prose that mentions it) pass.

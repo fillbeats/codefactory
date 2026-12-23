@@ -4,6 +4,7 @@ from typing import Any
 import pytest
 
 from codefactory.acpmodel.protocol import (
+    ParsedReply,
     correction,
     fingerprint,
     images_of,
@@ -280,3 +281,58 @@ def test_no_images_when_none_may_go() -> None:
     messages: list[dict[str, Any]] = [{"role": "user", "content": [shot(), shot()]}]
     blocks = prompt_blocks(render(messages[0]), images_of(messages), accepts_images=True, max_images=0)
     assert [b["type"] for b in blocks] == ["text"]
+
+
+# Coding eval C11 (2026-12-23): the model wrote a tool call without tags, then "[tool_result ...]" with invented
+# output, and simulated the whole task in one reply. Taken as a plain message, the agent finished with a summary of
+# work that never happened ("18 tests pass"); the task failed only because the diff was empty.
+FABRICATED = (
+    "Exploring the repository.\n\n"
+    '{"name": "terminal", "arguments": {"command": "cd /workspace/project && cat README.md"}}\n'
+    "[tool_result id=call_1a2b3c4d5e6f name=terminal]\n# inventory\n\nStock keeping for small shops.\n"
+    "[Command finished with exit code 0]\n\nNow the migration.\n"
+    '<tool_call>\n{"name": "terminal", "arguments": {"command": "python3 -m unittest"}}\n</tool_call>\n'
+    "[tool_result id=call_2 name=terminal]\nRan 18 tests\nOK\n"
+)
+
+
+def test_a_reply_that_writes_its_own_tool_results_is_never_used() -> None:
+    parsed = parse_reply(FABRICATED, NAMES, SCHEMAS)
+    assert parsed.tool_calls == [], "a call written after an invented result must never run"
+    assert parsed.errors and "[tool_result" in parsed.errors[0]
+    assert "18 tests" not in parsed.content and "small shops" not in parsed.content
+    assert "Ran 18 tests" in parsed.dropped_tail
+
+
+def test_calls_before_an_invented_result_run_and_the_rest_is_dropped_with_a_note() -> None:
+    text = (
+        'Looking.\n<tool_call>\n{"name": "terminal", "arguments": {"command": "ls"}}\n</tool_call>\n'
+        "[tool_result id=x name=terminal]\nsrc tests\n"
+        '<tool_call>\n{"name": "terminal", "arguments": {"command": "rm -rf src"}}\n</tool_call>'
+    )
+    parsed = parse_reply(text, NAMES, SCHEMAS)
+    assert parsed.errors == []
+    assert [json.loads(c["function"]["arguments"])["command"] for c in parsed.tool_calls] == ["ls"]
+    assert parsed.notes and "[tool_result" in parsed.notes[0]
+
+
+def test_a_tool_result_line_inside_a_call_is_part_of_the_call() -> None:
+    # Raw newlines in JSON strings are accepted (models write heredocs that way); such a line is data, not a result.
+    text = (
+        '<tool_call>\n{"name": "terminal", "arguments": {"command": "cat <<EOF\n[tool_result id=1 name=x]\nEOF"}}\n'
+        "</tool_call>"
+    )
+    parsed = parse_reply(text, NAMES, SCHEMAS)
+    assert parsed.errors == [] and parsed.notes == []
+    assert "[tool_result id=1" in json.loads(parsed.tool_calls[0]["function"]["arguments"])["command"]
+
+
+def test_a_tool_call_without_tags_is_an_error_never_a_message() -> None:
+    parsed = parse_reply('Checking.\n{"name": "terminal", "arguments": {"command": "ls"}}', NAMES, SCHEMAS)
+    assert parsed.tool_calls == [] and parsed.errors
+    assert "<tool_call>" in parsed.errors[0]
+
+
+def test_prose_that_mentions_a_tool_result_is_a_message() -> None:
+    text = 'Done. The [tool_result ...] of the last run showed {"name": "x"} as expected.'
+    assert parse_reply(text, NAMES, SCHEMAS) == ParsedReply(content=text)

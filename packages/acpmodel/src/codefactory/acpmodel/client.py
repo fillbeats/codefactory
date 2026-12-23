@@ -126,20 +126,25 @@ class _Collector:
     limits: ReplyLimits | None = None
     chars: int = 0
     closes: int = 0
+    opens: int = 0
     tail: str = ""
+    invented: bool = False  # the reply began writing a tool result itself (see protocol.INVENTED_RESULT)
     stopped: bool = False  # the reply ran past its limits and was cancelled
     tool_attempt: str | None = None  # the agent started a tool call of its own: the reply was cancelled
 
 
-# Closing tags of a tool call in either markup the bridge understands.
+# Opening and closing tags of a tool call in either markup the bridge understands.
+_CALL_OPEN = ("<tool_call>", "<invoke")
 _CALL_CLOSE = ("</tool_call>", "</invoke>")
+# A line that starts a tool result: a reply that writes one is inventing results (coding eval C11), so it is stopped.
+_INVENTED_RESULT = "\n[tool_result"
 
 
 @dataclass(frozen=True, slots=True)
 class ReplyLimits:
     """When to cut a reply short (harness eval: one reply repeated the same command 146 times, 42k tokens, 269 s).
-    The reply is cancelled once it holds more than ``max_calls`` complete tool calls or ``max_chars`` characters; the
-    complete part is kept."""
+    The reply is cancelled once it holds more than ``max_calls`` complete tool calls or ``max_chars`` characters, or
+    once it starts writing a tool result itself; the part before is kept."""
 
     max_calls: int = 8
     max_chars: int = 60_000
@@ -376,11 +381,15 @@ class AcpClient:
         limits = collector.limits
         if limits is None:
             return False
-        window = collector.tail + chunk
-        collector.closes += sum(window.count(t) - collector.tail.count(t) for t in _CALL_CLOSE)
+        before = collector.tail if collector.chars else "\n"  # the reply's start counts as a line start
+        window = before + chunk
+        collector.closes += sum(window.count(t) - before.count(t) for t in _CALL_CLOSE)
+        collector.opens += sum(window.count(t) - before.count(t) for t in _CALL_OPEN)
+        if collector.opens <= collector.closes and window.count(_INVENTED_RESULT) > before.count(_INVENTED_RESULT):
+            collector.invented = True
         collector.tail = window[-16:]
         collector.chars += len(chunk)
-        return collector.closes > limits.max_calls or collector.chars > limits.max_chars
+        return collector.invented or collector.closes > limits.max_calls or collector.chars > limits.max_chars
 
     async def _cancel_quietly(self, session_id: str) -> None:
         with contextlib.suppress(AcpError, OSError):
