@@ -506,20 +506,28 @@ sandbox image aborted at start: "ASan runtime does not come first in initial lib
 `LD_PRELOAD=/usr/local/lib/codefactory-nodump.so` with `ENV`, so every process inherits it, and ASan refuses to start
 under any preload. A C or C++ user's `make test SANITIZE=1`, or any sanitizer build, could never pass in a sandbox.
 
-- `nodump.c` still makes the agent-server non-dumpable (D-20, F2). A process whose parent is the agent-server (the
-  agent's terminal) now removes `LD_PRELOAD` from the environment in its constructor, before `main` reads the
-  environment, so nothing that process starts inherits it.
-- tini and the agent-server keep the variable: tini must pass it to the agent-server, and the agent-server to its own
-  (PyInstaller) child process. The parent is recognised by its `comm`, `openhands-agent`, which stays readable when
-  the parent is non-dumpable.
+- `nodump.c` still makes the agent-server non-dumpable (D-20, F2). Only pid 1 (tini) and the agent-server keep
+  `LD_PRELOAD`: tini must pass it to the agent-server, and the agent-server to its own (PyInstaller) child process.
+  Every other process removes it from its environment in the library's constructor, before `main` reads the
+  environment, so nothing the agent runs inherits it.
+- The agent's shell is not a child of the agent-server. It runs in a tmux session: the tmux server is a daemon whose
+  parent is tini, and the SDK copies the agent-server's environment, `LD_PRELOAD` included, into the session
+  (`set-environment`). So the rule depends on the process itself, not on its parent.
+- The entry is removed from the `environ` array directly, not with `unsetenv()`. Bash defines its own `unsetenv`,
+  which takes precedence over libc's and does nothing before bash's `main` has built its variable table. dash uses
+  libc's, which is why a check through `/bin/sh -c` alone passed.
 - Rejected, and caught by the test: dropping the variable in every process except the agent-server. tini loads the
   library too, so it dropped the variable before starting the agent-server, and the agent-server ran unprotected.
   An image built that way was `codefactory-sandbox:local` for about six minutes on 2026-12-23. No task ran in that
   time; only the test's own sandboxes did.
+- Rejected, and found by re-running C13: dropping it only in children of the agent-server (by the parent's `comm`).
+  That covered the command endpoint but not the tmux terminal, where the agent still hit the ASan error.
 - Rejected: setting `LD_PRELOAD` only on the agent-server's command line. The entrypoint is inherited from the base
   image (D-3), and an override would have to follow its changes.
 
-Test: `test_docker_live.py::test_agent_commands_run_without_the_preload`. It checks three things: the agent's shell
-and its child have no `LD_PRELOAD`, an ASan program runs, and every agent-server process still refuses to have its
-environment read. It failed before the change, with `preload=/usr/local/lib/codefactory-nodump.so`. The sandbox image
+Test: `test_docker_live.py::test_agent_commands_run_without_the_preload`. It checks the agent-server's command
+endpoint and a tmux session given `LD_PRELOAD` the way the SDK gives it: the shell and its child have no `LD_PRELOAD`,
+and an ASan program runs. It also checks that every agent-server process still refuses to have its environment read.
+It failed before the change, with `preload=/usr/local/lib/codefactory-nodump.so`, and the tmux part failed with the
+parent rule and with `unsetenv()`. The sandbox image
 must be rebuilt (`sandbox-image/build.sh`).

@@ -130,6 +130,21 @@ ASAN_PROGRAM = r"""
 int main(void) { char *p = malloc(8); p[0] = 'o'; p[1] = 'k'; p[2] = 0; puts(p); free(p); return 0; }
 """
 
+# The agent's terminal as the SDK runs it: a shell in a tmux session whose environment the SDK fills from the
+# agent-server's own, LD_PRELOAD included. The tmux server is a daemon, so the shell is not the agent-server's child.
+TMUX_PROBE = r"""
+echo "shell=${LD_PRELOAD:-none}" > /tmp/probe.out
+bash -c 'echo "child=${LD_PRELOAD:-none}"' >> /tmp/probe.out
+gcc -fsanitize=address,undefined -g /workspace/project/asan.c -o /tmp/asan-tmux && /tmp/asan-tmux >> /tmp/probe.out 2>&1
+echo done >> /tmp/probe.out
+"""
+IN_TMUX = (
+    "tmux -L cf-probe new-session -d -e LD_PRELOAD=/usr/local/lib/codefactory-nodump.so"
+    " 'bash /workspace/project/probe.sh'"
+    "; for i in $(seq 1 100); do grep -q done /tmp/probe.out 2>/dev/null && break; sleep 0.2; done"
+    "; cat /tmp/probe.out; tmux -L cf-probe kill-server 2>/dev/null; true"
+)
+
 # Finds the agent-server's processes by name (comm stays readable for a non-dumpable process; tini, whose command line
 # also names the server, is not one of them) and tries to read each one's environment: it must be refused.
 AGENT_SERVER_ENVIRON = r"""
@@ -147,7 +162,8 @@ done
 async def test_agent_commands_run_without_the_preload(provider: DockerSandboxProvider) -> None:
     """The nodump library protects the agent-server only. Commands the agent runs must not inherit LD_PRELOAD:
     AddressSanitizer refuses to start under any preload ("ASan runtime does not come first"), so a C or C++ project's
-    sanitizer build failed in every sandbox (coding eval C13). The agent-server must stay non-dumpable."""
+    sanitizer build failed in every sandbox (coding eval C13). Checked through the agent-server's command endpoint and
+    in a tmux session like the agent's terminal. The agent-server must stay non-dumpable."""
     handle = await provider.create(SandboxSpec(image=IMAGE, cpus=1, memory_mb=2048), owner=OWNER, task_id=new_id())
     try:
         await provider.wait_ready(handle, timeout_s=120)
@@ -160,6 +176,9 @@ async def test_agent_commands_run_without_the_preload(provider: DockerSandboxPro
         asan = await files.execute("gcc -fsanitize=address,undefined -g asan.c -o /tmp/asan && /tmp/asan")
         assert asan.exit_code == 0, asan.stdout + asan.stderr
         assert asan.stdout.strip() == "ok"
+        await files.upload(TMUX_PROBE.encode(), "/workspace/project/probe.sh")
+        in_tmux = await files.execute(IN_TMUX)
+        assert in_tmux.stdout.split() == ["shell=none", "child=none", "ok", "done"], in_tmux.stdout
         environ = await files.execute(AGENT_SERVER_ENVIRON)
         lines = environ.stdout.split("\n")
         assert any(line.startswith("protected") for line in lines), environ.stdout
