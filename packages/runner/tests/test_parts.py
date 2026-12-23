@@ -25,6 +25,18 @@ def test_repository_profiles_are_valid() -> None:
         assert profile.limits.max_wall_seconds > 0
 
 
+def test_profiles_on_the_acp_bridge_do_not_condense() -> None:
+    """The ACP bridge keeps one model session per conversation and sends it only the new messages, and the ACP agent
+    compacts its own context. A condensed history matches no session, so the bridge starts a new one and replays the
+    summary: in the coding evals, every task past 30 events (6 of 58) paid 30-44% of its cache writes for this and
+    lost its working memory mid-task (D-34)."""
+    store = ProfileStore(REPO_PROFILES)
+    on_bridge = [p for p in store.all() if p.model.base_url_env in ("CF_ACP_BRIDGE_URL", "CF_OPENCODE_BRIDGE_URL")]
+    assert {p.name for p in on_bridge} == {"claude-acp", "opencode-acp"}
+    for profile in on_bridge:
+        assert profile.condenser is False, profile.name
+
+
 def test_unknown_profile_lists_the_available_ones(tmp_path: Path) -> None:
     (tmp_path / "a.yaml").write_text("name: a\nmodel:\n  model: m\n")
     with pytest.raises(ConfigError, match="Available: a"):

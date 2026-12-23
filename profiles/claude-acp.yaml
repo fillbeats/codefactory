@@ -9,7 +9,9 @@ model:
   api_key_env: CF_ACP_BRIDGE_KEY
   vision: true  # Claude reads the screenshots the agent takes of its UI (cf-preview)
 tools: [terminal, file_editor, task_tracker]
-condenser: true
+# No condenser (D-34): the bridge keeps one model session per conversation and sends it only the new messages, and
+# the ACP agent compacts its own context. A condensed history would start a new session and replay the summary.
+condenser: false
 limits:
   max_iterations: 120
   max_budget_usd: 5.0

@@ -531,3 +531,26 @@ and an ASan program runs. It also checks that every agent-server process still r
 It failed before the change, with `preload=/usr/local/lib/codefactory-nodump.so`, and the tmux part failed with the
 parent rule and with `unsetenv()`. The sandbox image
 must be rebuilt (`sandbox-image/build.sh`).
+
+## D-34. The ACP profiles do not condense (2026-12-23)
+
+The coding evals on `claude-acp` showed that every task past about 30 events was condensed: 6 of 58 tasks
+(C7, C9 twice, C9 final, P2, C15). Each of them paid 30–44% of its cache writes for it, $3.14 of the $12.84 those runs
+cost. The condenser (`build_condenser`, 30 events or 40K tokens, `c32c758`) was tuned for an endpoint that receives
+the whole history on every step. The ACP bridge works differently: it keeps one model session per conversation and
+sends only the new messages, which the session has cached. A condensed history matches no session, so the bridge
+asks for a summary in one new session and replays it into another. The agent then continues from a summary instead
+of its working memory. The ACP agent (Claude Code, OpenCode) already compacts its own context when it nears the
+model's limit.
+
+- `profiles/claude-acp.yaml` and `profiles/opencode-acp.yaml` set `condenser: false`. Other profiles are unchanged:
+  for an endpoint that receives the whole history, condensing still saves input tokens.
+- Not changed: the thresholds in `codefactory.agent.llm`, and the contracts. A profile-level threshold would be an
+  additive contract field; `false` is enough while the bridge is the only ACP endpoint.
+- Watch: if the bridge restarts mid-task, the whole uncondensed history is replayed into a new session. That was
+  already true for a condensed history, but the history is now longer.
+
+Test: `test_parts.py::test_profiles_on_the_acp_bridge_do_not_condense` (failed before: `condenser` was true for
+both). Live: C9 twice after the change, PASS both times, in one session each, at $0.37 and $0.38. Before the change
+the three C9 runs took 3 sessions each and cost $0.58, $0.54 and $0.44 (testfactory
+`evals/results/2026-12-23-c9-no-condenser-1`, `-2`).
