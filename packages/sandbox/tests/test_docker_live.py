@@ -122,3 +122,47 @@ async def test_doctor_helpers(provider: DockerSandboxProvider) -> None:
     labels = await provider.image_labels(IMAGE)
     assert labels is not None
     assert labels.get("codefactory.agent_server_version")
+
+
+ASAN_PROGRAM = r"""
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) { char *p = malloc(8); p[0] = 'o'; p[1] = 'k'; p[2] = 0; puts(p); free(p); return 0; }
+"""
+
+# Finds the agent-server's processes by name (comm stays readable for a non-dumpable process; tini, whose command line
+# also names the server, is not one of them) and tries to read each one's environment: it must be refused.
+AGENT_SERVER_ENVIRON = r"""
+found=0
+for p in /proc/[0-9]*; do
+  if [ "$(cat "$p/comm" 2>/dev/null)" = "openhands-agent" ]; then
+    found=1
+    if cat "$p/environ" > /dev/null 2>&1; then echo "readable ${p#/proc/}"; else echo "protected ${p#/proc/}"; fi
+  fi
+done
+[ $found = 1 ] || echo "no agent-server process"
+"""
+
+
+async def test_agent_commands_run_without_the_preload(provider: DockerSandboxProvider) -> None:
+    """The nodump library protects the agent-server only. Commands the agent runs must not inherit LD_PRELOAD:
+    AddressSanitizer refuses to start under any preload ("ASan runtime does not come first"), so a C or C++ project's
+    sanitizer build failed in every sandbox (coding eval C13). The agent-server must stay non-dumpable."""
+    handle = await provider.create(SandboxSpec(image=IMAGE, cpus=1, memory_mb=2048), owner=OWNER, task_id=new_id())
+    try:
+        await provider.wait_ready(handle, timeout_s=120)
+        files = AgentServerFiles(handle)
+        preload = await files.execute(
+            'echo "preload=${LD_PRELOAD:-none}"; bash -c \'echo "child=${LD_PRELOAD:-none}"\''
+        )
+        assert preload.stdout.split() == ["preload=none", "child=none"], preload.stdout
+        await files.upload(ASAN_PROGRAM.encode(), "/workspace/project/asan.c")
+        asan = await files.execute("gcc -fsanitize=address,undefined -g asan.c -o /tmp/asan && /tmp/asan")
+        assert asan.exit_code == 0, asan.stdout + asan.stderr
+        assert asan.stdout.strip() == "ok"
+        environ = await files.execute(AGENT_SERVER_ENVIRON)
+        lines = environ.stdout.split("\n")
+        assert any(line.startswith("protected") for line in lines), environ.stdout
+        assert not any(line.startswith("readable") for line in lines), environ.stdout
+    finally:
+        await provider.destroy(handle.id)

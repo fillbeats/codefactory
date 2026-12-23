@@ -498,3 +498,28 @@ large downloads (other tasks' `npm ci`) were in flight through Docker Desktop's 
 Tests: `test_docker_provider.py::test_a_port_docker_never_published_is_retried_once_with_a_new_container`,
 `test_a_container_that_exited_is_reported_as_exited_not_retried`, and the adapted
 `test_unpublished_port_removes_the_container` (all three failed before).
+
+## D-33. Commands in the sandbox do not inherit the nodump preload (2026-12-23)
+
+Building coding eval C13 (a C ring buffer whose hidden tests run under AddressSanitizer), every ASan build in the
+sandbox image aborted at start: "ASan runtime does not come first in initial library list". The Dockerfile sets
+`LD_PRELOAD=/usr/local/lib/codefactory-nodump.so` with `ENV`, so every process inherits it, and ASan refuses to start
+under any preload. A C or C++ user's `make test SANITIZE=1`, or any sanitizer build, could never pass in a sandbox.
+
+- `nodump.c` still makes the agent-server non-dumpable (D-20, F2). A process whose parent is the agent-server (the
+  agent's terminal) now removes `LD_PRELOAD` from the environment in its constructor, before `main` reads the
+  environment, so nothing that process starts inherits it.
+- tini and the agent-server keep the variable: tini must pass it to the agent-server, and the agent-server to its own
+  (PyInstaller) child process. The parent is recognised by its `comm`, `openhands-agent`, which stays readable when
+  the parent is non-dumpable.
+- Rejected, and caught by the test: dropping the variable in every process except the agent-server. tini loads the
+  library too, so it dropped the variable before starting the agent-server, and the agent-server ran unprotected.
+  An image built that way was `codefactory-sandbox:local` for about six minutes on 2026-12-23. No task ran in that
+  time; only the test's own sandboxes did.
+- Rejected: setting `LD_PRELOAD` only on the agent-server's command line. The entrypoint is inherited from the base
+  image (D-3), and an override would have to follow its changes.
+
+Test: `test_docker_live.py::test_agent_commands_run_without_the_preload`. It checks three things: the agent's shell
+and its child have no `LD_PRELOAD`, an ASan program runs, and every agent-server process still refuses to have its
+environment read. It failed before the change, with `preload=/usr/local/lib/codefactory-nodump.so`. The sandbox image
+must be rebuilt (`sandbox-image/build.sh`).
