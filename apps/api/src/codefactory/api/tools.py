@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
@@ -26,6 +26,7 @@ from codefactory.contracts import (
     PREVIEWS_ARTIFACT_DIR,
     Delivery,
     GitHubRepoSource,
+    LimitOverrides,
     TaskEventKind,
     TaskRecord,
     TaskSpec,
@@ -38,15 +39,29 @@ from codefactory.contracts.tools import (
     CreateTaskInput,
     ExplainCodeInput,
     GetPreviewInput,
+    GetSettingsInput,
     GetTaskInput,
     ListTasksInput,
     ResumeTaskInput,
+    RunAppInput,
+    SaveSettingsInput,
+    SettingsField,
+    SettingsForm,
     TaskRefInput,
     ToolFailure,
     ToolRequest,
     ToolSuccess,
 )
-from codefactory.core import Clock, CodeFactoryError, get_logger, new_id, printable
+from codefactory.core import (
+    Clock,
+    CodeFactoryError,
+    Settings,
+    SystemClock,
+    get_logger,
+    new_id,
+    printable,
+    user_settings,
+)
 from codefactory.store import TaskStore
 
 MAX_BODY_BYTES = 256 * 1024
@@ -108,12 +123,41 @@ class ToolContext:
     profile: str = "default"
     clock: Clock | None = None
     artifacts: PreviewReader | None = None  # where the runs' screenshots are (1.8.0)
+    live_url_template: str | None = None  # Settings.live_url_template: the links of live apps (1.9.0)
+    settings: Settings | None = None  # for each user's settings (D-38); None: no per-user settings (tests)
+
+    def settings_fields(self) -> list[SettingsField]:
+        """The settings form's fields on this server (read each time: profiles can change without a restart)."""
+        if self.settings is None:
+            return []
+        return user_settings.settings_fields(self.settings, user_settings.profile_facts(self.settings))
+
+    async def preferences(self, user_id: str) -> user_settings.UserSettings | None:
+        """The user's settings in force, or None when this server has none configured."""
+        fields = self.settings_fields()
+        if not fields:
+            return None
+        stored, _ = await self.store.get_user_settings(user_id)
+        return user_settings.typed(user_settings.resolve(fields, stored))
+
+    async def task_options(self, user_id: str) -> tuple[str, LimitOverrides]:
+        """The profile and the limits a new task of this user gets (D-38)."""
+        prefs = await self.preferences(user_id)
+        if prefs is None:
+            return self.profile, LimitOverrides()
+        limits = LimitOverrides(max_budget_usd=prefs.max_budget_usd, max_wall_seconds=prefs.max_minutes * 60)
+        return prefs.profile or self.profile, limits
 
     def success(self, record: TaskRecord, summary: str | None = None) -> ToolSuccess:
+        now = (self.clock or SystemClock()).now()
+        live = cards.live_card(record, template=self.live_url_template, now=now)
+        text = summary or cards.summary(record, git_url=self.git_url)
+        if live is not None:
+            text += f" The app is running live at {live.url} (it stops after a while unused)."
         return ToolSuccess(
-            data=cards.task_data(record, git_url=self.git_url),
-            summary=cards.clip(summary or cards.summary(record, git_url=self.git_url), 2000),
-            card=cards.card(record, git_url=self.git_url),
+            data=cards.task_data(record, git_url=self.git_url, live=live),
+            summary=cards.clip(text, 2000),
+            card=cards.card(record, git_url=self.git_url, live=live),
         )
 
     async def own_task(self, task_id: str, user_id: str) -> TaskRecord | None:
@@ -129,6 +173,22 @@ async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         raise TypeError("create_task needs CreateTaskInput")
     if not request.connection_id:
         return ToolFailure(code="github_not_connected", message="Connect GitHub in Superfill first, then ask again.")
+    profile, limits = await ctx.task_options(request.user.id)
+    prefs = await ctx.preferences(request.user.id)
+
+    # The user's settings replace the built-in defaults; a value the model chose (not the default) wins. Superfill
+    # sends every default, so "chosen" means: set and different from the default.
+    def chosen(name: str, default: object) -> bool:
+        return name in payload.model_fields_set and getattr(payload, name) != default
+
+    require_approval = payload.require_approval
+    deliver = payload.deliver
+    checks = list(payload.checks)
+    if prefs is not None:
+        require_approval = payload.require_approval if chosen("require_approval", True) else prefs.require_approval
+        if not chosen("deliver", "pull_request"):
+            deliver = "branch" if prefs.deliver == "branch" else "pull_request"
+        checks = checks or list(prefs.default_checks)
     spec = TaskSpec(
         id=new_id(),
         prompt=payload.task,
@@ -140,9 +200,10 @@ async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
             user_id=request.user.id,
             connection_id=request.connection_id,
         ),
-        delivery=Delivery(mode=payload.deliver, branch=payload.branch, require_approval=payload.require_approval),
-        checks=list(payload.checks),
-        profile=ctx.profile,
+        delivery=Delivery(mode=deliver, branch=payload.branch, require_approval=require_approval),
+        checks=checks,
+        profile=profile,
+        limits=limits,
     )
     record = await ctx.store.create_task(
         spec,
@@ -162,6 +223,7 @@ async def explain_code(ctx: ToolContext, request: ToolRequest, payload: BaseMode
     existing = await _same_question(ctx, request.user.id, payload)
     if existing is not None:
         return ctx.success(existing)
+    profile, limits = await ctx.task_options(request.user.id)
     spec = TaskSpec(
         id=new_id(),
         prompt=payload.question,
@@ -172,12 +234,59 @@ async def explain_code(ctx: ToolContext, request: ToolRequest, payload: BaseMode
             connection_id=request.connection_id,
         ),
         expect="answer",  # read-only: nothing is committed, pushed or delivered
-        profile=ctx.profile,
+        profile=profile,
+        limits=limits,
     )
     record = await ctx.store.create_task(
         spec,
         owner=request.user.id,
         title=cards.title_from_task(f"Explain {payload.repository}: {payload.question}"),
+        chat_id=request.chat_id,
+        call_id=request.call_id,
+    )
+    return ctx.success(record)
+
+
+RUN_APP_PROMPT = """Start the app in this repository so the user can open and use it live, like a preview deployment.
+Do not change, commit or push anything.
+{instructions}
+Find out how it runs (README, package.json scripts, the folder it lives in), install its dependencies, and start it
+with `cf-live` so it keeps running after you finish. Prefer a development server or a local production start as the
+README describes. If it needs settings that are not in the repository (API keys, a database URL), give it safe local
+values only in the command's environment, never in files, and say which parts will not work without the real ones.
+Check it with `cf-preview` and fix how you start it until the main page loads.
+
+Your final message is for the user: what is running, what to open first (pages, demo logins from the README), and
+anything that does not work."""
+
+
+async def run_app(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    """Start a branch's app with a live link (1.9.0): a question task (nothing changes or is delivered) whose agent
+    leaves the app running with cf-live; the worker keeps its sandbox and the card shows the link."""
+    if not isinstance(payload, RunAppInput):
+        raise TypeError("run_app needs RunAppInput")
+    if not request.connection_id:
+        return ToolFailure(code="github_not_connected", message="Connect GitHub in Superfill first, then ask again.")
+    told = f"\nThe user says: {printable(payload.instructions).strip()}\n" if payload.instructions else ""
+    profile, limits = await ctx.task_options(request.user.id)
+    spec = TaskSpec(
+        id=new_id(),
+        prompt=RUN_APP_PROMPT.format(instructions=told),
+        repo=GitHubRepoSource(
+            repository=payload.repository,
+            base_branch=payload.branch,
+            user_id=request.user.id,
+            connection_id=request.connection_id,
+        ),
+        expect="answer",  # nothing is committed, pushed or delivered; the live app and the notes are the result
+        profile=profile,
+        limits=limits,
+    )
+    where = f"{payload.repository} ({payload.branch})" if payload.branch else payload.repository
+    record = await ctx.store.create_task(
+        spec,
+        owner=request.user.id,
+        title=cards.title_from_task(f"Run {where} live"),
         chat_id=request.chat_id,
         call_id=request.call_id,
     )
@@ -325,12 +434,16 @@ async def resume_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         if record.spec.resume_from == previous.id and not record.status.is_terminal:
             return ctx.success(record)
     saved = cards.saved_work(previous)
+    # The same profile as before, but the user's budget and time as they are now: raising the budget on the plugin
+    # page is how a task that ran out of budget gets enough to finish.
+    _, limits = await ctx.task_options(request.user.id)
     spec = previous.spec.model_copy(
         update={
             "id": new_id(),
             # The connection used now, never the old one; the rest of the request is the same.
             "repo": repo.model_copy(update={"user_id": request.user.id, "connection_id": request.connection_id}),
             "resume_from": previous.id if saved else None,
+            "limits": limits if ctx.settings is not None else previous.spec.limits,
         }
     )
     title = f"Resume: {previous.title}" if saved else f"Retry: {previous.title}"
@@ -370,15 +483,52 @@ async def get_preview(ctx: ToolContext, request: ToolRequest, payload: BaseModel
     )
 
 
+async def get_settings(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    """The user's settings form (D-38), for Superfill's plugin page (never offered to the model)."""
+    if not isinstance(payload, GetSettingsInput):
+        raise TypeError("get_settings needs GetSettingsInput")
+    fields = ctx.settings_fields()
+    stored, updated = await ctx.store.get_user_settings(request.user.id)
+    return _settings_success(fields, stored, updated, "Your Code Factory settings.")
+
+
+async def save_settings(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    """Change some of the user's settings: every value checked against its field, nothing saved if one is wrong."""
+    if not isinstance(payload, SaveSettingsInput):
+        raise TypeError("save_settings needs SaveSettingsInput")
+    fields = ctx.settings_fields()
+    stored, _ = await ctx.store.get_user_settings(request.user.id)
+    try:
+        values = user_settings.apply_changes(fields, stored, payload.values)
+    except user_settings.SettingsError as error:
+        return ToolFailure(code="invalid_settings", message=cards.clip(printable(str(error)), 2000))
+    updated = await ctx.store.put_user_settings(request.user.id, values)
+    return _settings_success(fields, values, updated, "Settings saved.")
+
+
+def _settings_success(
+    fields: list[SettingsField], stored: dict[str, Any], updated: datetime | None, summary: str
+) -> ToolSuccess:
+    form = SettingsForm(
+        fields=fields,
+        values=user_settings.resolve(fields, stored),
+        updated_at=updated.isoformat() if updated else None,
+    )
+    return ToolSuccess(data=form.model_dump(mode="json"), summary=summary)
+
+
 HANDLERS: dict[str, Handler] = {
     "create_task": create_task,
     "explain_code": explain_code,
+    "run_app": run_app,
     "get_task": get_task,
     "list_tasks": list_tasks,
     "approve_task": approve_task,
     "cancel_task": cancel_task,
     "resume_task": resume_task,
     "get_preview": get_preview,
+    "get_settings": get_settings,
+    "save_settings": save_settings,
 }
 
 
@@ -393,9 +543,19 @@ def tools_router(
     clock: Clock,
     profile: str = "default",
     artifacts: PreviewReader | None = None,
+    live_url_template: str | None = None,
+    settings: Settings | None = None,
 ) -> APIRouter:
     router = APIRouter()
-    ctx = ToolContext(store=store, git_url=git_url, profile=profile, clock=clock, artifacts=artifacts)
+    ctx = ToolContext(
+        store=store,
+        git_url=git_url,
+        profile=profile,
+        clock=clock,
+        artifacts=artifacts,
+        live_url_template=live_url_template,
+        settings=settings,
+    )
 
     @router.post("/tools/{tool_name}", response_model=None)
     async def call_tool(tool_name: str, request: Request) -> Response:  # pyright: ignore[reportUnusedFunction]

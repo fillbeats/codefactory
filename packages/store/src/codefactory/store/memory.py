@@ -7,11 +7,22 @@ happens under one ``asyncio.Lock``, so every method is atomic like a database tr
 from __future__ import annotations
 
 import asyncio
+import copy
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from typing import Any
 
-from codefactory.contracts import DeliveryResult, ErrorInfo, RunResult, TaskEvent, TaskRecord, TaskSpec, TaskStatus
+from codefactory.contracts import (
+    DeliveryResult,
+    ErrorInfo,
+    LiveState,
+    RunResult,
+    TaskEvent,
+    TaskRecord,
+    TaskSpec,
+    TaskStatus,
+)
 from codefactory.core import Clock, SystemClock, new_id
 from codefactory.store.base import RUNNING_STATUSES, Job, JobKind
 from codefactory.store.common import CANCEL_AT_ONCE, CANCELLED_BY_USER, repository_of
@@ -61,6 +72,7 @@ class MemoryTaskStore:
         self._events: dict[str, dict[int, TaskEvent]] = {}
         self._jobs: dict[str, _JobRow] = {}
         self._secrets: dict[tuple[str, str], dict[str, bytes]] = {}
+        self._user_settings: dict[str, tuple[dict[str, Any], datetime]] = {}
 
     # ------------------------------------------------------------------------------------------------ tasks
 
@@ -136,6 +148,32 @@ class MemoryTaskStore:
                 changes["error"] = error
             row.record = old.model_copy(update=changes)
             return row.record
+
+    async def set_live(self, task_id: str, live: LiveState) -> TaskRecord:
+        async with self._lock:
+            row = self._row(task_id)
+            row.record = row.record.model_copy(update={"live": live})
+            return row.record
+
+    async def get_task_by_live_token(self, token: str) -> TaskRecord | None:
+        async with self._lock:
+            found = (r.record for r in self._tasks.values() if r.record.live and r.record.live.token == token)
+            return next(found, None)
+
+    async def list_live_tasks(self) -> list[TaskRecord]:
+        async with self._lock:
+            return [r.record for r in self._tasks.values() if r.record.live and r.record.live.stopped_at is None]
+
+    async def get_user_settings(self, owner: str) -> tuple[dict[str, Any], datetime | None]:
+        async with self._lock:
+            saved = self._user_settings.get(owner)
+            return (copy.deepcopy(saved[0]), saved[1]) if saved else ({}, None)
+
+    async def put_user_settings(self, owner: str, values: dict[str, Any]) -> datetime:
+        async with self._lock:
+            now = self._clock.now()
+            self._user_settings[owner] = (copy.deepcopy(values), now)
+            return now
 
     async def request_cancel(self, task_id: str) -> TaskRecord:
         async with self._lock:

@@ -14,11 +14,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import hashlib
+import json
 import re
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from codefactory.agent import (
     ANSWER_WRAP_UP,
@@ -42,6 +44,7 @@ from codefactory.contracts import (
     DiffStats,
     ErrorInfo,
     Limits,
+    LiveApp,
     RunMetrics,
     RunResult,
     SandboxHandle,
@@ -60,6 +63,7 @@ from codefactory.core import (
     SystemClock,
     get_logger,
     log_context,
+    printable,
     redact_patch,
     redact_record,
 )
@@ -90,6 +94,8 @@ EVENT_DRAIN_S = 10.0
 SANDBOX_LOG_TAIL = 500
 BUNDLE_ARTIFACT = "delivery.bundle"
 PREVIEW_MAX_BYTES = 3 * 1024 * 1024
+# cf-live --ensure may start the app again (a build can take a while); its own wait is 180 s.
+LIVE_ENSURE_TIMEOUT_S = 210
 DIFF_ARTIFACT = "diff.patch"  # the agent's change, saved even when a run stops early (resume_from reads it)
 
 T = TypeVar("T")
@@ -134,6 +140,7 @@ class _RunState:
     """The committed change (``pushed=False``), set right after the diff when delivery was asked for."""
     delivery: DeliveryResult | None = None
     previews: list[str] = dataclasses.field(default_factory=lambda: [])  # screenshot artifact names (1.8.0)
+    live: LiveApp | None = None  # the app the agent shared with cf-live; its sandbox is kept (1.9.0)
     """Set once the bundle is saved, only for a run that succeeded."""
     model_granted: bool = False  # a model grant may exist; clean-up revokes it
     model_endpoint: ModelEndpoint | None = None
@@ -196,6 +203,7 @@ class TaskRunner:
         owner: str = "local",
         keep_sandbox: bool = False,
         model_access: ModelAccess | None = None,
+        keep_live: bool = False,
     ) -> None:
         """``model_access`` (step 5): when given, the agent gets a per-task model-proxy token instead of the profile's
         key (D-16)."""
@@ -209,6 +217,9 @@ class TaskRunner:
         self._clock = clock or SystemClock()
         self._owner = owner
         self._keep_sandbox = keep_sandbox
+        # 1.9.0: keep the sandbox of a succeeded task whose agent shared a running app (cf-live). Only for a caller
+        # that also stops it later (the worker); `cf run` and the evals destroy every sandbox as before.
+        self._keep_live = keep_live
         self._model_access = model_access
 
     async def run(
@@ -284,6 +295,7 @@ class TaskRunner:
             ttl_seconds=limits.max_wall_seconds + 1800,
             labels={"codefactory.profile": profile.name},
             network=sandbox_network_policy(self._settings),
+            cache_volume=cache_volume_for(spec) if self._settings.package_cache else None,
         )
         # Not raced against cancel: an interrupted create could leave a container nobody knows about.
         state.handle = await self._sandboxes.create(sandbox_spec, owner=self._owner, task_id=spec.id)
@@ -327,7 +339,16 @@ class TaskRunner:
             await self._revoke_model(spec, state)
             state.previews = await self._collect_previews(spec, state.opened.workspace)
             if state.expects_answer:
-                # A question: the answer is the result. No change is collected, checked or delivered.
+                # A question: the answer is the result. No change is collected, checked or delivered. An app the agent
+                # was asked to run (run_app, 1.9.0) stays running for the user like a change task's.
+                if (
+                    self._keep_live
+                    and state.outcome is not None
+                    and state.outcome.agent_finished
+                    and not state.cancelled
+                    and (state.outcome.summary or "").strip()
+                ):
+                    state.live = await self._find_live(state, state.opened.workspace, emitter)
                 return
 
             ws = state.opened.workspace
@@ -398,6 +419,10 @@ class TaskRunner:
                     f"Change committed on {state.commit.branch}",
                     {"stage": "committed", "branch": state.commit.branch, "commit": state.commit.commit_sha},
                 )
+
+            # After the checks (a build can upset a running dev server; --ensure starts it again).
+            if self._keep_live and self._verdict(state)[0] is TaskStatus.succeeded:
+                state.live = await self._find_live(state, ws, emitter)
 
     async def _resume(self, previous: str, ws: AgentWorkspace, emitter: _Emitter) -> str:
         """Puts an earlier attempt's saved work into the fresh checkout; returns what to tell the agent ("" when the
@@ -478,6 +503,43 @@ class TaskRunner:
             except Exception as error:
                 log.warning("preview_not_collected", error=type(error).__name__)
         return sorted(kept)
+
+    async def _find_live(self, state: _RunState, ws: AgentWorkspace, emitter: _Emitter) -> LiveApp | None:
+        """The web app the agent shared with ``cf-live``, running (started again if it stopped when the agent's
+        terminal closed or a check rebuilt it), and where this host reaches it. Never fails the run: a live app is a
+        way to look at the work, not part of it."""
+        handle = state.handle
+        if handle is None:
+            return None
+        try:
+            out = await ws.execute(
+                "command -v cf-live >/dev/null 2>&1 && cf-live --ensure --json", timeout_s=LIVE_ENSURE_TIMEOUT_S
+            )
+            line = next((ln for ln in reversed(out.stdout.splitlines()) if ln.startswith("{")), "")
+            report = cast(dict[str, Any], json.loads(line)) if line else {}
+            if report.get("ok") is not True:
+                reason = str(report.get("reason") or "")
+                if reason and reason != "nothing shared":
+                    await emitter.emit(
+                        TaskEventKind.status,
+                        f"The app the agent shared is not running: {printable(reason)[:200]}",
+                        {"stage": "live_failed"},
+                    )
+                return None
+            url = await self._sandboxes.live_url(handle.id)
+            if not url:
+                return None
+            title = " ".join(printable(str(report.get("title") or "")).split())[:80] or "App"
+            app = LiveApp(port=int(report["port"]), title=title, sandbox_id=handle.id, upstream_url=url)
+        except Exception as error:
+            log.warning("live_app_not_found", error=type(error).__name__)
+            return None
+        await emitter.emit(
+            TaskEventKind.status,
+            f'"{app.title}" is running for you to open (port {app.port})',
+            {"stage": "live", "port": app.port, "title": app.title},
+        )
+        return app
 
     async def _commit(self, spec: TaskSpec, baseline: RepoBaseline, ws: AgentWorkspace) -> DeliveryResult:
         delivery = spec.delivery
@@ -660,6 +722,11 @@ class TaskRunner:
         if keep_sandbox:
             log.warning("sandbox_kept", sandbox_id=handle.id, url=handle.url)
             return
+        if state.live is not None and state.live.sandbox_id == handle.id:
+            # The agent's app stays up for the user (1.9.0). The model's access is already revoked; whoever keeps the
+            # live app (the worker) removes the sandbox when it expires, and the reaper at the sandbox's TTL anyway.
+            log.info("sandbox_kept_live", sandbox_id=handle.id[:12], port=state.live.port)
+            return
         try:
             await self._sandboxes.destroy(handle.id)
         except Exception as e:
@@ -700,6 +767,7 @@ class TaskRunner:
             artifacts_path=self._artifacts.location(spec.id),
             delivery=state.delivery if status is TaskStatus.succeeded else None,
             previews=state.previews,
+            live=state.live,
         )
 
     @staticmethod
@@ -775,6 +843,15 @@ def question_for_user(outcome: AgentOutcome) -> str | None:
 STEP_LIMIT_UNFINISHED = (
     "The step limit was reached before the work was finished. The work so far is saved and can be resumed."
 )
+
+
+def cache_volume_for(spec: TaskSpec) -> str | None:
+    """The user's package cache volume (1.9.0): one per Superfill user, named by a hash of their id, never shared
+    between users. Only GitHub tasks have a user; local runs (`cf run`, the evals) get none."""
+    user = getattr(spec.repo, "user_id", None)
+    if not isinstance(user, str) or not user:
+        return None
+    return "cf-cache-" + hashlib.sha256(user.encode()).hexdigest()[:16]
 
 
 def unfinished_at_step_limit(outcome: AgentOutcome, *, expects_answer: bool) -> AgentOutcome:

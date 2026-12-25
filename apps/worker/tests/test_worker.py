@@ -192,3 +192,44 @@ async def test_bundles_are_dropped_after_delivery() -> None:
     await store.create_task(github_spec("t-drop", approval=False), owner="u1", title="t")
     await worker.drain()
     assert deliverer.delivered == ["t-drop"] and deliverer.discarded == ["t-drop"]
+
+
+async def test_finishing_lets_running_tasks_end_and_starts_no_new_one() -> None:
+    """A restart (first SIGTERM) must never put a running task back in the queue: on 2026-12-25 a restart sent
+    UcsCrm Phase 3 back to the queue, and it started over."""
+    gate = asyncio.Event()
+    factory = RunnerFactory(gate=gate)
+    worker, store, _, _, _ = rig(factory=factory)
+    await store.create_task(github_spec("t-running"), owner="u1", title="t")
+    stop, finish = asyncio.Event(), asyncio.Event()
+    loop = asyncio.create_task(worker.run_forever(stop, finish))
+    await started(factory)
+    await store.create_task(github_spec("t-queued"), owner="u2", title="t")
+    finish.set()
+    await asyncio.sleep(0.1)
+    assert not loop.done()  # still waiting for the running task
+    gate.set()
+    await asyncio.wait_for(loop, 5)
+    running = await store.get_task("t-running")
+    assert running is not None and running.status is TaskStatus.awaiting_approval  # ended as it would, not requeued
+    assert "queued" not in await statuses(store, "t-running")
+    queued = await store.get_task("t-queued")
+    assert queued is not None and queued.status is TaskStatus.queued  # left for the next worker
+    assert len(factory.made) == 1
+
+
+async def test_stop_still_wins_while_finishing() -> None:
+    gate = asyncio.Event()
+    factory = RunnerFactory(gate=gate, block=True)
+    worker, store, _, _, _ = rig(factory=factory)
+    await store.create_task(github_spec("t-run"), owner="u1", title="t")
+    stop, finish = asyncio.Event(), asyncio.Event()
+    loop = asyncio.create_task(worker.run_forever(stop, finish))
+    await started(factory)
+    finish.set()
+    await asyncio.sleep(0.05)
+    gate.set()  # the run now waits for its cancel event (block=True), as a long agent run would
+    stop.set()  # the second signal
+    await asyncio.wait_for(loop, 5)
+    record = await store.get_task("t-run")
+    assert record is not None and record.status is TaskStatus.queued  # handed back, as before

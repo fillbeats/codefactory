@@ -31,6 +31,7 @@ class SweepReport:
     tasks_failed: list[str] = field(default_factory=lambda: [])
     approvals_expired: list[str] = field(default_factory=lambda: [])
     bundles_deleted: list[str] = field(default_factory=lambda: [])
+    live_stopped: list[str] = field(default_factory=lambda: [])  # task ids whose live app was stopped (1.9.0)
 
 
 class Reaper:
@@ -67,19 +68,44 @@ class Reaper:
 
     async def sweep(self) -> SweepReport:
         report = SweepReport()
+        await self._live_apps(report)
         await self._sandboxes_past_expiry(report)
         await self._orphaned_jobs(report)
         await self._stale_approvals(report)
         await self._finished_bundles(report)
-        if report.sandboxes_destroyed or report.jobs_requeued or report.tasks_failed or report.approvals_expired:
+        if (
+            report.sandboxes_destroyed
+            or report.jobs_requeued
+            or report.tasks_failed
+            or report.approvals_expired
+            or report.live_stopped
+        ):
             log.info(
                 "reaper_swept",
+                live=len(report.live_stopped),
                 sandboxes=len(report.sandboxes_destroyed),
                 requeued=len(report.jobs_requeued),
                 failed=len(report.tasks_failed),
                 approvals=len(report.approvals_expired),
             )
         return report
+
+    async def _live_apps(self, report: SweepReport) -> None:
+        """Stop live apps (1.9.0) that were not used for a while, reached their end, were pushed out by the user's
+        newer ones, or whose task was cancelled: remove the sandbox, then mark the app stopped (the link answers
+        "stopped"). A sandbox that cannot be removed now goes at its TTL."""
+        now = self._clock.now()
+        for record in await self._store.list_live_tasks():
+            live = record.live
+            if live is None or (live.active(now) and record.status is not TaskStatus.cancelled):
+                continue
+            if self._sandboxes is not None:
+                try:
+                    await self._sandboxes.destroy(live.app.sandbox_id)
+                except Exception as error:
+                    log.warning("live_destroy_failed", sandbox_id=live.app.sandbox_id[:12], error=type(error).__name__)
+            await self._store.set_live(record.id, live.model_copy(update={"stopped_at": now}))
+            report.live_stopped.append(record.id)
 
     async def _sandboxes_past_expiry(self, report: SweepReport) -> None:
         if self._sandboxes is None:

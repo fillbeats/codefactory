@@ -66,6 +66,9 @@ class FakeSandboxProvider:
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
         return f"log of {sandbox_id}\nstarting with session key sess-key"  # the key the fake handle carries
 
+    async def live_url(self, sandbox_id: str) -> str | None:
+        return "http://127.0.0.1:59000" if sandbox_id in self.alive else None
+
 
 class FakeRepoSource:
     """Writes fixture files into the workspace and makes the baseline commit, as WS-2's LocalRepoSource does.
@@ -145,6 +148,7 @@ def make_rig(
     extra_sinks: list[Any] | None = None,
     branch: str | None = None,
     settings: Settings | None = None,
+    keep_live: bool = False,
 ) -> Rig:
     profiles = tmp_path / "profiles"
     profiles.mkdir(exist_ok=True)
@@ -171,6 +175,7 @@ def make_rig(
         sinks=[sink, JsonlSink(artifacts), *(extra_sinks or [])],
         artifacts=artifacts,
         settings=settings or Settings(),
+        keep_live=keep_live,
     )
     return Rig(
         runner=runner,

@@ -277,7 +277,7 @@ def test_contracts_import_only_pydantic_and_stdlib() -> None:
 
 
 def test_contract_version_is_1_4() -> None:
-    assert contracts.CONTRACT_VERSION == "1.8.0"
+    assert contracts.CONTRACT_VERSION == "1.9.0"
 
 
 def test_answer_tasks_deliver_nothing() -> None:
@@ -382,6 +382,9 @@ def test_tool_request_and_inputs() -> None:
     assert set(tools.TOOL_INPUTS) == {
         "create_task",
         "explain_code",
+        "run_app",
+        "get_settings",
+        "save_settings",
         "get_task",
         "list_tasks",
         "approve_task",
@@ -397,3 +400,56 @@ def test_tool_request_and_inputs() -> None:
     }
     with pytest.raises(ValidationError):
         tools.ToolFailure(code="Bad Code", message="m")
+
+
+# --- 1.9.0: live apps ---------------------------------------------------------------------------------------------
+
+
+def _live(**over: object) -> contracts.LiveState:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    data: dict[str, object] = {
+        "token": "a" * 24,
+        "app": {"port": 5173, "title": "Portfolio", "sandbox_id": "c0ffee", "upstream_url": "http://127.0.0.1:55012"},
+        "started_at": now,
+        "expires_at": now + timedelta(minutes=30),
+        "ends_at": now + timedelta(hours=3),
+    }
+    data.update(over)
+    return contracts.LiveState.model_validate(data)
+
+
+def test_a_live_app_is_active_until_idle_expiry_or_its_end_or_a_stop() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    live = _live()
+    assert live.active(now)
+    assert not live.active(now + timedelta(minutes=30))
+    assert not _live(expires_at=now + timedelta(hours=5)).active(now + timedelta(hours=3))  # never past ends_at
+    assert not _live(stopped_at=now).active(now)
+
+
+def test_live_token_and_upstream_are_strict() -> None:
+    for token in ("A" * 24, "a" * 23, "a" * 23 + "-", "a" * 65):
+        with pytest.raises(ValidationError):
+            _live(token=token)
+    for upstream in ("https://127.0.0.1:1", "http://127.0.0.1:1/path", "file:///etc/passwd", "http://a b"):
+        with pytest.raises(ValidationError):
+            _live(app={"port": 1, "title": "x", "sandbox_id": "s", "upstream_url": upstream})
+
+
+def test_a_task_card_without_a_live_app_looks_as_before() -> None:
+    from codefactory.contracts.tools import LiveCard, TaskCard
+
+    plain = TaskCard(title="t", status="succeeded")
+    assert "live" not in plain.model_dump(mode="json")
+    live = TaskCard(
+        title="t",
+        status="succeeded",
+        live=LiveCard(
+            url="https://x.live.example.com/", title="Portfolio", port=5173, expires_at="2026-12-25T10:30:00Z"
+        ),
+    )
+    assert live.model_dump(mode="json")["live"]["port"] == 5173

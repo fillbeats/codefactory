@@ -1,0 +1,20 @@
+# The fast choice on Claude through ACP: Sonnet instead of Opus. Each step comes back sooner and costs less; for big or
+# tricky changes Opus (claude-acp) is the better choice. Users pick it under Plugins → Code Factory → Settings → Agent.
+# Claude through the Agent Client Protocol instead of Vizhi: the model is the ACP model bridge
+# (`python -m codefactory.acpmodel`, packages/acpmodel), which asks an ACP agent (claude-agent-acp, no tools of its
+# own) for each reply. Model names: acp-opus, acp-sonnet, acp-haiku, acp-fable, acp-default. No prices: the bridge
+# reports each reply's cost (usage.cost, what the ACP agent reports), which the agent's budget and the model proxy use.
+name: claude-acp-fast
+model:
+  model: acp-sonnet
+  base_url_env: CF_ACP_BRIDGE_URL
+  api_key_env: CF_ACP_BRIDGE_KEY
+  vision: true  # Claude reads the screenshots the agent takes of its UI (cf-preview)
+tools: [terminal, file_editor, task_tracker]
+# No condenser (D-34): the bridge keeps one model session per conversation and sends it only the new messages, and
+# the ACP agent compacts its own context. A condensed history would start a new session and replay the summary.
+condenser: false
+limits:
+  max_iterations: 120
+  max_budget_usd: 5.0
+  max_wall_seconds: 2400

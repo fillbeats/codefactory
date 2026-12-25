@@ -42,6 +42,12 @@ CF_MODEL_PROXY=true                               # sandboxes get a per-task tok
 CF_VAULT_KEY=<from cf secrets keygen>
 CF_WORKER_SLOTS=2                                 # tasks per worker; each sandbox reserves ~2 CPU / 4 GB
 CF_PER_USER_RUNNING=1
+# live apps (D-36): the web app the agent built stays running at a link of its own
+CF_LIVE_URL_TEMPLATE=https://{token}.live.example.com/   # default http://{token}.live.localhost:8781/ (this Mac only)
+CF_LIVE_IDLE_S=1800                               # stops 30 min after it was last used…
+CF_LIVE_MAX_S=10800                               # …and 3 h after it started, whatever
+CF_LIVE_PER_USER=2                                # a third one stops the user's oldest
+CF_LIVE_ENABLED=true
 ```
 
 Then set the model in `profiles/default.yaml` (replace `SET-ME-coding-model-on-vizhi`, add
@@ -77,7 +83,15 @@ docker run -d --name cf-postgres -e POSTGRES_USER=codefactory -e POSTGRES_PASSWO
 uv run python -m codefactory.store.migrate          # create the tables
 uv run python -m codefactory.api                    # the API on 127.0.0.1:8780
 uv run python -m codefactory.worker                 # a worker (another terminal)
+uv run python -m codefactory.live --port 8781       # the live gateway: links of live apps (D-36)
 ```
+
+**Live apps on your domain.** The worker and the gateway must have the same `CF_LIVE_URL_TEMPLATE`. Point a wildcard
+DNS record (`*.live.example.com`) at the machine and terminate TLS for it in front of the gateway, for example with
+Caddy (`*.live.example.com { tls { dns <provider> … }  reverse_proxy 127.0.0.1:8781 }`; a wildcard certificate needs
+the DNS challenge) or a Cloudflare Tunnel with a wildcard public hostname to `http://127.0.0.1:8781`. Each app gets
+its own host, never Superfill's: it is agent-written code. Without a domain, links work on this machine only, in
+Chrome and Firefox (`*.localhost`).
 
 In Superfill: install **Code Factory** in Plugins, then in a chat: *"@code-factory add a /health endpoint with a
 test to acme/web"*. Confirm the card; it shows progress, then *"Ready … Say 'approve' to push"*. Say *approve*; the

@@ -68,6 +68,42 @@ class Settings(BaseSettings):
     )
     worker_slots: int = Field(default=2, ge=1, le=64, description="Tasks one worker runs at the same time.")
     per_user_running: int = Field(default=1, ge=1, le=64, description="Running tasks per user across all workers.")
+    worker_finish_s: int = Field(
+        default=2700,
+        ge=0,
+        description="On the first SIGTERM the worker starts no new task and lets running ones finish, at most "
+        "this long.",
+    )
+    # Live apps (1.9.0): the web app the agent built stays running in its sandbox, at a link of its own.
+    user_profiles: list[str] = Field(
+        default_factory=lambda: [],
+        description="The profiles users may choose in their settings (CF_USER_PROFILES, a JSON list such as "
+        '["claude-acp","claude-acp-fast"]). Empty: every profile that is not a placeholder or a test double.',
+    )
+    package_cache: bool = Field(
+        default=True,
+        description="Keep each user's package downloads (npm, pnpm, yarn, pip) between their tasks, in a volume of "
+        "their own, so installs do not start from nothing (GitHub tasks; Docker sandboxes).",
+    )
+    live_enabled: bool = Field(
+        default=True, description="Keep a task's sandbox running when the agent left a live app."
+    )
+    live_idle_s: int = Field(default=1800, ge=60, description="A live app stops this long after it was last used.")
+    live_max_s: int = Field(
+        default=3 * 3600, ge=60, description="A live app stops this long after it started, whatever."
+    )
+    live_per_user: int = Field(
+        default=2, ge=1, le=20, description="Live apps per user; starting another stops the oldest."
+    )
+    user_max_budget_usd: float = Field(
+        default=25.0, gt=0, description="The highest budget per task a user may choose on the plugin page (D-38)."
+    )
+    live_url_template: str = Field(
+        default="http://{token}.live.localhost:8781/",
+        pattern=r"^https?://\{token\}\.[a-z0-9.-]+(:[0-9]{1,5})?/$",
+        description="The link a live app gets. Production: https://{token}.<wildcard domain>/ behind TLS (Caddy, "
+        "Cloudflare); the live gateway (python -m codefactory.live) answers every host under that domain.",
+    )
     approval_ttl_hours: int = Field(
         default=72,
         ge=1,

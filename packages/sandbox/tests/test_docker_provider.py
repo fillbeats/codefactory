@@ -10,6 +10,7 @@ import docker
 import docker.errors
 import pytest
 import requests
+from pydantic import ValidationError
 
 from codefactory.contracts import SandboxSpec
 from codefactory.core import SandboxError
@@ -19,6 +20,7 @@ from codefactory.sandbox import (
     LABEL_MANAGED,
     LABEL_OWNER,
     LABEL_TASK_ID,
+    SANDBOX_NETWORK,
     DockerSandboxProvider,
 )
 from codefactory.sandbox.docker_provider import build_run_kwargs, info_from_attrs, session_key_hash
@@ -75,7 +77,8 @@ async def test_create_hardens_the_container_and_returns_a_handle() -> None:
     assert kwargs["mem_limit"] == kwargs["memswap_limit"] == "4096m"
     assert kwargs["nano_cpus"] == 2_000_000_000
     assert kwargs["pids_limit"] == 1024
-    assert kwargs["ports"] == {"8000/tcp": ("127.0.0.1", 0)}
+    # The live port (cf-live, 1.9.0) is published on loopback only, like the agent-server's.
+    assert kwargs["ports"] == {"8000/tcp": ("127.0.0.1", 0), "9000/tcp": ("127.0.0.1", 0)}
     assert kwargs["ulimits"][0]["Name"] == "nofile"
     assert kwargs["ulimits"][0]["Soft"] == kwargs["ulimits"][0]["Hard"] == 65536
 
@@ -425,3 +428,63 @@ def test_extra_hosts_only_when_asked() -> None:
         spec(), labels={}, session_key="k", name="n", extra_hosts={"host.docker.internal": "host-gateway"}
     )
     assert kwargs["extra_hosts"] == {"host.docker.internal": "host-gateway"}
+
+
+# ------------------------------------------------------------------------------------------------------------ live port
+
+
+async def test_live_url_is_the_live_port_on_loopback_or_the_sandboxs_network_address() -> None:
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="w1", task_id="t1")
+    assert await provider.live_url(handle.id) == "http://127.0.0.1:49998"
+    container = client.containers.by_id[handle.id]
+    container.host_port = container.live_host_port = None
+    container.networks = {SANDBOX_NETWORK: "172.30.0.5"}  # allowlist mode: no published ports
+    assert await provider.live_url(handle.id) == "http://172.30.0.5:9000"
+    container.networks = {}
+    assert await provider.live_url(handle.id) is None
+    assert await provider.live_url("not-a-sandbox") is None
+
+
+# ------------------------------------------------------------------------------------------------- package cache
+
+
+async def test_a_users_package_cache_is_mounted_and_used_by_the_package_managers() -> None:
+    provider, client, _ = make()
+    client.images.labels["codefactory-sandbox:local"] = {"codefactory.package_cache": "1"}
+    handle = await provider.create(spec(cache_volume="cf-cache-0123456789abcdef"), owner="w1", task_id="t1")
+    kwargs = client.containers.by_id[handle.id].run_kwargs
+    assert kwargs["volumes"] == {"cf-cache-0123456789abcdef": {"bind": "/opt/cf-cache", "mode": "rw"}}
+    env = kwargs["environment"]
+    assert env["npm_config_cache"] == "/opt/cf-cache/npm" and env["PIP_CACHE_DIR"] == "/opt/cf-cache/pip"
+    assert env["YARN_CACHE_FOLDER"] == "/opt/cf-cache/yarn" and env["npm_config_store_dir"] == "/opt/cf-cache/pnpm"
+    volume = client.volumes.get("cf-cache-0123456789abcdef")
+    assert volume.attrs["Labels"] == {"codefactory.managed": "true", "codefactory.component": "package-cache"}
+    # The next task of the same user reuses it.
+    await provider.create(spec(cache_volume="cf-cache-0123456789abcdef"), owner="w1", task_id="t2")
+    assert list(client.volumes.by_name) == ["cf-cache-0123456789abcdef"]
+
+
+async def test_without_a_cache_nothing_is_mounted() -> None:
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="w1", task_id="t1")
+    kwargs = client.containers.by_id[handle.id].run_kwargs
+    assert "volumes" not in kwargs and "npm_config_cache" not in kwargs["environment"]
+    assert client.volumes.by_name == {}
+
+
+def test_a_cache_volume_name_is_strict() -> None:
+    for bad in ("cf-cache-0123", "cf-cache-0123456789ABCDEF", "/etc", "cf-cache-0123456789abcdef/../x", "home"):
+        with pytest.raises(ValidationError):
+            spec(cache_volume=bad)
+
+
+async def test_an_image_without_the_cache_folder_gets_no_cache() -> None:
+    """On an image built before /opt/cf-cache existed, the mount is owned by root and npm cannot write to it: every
+    install would fail (seen on 2026-12-25 with the new worker on the old image). Such an image runs without a cache."""
+    provider, client, _ = make()
+    handle = await provider.create(spec(cache_volume="cf-cache-0123456789abcdef"), owner="w1", task_id="t1")
+    kwargs = client.containers.by_id[handle.id].run_kwargs
+    assert "volumes" not in kwargs
+    assert not any(k in kwargs["environment"] for k in ("npm_config_cache", "PIP_CACHE_DIR", "YARN_CACHE_FOLDER"))
+    assert client.volumes.by_name == {}

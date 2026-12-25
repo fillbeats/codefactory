@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 from codefactory.contracts import (
     DeliveryResult,
     ErrorInfo,
+    LiveState,
     RunResult,
     TaskEvent,
     TaskEventKind,
@@ -31,7 +32,7 @@ from codefactory.contracts import (
 from codefactory.core import Clock, SystemClock, new_id
 from codefactory.store.base import RUNNING_STATUSES, Job, JobKind
 from codefactory.store.common import CANCEL_AT_ONCE, CANCELLED_BY_USER, repository_of
-from codefactory.store.schema import jobs, task_events, tasks, workspace_secrets
+from codefactory.store.schema import jobs, task_events, tasks, user_settings, workspace_secrets
 
 _RUNNING = [status.value for status in RUNNING_STATUSES]
 _CLAIM_CANDIDATES = 10
@@ -63,6 +64,7 @@ def _record(row: RowMapping) -> TaskRecord:
             "error": row["error"],
             "cancel_requested": row["cancel_requested"],
             "last_event_seq": row["last_event_seq"],
+            "live": row["live"],
         }
     )
 
@@ -78,7 +80,7 @@ def _job(row: RowMapping) -> Job:
     )
 
 
-def _json(model: RunResult | DeliveryResult | ErrorInfo | TaskSpec) -> dict[str, Any]:
+def _json(model: RunResult | DeliveryResult | ErrorInfo | TaskSpec | LiveState) -> dict[str, Any]:
     return model.model_dump(mode="json")
 
 
@@ -199,6 +201,43 @@ class PostgresTaskStore:
         if row is None:
             raise KeyError(task_id)
         return _record(row)
+
+    async def set_live(self, task_id: str, live: LiveState) -> TaskRecord:
+        values = {"live": _json(live), "live_token": live.token}
+        async with self._engine.begin() as conn:
+            row = (
+                (await conn.execute(update(tasks).where(tasks.c.id == task_id).values(values).returning(*tasks.c)))
+                .mappings()
+                .first()
+            )
+        if row is None:
+            raise KeyError(task_id)
+        return _record(row)
+
+    async def get_task_by_live_token(self, token: str) -> TaskRecord | None:
+        async with self._engine.connect() as conn:
+            row = (await conn.execute(select(tasks).where(tasks.c.live_token == token))).mappings().first()
+            return _record(row) if row else None
+
+    async def list_live_tasks(self) -> list[TaskRecord]:
+        query = select(tasks).where(tasks.c.live_token.is_not(None), tasks.c.live["stopped_at"].astext.is_(None))
+        async with self._engine.connect() as conn:
+            return [_record(row) for row in (await conn.execute(query)).mappings()]
+
+    async def get_user_settings(self, owner: str) -> tuple[dict[str, Any], datetime | None]:
+        async with self._engine.connect() as conn:
+            row = (await conn.execute(select(user_settings).where(user_settings.c.owner == owner))).mappings().first()
+        return (dict(row["values"]), row["updated_at"]) if row else ({}, None)
+
+    async def put_user_settings(self, owner: str, values: dict[str, Any]) -> datetime:
+        now = self._clock.now()
+        statement = pg_insert(user_settings).values(owner=owner, values=values, updated_at=now)
+        statement = statement.on_conflict_do_update(
+            index_elements=[user_settings.c.owner], set_={"values": values, "updated_at": now}
+        )
+        async with self._engine.begin() as conn:
+            await conn.execute(statement)
+        return now
 
     async def request_cancel(self, task_id: str) -> TaskRecord:
         now = self._clock.now()

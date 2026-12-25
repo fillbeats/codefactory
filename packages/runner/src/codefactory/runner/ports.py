@@ -35,6 +35,8 @@ class SandboxProvider(Protocol):
 
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str: ...
 
+    async def live_url(self, sandbox_id: str) -> str | None: ...
+
 
 RepoSourceFactory = Callable[[RepoSourceSpec], RepoSource]
 

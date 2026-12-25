@@ -35,6 +35,27 @@ EXTRA_CASES: dict[str, list[dict[str, Any]]] = {
         {"repository": "acme/web", "extra": 1},
         {},
     ],
+    "get_settings": [{}, {"extra": 1}],
+    "save_settings": [
+        {"values": {}},
+        {"values": {"max_budget_usd": 10}},
+        {"values": {"max_budget_usd": None, "default_checks": ["npm test"]}},
+        {},
+        {"values": "not a mapping"},
+        {"values": {}, "extra": 1},
+    ],
+    "run_app": [
+        {"repository": "acme/web"},
+        {"repository": "acme/web", "branch": "codefactory/phase-2"},
+        {"repository": "acme/web", "branch": None, "instructions": None},
+        {"repository": "acme/web", "instructions": "It is in UcsCrm/; npm run dev"},
+        {"repository": "acme/web", "instructions": "x" * 2000},
+        {"repository": "acme/web", "instructions": "x" * 2001},
+        {"repository": "acme/web", "branch": "a..b"},
+        {"repository": "acme"},
+        {"repository": "acme/web", "question": "extra"},
+        {},
+    ],
 }
 
 

@@ -63,3 +63,8 @@ class SandboxProvider(Protocol):
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
         """The last ``tail`` lines of the sandbox's output, redacted."""
         ...
+
+    async def live_url(self, sandbox_id: str) -> str | None:
+        """Where this host reaches the sandbox's live port (``LIVE_PORT``, served by ``cf-live``), e.g.
+        ``http://127.0.0.1:55012``; None when the provider cannot reach it (1.9.0)."""
+        ...

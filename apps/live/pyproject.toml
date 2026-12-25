@@ -1,0 +1,26 @@
+[project]
+name = "codefactory-live"
+version = "0.1.0"
+description = "Code Factory live gateway: the link to a live app the agent left running in its sandbox (1.9.0)."
+requires-python = ">=3.12"
+dependencies = [
+    "codefactory-contracts",
+    "codefactory-core",
+    "codefactory-store",
+    "starlette>=0.49.1",
+    "uvicorn>=0.34",
+    "httpx>=0.28",
+    "websockets>=14",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "codefactory.live"
+
+[tool.uv.sources]
+codefactory-contracts = { workspace = true }
+codefactory-core = { workspace = true }
+codefactory-store = { workspace = true }

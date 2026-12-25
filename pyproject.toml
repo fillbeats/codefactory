@@ -39,6 +39,7 @@ dev = [
     "codefactory-acpmodel",
     "codefactory-api",
     "codefactory-worker",
+    "codefactory-live",
     "ruff>=0.14",
     "pyright[nodejs]>=1.1.400",
     "pytest>=8.4",
@@ -60,6 +61,7 @@ codefactory-modelproxy = { workspace = true }
 codefactory-acpmodel = { workspace = true }
 codefactory-api = { workspace = true }
 codefactory-worker = { workspace = true }
+codefactory-live = { workspace = true }
 
 # ---------------------------------------------------------------------------------------------------------------
 # ruff
@@ -123,10 +125,10 @@ root_packages = ["codefactory"]
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: (cli | worker | api) > runner > (agent | sandbox | repo | store | modelproxy | acpmodel) > core > contracts"
+name = "Layers: (cli | worker | api | live) > runner > (agent | sandbox | repo | store | modelproxy | acpmodel) > core > contracts"
 type = "layers"
 layers = [
-    "codefactory.cli | codefactory.worker | codefactory.api",
+    "codefactory.cli | codefactory.worker | codefactory.api | codefactory.live",
     "codefactory.runner",
     "codefactory.agent | codefactory.sandbox | codefactory.repo | codefactory.store | codefactory.modelproxy | codefactory.acpmodel",
     "codefactory.core",
@@ -147,6 +149,20 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
+name = "The live gateway only reads the store and proxies (no runner, agent, sandbox, repo, worker)"
+type = "forbidden"
+source_modules = ["codefactory.live"]
+forbidden_modules = [
+    "codefactory.runner",
+    "codefactory.agent",
+    "codefactory.sandbox",
+    "codefactory.repo",
+    "codefactory.worker",
+    "codefactory.cli",
+    "codefactory.api",
+]
+
+[[tool.importlinter.contracts]]
 name = "Only codefactory.agent imports openhands"
 type = "forbidden"
 source_modules = [
@@ -161,6 +177,7 @@ source_modules = [
     "codefactory.acpmodel",
     "codefactory.api",
     "codefactory.worker",
+    "codefactory.live",
 ]
 forbidden_modules = ["openhands"]
 allow_indirect_imports = true
@@ -180,6 +197,7 @@ source_modules = [
     "codefactory.acpmodel",
     "codefactory.api",
     "codefactory.worker",
+    "codefactory.live",
 ]
 forbidden_modules = ["docker"]
 allow_indirect_imports = true

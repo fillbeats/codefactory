@@ -68,6 +68,8 @@ def test_spec_matching() -> None:
     assert not spec_matches(POOL_SPEC, task_spec(memory_mb=8192))
     assert not spec_matches(POOL_SPEC, task_spec(env={"A": "1"}))
     assert not spec_matches(POOL_SPEC, task_spec(network={"mode": "allowlist"}))
+    # A pooled sandbox has no user's package cache: it never serves a task that has one.
+    assert not spec_matches(POOL_SPEC, task_spec(cache_volume="cf-cache-0123456789abcdef"))
 
 
 async def test_hands_over_a_ready_sandbox_and_refills() -> None:

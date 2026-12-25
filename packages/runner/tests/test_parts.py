@@ -32,7 +32,7 @@ def test_profiles_on_the_acp_bridge_do_not_condense() -> None:
     lost its working memory mid-task (D-34)."""
     store = ProfileStore(REPO_PROFILES)
     on_bridge = [p for p in store.all() if p.model.base_url_env in ("CF_ACP_BRIDGE_URL", "CF_OPENCODE_BRIDGE_URL")]
-    assert {p.name for p in on_bridge} == {"claude-acp", "opencode-acp"}
+    assert {p.name for p in on_bridge} == {"claude-acp", "claude-acp-fast", "opencode-acp"}
     for profile in on_bridge:
         assert profile.condenser is False, profile.name
 

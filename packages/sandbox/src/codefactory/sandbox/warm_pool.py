@@ -57,6 +57,7 @@ def spec_matches(pooled: SandboxSpec, requested: SandboxSpec) -> bool:
         and pooled.pids_limit == requested.pids_limit
         and pooled.network == requested.network
         and pooled.env == requested.env
+        and pooled.cache_volume == requested.cache_volume
     )
 
 
@@ -286,3 +287,6 @@ class WarmPoolProvider:
 
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
         return await self._inner.logs(sandbox_id, tail=tail)
+
+    async def live_url(self, sandbox_id: str) -> str | None:
+        return await self._inner.live_url(sandbox_id)

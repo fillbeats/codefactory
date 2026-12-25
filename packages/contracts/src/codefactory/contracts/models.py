@@ -12,6 +12,7 @@ This module imports nothing except Pydantic and the standard library.
 
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
@@ -26,7 +27,7 @@ from pydantic import (
     model_validator,
 )
 
-CONTRACT_VERSION = "1.8.0"
+CONTRACT_VERSION = "1.9.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
@@ -315,6 +316,12 @@ class SandboxSpec(_Input):
     env: dict[str, str] = Field(default_factory=dict, description="Environment variables. Non-secret values only.")
     labels: dict[str, str] = Field(default_factory=dict, description="Extra container labels.")
     ttl_seconds: int = Field(default=3600, ge=60, description="After this the reaper may destroy the sandbox.")
+    cache_volume: str | None = Field(
+        default=None,
+        pattern=r"^cf-cache-[0-9a-f]{16}$",
+        description="A volume of package downloads (npm, pnpm, yarn, pip) kept between one user's sandboxes, mounted "
+        "at /opt/cf-cache, so installs do not start from nothing every task (1.9.0). One per user: never shared.",
+    )
 
 
 class SandboxHandle(_Value):
@@ -476,6 +483,38 @@ class DeliveryResult(_Value):
     )
 
 
+LIVE_TOKEN_PATTERN = r"^[a-z0-9]{24,64}$"  # noqa: S105 - a pattern, not a secret
+
+
+class LiveApp(_Value):
+    """A web app the agent left running in its sandbox for the user to open and use (``cf-live``, 1.9.0), like a
+    preview of a pull request, but the very app the agent built and is still serving."""
+
+    port: int = Field(ge=1, le=65535, description="The app's port inside the sandbox, as the agent named it.")
+    title: str = Field(min_length=1, max_length=80, description="What the agent called it, e.g. 'Portfolio'.")
+    sandbox_id: str = Field(min_length=1, description="The sandbox that serves it; kept running while it is live.")
+    upstream_url: str = Field(
+        pattern=r"^http://[^/\s]+$",
+        description="Where the worker's host reaches the sandbox's live port, e.g. http://127.0.0.1:55012. Only the "
+        "live gateway uses it; never shown to the user.",
+    )
+
+
+class LiveState(_Value):
+    """A task's live app as the worker keeps it (1.9.0): the link's secret token, the app, and how long it lives. It
+    lives ``live_idle_s`` after it was last used (``expires_at`` moves forward on use), never past ``ends_at``."""
+
+    token: str = Field(pattern=LIVE_TOKEN_PATTERN, description="The secret in the link's host name. Lowercase.")
+    app: LiveApp = Field(description="The app the link goes to.")
+    started_at: AwareDatetime = Field(description="When the link was made.")
+    expires_at: AwareDatetime = Field(description="When it stops unless it is used again.")
+    ends_at: AwareDatetime = Field(description="When it stops whatever happens.")
+    stopped_at: AwareDatetime | None = Field(default=None, description="When its sandbox was removed.")
+
+    def active(self, now: datetime) -> bool:
+        return self.stopped_at is None and now < self.expires_at and now < self.ends_at
+
+
 class RunResult(_Value):
     """The outcome of one task run."""
 
@@ -496,6 +535,10 @@ class RunResult(_Value):
         max_length=PREVIEWS_MAX,
         description="Screenshots of the UI the agent took last (1.8.0), as artifact names under previews/: what the "
         "user sees with the task.",
+    )
+    live: LiveApp | None = Field(
+        default=None,
+        description="The web app the agent left running for the user (1.9.0); its sandbox was kept, not destroyed.",
     )
 
     @model_validator(mode="after")
@@ -529,3 +572,4 @@ class TaskRecord(_Value):
     error: ErrorInfo | None = Field(default=None, description="Why the task did not succeed.")
     cancel_requested: bool = Field(default=False, description="A cancel was asked for and not yet acted on.")
     last_event_seq: int = Field(default=0, ge=0, description="Sequence number of the newest stored TaskEvent.")
+    live: LiveState | None = Field(default=None, description="The live app and its link, once there is one (1.9.0).")

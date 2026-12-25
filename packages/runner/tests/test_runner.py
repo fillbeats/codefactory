@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -557,3 +558,119 @@ async def test_one_odd_entry_does_not_lose_the_screenshots(tmp_path: Path) -> No
 async def test_a_task_without_screenshots_has_none(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
     assert (await rig.runner.run(spec())).previews == []
+
+
+# ------------------------------------------------------------------ live apps (1.9.0)
+
+
+def fake_cf_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, report: str) -> Path:
+    """A cf-live on PATH that answers --ensure with ``report`` and logs how it was called."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    calls = tmp_path / "cf-live-calls"
+    script = bin_dir / "cf-live"
+    script.write_text(f"#!/bin/bash\necho \"$*\" >> {calls}\necho 'cf-live: checking'\necho '{report}'\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    return calls
+
+
+async def test_a_shared_app_stays_running_for_the_user_and_its_sandbox_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = fake_cf_live(
+        tmp_path, monkeypatch, '{"ok":true,"port":5173,"title":"Portfolio\\u001b[31m","restarted":true}'
+    )
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"), keep_live=True)
+    result = await rig.runner.run(spec())
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.live is not None
+    assert (result.live.port, result.live.upstream_url) == (5173, "http://127.0.0.1:59000")
+    assert result.live.title.startswith("Portfolio") and "\x1b" not in result.live.title  # printable only
+    assert result.live.sandbox_id in rig.sandboxes.alive  # kept running, not destroyed
+    assert calls.read_text().strip() == "--ensure --json"  # restarted whatever stopped with the agent's terminal
+    assert any(e.data.get("stage") == "live" for e in rig.sink.events)
+
+
+async def test_without_keep_live_nothing_is_kept_and_cf_live_is_not_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":5173,"title":"Portfolio"}')
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
+    result = await rig.runner.run(spec())
+    assert result.status is TaskStatus.succeeded and result.live is None
+    assert not rig.sandboxes.alive and not calls.exists()
+
+
+async def test_no_shared_app_or_one_that_will_not_start_means_no_live_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for report, told in (
+        ('{"ok":false,"reason":"nothing shared"}', False),
+        ('{"ok":false,"reason":"the app did not start again","port":3000}', True),
+        ("not json at all", False),
+    ):
+        root = tmp_path / str(abs(hash(report)))
+        root.mkdir()
+        fake_cf_live(root, monkeypatch, report)
+        rig = make_rig(root, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"), keep_live=True)
+        result = await rig.runner.run(spec())
+        assert result.status is TaskStatus.succeeded and result.live is None, report
+        assert not rig.sandboxes.alive, report
+        assert any(e.data.get("stage") == "live_failed" for e in rig.sink.events) is told, report
+
+
+async def test_a_failed_task_never_keeps_its_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":5173,"title":"Portfolio"}')
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"), keep_live=True)
+    result = await rig.runner.run(spec(checks=["exit 3"]))
+    assert result.status is TaskStatus.failed and result.live is None
+    assert not rig.sandboxes.alive and not calls.exists()
+
+
+async def test_an_app_the_agent_was_asked_to_run_stays_running_for_a_question_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_app (1.9.0) is a question task: nothing changes, and the app the agent started is the result."""
+    fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":3000,"title":"UcsCrm"}')
+    rig = make_rig(
+        tmp_path, Script(events=AGENT_EVENTS, summary="Running: open /login, demo admin@ucs.test"), keep_live=True
+    )
+    result = await rig.runner.run(spec(checks=[]).model_copy(update={"expect": "answer"}))
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.live is not None and result.live.port == 3000
+    assert result.live.sandbox_id in rig.sandboxes.alive
+
+
+async def test_a_question_without_an_answer_keeps_no_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":3000,"title":"UcsCrm"}')
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary=""), keep_live=True)
+    result = await rig.runner.run(spec(checks=[]).model_copy(update={"expect": "answer"}))
+    assert result.status is TaskStatus.failed and result.live is None
+    assert not rig.sandboxes.alive and not calls.exists()
+
+
+async def test_a_github_task_gets_its_users_package_cache_and_a_local_one_none(tmp_path: Path) -> None:
+    from codefactory.contracts import GitHubRepoSource
+    from codefactory.runner.runner import cache_volume_for
+
+    def gh(user: str) -> TaskSpec:
+        return spec(checks=[]).model_copy(
+            update={"repo": GitHubRepoSource(repository="acme/web", user_id=user, connection_id="conn-1")}
+        )
+
+    a, b = cache_volume_for(gh("user-a")), cache_volume_for(gh("user-b"))
+    assert a is not None and a.startswith("cf-cache-") and len(a) == len("cf-cache-") + 16
+    assert a == cache_volume_for(gh("user-a")) and a != b  # the same for one user, never shared between users
+    assert cache_volume_for(spec()) is None  # local runs (cf run, the evals) leave no volumes behind
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
+    await rig.runner.run(gh("user-a"))
+    assert rig.sandboxes.specs[-1].cache_volume == a
+    (tmp_path / "off").mkdir()
+    off = make_rig(
+        tmp_path / "off",
+        Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"),
+        settings=Settings(package_cache=False),
+    )
+    await off.runner.run(gh("user-a"))
+    assert off.sandboxes.specs[-1].cache_volume is None

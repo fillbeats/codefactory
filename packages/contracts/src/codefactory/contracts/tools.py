@@ -95,6 +95,16 @@ class RecordCard(_Out):
     fields: list[RecordField] = Field(max_length=30)
 
 
+class LiveCard(_Out):
+    """The app the agent built, running, for the user to open and use (1.9.0): Superfill shows it like Devin's
+    "Portfolio preview · localhost:5173" with an Open button. Gone from the card once it stopped."""
+
+    url: str = Field(max_length=300, description="The live link: https, or http on a *.localhost host in development.")
+    title: str = Field(max_length=80, description="What the agent called the app.")
+    port: int = Field(ge=1, le=65535, description="The app's port in its sandbox, shown as localhost:<port>.")
+    expires_at: str = Field(description="ISO 8601: when it stops unless it is used again (it lives while used).")
+
+
 class TaskCard(_Out):
     kind: Literal["task"] = "task"
     title: str = Field(max_length=200)
@@ -110,12 +120,60 @@ class TaskCard(_Out):
         default_factory=lambda: [],
         description="What the user can do from the card itself (1.8.0): approve a task waiting for approval.",
     )
+    live: LiveCard | None = Field(default=None, description="The running app, while it is live (1.9.0).")
 
     @model_serializer(mode="wrap")
     def _without_empty_lists(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        """Cards without screenshots or actions look exactly as before 1.8.0."""
+        """Cards without screenshots, actions or a live app look exactly as before 1.8.0."""
         data = cast(dict[str, Any], handler(self))
-        return {k: v for k, v in data.items() if not (k in ("previews", "actions") and v == [])}
+        return {
+            k: v
+            for k, v in data.items()
+            if not ((k in ("previews", "actions") and v == []) or (k == "live" and v is None))
+        }
+
+
+class SettingsOption(_Out):
+    value: str = Field(max_length=100)
+    label: str = Field(max_length=100)
+
+
+SettingsValue = bool | int | float | str | list[str] | None
+
+
+class SettingsField(_Out):
+    """One setting on Superfill's plugin page (1.9.0), defined by Code Factory so a new setting needs no Superfill
+    change. Superfill renders it by ``type`` and checks the same constraints before saving."""
+
+    key: str = Field(pattern=r"^[a-z][a-z0-9_]{0,40}$")
+    group: str = Field(max_length=60, description="The section it is shown in, e.g. 'Pull requests'.")
+    label: str = Field(max_length=100)
+    help: str | None = Field(default=None, max_length=400)
+    type: Literal["boolean", "number", "select", "text", "list"]
+    default: SettingsValue = None
+    options: list[SettingsOption] = Field(default_factory=lambda: [], description="select: the choices.")
+    min: float | None = None
+    max: float | None = None
+    step: float | None = None
+    unit: str | None = Field(default=None, max_length=20, description="number: shown next to it, e.g. '$', 'min'.")
+    max_length: int | None = Field(default=None, description="text, and each item of a list.")
+    pattern: str | None = Field(default=None, description="text, and each item of a list: a regular expression.")
+    placeholder: str | None = Field(default=None, max_length=200)
+    max_items: int | None = Field(default=None, description="list: at most this many items.")
+
+    @model_serializer(mode="wrap")
+    def _without_empty(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Only what applies to the field's type: no nulls, no empty option list (``default`` is always there)."""
+        data = cast(dict[str, Any], handler(self))
+        return {k: v for k, v in data.items() if k == "default" or not (v is None or (k == "options" and v == []))}
+
+
+class SettingsForm(_Out):
+    """The user's settings (1.9.0): the fields and the values in force (their saved value, else the default)."""
+
+    fields: list[SettingsField]
+    values: dict[str, SettingsValue]
+    updated_at: str | None = Field(default=None, description="ISO 8601: when the user last saved; null if never.")
 
 
 class TextCard(_Out):
@@ -191,6 +249,35 @@ class ExplainCodeInput(_In):
     base_branch: BranchName | None = Field(default=None, description="Default: the default branch.")
 
 
+class RunAppInput(_In):
+    """``run_app`` (risk: read, long-running; 1.9.0): start a repository's app so the user can open and use it live.
+
+    The agent installs and starts it with ``cf-live`` in a sandbox and changes nothing; the task card gets the live
+    link (``TaskCard.live``) and the agent's notes on how to use it. Nothing is committed or pushed."""
+
+    repository: str = Field(pattern=REPOSITORY_PATTERN, description="owner/name of a repository the user can read.")
+    branch: BranchName | None = Field(
+        default=None, description="The branch to run, e.g. a pull request's head branch. Default: the default branch."
+    )
+    instructions: str | None = Field(
+        default=None,
+        max_length=2000,
+        description="How to start it or what to open, in the user's words (folder, command, page), if they said.",
+    )
+
+
+class GetSettingsInput(_In):
+    """``get_settings`` (read; 1.9.0): the user's Code Factory settings form, for Superfill's plugin page (never
+    offered to the model). No input: the user is the signed request's user."""
+
+
+class SaveSettingsInput(_In):
+    """``save_settings`` (write; 1.9.0): change some of the user's settings. A key left out keeps its value; a key set
+    to null goes back to its default. Every value is checked against its field; nothing is saved if one is wrong."""
+
+    values: dict[str, Any] = Field(description="Setting key → new value (or null for the default).")
+
+
 class TaskRefInput(_In):
     """``get_task`` (read), ``approve_task`` (write, confirm), ``cancel_task`` (write, confirm)."""
 
@@ -224,16 +311,29 @@ class ListTasksInput(_In):
 
 
 ToolName = Literal[
-    "create_task", "explain_code", "get_task", "list_tasks", "approve_task", "cancel_task", "resume_task", "get_preview"
+    "create_task",
+    "explain_code",
+    "run_app",
+    "get_task",
+    "list_tasks",
+    "approve_task",
+    "cancel_task",
+    "resume_task",
+    "get_preview",
+    "get_settings",
+    "save_settings",
 ]
 
 TOOL_INPUTS: dict[str, type[BaseModel]] = {
     "create_task": CreateTaskInput,
     "explain_code": ExplainCodeInput,
+    "run_app": RunAppInput,
     "get_task": GetTaskInput,
     "list_tasks": ListTasksInput,
     "approve_task": TaskRefInput,
     "cancel_task": TaskRefInput,
     "resume_task": ResumeTaskInput,
     "get_preview": GetPreviewInput,
+    "get_settings": GetSettingsInput,
+    "save_settings": SaveSettingsInput,
 }

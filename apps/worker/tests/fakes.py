@@ -11,6 +11,7 @@ from codefactory.contracts import (
     DiffStats,
     ErrorInfo,
     GitHubRepoSource,
+    LiveApp,
     RunMetrics,
     RunResult,
     TaskEvent,
@@ -82,6 +83,8 @@ class FakeRunner:
     outcome: TaskStatus = TaskStatus.succeeded
     with_delivery: bool = True
     block: bool = False
+    live: LiveApp | None = None  # the app the agent left running (1.9.0)
+    gate: asyncio.Event | None = None  # when given, the run ends (normally) only once it is set
     calls: list[dict[str, object]] = field(default_factory=lambda: [])
     started: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -104,11 +107,14 @@ class FakeRunner:
                 )
             seq += 1
         self.started.set()
+        if self.gate is not None:
+            await self.gate.wait()
         if self.block:
             await cancel.wait()
-            return run_result(spec.id, TaskStatus.cancelled)
+            return run_result(spec.id, TaskStatus.cancelled).model_copy(update={"live": self.live})
         delivery = delivery_for(spec.id) if self.with_delivery and self.outcome is TaskStatus.succeeded else None
-        return run_result(spec.id, self.outcome, delivery=delivery if spec.delivery.mode != "none" else None)
+        result = run_result(spec.id, self.outcome, delivery=delivery if spec.delivery.mode != "none" else None)
+        return result.model_copy(update={"live": self.live})
 
 
 @dataclass
@@ -116,10 +122,12 @@ class RunnerFactory:
     outcome: TaskStatus = TaskStatus.succeeded
     with_delivery: bool = True
     block: bool = False
+    live: LiveApp | None = None
+    gate: asyncio.Event | None = None
     made: list[FakeRunner] = field(default_factory=lambda: [])
 
     def __call__(self, sinks: Sequence[EventSink]) -> FakeRunner:
-        runner = FakeRunner(sinks, self.outcome, self.with_delivery, self.block)
+        runner = FakeRunner(sinks, self.outcome, self.with_delivery, self.block, self.live, self.gate)
         self.made.append(runner)
         return runner
 

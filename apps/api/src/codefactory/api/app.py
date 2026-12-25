@@ -43,6 +43,8 @@ def create_app(
             clock=used_clock,
             profile=settings.default_profile,
             artifacts=ArtifactFiles(settings.artifacts_dir),
+            live_url_template=settings.live_url_template,
+            settings=settings,
         )
     )
     app.include_router(v1_router(store=store, secret=secret, clock=used_clock, stream=stream or StreamSettings()))

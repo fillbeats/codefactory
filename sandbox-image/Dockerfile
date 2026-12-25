@@ -65,12 +65,24 @@ RUN cd /usr/local/lib/codefactory-preview \
     && chmod 0755 /usr/local/bin/cf-preview \
     && command -v chromium
 
+# cf-live: the agent shares the web app it built, running, like a preview link (D-36). It starts the app in its own
+# session (so it outlives the agent's terminal), records how to restart it, and forwards the live port 9000 to the
+# app's port on 127.0.0.1 or ::1. The live gateway reaches 9000; state and logs go to /workspace/.cf-live.
+# /opt/cf-cache: where a user's package cache volume is mounted (SandboxSpec.cache_volume). Made here, owned by the
+# sandbox user, so a new volume starts out writable (Docker copies the folder's owner into an empty volume).
+RUN mkdir -p /opt/cf-cache && chown openhands:openhands /opt/cf-cache
+COPY live/cf-live.mjs /usr/local/lib/codefactory-live/cf-live.mjs
+RUN printf '#!/bin/sh\nexec node /usr/local/lib/codefactory-live/cf-live.mjs "$@"\n' > /usr/local/bin/cf-live \
+    && chmod 0755 /usr/local/bin/cf-live
+EXPOSE 9000
+
 # Read by `cf doctor` to compare the image with the installed SDK without starting a container.
 LABEL org.opencontainers.image.title="codefactory-sandbox" \
       org.opencontainers.image.description="Code Factory sandbox: beats agent-server plus coding toolchains" \
       org.opencontainers.image.version="${AGENT_SERVER_VERSION}" \
       codefactory.agent_server_version="${AGENT_SERVER_VERSION}" \
-      codefactory.beats_commit="${BEATS_COMMIT}"
+      codefactory.beats_commit="${BEATS_COMMIT}" \
+      codefactory.package_cache="1"
 
 # Back to the base image's non-root user. The entrypoint (tini + agent-server) is inherited unchanged.
 USER openhands

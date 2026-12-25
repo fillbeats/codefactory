@@ -12,6 +12,8 @@ from codefactory.contracts import (
     DeliveryResult,
     ErrorInfo,
     GitHubRepoSource,
+    LiveApp,
+    LiveState,
     LocalRepoSource,
     RunMetrics,
     RunResult,
@@ -523,3 +525,70 @@ async def test_count_tasks_by_status(store: TaskStore) -> None:
     await create(store)
     await store.update_task(first, status=TaskStatus.failed)
     assert await store.count_tasks_by_status() == {TaskStatus.queued: 1, TaskStatus.failed: 1}
+
+
+# ------------------------------------------------------------------ live apps (1.9.0)
+
+
+def live_state(clock: FakeClock, token: str, **over: object) -> LiveState:
+    now = clock.now()
+    data: dict[str, object] = {
+        "token": token,
+        "app": LiveApp(port=5173, title="Portfolio", sandbox_id="sbx-1", upstream_url="http://127.0.0.1:55012"),
+        "started_at": now,
+        "expires_at": now + timedelta(minutes=30),
+        "ends_at": now + timedelta(hours=3),
+    }
+    data.update(over)
+    return LiveState.model_validate(data)
+
+
+async def test_a_live_app_is_kept_found_by_its_token_and_listed_until_stopped(
+    store: TaskStore, clock: FakeClock
+) -> None:
+    task_id = await create(store)
+    other = await create(store)
+    before = await store.get_task(task_id)
+    assert before is not None and before.live is None
+    assert await store.get_task_by_live_token("a" * 32) is None
+    assert await store.list_live_tasks() == []
+
+    clock.advance(5)
+    live = live_state(clock, "a" * 32)
+    saved = await store.set_live(task_id, live)
+    assert saved.live == live
+    assert saved.updated_at == before.updated_at  # being used is not a status change
+    found = await store.get_task_by_live_token("a" * 32)
+    assert found is not None and found.id == task_id and found.live == live
+    assert [t.id for t in await store.list_live_tasks()] == [task_id]
+
+    used = await store.set_live(task_id, live.model_copy(update={"expires_at": live.expires_at + timedelta(minutes=5)}))
+    assert used.live is not None and used.live.expires_at == live.expires_at + timedelta(minutes=5)
+
+    await store.set_live(task_id, live.model_copy(update={"stopped_at": clock.now()}))
+    assert await store.list_live_tasks() == []
+    stopped = await store.get_task_by_live_token("a" * 32)
+    assert stopped is not None and stopped.live is not None and stopped.live.stopped_at == clock.now()
+    assert (await store.get_task(other)).live is None  # type: ignore[union-attr]
+
+
+async def test_set_live_on_an_unknown_task_raises(store: TaskStore, clock: FakeClock) -> None:
+    with pytest.raises(KeyError):
+        await store.set_live("no-such-task", live_state(clock, "b" * 32))
+
+
+# ------------------------------------------------------------------ user settings (D-38)
+
+
+async def test_user_settings_are_saved_per_owner_and_replaced_whole(store: TaskStore, clock: FakeClock) -> None:
+    assert await store.get_user_settings("user-a") == ({}, None)
+    first = await store.put_user_settings("user-a", {"max_budget_usd": 10, "default_checks": ["npm test"]})
+    assert await store.get_user_settings("user-a") == ({"max_budget_usd": 10, "default_checks": ["npm test"]}, first)
+    assert await store.get_user_settings("user-b") == ({}, None)
+    clock.advance(5)
+    second = await store.put_user_settings("user-a", {"live_enabled": False})
+    assert second > first
+    assert await store.get_user_settings("user-a") == ({"live_enabled": False}, second)
+    values, _ = await store.get_user_settings("user-a")
+    values["live_enabled"] = True  # the caller's copy, never the stored one
+    assert (await store.get_user_settings("user-a"))[0] == {"live_enabled": False}

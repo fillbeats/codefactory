@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 
-from codefactory.contracts import ErrorInfo, RunResult, TaskEventKind, TaskRecord, TaskStatus
-from codefactory.core import Clock, CodeFactoryError, SystemClock, get_logger, log_context
+from codefactory.contracts import ErrorInfo, LiveApp, LiveState, RunResult, TaskEventKind, TaskRecord, TaskStatus
+from codefactory.core import Clock, CodeFactoryError, SystemClock, get_logger, log_context, user_settings
 from codefactory.store import Job, TaskStore
 from codefactory.store.vault import Vault
 from codefactory.worker.events import StoreEventSink, TaskEvents
@@ -34,6 +36,9 @@ class WorkerConfig:
     max_run_attempts: int = 2
     max_deliver_attempts: int = 5
     deliver_retry_s: float = 30.0
+    live_idle_s: float = 1800.0  # Settings.live_idle_s (1.9.0)
+    live_max_s: float = 3 * 3600.0  # Settings.live_max_s
+    live_per_user: int = 2  # Settings.live_per_user
 
 
 class _LeaseLost(Exception):
@@ -65,12 +70,29 @@ class Worker:
 
     # ------------------------------------------------------------------------------------------------ loop
 
-    async def run_forever(self, stop: asyncio.Event) -> None:
-        """Claim and run jobs until ``stop`` is set, then hand running jobs back and return."""
+    async def run_forever(self, stop: asyncio.Event, finish: asyncio.Event | None = None) -> None:
+        """Claim and run jobs until ``stop`` is set, then hand running jobs back and return.
+
+        ``finish`` (a restart that loses nothing): claim no new job, let the running ones end as they would, then
+        return. Their tasks are never put back in the queue. ``stop`` still wins at any time."""
         running: set[asyncio.Task[None]] = set()
         log.info("worker_started", worker_id=self._config.worker_id, slots=self._config.slots)
+        announced = False
         try:
             while not stop.is_set():
+                if finish is not None and finish.is_set():
+                    if not running:
+                        log.info("worker_finished", worker_id=self._config.worker_id)
+                        break
+                    if not announced:
+                        log.info("worker_finishing", running=len(running), worker_id=self._config.worker_id)
+                        announced = True
+                    stopping = asyncio.create_task(_wait(stop))
+                    await asyncio.wait(
+                        {stopping, *running}, timeout=self._config.poll_s, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    stopping.cancel()
+                    continue
                 job = None
                 if len(running) < self._config.slots:
                     try:
@@ -187,6 +209,11 @@ class Worker:
             with contextlib.suppress(asyncio.CancelledError):
                 await watcher
 
+        if result.live is not None:
+            # Recorded whatever happens next, so its sandbox is always removed: at once (by the reaper) when the run
+            # was cut short, else when it has not been used for a while.
+            cut_short = lost.is_set() or self._shutdown.is_set() or user_cancel.is_set()
+            await self._keep_live(record, result.live, expire_now=cut_short)
         if lost.is_set():
             raise _LeaseLost
         if self._shutdown.is_set() and not user_cancel.is_set() and result.status is TaskStatus.cancelled:
@@ -204,6 +231,43 @@ class Worker:
         else:
             await self._finish_run(record, result, events)
         await self._complete(job)
+
+    async def _keep_live(self, record: TaskRecord, app: LiveApp, *, expire_now: bool) -> None:
+        """Give the app the agent left running a link of its own (1.9.0). The user's oldest live apps beyond
+        ``live_per_user`` expire now; the reaper removes their sandboxes."""
+        now = self._clock.now()
+        ends = now + timedelta(seconds=self._config.live_max_s)
+        idle_s = self._config.live_idle_s
+        try:
+            # The user's settings (D-38): live apps off means the sandbox goes at once; else their idle time.
+            stored, _ = await self._store.get_user_settings(record.owner)
+            enabled, idle_s = user_settings.live_choice(stored, default_idle_s=self._config.live_idle_s)
+            expire_now = expire_now or not enabled
+        except Exception as error:
+            log.warning("user_settings_not_read", task_id=record.id, error=type(error).__name__)
+        live = LiveState(
+            token=secrets.token_hex(16),
+            app=app,
+            started_at=now,
+            expires_at=now if expire_now else min(now + timedelta(seconds=idle_s), ends),
+            ends_at=ends,
+        )
+        try:
+            await self._store.set_live(record.id, live)
+            if expire_now:
+                return
+            others = [
+                t
+                for t in await self._store.list_live_tasks()
+                if t.owner == record.owner and t.id != record.id and t.live is not None and t.live.active(now)
+            ]
+            others.sort(key=lambda t: t.live.started_at if t.live else now)
+            for older in others[: max(0, len(others) - (self._config.live_per_user - 1))]:
+                if older.live is not None:
+                    await self._store.set_live(older.id, older.live.model_copy(update={"expires_at": now}))
+        except Exception as error:
+            # The task's outcome matters more than its live app; the reaper removes the sandbox at its TTL.
+            log.warning("live_app_not_recorded", task_id=record.id, error=type(error).__name__)
 
     async def _watch(
         self, task_id: str, cancel: asyncio.Event, user_cancel: asyncio.Event, lost: asyncio.Event

@@ -37,12 +37,27 @@ from codefactory.sandbox.base import (
     SandboxInfo,
 )
 from codefactory.sandbox.connection import connect
-from codefactory.sandbox.network import SANDBOX_NETWORK, EgressManager, network_url, proxy_env
+from codefactory.sandbox.network import LABEL_COMPONENT, SANDBOX_NETWORK, EgressManager, network_url, proxy_env
 
 log = get_logger(__name__)
 
 PROVIDER_NAME = "docker"
 AGENT_SERVER_PORT = "8000/tcp"
+# cf-live's forwarder in the sandbox (1.9.0): the web app the agent shares, reached by the live gateway.
+LIVE_PORT = "9000/tcp"
+# A user's package downloads, kept between their sandboxes (SandboxSpec.cache_volume): the image makes /opt/cf-cache,
+# owned by the sandbox user, so a new volume starts out writable. The package managers are pointed at it.
+CACHE_MOUNT = "/opt/cf-cache"
+CACHE_ENV = {
+    "npm_config_cache": f"{CACHE_MOUNT}/npm",
+    "npm_config_store_dir": f"{CACHE_MOUNT}/pnpm",
+    "YARN_CACHE_FOLDER": f"{CACHE_MOUNT}/yarn",
+    "PIP_CACHE_DIR": f"{CACHE_MOUNT}/pip",
+}
+LABEL_COMPONENT_CACHE = "package-cache"
+# Set by an image that makes /opt/cf-cache for the sandbox user. An older image would get a root-owned mount that npm
+# cannot write to (every install would fail), so it gets no cache at all.
+IMAGE_LABEL_PACKAGE_CACHE = "codefactory.package_cache"
 BIND_HOST = "127.0.0.1"
 NOFILE_LIMIT = 65536
 READY_LOG_LINES = 50
@@ -132,6 +147,7 @@ def build_run_kwargs(
         "auto_remove": True,
         "environment": {
             **DEFAULT_ENV,
+            **(CACHE_ENV if spec.cache_volume else {}),
             **{k: v for k, v in spec.env.items() if not k.startswith(_SESSION_KEY_VARS)},
             **(proxy_env(proxy_url) if allowlist and proxy_url else {}),
             "OH_SESSION_API_KEY_HASHES_0": session_key_hash(session_key),
@@ -145,14 +161,23 @@ def build_run_kwargs(
         "security_opt": ["no-new-privileges"],
         "cap_drop": ["ALL"],
         # Port 0: Docker picks a free port, which is read back afterwards (no race with other processes).
-        "ports": {AGENT_SERVER_PORT: (BIND_HOST, 0)},
+        "ports": {AGENT_SERVER_PORT: (BIND_HOST, 0), LIVE_PORT: (BIND_HOST, 0)},
     }
+    if spec.cache_volume:
+        kwargs["volumes"] = {spec.cache_volume: {"bind": CACHE_MOUNT, "mode": "rw"}}
     if allowlist:
         del kwargs["ports"]
         kwargs["network"] = network
     elif extra_hosts:
         kwargs["extra_hosts"] = dict(extra_hosts)
     return kwargs
+
+
+def without_package_cache(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """The run arguments without the package cache (its mount and the package managers' variables)."""
+    out = {k: v for k, v in kwargs.items() if k != "volumes"}
+    out["environment"] = {k: v for k, v in kwargs["environment"].items() if k not in CACHE_ENV}
+    return out
 
 
 def _parse_time(value: str | None) -> datetime | None:
@@ -165,10 +190,10 @@ def _parse_time(value: str | None) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
-def published_url(attrs: Mapping[str, Any]) -> str | None:
-    """``http://127.0.0.1:<port>`` from a container's inspect data, when port 8000 is published on 127.0.0.1."""
+def published_url(attrs: Mapping[str, Any], port: str = AGENT_SERVER_PORT) -> str | None:
+    """``http://127.0.0.1:<port>`` from a container's inspect data, when ``port`` is published on 127.0.0.1."""
     ports = (attrs.get("NetworkSettings") or {}).get("Ports") or {}
-    for binding in ports.get(AGENT_SERVER_PORT) or []:
+    for binding in ports.get(port) or []:
         if binding.get("HostIp") == BIND_HOST and binding.get("HostPort"):
             return f"http://{BIND_HOST}:{binding['HostPort']}"
     return None
@@ -327,11 +352,16 @@ class DockerSandboxProvider:
         client = self._docker()
         image = str(kwargs["image"])
         try:
-            client.images.get(image)  # containers.run would otherwise try to pull a missing image from a registry
+            found = client.images.get(image)  # containers.run would otherwise try to pull a missing image
         except docker.errors.ImageNotFound as error:
             raise SandboxError(
                 "image_not_found", f"The sandbox image {image} is not on this machine. Build it: sandbox-image/build.sh"
             ) from error
+        if kwargs.get("volumes") and (found.labels or {}).get(IMAGE_LABEL_PACKAGE_CACHE) != "1":
+            log.warning("package_cache_unsupported", image=image, fix="rebuild the image: sandbox-image/build.sh")
+            kwargs = without_package_cache(kwargs)
+        for volume in kwargs.get("volumes") or {}:
+            self._ensure_cache_volume(client, str(volume))
         # A container whose port Docker never shows is replaced once: on a busy Docker Desktop the port forwarder can
         # miss one while the next container starts fine.
         for attempt in (1, 2):
@@ -368,6 +398,14 @@ class DockerSandboxProvider:
         except BaseException:
             self._remove_sync(container.id or "")
             raise
+
+    @staticmethod
+    def _ensure_cache_volume(client: docker.DockerClient, name: str) -> None:
+        """A user's package cache volume, made once with our labels (Docker would make an unlabelled one)."""
+        try:
+            client.volumes.get(name)
+        except docker.errors.NotFound:
+            client.volumes.create(name=name, labels={LABEL_MANAGED: "true", LABEL_COMPONENT: LABEL_COMPONENT_CACHE})
 
     def _read_url(self, container: Container) -> str:
         """The published 127.0.0.1 port, read back from Docker (it can lag the start by a moment)."""
@@ -468,6 +506,22 @@ class DockerSandboxProvider:
 
         infos = await self._run(query, doing="list sandboxes")
         return sorted(infos, key=lambda info: (info.created_at is None, info.created_at or self._clock.now(), info.id))
+
+    async def live_url(self, sandbox_id: str) -> str | None:
+        """The live port published on 127.0.0.1, or the sandbox's address on its network (allowlist mode)."""
+
+        def read() -> str | None:
+            container = self._managed(sandbox_id)
+            if container is None:
+                return None
+            attrs = container.attrs
+            published = published_url(attrs, LIVE_PORT)
+            if published:
+                return published
+            on_network = network_url(attrs, self._egress.network)
+            return on_network.rsplit(":", 1)[0] + ":" + LIVE_PORT.split("/")[0] if on_network else None
+
+        return await self._run(read, code="sandbox_inspect_failed", doing="find the sandbox's live port")
 
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
         def read() -> str:

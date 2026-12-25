@@ -95,7 +95,8 @@ def test_open_mode_is_unchanged() -> None:
     spec = SandboxSpec(image="codefactory-sandbox:local")
     kwargs = build_run_kwargs(spec, labels={}, session_key="k", name="n", extra_hosts={"h": "host-gateway"})
     assert "network" not in kwargs
-    assert kwargs["ports"] == {"8000/tcp": ("127.0.0.1", 0)}
+    # The live port (cf-live, 1.9.0) is published on loopback only, like the agent-server's.
+    assert kwargs["ports"] == {"8000/tcp": ("127.0.0.1", 0), "9000/tcp": ("127.0.0.1", 0)}
     assert kwargs["extra_hosts"] == {"h": "host-gateway"}
     assert "HTTP_PROXY" not in kwargs["environment"]
 

@@ -124,6 +124,9 @@ class FakeSandboxProvider:
             raise SandboxError("sandbox_not_found", "That sandbox does not exist (any more).")
         return "\n".join(self.log_text.splitlines()[-tail:]) + "\n"
 
+    async def live_url(self, sandbox_id: str) -> str | None:
+        return f"http://127.0.0.1:59{len(sandbox_id) % 100:03d}" if sandbox_id in self.sandboxes else None
+
     async def docker_version(self) -> str:
         return self.version
 

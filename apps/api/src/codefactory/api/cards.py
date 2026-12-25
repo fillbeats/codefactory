@@ -7,11 +7,20 @@ characters are removed and every string is cut to the card's limit here, before 
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote, urlsplit
 
 from codefactory.contracts import TaskRecord, TaskStatus
-from codefactory.contracts.tools import CARD_LIST_MAX_ITEMS, CardTaskStatus, ListCard, ListCardItem, TaskCard, TextCard
+from codefactory.contracts.tools import (
+    CARD_LIST_MAX_ITEMS,
+    CardTaskStatus,
+    ListCard,
+    ListCardItem,
+    LiveCard,
+    TaskCard,
+    TextCard,
+)
 from codefactory.core import printable
 
 TITLE_MAX = 80
@@ -227,7 +236,21 @@ def previews(record: TaskRecord) -> list[str]:
     return list(record.result.previews) if record.result else []
 
 
-def task_card(record: TaskRecord, *, git_url: str) -> TaskCard:
+def live_card(record: TaskRecord, *, template: str | None, now: datetime) -> LiveCard | None:
+    """The app the agent left running (1.9.0), while it is live: its link (Settings.live_url_template with the
+    token), title and port. Nothing once it stopped or expired, or when live links are not configured."""
+    live = record.live
+    if template is None or live is None or not live.active(now):
+        return None
+    return LiveCard(
+        url=template.format(token=live.token),
+        title=clip(printable(live.app.title), 80) or "App",
+        port=live.app.port,
+        expires_at=min(live.expires_at, live.ends_at).isoformat(),
+    )
+
+
+def task_card(record: TaskRecord, *, git_url: str, live: LiveCard | None = None) -> TaskCard:
     return TaskCard(
         title=clip(record.title, 200) or "Coding task",
         status=CARD_STATUS[record.status],
@@ -236,6 +259,7 @@ def task_card(record: TaskRecord, *, git_url: str) -> TaskCard:
         previews=previews(record),
         # Approve from the card itself (Superfill still asks the user to confirm); no chat round trip needed.
         actions=["approve"] if record.status is TaskStatus.awaiting_approval else [],
+        live=live,
     )
 
 
@@ -256,12 +280,15 @@ def answer(record: TaskRecord) -> str | None:
     return text or None
 
 
-def card(record: TaskRecord, *, git_url: str) -> TaskCard | TextCard:
+def card(record: TaskRecord, *, git_url: str, live: LiveCard | None = None) -> TaskCard | TextCard:
     """The card for a task: a finished question shows its answer as text; everything else is a task card."""
     text = answer(record)
+    if text is not None and live is not None:
+        # run_app (1.9.0): the link is the result; the agent's notes on how to use the app go with it.
+        return task_card(record, git_url=git_url, live=live).model_copy(update={"detail": clip(text, 1000)})
     if text is not None:
         return TextCard(title=clip(record.title, 200) or "Code explanation", body=clip(text, ANSWER_CARD_MAX))
-    return task_card(record, git_url=git_url)
+    return task_card(record, git_url=git_url, live=live)
 
 
 def summary(record: TaskRecord, *, git_url: str) -> str:
@@ -311,10 +338,17 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
             f"{head} ended ({STATUS_LABEL[status].lower()}): {failure_message(record)}{retry} "
             "Tell the user; do not start it again unless they ask."
         )
+    shots = previews(record)
+    if shots and (status.is_terminal or status is TaskStatus.awaiting_approval):
+        # Asked for "a screenshot of the dashboard", the model answered it could not show images (2026-12-25).
+        text += (
+            f" Its card shows {len(shots)} screenshot(s) of the UI the agent built ({', '.join(shots[:8])}). When the "
+            "user asks to see the app or a screenshot, call get_task with this task_id: its card shows them."
+        )
     return clip(text, 2000)
 
 
-def task_data(record: TaskRecord, *, git_url: str) -> dict[str, Any]:
+def task_data(record: TaskRecord, *, git_url: str, live: LiveCard | None = None) -> dict[str, Any]:
     """The machine-readable part of a tool result: small, no secrets, no connection ids."""
     result = record.result
     data: dict[str, Any] = {
@@ -347,6 +381,9 @@ def task_data(record: TaskRecord, *, git_url: str) -> dict[str, Any]:
     if previews(record):
         # The user sees these screenshots on the card; the model only needs to know they are there.
         data["previews"] = previews(record)
+    if live is not None:
+        # The model can tell the user it is there (the card has an Open button) and until when.
+        data["live"] = live.model_dump(mode="json")
     if record.delivery:
         data["branch"] = record.delivery.branch
         data["pr_number"] = record.delivery.pr_number

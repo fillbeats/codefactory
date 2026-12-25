@@ -577,3 +577,127 @@ Tests: `test_protocol.py::test_a_reply_that_writes_its_own_tool_results_is_never
 `test_calls_before_an_invented_result_run_and_the_rest_is_dropped_with_a_note`, `…_without_tags_is_an_error…`, and
 `test_client.py::test_a_reply_that_starts_writing_tool_results_itself_is_cancelled`. All failed before; two cases
 that must not trigger (the line inside a call's heredoc, prose that mentions it) pass.
+
+## D-36. Live apps: the user opens the app the agent built, running, at a link of its own (contracts 1.9.0, 2026-12-25)
+
+The user asked for this, with Devin's live preview as the model: remote coding needs the real app, not only the
+screenshots of D-24. Until now the sandbox was destroyed when the task ended, and only the agent-server's port was
+published, so nothing could be opened.
+
+- **The agent shares the app with `cf-live`** (`sandbox-image/live/cf-live.mjs`, in the image), like Devin exposing a
+  port: `cf-live 3000 --title "Portfolio" -- npm run dev`. It starts the app in its own session, so the app outlives the
+  agent's terminal (a background job started in the agent's tmux dies when the session closes), records the command,
+  and runs a forwarder from the sandbox's **live port 9000** to the app on 127.0.0.1 or ::1. Any app port works, and
+  so does an app that listens only on localhost (Vite's default). One app per task; running it again restarts it.
+  The task prompt tells the agent to start web apps this way and take its screenshots from the same app.
+- **The runner keeps it running.** After the checks (a build can upset a dev server), `cf-live --ensure --json` starts
+  again whatever stopped, and the provider's new `live_url()` says where this host reaches port 9000 (published on
+  127.0.0.1 like 8000, or the sandbox's network address in allowlist mode). `RunResult.live` names it, and clean-up
+  keeps that sandbox instead of destroying it. Only when the caller asks (`keep_live`): the worker does, `cf run` and
+  the evals do not. Only a succeeded task's app is kept. The model's access is revoked before, as always.
+- **The worker gives it a link and stops it.** `TaskRecord.live` (`LiveState`, migration 0002: `tasks.live`,
+  `tasks.live_token`) holds a 128-bit random token, the app, `expires_at` (30 minutes after last use) and `ends_at`
+  (3 hours after start). A run cut short records it already expired. A user's third live app expires their oldest
+  (`live_per_user`, 2). The reaper's new sweep removes the sandbox of every live app that expired, ended or whose task
+  was cancelled, then marks it stopped; the sandbox TTL (4 h) stays the backstop.
+- **The live gateway serves it** (`apps/live`, `python -m codefactory.live`, port 8781). The token is the first label
+  of the host: `https://<token>.<domain>/` (`CF_LIVE_URL_TEMPLATE`, a wildcard domain with TLS in front). A host of its
+  own per app, never Superfill's: the app is agent-written code and must not run on an origin that holds a Superfill
+  session, and apps that load `/assets/...` keep working, which a path prefix would break. HTTP streams both ways and
+  WebSockets are proxied (dev-server live reload); `Host` and `Origin` are rewritten to `localhost:<port>` because
+  Vite and Next refuse other hosts; hop-by-hop headers go; redirects to localhost become the public origin. Every use
+  moves `expires_at` (at most once a minute). A stopped app answers 410 with a plain page. The gateway only reads the
+  store and never touches Docker (import-linter contract); the upstream address comes from the worker, never from the
+  request.
+- **The user sees it on the task card.** `TaskCard.live` (url, title, port, `expires_at`) while it is live; `get_task`
+  data has it too, and the summary names the link. Superfill shows it like Devin's row: "Portfolio preview ·
+  localhost:5173 · Open", with "stops in N min if unused", and "Live preview ended" afterwards. It accepts only https
+  links (or http on `*.localhost` in development).
+
+Not yet: Kubernetes (`live_url()` returns None until the sandbox Service and NetworkPolicy expose port 9000 to the
+gateway); a way to start an expired app again (run the task again); more than one app per task.
+
+Tests: `cf-live` in a container (it survives `tmux kill-server`, `--ensure` restarts a crashed app, an app on ::1 only
+works, 20 parallel requests); contracts (`LiveState.active`, strict token and upstream, a card without `live` is
+unchanged); store contract on memory and Postgres (`set_live` keeps `updated_at`, lookup by token, listing until
+stopped); runner (kept and reported; not without `keep_live`; not for a failed task; nothing shared, a dead app or
+garbage output gives none); worker and reaper (link and expiry, per-user limit, cut short, the sweep); API (card,
+data, summary, gone once expired or stopped); the gateway's 22 tests; Superfill's card and poller tests.
+
+## D-37. What building UcsCrm from Superfill showed, and what changed (2026-12-25)
+
+The user built UcsCrm in phases from Superfill on claude-acp (Phase 0: 52 steps, $2.72; Phase 1: 73 steps, $3.88;
+Phase 2: 87 steps, $5.00). The bridge was clean (one ACP session per task, no errors in 158 requests). Found:
+
+- **Run the app without changing it.** "Show me UcsCrm running" had no tool: a change task with no change fails. New
+  tool `run_app` (repository, branch, instructions; risk read, long-running): a question task whose agent installs
+  and starts the app with `cf-live` and says how to use it. The runner keeps a question's live app too (only when the
+  agent answered). Its card is the task card with the live link and the agent's notes as detail.
+- **"I can't show images in this chat."** Asked for a screenshot of the dashboard, the model said so, although the
+  task card shows them. The summary of a task with screenshots now names them and says that `get_task` shows them;
+  Superfill's `get_task` description says the same.
+- **The file editor in a big build.** Phases 1 and 2 each lost steps to `create` in a missing folder (F8 again,
+  despite the prompt line) and to `create` on an existing file. The prompt now says to make all new folders in one
+  command first, and to change existing files with `str_replace` or rewrite them in the terminal. The real fix is
+  still to pin beats 75f25e9b (a beats push and an agent-server image rebuild: the agent-server is a frozen binary,
+  so the sandbox image cannot patch it).
+- **The budget.** Phase 2 used the whole $5.00 of the claude-acp profile and only just finished; a bigger phase stops
+  as `budget_exceeded` (resumable). Left for the user to decide.
+- **Several things at once.** One task ran at a time (`CF_WORKER_SLOTS=1`, `CF_PER_USER_RUNNING=1`), and in Superfill
+  a chat that followed a task locked every other chat. The local `.env` now has 2 and 2; Docker Desktop has about
+  8 GB, so more than two builds at once needs more memory there. Superfill's chat view keeps each chat's answer
+  running on its own (switching chats or starting a new one no longer waits or stops it).
+
+Superfill (same day): a GitHub chat offers Code Factory's tools too, so "build X in my repo" starts a task instead of
+the model saying it cannot; the confirmation card of approve, resume and cancel says which task it is.
+
+## D-38. Each user's settings, defined and stored by Code Factory, shown on Superfill's plugin page (2026-12-25)
+
+The user asked for a plugin page with settings, the budget per task first, "fetched from Code Factory" so that new
+settings need no Superfill change.
+
+- **Code Factory defines the form.** `codefactory.core.user_settings` lists the fields (key, group, label, help, type
+  boolean/number/select/text/list, default and constraints), checks a value against its field, and resolves the values
+  in force (the saved value if still valid, else the default). It lives in core so the API, the worker and the live
+  gateway read it alike. The fields depend on the server: the profile choices are this server's profiles (not mock,
+  not a placeholder model such as `SET-ME-…`), the budget's default and time default come from the default profile,
+  the budget's maximum is `CF_USER_MAX_BUDGET_USD` (25).
+- **Two card-only tools** on the signed `/tools` route, never offered to the model: `get_settings` returns
+  `SettingsForm` (fields, values in force, `updated_at`); `save_settings` takes `{values}`: a key left out keeps its
+  value, null goes back to the default, every value is checked and nothing is saved if one is wrong
+  (`invalid_settings`, "Budget per task: must be at most 25"). Stored per user in `user_settings` (migration 0003).
+- **Settings for now:** Pull requests (ask before pushing, pull request or branch, checks to run), Agent (model
+  profile, budget per task, time per task), Live apps (keep a web app running, idle minutes).
+- **Applied to new tasks.** `create_task`, `explain_code` and `run_app` get the user's profile and limits
+  (`LimitOverrides` budget and time). In `create_task` the user's approval, delivery and checks replace the built-in
+  defaults; Superfill sends every default, so a value counts as the model's own choice only when it differs from the
+  default (`require_approval: false`, `deliver: branch`, non-empty checks), and then it wins. `resume_task` keeps the
+  original profile but takes the user's current budget and time: raising the budget is how a task that ran out of
+  budget gets enough to finish. The worker records a live app already expired when the user turned live apps off,
+  and uses their idle time; the gateway extends by their idle time too.
+
+Tests: core (fields from a profiles folder, every check, changes and resets, stale values fall back, live choice);
+store contract on memory and Postgres; API (the form for a new user, saving and its errors, per user, a new task
+using the settings, the model's choice winning, questions and live runs, a resume getting the new budget); worker
+(live apps off, own idle time); gateway (own idle time).
+
+## D-39. Where a task's time goes, and three optimizations (2026-12-25)
+
+Measured on the UcsCrm phases (events.jsonl): a task takes 6-17 minutes, and 95% of it is the agent; of that, the
+model writes (about 70%) far more than commands run. Sandbox start 5-11 s, repository copy 3 s, checks 16-20 s.
+Each sandbox uses about 0.6 GB at rest (limit 4 GB), so memory is not the constraint; Docker Desktop's 8 GB is, for
+more than two builds at once. Changed:
+
+- **A package cache per user.** Installs took 13-32 s each, several times a task (and `npm ci` again in the checks),
+  always from an empty cache. GitHub tasks now mount `cf-cache-<sha256(user)[:16]>` at /opt/cf-cache, labelled
+  `codefactory.component=package-cache`, with npm, pnpm, yarn and pip pointed at it. One volume per user, never
+  shared: a sandbox could otherwise plant a package for another user. A Next.js install went from 12 s to 5 s on the
+  second run. Only an image labelled `codefactory.package_cache=1` (which makes /opt/cf-cache for the sandbox user)
+  gets the mount: on an older image the mount is root-owned and every install would fail, which the new worker on the
+  old image nearly did. Local runs (`cf run`, evals) get none. `CF_PACKAGE_CACHE=false` turns it off.
+- **A restart that loses nothing.** A worker restart sent UcsCrm Phase 3 back to the queue, and it started over. The
+  first SIGTERM now finishes: no new task, running ones end as they would (at most `CF_WORKER_FINISH_S`, 45 min),
+  then exit. A second signal stops at once, as before.
+- **A faster model to choose.** `claude-acp-fast` (Sonnet) next to `claude-acp` (Opus), chosen in the user's settings.
+  `CF_USER_PROFILES` limits the choice to models the deployment can run (a Vizhi or OpenCode profile without its
+  service would fail every task).

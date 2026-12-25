@@ -44,7 +44,10 @@ tasks = Table(
     Column("updated_at", DateTime(timezone=True), nullable=False),
     Column("started_at", DateTime(timezone=True), nullable=True),
     Column("finished_at", DateTime(timezone=True), nullable=True),
+    Column("live", JSONB, nullable=True),  # 0002: LiveState
+    Column("live_token", Text, nullable=True),  # 0002: the live link's token, for the gateway's lookup
     UniqueConstraint("owner", "call_id", name="uq_tasks_owner_call_id"),
+    UniqueConstraint("live_token", name="uq_tasks_live_token"),
     Index("ix_tasks_owner_created", "owner", "created_at"),
     Index("ix_tasks_status_updated", "status", "updated_at"),
 )
@@ -86,4 +89,12 @@ workspace_secrets = Table(
     Column("ciphertext", LargeBinary, nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
     PrimaryKeyConstraint("owner", "repository", "name", name="pk_workspace_secrets"),
+)
+
+user_settings = Table(  # 0003: each user's Code Factory settings (D-38), checked by codefactory.core.user_settings
+    "user_settings",
+    metadata,
+    Column("owner", Text, primary_key=True),
+    Column("values", JSONB, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
 )

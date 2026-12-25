@@ -777,6 +777,11 @@ class KubernetesSandboxProvider:
             labels=labels,
         )
 
+    async def live_url(self, sandbox_id: str) -> str | None:
+        """Not yet on Kubernetes: the sandbox's Service and NetworkPolicy expose only the agent-server's port. Live
+        apps there need the live port added to both, and the live gateway admitted by the policy."""
+        return None
+
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
         pod = await self._get_managed_pod(sandbox_id, doing="read the sandbox pod", code="sandbox_logs_failed")
         if pod is None:

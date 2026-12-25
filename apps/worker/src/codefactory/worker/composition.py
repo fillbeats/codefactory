@@ -89,6 +89,7 @@ async def build_worker(
                 settings=settings,
                 owner=worker_id,
                 model_access=proxy,
+                keep_live=settings.live_enabled,
             )
 
         deliverer = GitHubDeliverer(
@@ -99,7 +100,12 @@ async def build_worker(
         )
         vault = Vault(settings.vault_key) if settings.vault_key is not None else None
         config = WorkerConfig(
-            worker_id=worker_id, slots=settings.worker_slots, per_user_running=settings.per_user_running
+            worker_id=worker_id,
+            slots=settings.worker_slots,
+            per_user_running=settings.per_user_running,
+            live_idle_s=settings.live_idle_s,
+            live_max_s=settings.live_max_s,
+            live_per_user=settings.live_per_user,
         )
         worker = Worker(store=store, runner_factory=runner_factory, deliverer=deliverer, config=config, vault=vault)
         reaper = Reaper(

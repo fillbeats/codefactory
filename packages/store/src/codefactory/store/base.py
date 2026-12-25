@@ -23,9 +23,18 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
-from codefactory.contracts import DeliveryResult, ErrorInfo, RunResult, TaskEvent, TaskRecord, TaskSpec, TaskStatus
+from codefactory.contracts import (
+    DeliveryResult,
+    ErrorInfo,
+    LiveState,
+    RunResult,
+    TaskEvent,
+    TaskRecord,
+    TaskSpec,
+    TaskStatus,
+)
 
 JobKind = Literal["run", "deliver"]
 """run: provision, run the agent, check, commit (TaskRunner). deliver: push the approved bundle and open the PR."""
@@ -83,6 +92,28 @@ class TaskStore(Protocol):
         """Change the given fields. Sets ``started_at`` on the first move out of ``queued`` and ``finished_at`` when the
         status becomes terminal. A terminal status never changes again (the other fields still do), so a late write
         from a worker cannot revive a cancelled task. Raises ``KeyError`` for an unknown task."""
+        ...
+
+    async def set_live(self, task_id: str, live: LiveState) -> TaskRecord:
+        """Record the task's live app (1.9.0): a new one, one used again (later ``expires_at``) or one stopped. Never
+        changes ``updated_at``: being used is not a status change. Raises ``KeyError`` for an unknown task."""
+        ...
+
+    async def get_task_by_live_token(self, token: str) -> TaskRecord | None:
+        """The task whose live link has this token (stopped or not), for the live gateway."""
+        ...
+
+    async def list_live_tasks(self) -> list[TaskRecord]:
+        """Tasks with a live app that has not been stopped (expired ones included: the worker stops them)."""
+        ...
+
+    async def get_user_settings(self, owner: str) -> tuple[dict[str, Any], datetime | None]:
+        """The values the user saved (D-38) and when; ``({}, None)`` if they never saved. Not checked here: the
+        fields in ``codefactory.core.user_settings`` decide what is valid."""
+        ...
+
+    async def put_user_settings(self, owner: str, values: dict[str, Any]) -> datetime:
+        """Replace the user's saved values; returns when."""
         ...
 
     async def request_cancel(self, task_id: str) -> TaskRecord:

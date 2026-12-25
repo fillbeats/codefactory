@@ -15,6 +15,7 @@ class FakeContainer:
     labels: dict[str, str]
     status: str = "running"
     host_port: str | None = "49999"
+    live_host_port: str | None = "49998"  # 9000/tcp, cf-live's port (1.9.0), when run() published it
     log_bytes: bytes = b""
     removed: bool = False
     remove_error: Exception | None = None
@@ -29,6 +30,8 @@ class FakeContainer:
     @property
     def attrs(self) -> dict[str, Any]:
         ports = {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": self.host_port}]} if self.host_port else {}
+        if self.live_host_port and "9000/tcp" in (self.run_kwargs.get("ports") or {}):
+            ports["9000/tcp"] = [{"HostIp": "127.0.0.1", "HostPort": self.live_host_port}]
         return {
             "Id": self.id,
             "Config": {"Labels": self.labels, "Image": self.run_kwargs.get("image", "img")},
@@ -149,8 +152,29 @@ class FakeImages:
         return SimpleNamespace(labels=self.labels[name])
 
 
+class FakeVolume:
+    def __init__(self, name: str, labels: dict[str, str]) -> None:
+        self.name = name
+        self.attrs = {"Labels": labels}
+
+
+class FakeVolumes:
+    def __init__(self) -> None:
+        self.by_name: dict[str, FakeVolume] = {}
+
+    def get(self, name: str) -> FakeVolume:
+        if name not in self.by_name:
+            raise docker.errors.NotFound("no such volume")
+        return self.by_name[name]
+
+    def create(self, name: str, labels: dict[str, str] | None = None) -> FakeVolume:
+        self.by_name.setdefault(name, FakeVolume(name, dict(labels or {})))
+        return self.by_name[name]
+
+
 class FakeClient:
     def __init__(self) -> None:
+        self.volumes = FakeVolumes()
         self.networks = FakeNetworks()
         self.containers = FakeContainers(self)
         self.images = FakeImages()

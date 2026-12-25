@@ -1,0 +1,407 @@
+"""The live gateway end to end: a fake app on 127.0.0.1 (the sandbox's live port) and the gateway in front of it, both
+served by uvicorn on free ports, so HTTP streaming and WebSockets go through real sockets. No Docker, no model."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import gzip
+import socket
+from collections.abc import AsyncGenerator, AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+import pytest
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route, WebSocketRoute
+from starlette.types import ASGIApp
+from starlette.websockets import WebSocket
+from websockets.asyncio.client import connect
+from websockets.typing import Subprotocol
+
+from codefactory.contracts import LiveApp, LiveState, LocalRepoSource, TaskRecord, TaskSpec
+from codefactory.core import Settings, new_id
+from codefactory.core.testing import FakeClock
+from codefactory.live import create_app, parse_live_host
+from codefactory.live.app import TOUCH_EVERY_S
+from codefactory.store import MemoryTaskStore
+
+APP_PORT = 5173  # the app's port inside the sandbox, as the agent named it
+TOKEN = "a1b2c3d4e5f6a7b8c9d0e1f2"  # noqa: S105 - a fake test token
+START = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+IDLE_S = 1800
+
+
+# ------------------------------------------------------------------------------------------------ the fake app
+
+
+async def echo(request: Request) -> Response:
+    return JSONResponse(
+        {
+            "method": request.method,
+            "path": request.url.path,
+            "query": request.url.query,
+            "body": (await request.body()).decode(),
+            "headers": [[k, v] for k, v in request.headers.items()],
+        }
+    )
+
+
+async def zipped(_: Request) -> Response:
+    body = gzip.compress(b"hello " * 200)
+    return Response(body, headers={"content-encoding": "gzip", "content-type": "text/plain"})
+
+
+async def redirect(_: Request) -> Response:
+    return Response(status_code=302, headers={"location": f"http://localhost:{APP_PORT}/next?x=1"})
+
+
+async def redirect_elsewhere(_: Request) -> Response:
+    return Response(status_code=302, headers={"location": "https://example.com/login"})
+
+
+async def hop(_: Request) -> Response:
+    return Response(
+        "hop",
+        headers={"proxy-authenticate": "Basic", "x-private": "secret", "connection": "x-private", "x-kept": "yes"},
+    )
+
+
+async def ws_echo(ws: WebSocket) -> None:
+    wanted: list[str] = list(ws.scope.get("subprotocols") or [])
+    await ws.accept(subprotocol="vite-hmr" if "vite-hmr" in wanted else None)
+    await ws.send_json({"host": ws.headers.get("host"), "origin": ws.headers.get("origin")})
+    while True:
+        message = await ws.receive()
+        if message["type"] == "websocket.disconnect":
+            return
+        if message.get("text") is not None:
+            await ws.send_text("echo:" + message["text"])
+        elif message.get("bytes") is not None:
+            await ws.send_bytes(b"echo:" + message["bytes"])
+
+
+fake_app = Starlette(
+    routes=[
+        Route("/echo", echo, methods=["GET", "POST", "PUT"]),
+        Route("/gzip", zipped),
+        Route("/redirect", redirect),
+        Route("/elsewhere", redirect_elsewhere),
+        Route("/hop", hop),
+        WebSocketRoute("/hmr", ws_echo),
+    ]
+)
+
+
+# ------------------------------------------------------------------------------------------------ servers
+
+
+@contextlib.asynccontextmanager
+async def serve(app: ASGIApp) -> AsyncGenerator[int]:
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", ws="websockets-sansio")
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    for _ in range(500):
+        if server.started:
+            break
+        await asyncio.sleep(0.01)
+    assert server.started, "the server did not start"
+    port = int(server.servers[0].sockets[0].getsockname()[1])
+    try:
+        yield port
+    finally:
+        server.should_exit = True
+        await task
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@dataclass
+class Live:
+    store: MemoryTaskStore
+    clock: FakeClock
+    task_id: str
+    gateway_port: int
+
+    @property
+    def host(self) -> str:
+        return f"{TOKEN}.live.localhost:{self.gateway_port}"
+
+    def client(self, host: str | None = None) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{self.gateway_port}", headers={"host": host or self.host}, trust_env=False
+        )
+
+    async def state(self) -> LiveState:
+        record = await self.store.get_task(self.task_id)
+        assert record is not None and record.live is not None
+        return record.live
+
+    async def change(self, **update: Any) -> None:
+        await self.store.set_live(self.task_id, (await self.state()).model_copy(update=update))
+
+
+async def _setup(upstream_url: str) -> tuple[MemoryTaskStore, FakeClock, str]:
+    clock = FakeClock(START)
+    store = MemoryTaskStore(clock=clock)
+    spec = TaskSpec(id=new_id(), prompt="Build a portfolio", repo=LocalRepoSource(path="/tmp/repo"))  # noqa: S108
+    record = await store.create_task(spec, owner="user-1", title="Build a portfolio")
+    live = LiveState(
+        token=TOKEN,
+        app=LiveApp(port=APP_PORT, title="Portfolio", sandbox_id="sbx-1", upstream_url=upstream_url),
+        started_at=START,
+        expires_at=START + timedelta(seconds=IDLE_S),
+        ends_at=START + timedelta(hours=3),
+    )
+    await store.set_live(record.id, live)
+    return store, clock, record.id
+
+
+def _settings() -> Settings:
+    return Settings(live_url_template="http://{token}.live.localhost:8781/", live_idle_s=IDLE_S)
+
+
+@pytest.fixture
+async def live() -> AsyncIterator[Live]:
+    async with serve(fake_app) as app_port:
+        store, clock, task_id = await _setup(f"http://127.0.0.1:{app_port}")
+        gateway = create_app(_settings(), store, clock=clock)
+        async with serve(gateway) as gateway_port:
+            yield Live(store, clock, task_id, gateway_port)
+
+
+# ------------------------------------------------------------------------------------------------ HTTP
+
+
+async def test_get_and_post_reach_the_app_with_path_query_and_body(live: Live) -> None:
+    async with live.client() as client:
+        got = (await client.get("/echo?a=1&b=two%20words")).json()
+        assert (got["method"], got["path"], got["query"]) == ("GET", "/echo", "a=1&b=two%20words")
+        posted = await client.post("/echo", content=b'{"name": "x"}', headers={"content-type": "application/json"})
+    assert posted.status_code == 200
+    assert posted.json()["body"] == '{"name": "x"}'
+    assert posted.headers["x-robots-tag"] == "noindex"
+
+
+async def test_the_app_sees_itself_at_localhost_its_port(live: Live) -> None:
+    public = f"http://{live.host}"
+    async with live.client() as client:
+        got = (await client.get("/echo", headers={"origin": public, "referer": public + "/about?x=1"})).json()
+    headers = dict(got["headers"])
+    assert headers["host"] == f"localhost:{APP_PORT}"
+    assert headers["origin"] == f"http://localhost:{APP_PORT}"
+    assert headers["referer"] == f"http://localhost:{APP_PORT}/about?x=1"
+    assert headers["x-forwarded-proto"] == "http"
+    assert headers["x-forwarded-host"] == live.host
+    assert headers["x-forwarded-for"] == "127.0.0.1"
+
+
+async def test_hop_by_hop_headers_never_pass_either_way(live: Live) -> None:
+    async with live.client() as client:
+        got = (
+            await client.get(
+                "/echo",
+                headers={"proxy-authorization": "Basic x", "te": "trailers", "connection": "x-drop", "x-drop": "1"},
+            )
+        ).json()
+        names = {k for k, _ in got["headers"]}
+        assert not names & {"proxy-authorization", "te", "x-drop"}
+        response = await client.get("/hop")
+    assert response.text == "hop"
+    assert "proxy-authenticate" not in response.headers
+    assert "x-private" not in response.headers  # named by the app's Connection header
+    assert response.headers["x-kept"] == "yes"
+
+
+async def test_compressed_bodies_pass_through_untouched(live: Live) -> None:
+    async with live.client() as client, client.stream("GET", "/gzip", headers={"accept-encoding": "gzip"}) as r:
+        raw = b"".join([chunk async for chunk in r.aiter_raw()])
+        assert r.headers["content-encoding"] == "gzip"
+    assert gzip.decompress(raw) == b"hello " * 200
+
+
+async def test_redirects_to_the_app_itself_point_at_the_public_link(live: Live) -> None:
+    async with live.client() as client:
+        own = await client.get("/redirect")
+        other = await client.get("/elsewhere")
+    assert own.status_code == 302
+    assert own.headers["location"] == f"http://{live.host}/next?x=1"
+    assert other.headers["location"] == "https://example.com/login"
+
+
+async def test_healthz_on_a_host_without_a_live_app(live: Live) -> None:
+    async with live.client(host="127.0.0.1:8781") as client:
+        response = await client.get("/healthz")
+    assert (response.status_code, response.text) == (200, "ok")
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "example.com",
+        f"{TOKEN}.other.localhost:8781",
+        "short.live.localhost:8781",
+        "not_a-token-but-long-enough-xx.live.localhost",
+        f"x.{TOKEN}.live.localhost",
+        "ffffffffffffffffffffffff.live.localhost:8781",  # the right shape, but no such app
+    ],
+)
+async def test_no_live_app_is_a_404_page(live: Live, host: str) -> None:
+    async with live.client(host=host) as client:
+        response = await client.get("/")
+    assert response.status_code == 404
+    assert "No live app here" in response.text
+    assert "127.0.0.1" not in response.text
+
+
+async def test_the_token_is_found_in_any_case(live: Live) -> None:
+    async with live.client(host=live.host.upper()) as client:
+        assert (await client.get("/echo")).status_code == 200
+
+
+async def test_a_stopped_or_expired_app_is_a_410_page(live: Live) -> None:
+    async with live.client() as client:
+        live.clock.advance(IDLE_S + 1)
+        expired = await client.get("/echo")
+    assert expired.status_code == 410
+    assert "has stopped" in expired.text and "Superfill" in expired.text
+    await live.change(expires_at=START + timedelta(hours=2), stopped_at=START + timedelta(seconds=IDLE_S))
+    async with live.client() as client:
+        stopped = await client.get("/echo")
+    assert stopped.status_code == 410
+
+
+async def test_an_app_that_does_not_answer_is_a_502_page() -> None:
+    store, clock, _ = await _setup(f"http://127.0.0.1:{free_port()}")
+    async with (
+        serve(create_app(_settings(), store, clock=clock)) as port,
+        httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}", headers={"host": f"{TOKEN}.live.localhost"}, trust_env=False
+        ) as client,
+    ):
+        response = await client.get("/")
+    assert response.status_code == 502
+    assert "not answering" in response.text
+    assert "127.0.0.1" not in response.text
+
+
+# ------------------------------------------------------------------------------------------------ keeping it alive
+
+
+async def test_use_keeps_it_alive_written_at_most_once_a_minute(live: Live) -> None:
+    async with live.client() as client:
+        live.clock.advance(100)
+        await client.get("/echo")
+        assert (await live.state()).expires_at == START + timedelta(seconds=100 + IDLE_S)
+        live.clock.advance(TOUCH_EVERY_S - 1)
+        await client.get("/echo")
+        assert (await live.state()).expires_at == START + timedelta(seconds=100 + IDLE_S), "throttled"
+        live.clock.advance(2)
+        await client.get("/echo")
+    assert (await live.state()).expires_at == START + timedelta(seconds=100 + TOUCH_EVERY_S + 1 + IDLE_S)
+
+
+async def test_use_keeps_it_alive_for_the_owners_own_idle_time(live: Live) -> None:
+    """D-38: the owner chose 10 minutes on the plugin page; using the app extends it by that, not the server's."""
+    await live.store.put_user_settings("user-1", {"live_idle_minutes": 10})
+    await live.change(expires_at=START + timedelta(minutes=10))  # as the worker records it for this user
+    async with live.client() as client:
+        live.clock.advance(100)
+        await client.get("/echo")
+    assert (await live.state()).expires_at == START + timedelta(seconds=100 + 600)
+
+
+async def test_use_never_keeps_it_past_its_end(live: Live) -> None:
+    await live.change(ends_at=START + timedelta(seconds=IDLE_S + 300))
+    async with live.client() as client:
+        live.clock.advance(1000)
+        await client.get("/echo")
+    assert (await live.state()).expires_at == START + timedelta(seconds=IDLE_S + 300)
+
+
+async def test_use_never_revives_an_app_the_worker_stopped_meanwhile(live: Live) -> None:
+    gateway_store = live.store
+    original = gateway_store.get_task_by_live_token
+    calls = 0
+
+    async def stopped_between(token: str) -> TaskRecord | None:
+        nonlocal calls
+        calls += 1
+        record = await original(token)
+        if calls == 2 and record is not None and record.live is not None:  # the re-read just before writing
+            stopped = record.live.model_copy(update={"stopped_at": live.clock.now()})
+            await gateway_store.set_live(record.id, stopped)
+            return await original(token)
+        return record
+
+    gateway_store.get_task_by_live_token = stopped_between  # type: ignore[method-assign]
+    async with live.client() as client:
+        live.clock.advance(100)
+        await client.get("/echo")
+    state = await live.state()
+    assert state.stopped_at is not None
+    assert state.expires_at == START + timedelta(seconds=IDLE_S), "the stop was not undone"
+
+
+# ------------------------------------------------------------------------------------------------ WebSockets
+
+
+async def test_websockets_pass_both_ways_with_the_subprotocol(live: Live) -> None:
+    async with connect(
+        f"ws://{live.host}/hmr?token=abc",
+        host="127.0.0.1",
+        port=live.gateway_port,
+        origin=None,
+        subprotocols=[Subprotocol("vite-hmr")],
+        proxy=None,
+    ) as ws:
+        assert ws.subprotocol == "vite-hmr"
+        first = await asyncio.wait_for(ws.recv(), 5)
+        assert f'"host":"localhost:{APP_PORT}"' in str(first).replace(" ", "")
+        await ws.send("ping")
+        assert await asyncio.wait_for(ws.recv(), 5) == "echo:ping"
+        await ws.send(b"\x00\x01")
+        assert await asyncio.wait_for(ws.recv(), 5) == b"echo:\x00\x01"
+
+
+async def test_websocket_origin_is_rewritten(live: Live) -> None:
+    from websockets.typing import Origin
+
+    async with connect(
+        f"ws://{live.host}/hmr",
+        host="127.0.0.1",
+        port=live.gateway_port,
+        origin=Origin(f"http://{live.host}"),
+        proxy=None,
+    ) as ws:
+        first = str(await asyncio.wait_for(ws.recv(), 5)).replace(" ", "")
+    assert f'"origin":"http://localhost:{APP_PORT}"' in first
+
+
+async def test_a_websocket_to_no_live_app_is_refused(live: Live) -> None:
+    from websockets.exceptions import InvalidStatus
+
+    with pytest.raises(InvalidStatus):
+        async with connect("ws://example.com/hmr", host="127.0.0.1", port=live.gateway_port, proxy=None):
+            pass
+
+
+# ------------------------------------------------------------------------------------------------ the host
+
+
+def test_parse_live_host() -> None:
+    assert parse_live_host(f"{TOKEN}.live.localhost:8781", "live.localhost") == TOKEN
+    assert parse_live_host(f"{TOKEN.upper()}.LIVE.example.com", "live.example.com") == TOKEN
+    assert parse_live_host(f"{TOKEN}.live.example.com.evil.com", "live.example.com") is None
+    assert parse_live_host("live.localhost", "live.localhost") is None
+    assert parse_live_host(None, "live.localhost") is None
+    assert parse_live_host("[::1]:8781", "live.localhost") is None
