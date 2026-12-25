@@ -160,6 +160,44 @@ _TOOLS_DENIED = re.compile(
 )
 
 
+# An agent that hit its plan's limit answers with a notice instead of a reply: Antigravity's "⚠ Individual quota
+# reached. … Resets in 157h1m50s." came back as the model's answer, so two tasks "finished without changing anything".
+_QUOTA_NOTICE = re.compile(
+    r"\b(?:quota|usage limit|rate limit)\s+(?:reached|exceeded|exhausted)|\b(?:reached|exceeded)\s+(?:your|the)\s+"
+    r"(?:quota|usage limit)|\busage limit reached\b",
+    re.IGNORECASE,
+)
+_RESETS_IN = re.compile(r"resets? in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?", re.IGNORECASE)
+QUOTA_NOTICE_MAX_CHARS = 400
+
+
+def quota_notice(parsed: ParsedReply) -> BridgeError | None:
+    """A short plain reply that is the agent's usage-limit notice, as the 429 the model's limit should be (with
+    Retry-After when the notice says when it resets); None for any other reply."""
+    text = (parsed.content or "").strip()
+    if parsed.tool_calls or not text or len(text) > QUOTA_NOTICE_MAX_CHARS or not _QUOTA_NOTICE.search(text):
+        return None
+    wait: float | None = None
+    resets = _RESETS_IN.search(text)
+    if resets and any(resets.groups()):
+        hours, minutes, seconds = (int(g or 0) for g in resets.groups())
+        wait = float(hours * 3600 + minutes * 60 + seconds) or None
+    when = ""
+    if wait:
+        when = (
+            f" It resets in about {round(wait / 3600)} h."
+            if wait >= 3600
+            else f" It resets in about {max(1, round(wait / 60))} min."
+        )
+    return BridgeError(
+        429,
+        "rate_limited",
+        f"The model's usage limit is reached: {' '.join(text.split())[:200]}{when} Pick another model on the plugin "
+        "page or try again after it resets.",
+        retry_after_s=wait,
+    )
+
+
 def denied_tools_errors(parsed: ParsedReply, tools: list[dict[str, Any]]) -> list[str]:
     """For an agent with tools of its own (Codex, Antigravity): a plain reply that says a listed tool is not
     available, as an error that shows how to call one."""
@@ -289,6 +327,9 @@ class Bridge:
                 outcomes.append(outcome)
                 parsed = parse_reply(outcome.text, tool_names, schemas)
                 errors = own_tool_errors(outcome, parsed) or self._denied(parsed, tools)
+            limited = quota_notice(parsed)
+            if limited is not None:
+                raise limited
             stats.own_tools += sum(o.tool_attempt is not None for o in outcomes)
             if used_own_tool(outcome, parsed):
                 raise BridgeError(

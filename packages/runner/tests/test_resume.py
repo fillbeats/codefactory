@@ -71,12 +71,29 @@ async def test_a_moved_base_is_merged_three_way(repo: LocalAgentWorkspace) -> No
     assert "LINE TWO" in text and "line four" in text
 
 
-async def test_work_that_conflicts_leaves_a_clean_checkout(repo: LocalAgentWorkspace) -> None:
-    patch = await saved_patch(repo, "sed -i.bak 's/line 2/OURS/' a.txt && rm a.txt.bak")
+async def test_work_that_conflicts_is_kept_with_markers_for_the_agent(repo: LocalAgentWorkspace) -> None:
+    """A redesign (36 files) was thrown away on resume because a rename pushed meanwhile changed some of the same
+    lines: the 3-way merge left conflicts, and any conflict discarded everything. Now the merge is kept: what merged
+    cleanly is in place, and the conflicting files carry markers for the agent to resolve."""
+    patch = await saved_patch(
+        repo,
+        "mkdir -p app && printf 'new screen\\n' > app/home.tsx && sed -i.bak 's/line 2/OURS/' a.txt && rm a.txt.bak",
+    )
     await sh(repo, "sed -i.bak 's/line 2/THEIRS/' a.txt && rm a.txt.bak && git commit -qam conflicting")
+    applied = await apply_previous_work(repo, patch)
+    assert applied is not None and applied.three_way is True
+    assert applied.conflicts == ["a.txt"]
+    assert sorted(applied.files) == ["a.txt", "app/home.tsx"]
+    text = repo.local_path("/workspace/project/a.txt").read_text()
+    assert "<<<<<<<" in text and "OURS" in text and "THEIRS" in text
+    assert repo.local_path("/workspace/project/app/home.tsx").read_text() == "new screen\n"
+
+
+async def test_a_patch_that_does_not_apply_at_all_leaves_a_clean_checkout(repo: LocalAgentWorkspace) -> None:
+    patch = await saved_patch(repo, "sed -i.bak 's/line 2/OURS/' a.txt && rm a.txt.bak")
+    await sh(repo, "git rm -q a.txt && git commit -qm removed")
     assert await apply_previous_work(repo, patch) is None
     assert (await sh(repo, "git status --porcelain")).strip() == ""
-    assert "THEIRS" in repo.local_path("/workspace/project/a.txt").read_text()
 
 
 async def test_empty_or_truncated_work_is_not_applied(repo: LocalAgentWorkspace) -> None:

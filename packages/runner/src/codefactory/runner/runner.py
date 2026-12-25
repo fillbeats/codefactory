@@ -475,16 +475,32 @@ class TaskRunner:
         shown = ", ".join(applied.files[:30]) + (
             f" and {len(applied.files) - 30} more" if len(applied.files) > 30 else ""
         )
+        conflicts = (
+            f"; {len(applied.conflicts)} file(s) changed on the branch since, to merge" if applied.conflicts else ""
+        )
         await emitter.emit(
             TaskEventKind.status,
-            f"Continuing from the earlier attempt: {len(applied.files)} file(s) already done",
-            {"stage": "resumed", "files": applied.files[:200], "three_way": applied.three_way},
+            f"Continuing from the earlier attempt: {len(applied.files)} file(s) already done{conflicts}",
+            {
+                "stage": "resumed",
+                "files": applied.files[:200],
+                "three_way": applied.three_way,
+                "conflicts": applied.conflicts[:200],
+            },
         )
         note = (
-            "An earlier attempt at this task stopped before it finished (for example at a usage, time or step limit). "
-            f"Its work is already in the working tree: {shown}. Do not start over: first check what is there and "
-            "whether it works, then finish what is missing, fix what is broken, and verify."
+            "An earlier attempt at this task stopped before it finished (for example at a usage, time or step limit, "
+            f"or because the branch moved). Its work is already in the working tree: {shown}. Do not start over: first "
+            "check what is there and whether it works, then finish what is missing, fix what is broken, and verify."
         )
+        if applied.conflicts:
+            listed = ", ".join(applied.conflicts[:30]) + (" and more" if len(applied.conflicts) > 30 else "")
+            note += (
+                f"\n\nThe branch changed since that attempt, on some of the same lines. These files still have git "
+                f"conflict markers (<<<<<<<, =======, >>>>>>>) to resolve first: {listed}. In each, keep both sides' "
+                "intent: the branch's newer changes (for example a rename) and the earlier attempt's work. Remove "
+                "every marker, then make sure the build passes."
+            )
         failed = await self._failed_checks(previous)
         return f"{note}\n\n{failed}" if failed else note
 

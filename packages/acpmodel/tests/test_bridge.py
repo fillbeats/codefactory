@@ -530,3 +530,23 @@ async def test_a_chat_turn_with_a_large_system_change_or_another_model_starts_fr
     nxt = [turn1[0], turn1[1], {"role": "assistant", "content": "Hello."}, {"role": "user", "content": "and now?"}]
     await bridge.complete(body(nxt, model="acp-opus"))
     assert len(other.sessions) == 2, "a session belongs to one model"
+
+
+async def test_a_usage_limit_notice_is_a_429_not_an_answer() -> None:
+    """Antigravity answered "⚠ Individual quota reached" as its reply; two tasks then "finished without changing
+    anything". The notice is now the model's usage limit (429, with when it resets)."""
+    backend = FakeBackend(
+        ["⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 157h1m50s."]
+    )
+    with pytest.raises(BridgeError) as limited:
+        await Bridge(backend).complete(body(START))
+    assert limited.value.status == 429 and limited.value.code == "rate_limited"
+    assert limited.value.retry_after_s == 157 * 3600 + 60 + 50
+    assert "157 h" in str(limited.value) and "another model" in str(limited.value)
+
+
+async def test_an_answer_about_limits_is_still_an_answer() -> None:
+    long_answer = "The API has a rate limit reached only under load; " + "details " * 80
+    for text in ("We should add a usage limit to the API.", long_answer):
+        reply = await Bridge(FakeBackend([text])).complete(body(START))
+        assert reply["choices"][0]["message"]["content"] == text.strip()

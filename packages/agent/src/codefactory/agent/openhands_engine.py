@@ -637,8 +637,8 @@ def _model_error(code: str | None, detail: str | None) -> ErrorInfo | None:
         if any(word in text for word in _QUOTA_WORDS):
             return ErrorInfo(
                 code="model_quota_exceeded",
-                message="The model's usage limit on the gateway (Vizhi) was reached. Ask an admin to raise the "
-                "token's limit, then run the task again.",
+                message="The model's usage limit was reached. Pick another model on the plugin page, or run the task "
+                "again once the limit resets (or an admin raises it).",
             )
         return ErrorInfo(
             code="model_rate_limited",

@@ -7,7 +7,7 @@ import shlex
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from codefactory.agent import AgentWorkspace
@@ -101,6 +101,7 @@ class AppliedWork:
 
     files: list[str]
     three_way: bool  # applied with a 3-way merge (the base had moved), not as a plain patch
+    conflicts: list[str] = field(default_factory=lambda: [])  # files left with conflict markers for the agent
 
 
 async def apply_previous_work(ws: AgentWorkspace, patch: str) -> AppliedWork | None:
@@ -113,12 +114,22 @@ async def apply_previous_work(ws: AgentWorkspace, patch: str) -> AppliedWork | N
     await ws.upload(patch.encode("utf-8"), patch_path)
     try:
         applied_with: str | None = None
+        conflicts: list[str] = []
         for mode in ("plain", "3way"):
             flags = "--whitespace=nowarn" + (" --3way" if mode == "3way" else "")
             r = await ws.execute(f"{_GIT} apply {flags} {RESUME_PATCH_NAME}", timeout_s=120)
             if r.exit_code == 0:
                 applied_with = mode
                 break
+            if mode == "3way":
+                # Someone changed the same lines on the branch since (a rename pushed while a redesign ran): the merge
+                # applied everything else and left conflict markers in those files. Keep it for the agent to resolve,
+                # instead of throwing the whole earlier attempt away.
+                unmerged = await ws.execute(f"{_GIT} diff --name-only --diff-filter=U", timeout_s=60)
+                conflicts = [ln.strip() for ln in unmerged.stdout.splitlines() if ln.strip()]
+                if unmerged.exit_code == 0 and conflicts:
+                    applied_with = mode
+                    break
             # A failed apply (a 3-way one may leave conflict markers) must not leave anything behind.
             await _clean_checkout(ws)
         if applied_with is None:
@@ -128,7 +139,7 @@ async def apply_previous_work(ws: AgentWorkspace, patch: str) -> AppliedWork | N
             await _clean_checkout(ws)
             return None
         files = [line for line in listed.stdout.splitlines() if line.strip()]
-        return AppliedWork(files=files, three_way=applied_with == "3way")
+        return AppliedWork(files=files, three_way=applied_with == "3way", conflicts=conflicts)
     finally:
         await ws.execute(f"rm -f {RESUME_PATCH_NAME}", timeout_s=30)
 

@@ -831,3 +831,11 @@ Fixes for what a day of real tasks (UcsCrm phases, the Swarna app, Superfill cha
   run): `pnpm_config_store_dir`. The reaper's sweep failed whole on a 404 (a container removed while listing):
   listing ignores removed containers, and each step runs on its own. The image no longer keeps npm's download cache
   (210 MB). Worker slots 3 (8 GB of Docker memory holds 3 tasks with builds).
+- **A resume no longer throws away work that conflicts.** A redesign (36 files) failed to push because a rename was
+  pushed meanwhile on some of the same lines; its resume then discarded everything ("could not be restored; starting
+  fresh"), since any conflict in the 3-way merge did. The merge is now kept: what merged cleanly is in place, the
+  conflicting files keep their markers, and the agent is told which files to resolve, keeping both sides.
+- **A usage-limit notice is a usage limit.** Antigravity's free quota ran out and it answered "⚠ Individual quota
+  reached … Resets in 157h1m50s" as its reply, so two tasks "finished without changing anything". The bridge now
+  answers such a short notice with 429 (`rate_limited`, Retry-After from "Resets in …"), and the quota error no
+  longer names the Vizhi gateway: it says to pick another model or wait for the reset.
