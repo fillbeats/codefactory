@@ -189,3 +189,76 @@ def test_repo_sources_factory() -> None:
     assert isinstance(github, GitHubRepoSource)
     assert github.remote == "https://github.example/acme/web.git"
     assert isinstance(factory(LocalRepoSourceSpec(path="/repos/x")), LocalRepoSource)
+
+
+def advance(root: Path, tmp_path: Path, branch: str, files: dict[str, str], name: str) -> str:
+    """Push a commit with ``files`` onto ``branch`` of the remote; returns its id."""
+    work = tmp_path / f"push-{name}"
+    git(tmp_path, "clone", "-q", "--branch", branch, str(root / "acme" / "web.git"), str(work))
+    for rel, text in files.items():
+        (work / rel).write_text(text)
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", name)
+    git(work, "push", "-q", "origin", branch)
+    return git(work, "rev-parse", "HEAD")
+
+
+async def test_continuing_on_a_work_branch_fetches_its_base_too(remote_root: Path, tmp_path: Path) -> None:
+    """Both "resolve the merge conflicts of PR #6" tasks failed: the clone held only the PR's branch, and the agent
+    has no access to fetch the base. Now the base (here the default branch, as none is named) comes along."""
+    main_tip = advance(remote_root, tmp_path, "main", {"MAIN.md": "main moved on\n"}, "main-moved")
+    files = LocalFiles(tmp_path / "ws")
+    workdir = tmp_path / "ws" / "project"
+    baseline = await source(remote_root, tmp_path, Tokens(), work_branch="develop").materialize(
+        files, workdir=str(workdir)
+    )
+    assert baseline.branch == "develop"
+    assert (baseline.base_branch, baseline.base_tip) == ("main", main_tip)
+    assert git(workdir, "rev-parse", "refs/remotes/origin/main") == main_tip
+    assert git(workdir, "merge-base", "HEAD", "origin/main")  # history enough to merge
+    git(workdir, "merge", "--no-commit", "origin/main")  # what the agent does; no network needed
+    assert (workdir / "MAIN.md").is_file()
+    fetches = [c for c in files.commands if " fetch " in c]
+    assert fetches and all("GIT_ASKPASS=" in c and TOKEN not in c for c in fetches)
+    assert list((tmp_path / "sbx-tmp").iterdir()) == [], "the token is gone before the agent starts"
+
+
+async def test_a_base_deeper_than_the_clone_is_deepened(remote_root: Path, tmp_path: Path) -> None:
+    for n in range(4):
+        advance(remote_root, tmp_path, "main", {"MAIN.md": f"main {n}\n"}, f"main-{n}")
+        advance(remote_root, tmp_path, "develop", {"DEV.md": f"dev {n}\n"}, f"dev-{n}")
+    secrets = tmp_path / "sbx-tmp"
+    secrets.mkdir(exist_ok=True)
+    shallow = GitHubRepoSource(
+        spec(base_branch="main", work_branch="develop"),
+        tokens=Tokens(),
+        git_url=f"file://{remote_root}",
+        secret_root=str(secrets),
+        depth=2,
+    )
+    files = LocalFiles(tmp_path / "ws")
+    workdir = tmp_path / "ws" / "project"
+    baseline = await shallow.materialize(files, workdir=str(workdir))
+    assert baseline.base_tip == git(remote_root / "acme" / "web.git", "rev-parse", "main")
+    assert git(workdir, "merge-base", "HEAD", "origin/main")
+    assert any("--deepen=" in c for c in files.commands)
+
+
+async def test_a_base_that_cannot_be_fetched_does_not_stop_the_task(remote_root: Path, tmp_path: Path) -> None:
+    files = LocalFiles(tmp_path / "ws")
+    workdir = tmp_path / "ws" / "project"
+    baseline = await source(remote_root, tmp_path, Tokens(), base_branch="gone", work_branch="develop").materialize(
+        files, workdir=str(workdir)
+    )
+    assert baseline.branch == "develop"
+    assert (baseline.base_branch, baseline.base_tip) == (None, None)
+    assert list((tmp_path / "sbx-tmp").iterdir()) == []
+
+
+async def test_starting_from_the_base_fetches_nothing_more(remote_root: Path, tmp_path: Path) -> None:
+    files = LocalFiles(tmp_path / "ws")
+    baseline = await source(remote_root, tmp_path, Tokens(), work_branch="feature/new").materialize(
+        files, workdir=str(tmp_path / "ws" / "project")
+    )
+    assert (baseline.base_branch, baseline.base_tip) == (None, None)
+    assert not any(" fetch " in c for c in files.commands)

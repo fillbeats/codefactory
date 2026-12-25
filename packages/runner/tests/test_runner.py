@@ -674,3 +674,36 @@ async def test_a_github_task_gets_its_users_package_cache_and_a_local_one_none(t
     )
     await off.runner.run(gh("user-a"))
     assert off.sandboxes.specs[-1].cache_volume is None
+
+
+async def test_code_factory_screenshots_a_running_app_when_the_agent_took_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Native Codex started the app with cf-live but often took no screenshots: the user saw nothing on the card."""
+    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":8081,"title":"Swarna"}')
+    shots = tmp_path / "sandbox" / ".cf-previews"
+    preview = tmp_path / "bin" / "cf-preview"
+    preview.write_text(
+        f'#!/bin/bash\necho "$*" >> {tmp_path}/cf-preview-calls\nmkdir -p {shots}\n'
+        f"printf '\\xff\\xd8\\xff\\xe0shot' > {shots}/app-desktop.jpg\n"
+    )
+    preview.chmod(0o755)
+
+    async def start_app(ws: AgentWorkspace) -> None:
+        await write_hello(ws)
+        await ws.upload(b'{"port": 8081}', "/workspace/.cf-live/state.json")
+
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=start_app, summary="Added HELLO.md"))
+    result = await rig.runner.run(spec())
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.previews == ["app-desktop.jpg"]
+    assert (tmp_path / "cf-preview-calls").read_text().strip() == "http://localhost:8081 --name app"
+    assert "--ensure --json" in calls.read_text()
+    assert any(e.data.get("stage") == "auto_previews" for e in rig.sink.events)
+
+
+async def test_no_app_recorded_means_no_screenshots_are_taken(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":8081,"title":"Swarna"}')
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
+    result = await rig.runner.run(spec())
+    assert result.previews == [] and not calls.exists()

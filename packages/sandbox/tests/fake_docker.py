@@ -90,7 +90,9 @@ class FakeContainers:
             raise docker.errors.NotFound("no such container")
         return found
 
-    def list(self, all: bool = False, filters: dict[str, list[str]] | None = None) -> list[FakeContainer]:
+    def list(
+        self, all: bool = False, filters: dict[str, list[str]] | None = None, ignore_removed: bool = False
+    ) -> list[FakeContainer]:
         wanted = dict(item.split("=", 1) for item in (filters or {}).get("label", []))
         matches: list[FakeContainer] = []
         for container in self.by_id.values():

@@ -22,6 +22,12 @@ Without Vizhi, Claude can be the model through the Agent Client Protocol: start 
 models work the same way: `CF_ACP_AGENT="opencode acp" scripts/acp_bridge.sh --port 8792` and `--profile
 opencode-acp` (D-23; OpenCode is started locked down, and free models have a usage limit: the bridge answers 429
 with `Retry-After`, and `cf doctor` says how long to wait, D-30).
+Codex CLI (your ChatGPT plan) and Antigravity CLI (your Google account) work the same way, each on its own bridge:
+`CF_ACP_AGENT=<path>/codex-acp scripts/acp_bridge.sh --port 8793` with `--profile codex-acp`, and
+`CF_ACP_AGENT="$HOME/.gemini/bin/agy acp" scripts/acp_bridge.sh --port 8794` with `--profile antigravity-acp` (D-40).
+Codex can also be the whole agent, with its own tools, inside the sandbox: `--profile codex-native` with
+`CF_NATIVE_LOGINS=true`. It signs in with this machine's Codex login (`codex login`), copied into the sandbox for the
+run without its refresh token and removed when the run ends; no bridge needed (D-42).
 Deployment: [`deploy/README.md`](deploy/README.md).
 
 ## Setup
@@ -116,7 +122,7 @@ packages/sandbox     codefactory.sandbox     SandboxProvider and the Docker driv
 packages/repo        codefactory.repo        RepoSource: getting the repository into the sandbox
 packages/agent       codefactory.agent       the OpenHands adapter (only package that imports openhands)
 packages/runner      codefactory.runner      TaskRunner: composes sandbox, repo, agent, checks, artifacts
-packages/acpmodel    codefactory.acpmodel    model over ACP: chat completions answered by an ACP agent (claude-acp, opencode-acp)
+packages/acpmodel    codefactory.acpmodel    model over ACP: chat completions answered by an ACP agent (claude-acp, opencode-acp, codex-acp, antigravity-acp)
 apps/cli             codefactory.cli         the `cf` command
 profiles/            agent profiles (YAML)
 sandbox-image/       sandbox image; VERSION holds the beats pin

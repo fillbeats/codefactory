@@ -274,10 +274,23 @@ class ModelRef(_Input):
     )
 
 
+class NativeAgent(_Input):
+    """A coding CLI that is the whole agent, with its own tools, run inside the task's sandbox (``engine: native``,
+    D-42). It signs in with this machine's CLI login, copied into the sandbox for the run and deleted after it."""
+
+    cli: Literal["codex"] = Field(description="Which CLI: codex (OpenAI's Codex CLI).")
+    effort: Literal["minimal", "low", "medium", "high", "xhigh", "max"] | None = Field(
+        default=None, description="Reasoning effort; None keeps the CLI's default."
+    )
+
+
 class AgentProfile(_Input):
     """How the agent is configured. Loaded from profiles/<name>.yaml."""
 
     name: str = Field(min_length=1, description="Profile name; matches the file name.")
+    label: str = Field(
+        default="", max_length=100, description="What users see for this profile (Superfill's settings); else its name."
+    )
     model: ModelRef = Field(description="The model and its credentials.")
     tools: list[AgentTool] = Field(
         default_factory=lambda: ["terminal", "file_editor", "task_tracker"],
@@ -286,6 +299,18 @@ class AgentProfile(_Input):
     condenser: bool = Field(default=True, description="Whether the agent condenses long histories.")
     prompt_additions: str = Field(default="", description="Text appended to the task framing prompt.")
     limits: Limits = Field(default_factory=Limits, description="Default limits; a task may override single fields.")
+    engine: Literal["beats", "native"] = Field(
+        default="beats",
+        description="beats: Code Factory's agent (the beats SDK) drives the model; native: the CLI in ``native`` is "
+        "the agent, with its own tools, inside the sandbox (D-42). ``model.model`` is then the CLI's model name.",
+    )
+    native: NativeAgent | None = Field(default=None, description="The CLI, for ``engine: native``.")
+
+    @model_validator(mode="after")
+    def _native_needs_its_cli(self) -> AgentProfile:
+        if (self.engine == "native") != (self.native is not None):
+            raise ValueError("engine: native needs a native section, and a native section needs engine: native")
+        return self
 
 
 # ---------------------------------------------------------------------------------------------------------------

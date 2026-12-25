@@ -67,7 +67,14 @@ from codefactory.core import (
     redact_patch,
     redact_record,
 )
-from codefactory.repo import RepoBaseline, bundle_change, commit_change, default_branch, default_commit_message
+from codefactory.repo import (
+    RepoBaseline,
+    bundle_change,
+    commit_change,
+    default_branch,
+    default_commit_message,
+    merged_parent,
+)
 from codefactory.runner.artifacts import ArtifactStore
 from codefactory.runner.ports import ModelAccess, ModelEndpoint, RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
@@ -96,6 +103,7 @@ BUNDLE_ARTIFACT = "delivery.bundle"
 PREVIEW_MAX_BYTES = 3 * 1024 * 1024
 # cf-live --ensure may start the app again (a build can take a while); its own wait is 180 s.
 LIVE_ENSURE_TIMEOUT_S = 210
+LIVE_STATE_FILE = "/workspace/.cf-live/state.json"  # cf-live records the app it shares here
 DIFF_ARTIFACT = "diff.patch"  # the agent's change, saved even when a run stops early (resume_from reads it)
 
 T = TypeVar("T")
@@ -110,13 +118,25 @@ class _Cancelled(Exception):
     """The caller set the cancel event before the agent started."""
 
 
-def continuing_note(branch: str) -> str:
-    """Told to the agent when the work continues on an existing branch (contracts 1.7.0)."""
-    return (
+def continuing_note(branch: str, base_branch: str | None = None) -> str:
+    """Told to the agent when the work continues on an existing branch (contracts 1.7.0), with how to merge its base
+    when that was fetched too."""
+    note = (
         f"The repository is checked out on the existing branch {branch}, which already holds earlier work (for "
         "example an open pull request). Build on it: read what is there first, keep what works, and make only the "
         "change this task asks for (a fix, review feedback, a follow-up). Do not start over or undo earlier work "
         "unless the task says so."
+    )
+    if base_branch is None:
+        return note
+    base = f"origin/{base_branch}"
+    return (
+        f"{note}\n\nThe branch it merges into, {base_branch}, is here too as `{base}` (you cannot fetch: there is no "
+        f"access to GitHub, and you need none). To bring its changes in, for example to resolve the pull request's "
+        f"merge conflicts, run `git merge --no-commit {base}`, resolve every conflict so both sides' work is kept, "
+        f"and `git add` the result. Do not commit the merge: Code Factory records it as a merge commit with {base} "
+        "as its second parent, which is what resolves the conflicts on GitHub. Never rebuild the other branch's work "
+        "by hand instead of merging it."
     )
 
 
@@ -286,7 +306,15 @@ class TaskRunner:
         state.profile = profile = self._profiles.get(spec.profile)
         limits = profile.limits.with_overrides(spec.limits)
         # Every step re-sends the history, so the step limit bounds cost; a question needs far fewer than a change.
-        cap = self._settings.answer_max_iterations if spec.expect == "answer" else self._settings.change_max_iterations
+        settings = self._settings
+        if profile.engine == "native":
+            cap = (
+                settings.native_answer_max_iterations
+                if spec.expect == "answer"
+                else settings.native_change_max_iterations
+            )
+        else:
+            cap = settings.answer_max_iterations if spec.expect == "answer" else settings.change_max_iterations
         if limits.max_iterations > cap:
             limits = limits.model_copy(update={"max_iterations": cap})
         sandbox_spec = SandboxSpec(
@@ -294,7 +322,7 @@ class TaskRunner:
             env=dict(NONINTERACTIVE_ENV),
             ttl_seconds=limits.max_wall_seconds + 1800,
             labels={"codefactory.profile": profile.name},
-            network=sandbox_network_policy(self._settings),
+            network=sandbox_network_policy(self._settings, profile),
             cache_volume=cache_volume_for(spec) if self._settings.package_cache else None,
         )
         # Not raced against cancel: an interrupted create could leave a container nobody knows about.
@@ -304,7 +332,8 @@ class TaskRunner:
 
             await emitter.status(TaskStatus.preparing_repo, "Copying the repository in")
             endpoint: ModelEndpoint | None = None
-            if self._model_access is not None:
+            # A native CLI (D-42) talks to its own service with the user's CLI login: no model proxy grant.
+            if self._model_access is not None and profile.engine == "beats":
                 state.model_granted = True  # set first: a grant interrupted half-way is still revoked
                 endpoint = await self._model_access.grant(
                     task_id=spec.id, owner=self._owner, model=profile.model, budget_usd=limits.max_budget_usd
@@ -331,13 +360,16 @@ class TaskRunner:
                     f"Continuing on the existing branch {work_branch}",
                     {"stage": "continuing", "branch": work_branch, "commit": baseline.baseline_sha},
                 )
-                state.resume_note = "\n\n".join(p for p in (state.resume_note, continuing_note(work_branch)) if p)
+                note = continuing_note(work_branch, baseline.base_branch)
+                state.resume_note = "\n\n".join(p for p in (state.resume_note, note) if p)
 
             await emitter.status(TaskStatus.running_agent, f"Agent working ({profile.model.model})")
             await self._run_agent(spec, state, emitter, cancel, limits, profile)
             # The agent is done: its model token ends now, before the checks run (agent-written code runs there).
             await self._revoke_model(spec, state)
             state.previews = await self._collect_previews(spec, state.opened.workspace)
+            if not state.previews and await self._screenshot_live_app(state.opened.workspace, emitter):
+                state.previews = await self._collect_previews(spec, state.opened.workspace)
             if state.expects_answer:
                 # A question: the answer is the result. No change is collected, checked or delivered. An app the agent
                 # was asked to run (run_app, 1.9.0) stays running for the user like a change task's.
@@ -504,6 +536,32 @@ class TaskRunner:
                 log.warning("preview_not_collected", error=type(error).__name__)
         return sorted(kept)
 
+    async def _screenshot_live_app(self, ws: AgentWorkspace, emitter: _Emitter) -> bool:
+        """The agent left an app running (cf-live) but took no screenshots of it (Codex often did not): Code Factory
+        takes them itself, so the user sees the result with the task. True when it did. Never fails the run."""
+        try:
+            out = await ws.execute(
+                f"test -f {LIVE_STATE_FILE} && command -v cf-live >/dev/null 2>&1 && cf-live --ensure --json",
+                timeout_s=LIVE_ENSURE_TIMEOUT_S,
+            )
+            line = next((ln for ln in reversed(out.stdout.splitlines()) if ln.startswith("{")), "")
+            report = cast(dict[str, Any], json.loads(line)) if line else {}
+            port = report.get("port")
+            if report.get("ok") is not True or not isinstance(port, int) or not 0 < port < 65536:
+                return False
+            shot = await ws.execute(f"cf-preview http://localhost:{port} --name app", timeout_s=180)
+        except Exception as error:
+            log.warning("auto_preview_failed", error=type(error).__name__)
+            return False
+        if shot.timed_out:
+            return False
+        await emitter.emit(
+            TaskEventKind.status,
+            "Took screenshots of the running app (the agent took none)",
+            {"stage": "auto_previews", "port": port},
+        )
+        return True
+
     async def _find_live(self, state: _RunState, ws: AgentWorkspace, emitter: _Emitter) -> LiveApp | None:
         """The web app the agent shared with ``cf-live``, running (started again if it stopped when the agent's
         terminal closed or a check rebuilt it), and where this host reaches it. Never fails the run: a live app is a
@@ -550,12 +608,19 @@ class TaskRunner:
         # The clone started from this very branch (a pull request's branch the task continues on, or the base branch
         # the user asked to push straight to): the commit goes on top of it (contracts 1.7.0).
         updates_existing = baseline.branch is not None and branch == baseline.branch
+        merge_parent = None
+        if baseline.base_tip is not None:
+            # The agent merged the pull request's base (origin/<base>): the commit keeps it as its second parent.
+            merge_parent = await merged_parent(
+                ws, workdir=WORKDIR, base_sha=baseline.baseline_sha, merge_from=baseline.base_tip
+            )
         commit_sha = await commit_change(
             ws,
             workdir=WORKDIR,
             branch=branch,
             message=delivery.commit_message or default_commit_message(spec.prompt, spec.id),
             base_sha=baseline.baseline_sha,
+            merge_parent=merge_parent,
         )
         return DeliveryResult(
             branch=branch,

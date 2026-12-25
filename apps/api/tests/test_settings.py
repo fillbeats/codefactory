@@ -138,7 +138,7 @@ async def test_questions_and_live_runs_use_the_profile_and_limits(superfill: Sup
         assert (spec.profile, spec.limits.max_budget_usd, spec.limits.max_wall_seconds) == ("fast", 3, 900), tool
 
 
-async def test_a_resumed_task_keeps_its_profile_but_gets_the_users_budget_now(
+async def test_a_resumed_task_gets_the_users_profile_and_budget_now(
     superfill: Superfill, store: MemoryTaskStore
 ) -> None:
     task_id = (await superfill.ok("create_task", CREATE))["data"]["task_id"]
@@ -151,10 +151,22 @@ async def test_a_resumed_task_keeps_its_profile_but_gets_the_users_budget_now(
     )
     first = (await store.get_task(task_id)).spec  # type: ignore[union-attr]
     assert (first.profile, first.limits.max_budget_usd) == ("claude-acp", 5)
-    # The user raises the budget on the plugin page (and picks another profile for new tasks), then resumes.
+    # The user raises the budget and switches the model on the plugin page, then resumes: both apply (a resume used
+    # to keep the old profile, so switching from Claude to Codex did not reach the resumed task).
     await superfill.ok("save_settings", {"values": {"max_budget_usd": 15, "profile": "fast"}})
     resumed = await superfill.ok("resume_task", {"task_id": task_id})
     spec = (await store.get_task(resumed["data"]["task_id"])).spec  # type: ignore[union-attr]
     assert spec.resume_from == task_id
-    assert spec.profile == "claude-acp"  # the attempt goes on with the model it started with
+    assert spec.profile == "fast"  # the model picked on the plugin page, not the one the task started with
     assert (spec.limits.max_budget_usd, spec.limits.max_wall_seconds) == (15, 2400)
+
+
+async def test_a_task_card_names_the_coding_agent_it_runs_on(superfill: Superfill, settings: Settings) -> None:
+    """The chat's badge shows the chat assistant's model (Claude); users took it for the model their tasks ran on.
+    The task card now says which coding agent (profile) runs the task, by its plugin-page name."""
+    (settings.profiles_dir / "fast.yaml").write_text(
+        (settings.profiles_dir / "fast.yaml").read_text().replace("name: fast\n", "name: fast\nlabel: Fast One\n")
+    )
+    await superfill.ok("save_settings", {"values": {"profile": "fast"}})
+    created = await superfill.ok("create_task", CREATE)
+    assert created["card"]["agent"] == "Fast One"

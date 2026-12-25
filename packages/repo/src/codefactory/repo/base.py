@@ -60,6 +60,11 @@ class RepoBaseline:
     """Whether the source already was a git repository (otherwise one was initialised in the sandbox)."""
     branch: str | None = None
     """The branch checked out at the baseline, when the source knows it (GitHub: the base branch)."""
+    base_branch: str | None = None
+    """When the checkout is a work branch (a pull request's), the branch it merges into, fetched as
+    ``origin/<base_branch>``; None otherwise or when it could not be fetched."""
+    base_tip: str | None = None
+    """The commit ``origin/<base_branch>`` was at when fetched: a merge of it becomes the commit's second parent."""
 
 
 class RepoSource(Protocol):

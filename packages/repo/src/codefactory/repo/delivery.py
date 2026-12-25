@@ -45,6 +45,7 @@ SLUG_CHARS = 30
 MAX_BUNDLE_BYTES = 100 * 1024 * 1024
 STAGING_DIR = "/tmp"  # noqa: S108 - a path inside the sandbox, not on this machine
 HOST_GIT_TIMEOUT_S = 300.0
+MAX_BUNDLE_HEADER_LINES = 1000
 
 _AUTHOR_ENV = (
     f"GIT_AUTHOR_NAME={q(AUTHOR_NAME)} GIT_AUTHOR_EMAIL={AUTHOR_EMAIL} "
@@ -75,28 +76,70 @@ def default_commit_message(prompt: str, task_id: str) -> str:
 # --------------------------------------------------------------------------------------------- in the sandbox
 
 
+async def merged_parent(target: SandboxFiles, *, workdir: str, base_sha: str, merge_from: str) -> str | None:
+    """``merge_from`` when the agent merged it: a merge it left staged (``MERGE_HEAD``, the usual way: it does not
+    commit) or one it committed. None when it did not, or when ``base_sha`` already holds it (nothing to merge)."""
+    base, other = check_sha(base_sha), check_sha(merge_from)
+    probe = await target.execute(
+        f"if {GIT} merge-base --is-ancestor {other} {base}; then echo contained; fi; "
+        f"if {GIT} merge-base --is-ancestor {other} HEAD; then echo committed; fi; "
+        f"{GIT} rev-parse -q --verify MERGE_HEAD || true",
+        cwd=workdir,
+        timeout_s=60,
+    )
+    if not ok(probe):
+        raise failure(probe, "commit_failed", "Could not read the state of the merge.")
+    words = probe.stdout.split()
+    if "contained" in words:
+        return None
+    return other if "committed" in words or other in words else None
+
+
 async def commit_change(
-    target: SandboxFiles, *, workdir: str, branch: str, message: str, base_sha: str | None = None
+    target: SandboxFiles,
+    *,
+    workdir: str,
+    branch: str,
+    message: str,
+    base_sha: str | None = None,
+    merge_parent: str | None = None,
 ) -> str:
     """Commit the already-staged index on a new ``branch`` and return the commit id.
 
     The index must hold the change (the runner's ``collect_diff`` ran ``git add -A``). With ``base_sha`` the branch
     starts from that commit whatever the agent did to ``HEAD`` (a soft reset keeps the index), so the result is
-    exactly one commit on top of the base. ``.cf-hidden/`` is never committed. Fixed author, no hooks, no signing.
+    exactly one commit on top of the base. A merge the agent left unfinished is forgotten first (git refuses a soft
+    reset in the middle of one); with ``merge_parent`` (what ``merged_parent`` found) the commit is a merge commit
+    with that second parent, so GitHub sees the merge (a pull request's conflicts are resolved by it, not squashed
+    in). ``.cf-hidden/`` is never committed. Fixed author, no hooks, no signing.
     """
     check_branch(branch)
     if not message.strip():
         raise RepoError("commit_failed", "The commit message is empty.")
+    if merge_parent is not None and base_sha is None:
+        raise RepoError("commit_failed", "A merge commit needs the commit it starts from.")
     steps: list[str] = []
     if base_sha is not None:
+        steps.append(
+            'rm -f "$(' + GIT + ' rev-parse --git-path MERGE_HEAD)" "$(' + GIT + ' rev-parse --git-path MERGE_MSG)" '
+            '"$(' + GIT + ' rev-parse --git-path MERGE_MODE)" "$(' + GIT + ' rev-parse --git-path AUTO_MERGE)"'
+        )
         steps.append(f"{GIT} reset -q --soft {check_sha(base_sha)}")
     steps += [
         f"{GIT} switch -q -C {q(branch)}",
         # .cf-hidden/ as it is in the base (normally absent): hidden checks never enter the commit.
         f"{GIT} reset -q HEAD -- {q(HIDDEN_CHECKS_DIRNAME)}",
-        f"{_AUTHOR_ENV} {GIT} commit -q --no-verify --no-edit --cleanup=verbatim -m {q(message)}",
-        f"{GIT} rev-parse HEAD",
     ]
+    if merge_parent is not None and base_sha is not None:
+        steps += [
+            f"cf_tree=$({GIT} write-tree)",
+            f'cf_commit=$({_AUTHOR_ENV} {GIT} commit-tree --no-gpg-sign "$cf_tree" -p {check_sha(base_sha)} '
+            f"-p {check_sha(merge_parent)} -m {q(message)})",
+            f'{GIT} reset -q --soft "$cf_commit"',
+        ]
+    else:
+        steps.append(f"{_AUTHOR_ENV} {GIT} commit -q --no-verify --no-edit --cleanup=verbatim -m {q(message)}")
+    steps.append(f"{GIT} rev-parse HEAD")
     committed = await target.execute(" && ".join(steps), cwd=workdir, timeout_s=120)
     if not ok(committed):
         raise failure(committed, "commit_failed", "Could not commit the change.")
@@ -114,7 +157,8 @@ async def bundle_change(
     max_bytes: int = MAX_BUNDLE_BYTES,
     expected_sha: str | None = None,
 ) -> bytes:
-    """``git bundle create`` of ``base_sha..refs/heads/<branch>``, copied out of the sandbox, then deleted there.
+    """``git bundle create`` of ``base_sha..refs/heads/<branch>`` (and not a merge commit's second parent), copied out
+    of the sandbox, then deleted there.
 
     With ``expected_sha`` it refuses (``change_modified``) unless the branch still points at exactly that commit:
     the checks run code the agent wrote, which could otherwise amend the branch after the diff was taken."""
@@ -131,8 +175,11 @@ async def bundle_change(
             same = await target.execute(guard + "true", cwd=workdir, timeout_s=60)
             if not ok(same):
                 raise RepoError("change_modified", "The branch changed after the diff was taken (during the checks).")
+        # A merge commit's second parent is on GitHub already (the base branch): it is a prerequisite of the bundle,
+        # not part of it, which keeps the base branch's history (and a shallow clone's missing parents) out.
         made = await target.execute(
-            f"{GIT} bundle create -q {q(path)} {base_sha}..{ref} && wc -c < {q(path)}",
+            f"cf_merged=$({GIT} rev-parse -q --verify {ref}^2 || true) && "
+            f'{GIT} bundle create -q {q(path)} {ref} ^{base_sha} ${{cf_merged:+"^$cf_merged"}} && wc -c < {q(path)}',
             cwd=workdir,
             timeout_s=300,
         )
@@ -202,6 +249,27 @@ async def push_bundle(
     return await asyncio.to_thread(
         _push, bundle, remote, base_sha, branch, secret, timeout_s, expected_sha, updates_existing
     )
+
+
+def bundle_prerequisites(bundle: Path) -> list[str]:
+    """The commits a bundle needs (its header's ``-<sha>`` lines): the base, and a merge commit's second parent."""
+    found: list[str] = []
+    try:
+        with bundle.open("rb") as handle:
+            handle.readline()  # "# v2 git bundle" / "# v3 git bundle"
+            for _ in range(MAX_BUNDLE_HEADER_LINES):
+                line = handle.readline()
+                if not line or line == b"\n":
+                    break
+                if line.startswith(b"-"):
+                    words = line[1:].split(maxsplit=1)
+                    found.append(words[0].decode("ascii", "replace") if words else "")
+    except OSError as error:
+        raise RepoError("bundle_invalid", "The change's bundle could not be read.") from error
+    try:
+        return [check_sha(sha) for sha in found]
+    except RepoError as error:
+        raise RepoError("bundle_invalid", "The change's bundle could not be read.") from error
 
 
 def _git_env(home: Path, remote: str, token: str) -> dict[str, str]:
@@ -316,6 +384,14 @@ def _push(
             code="push_fetch_failed",
             message="Could not fetch the base commit from the repository.",
         )
+        extra = [sha for sha in bundle_prerequisites(bundle) if sha != base_sha]
+        if len(extra) > 1:
+            raise RepoError("bundle_invalid", "The bundle needs more than the base and one merged commit.")
+        for sha in extra:  # a merge commit's second parent (the base branch it merged): on GitHub already
+            git(
+                *at, "fetch", "-q", "--no-tags", "--depth", "1", "origin", sha,
+                code="push_fetch_failed", message="Could not fetch the merged commit from the repository.",
+            )  # fmt: skip
         git(
             *at,
             "fetch",
@@ -339,9 +415,15 @@ def _push(
             raise RepoError("bundle_invalid", "The bundle's branch holds no change.")
         if expected_sha is not None and commit != expected_sha:
             raise RepoError("change_modified", "The prepared change is not the commit that was approved.")
-        parent = git(
-            *at, "rev-parse", "--verify", f"{commit}^", code="bundle_invalid", message="The bundle has no parent."
-        ).strip()
+        parents = git(
+            *at, "rev-list", "--parents", "-n", "1", commit, code="bundle_invalid", message="The bundle has no parent."
+        ).split()[1:]
+        if not parents or len(parents) > 2:
+            raise RepoError(
+                "bundle_invalid", "The prepared change is not one commit, or one merge commit, on the base."
+            )
+        parent = parents[0]
+        merged_in = [check_sha(p) for p in parents[1:]]  # a merge commit's second parent, kept when replayed
         if expected_sha is not None and parent != base_sha:
             raise RepoError("bundle_invalid", "The prepared change is not one commit on the base.")
         git(
@@ -397,8 +479,9 @@ def _push(
             for key, value in zip(env_names, (name, email, date, name), strict=True):
                 env[key] = value
             env["GIT_COMMITTER_EMAIL"] = email
+            second = [arg for sha in merged_in for arg in ("-p", sha)]
             replayed = git(
-                *at, "commit-tree", check_sha(tree), "-p", tip, "-F", "-",
+                *at, "commit-tree", check_sha(tree), "-p", tip, *second, "-F", "-",
                 code="push_failed", message="Could not record the combined change.", stdin=body,
             ).strip()  # fmt: skip
             return check_sha(replayed)

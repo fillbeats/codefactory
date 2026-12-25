@@ -31,8 +31,15 @@ def test_profiles_on_the_acp_bridge_do_not_condense() -> None:
     summary: in the coding evals, every task past 30 events (6 of 58) paid 30-44% of its cache writes for this and
     lost its working memory mid-task (D-34)."""
     store = ProfileStore(REPO_PROFILES)
-    on_bridge = [p for p in store.all() if p.model.base_url_env in ("CF_ACP_BRIDGE_URL", "CF_OPENCODE_BRIDGE_URL")]
-    assert {p.name for p in on_bridge} == {"claude-acp", "claude-acp-fast", "opencode-acp"}
+    bridges = ("CF_ACP_BRIDGE_URL", "CF_OPENCODE_BRIDGE_URL", "CF_CODEX_BRIDGE_URL", "CF_ANTIGRAVITY_BRIDGE_URL")
+    on_bridge = [p for p in store.all() if p.model.base_url_env in bridges]
+    assert {p.name for p in on_bridge} == {
+        "claude-acp",
+        "claude-acp-fast",
+        "opencode-acp",
+        "codex-acp",
+        "antigravity-acp",
+    }
     for profile in on_bridge:
         assert profile.condenser is False, profile.name
 
@@ -225,3 +232,13 @@ def test_read_hidden_checks(tmp_path: Path) -> None:
         read_hidden_checks("relative/dir")
     with pytest.raises(RepoError, match="too large"):
         read_hidden_checks(str(tmp_path), max_bytes=3)
+
+
+def test_bridge_profiles_name_models_the_sdk_applies_no_family_rules_to() -> None:
+    """A bare `gpt-6-luna` makes the OpenHands SDK call the Responses API (its `gpt-6*` rule), which the ACP bridge
+    does not serve; the bridge drops the `acp-` prefix before it asks Codex or Antigravity."""
+    store = ProfileStore(REPO_PROFILES)
+    for name in ("codex-acp", "antigravity-acp"):
+        profile = store.get(name)
+        assert profile.model.model.startswith("acp-"), name
+        assert profile.label, name

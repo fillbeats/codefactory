@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -9,7 +10,7 @@ import httpx
 import pytest
 
 from codefactory.acpmodel import Bridge, BridgeError, PromptOutcome, acp_model, create_app
-from codefactory.acpmodel.client import AcpError, ReplyLimits
+from codefactory.acpmodel.client import AcpError, ReplyLimits, StalledError
 
 TOOLS = [
     {"type": "function", "function": {"name": "terminal", "description": "Run", "parameters": {"type": "object"}}},
@@ -138,7 +139,8 @@ async def test_a_failed_prompt_closes_its_session_and_maps_to_an_http_error() ->
     with pytest.raises(BridgeError) as raised:
         await bridge.complete(body(START))
     assert raised.value.status == 502
-    assert backend.closed == ["s1"]
+    assert backend.closed == ["s1", "s2"], "asked once more in a fresh session, which failed too"
+    assert bridge.stats["untagged"].retries == 1
     backend.fail_with = TimeoutError()
     with pytest.raises(BridgeError) as timed_out:
         await bridge.complete(body(START))
@@ -299,3 +301,232 @@ async def test_a_screenshot_in_a_tool_result_reaches_the_model_as_an_image() -> 
     await bridge.complete(body([*START, first, result]))
     assert backend.blocks[-1][-1] == {"type": "image", "mimeType": "image/jpeg", "data": "/9j/4AAQ"}
     assert "/9j/4AAQ" not in backend.prompts[-1][1]  # the transcript text never holds image data
+
+
+async def test_a_tool_of_the_agents_own_is_answered_with_a_correction() -> None:
+    """Codex starts its own apply_patch now and then: the client cancels it, the bridge asks for the call as text."""
+    backend = FakeBackend(["unused"])
+    replies = [("I'll edit it.", "apply_patch"), (call("terminal", {"command": "ls"}), None)]
+
+    async def prompt(
+        session_id: str, text: Any, *, timeout_s: float, limits: ReplyLimits | None = None
+    ) -> PromptOutcome:
+        backend.prompts.append((session_id, text if isinstance(text, str) else "<blocks>"))
+        reply, tool = replies.pop(0)
+        return PromptOutcome(text=reply, stop_reason="cancelled" if tool else "end_turn", tool_attempt=tool)
+
+    backend.prompt = prompt  # type: ignore[method-assign]
+    bridge = Bridge(backend)
+    message = (await bridge.complete(body(START, model="gpt-6-luna"), tags="task-t1"))["choices"][0]["message"]
+    assert message["tool_calls"][0]["function"]["name"] == "terminal"
+    assert "tool of your own (apply_patch)" in backend.prompts[1][1]
+    assert bridge.stats["t1"].own_tools == 1 and bridge.stats["t1"].corrections == 1
+
+
+async def test_an_agent_that_keeps_using_its_own_tool_fails_the_request() -> None:
+    backend = FakeBackend(["unused"])
+
+    async def prompt(
+        session_id: str, text: Any, *, timeout_s: float, limits: ReplyLimits | None = None
+    ) -> PromptOutcome:
+        return PromptOutcome(text="", stop_reason="cancelled", tool_attempt="apply_patch")
+
+    backend.prompt = prompt  # type: ignore[method-assign]
+    with pytest.raises(BridgeError) as caught:
+        await Bridge(backend).complete(body(START))
+    assert caught.value.status == 502 and "apply_patch" in str(caught.value)
+    assert backend.closed  # the session is not kept
+
+
+async def test_a_codex_reply_saying_a_listed_tool_is_unavailable_is_asked_again_with_an_example() -> None:
+    """Codex's model knows only its own function tools: it answered "the terminal tool isn't available" now and then,
+    and made the call once shown how to write it."""
+    backend = FakeBackend(
+        ["I couldn’t run `ls`: the terminal tool isn’t available in this session.", call("terminal", {"command": "ls"})]
+    )
+    backend.kind = "codex"  # type: ignore[attr-defined]
+    message = (await Bridge(backend).complete(body(START)))["choices"][0]["message"]
+    assert message["tool_calls"][0]["function"]["name"] == "terminal"
+    assert '"name": "terminal"' in backend.prompts[1][1] and "harness tools" in backend.prompts[1][1]
+    again = FakeBackend(["I couldn’t run the terminal command in this interface.", call("terminal", {"command": "ls"})])
+    again.kind = "codex"  # type: ignore[attr-defined]
+    assert (await Bridge(again).complete(body(START)))["choices"][0]["message"]["tool_calls"]
+
+
+async def test_claude_saying_it_cannot_use_a_tool_is_its_answer() -> None:
+    backend = FakeBackend(["I can't use the terminal tool for that: it needs your password."])
+    message = (await Bridge(backend).complete(body(START)))["choices"][0]["message"]
+    assert "password" in message["content"] and len(backend.prompts) == 1
+
+
+@pytest.mark.parametrize(
+    "failure", [AcpError("Query closed before response received"), StalledError("no reply for 120 s")]
+)
+async def test_a_failed_reply_is_asked_again_in_a_fresh_session_with_the_whole_history(failure: Exception) -> None:
+    """The agent's query closed (502) or hung: instead of failing the agent's step, a new session gets the history."""
+    backend = FakeBackend(lambda _s, _t: call("terminal", {"command": "ls"}))
+    bridge = Bridge(backend)
+    first = (await bridge.complete(body(START)))["choices"][0]["message"]  # s1, remembered
+    call_id = first["tool_calls"][0]["id"]
+    history = [*START, first, {"role": "tool", "tool_call_id": call_id, "name": "terminal", "content": "file.txt"}]
+    real = backend.prompt
+    failed: list[str] = []
+
+    async def flaky(session_id: str, text: Any, **kw: Any) -> PromptOutcome:
+        if not failed:
+            failed.append(session_id)
+            raise failure
+        return await real(session_id, text, **kw)
+
+    backend.prompt = flaky  # type: ignore[method-assign]
+    reply = await bridge.complete(body(history))
+    assert reply["choices"][0]["message"]["tool_calls"], "the step got its answer"
+    assert failed == ["s1"] and "s1" in backend.closed
+    assert backend.prompts[-1][0] == "s2" and "Fix it." in backend.prompts[-1][1], "the fresh session got it all"
+    assert bridge.stats["untagged"].retries == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I couldn't start the preview because this session does not expose the repository terminal or the `cf-live` / "
+        "`cf-preview` tools required by the task.",
+        "Please run this task in a session where those tools are available.",
+        "I have no terminal access here, so I can't install anything.",
+        "This environment doesn't provide a shell.",
+    ],
+)
+def test_more_ways_of_saying_the_tools_are_missing_are_caught(text: str) -> None:
+    """A run_app task on Codex answered with no tool call at all, in words the check did not know."""
+    from codefactory.acpmodel.bridge import denied_tools_errors
+    from codefactory.acpmodel.protocol import ParsedReply
+
+    assert denied_tools_errors(ParsedReply(content=text), TOOLS)
+
+
+def test_a_normal_answer_is_not_taken_for_a_missing_tool() -> None:
+    from codefactory.acpmodel.bridge import denied_tools_errors
+    from codefactory.acpmodel.protocol import ParsedReply
+
+    for text in ("The app runs on port 3000; open /login.", "The README does not mention tests, so I added none."):
+        assert denied_tools_errors(ParsedReply(content=text), TOOLS) == []
+
+
+class BigBackend(FakeBackend):
+    """Replies whose context is ``context`` tokens; /compact is answered like Claude Code does (end_turn)."""
+
+    def __init__(self, context: int, *, fail_compact: bool = False) -> None:
+        super().__init__(lambda _s, _t: call("terminal", {"command": "ls"}))
+        self.context = context
+        self.fail_compact = fail_compact
+
+    async def prompt(
+        self, session_id: str, text: Any, *, timeout_s: float, limits: ReplyLimits | None = None
+    ) -> PromptOutcome:
+        if text == "/compact":
+            self.prompts.append((session_id, text))
+            if self.fail_compact:
+                raise AcpError("compaction failed")
+            return PromptOutcome(text="", stop_reason="end_turn", cached_read_tokens=self.context, cost_usd=0.2)
+        out = await super().prompt(session_id, text, timeout_s=timeout_s, limits=limits)
+        return PromptOutcome(
+            text=out.text, stop_reason="end_turn", cached_read_tokens=self.context, output_tokens=10, cost_usd=0.5
+        )
+
+
+def next_step(messages: list[dict[str, Any]], reply: dict[str, Any], n: int) -> list[dict[str, Any]]:
+    message = reply["choices"][0]["message"]
+    call_id = message["tool_calls"][0]["id"]
+    return [*messages, message, {"role": "tool", "tool_call_id": call_id, "name": "terminal", "content": f"out {n}"}]
+
+
+async def test_a_large_session_is_compacted_in_the_background_and_its_cost_is_counted() -> None:
+    """D-43: phases re-read 180–205k tokens every step; past compact_at the session is compacted (/compact) while the
+    agent's command runs, and the next step continues the same, now small, session."""
+    backend = BigBackend(context=150_000)
+    bridge = Bridge(backend, compact_at_tokens=110_000)
+    first = await bridge.complete(body(START))
+    await asyncio.sleep(0)
+    assert backend.prompts[-1] == ("s1", "/compact")
+    second = await bridge.complete(body(next_step(START, first, 1)))
+    assert [p[0] for p in backend.prompts] == ["s1", "s1", "s1"], "the same session goes on"
+    assert second["usage"]["cost"] == pytest.approx(0.7), "the compaction's cost is counted with the next reply"
+    assert bridge.stats["untagged"].compactions == 2
+
+
+async def test_small_sessions_and_other_agents_are_not_compacted() -> None:
+    backend = BigBackend(context=20_000)
+    await Bridge(backend, compact_at_tokens=110_000).complete(body(START))
+    big = BigBackend(context=200_000)
+    big.kind = "codex"  # type: ignore[attr-defined]
+    await Bridge(big, compact_at_tokens=110_000).complete(body(START))
+    off = BigBackend(context=200_000)
+    await Bridge(off, compact_at_tokens=0).complete(body(START))
+    await asyncio.sleep(0)
+    assert all(p[1] != "/compact" for b in (backend, big, off) for p in b.prompts)
+
+
+async def test_a_failed_compaction_falls_back_to_a_new_session() -> None:
+    backend = BigBackend(context=150_000, fail_compact=True)
+    bridge = Bridge(backend, compact_at_tokens=110_000)
+    first = await bridge.complete(body(START))
+    reply = await bridge.complete(body(next_step(START, first, 1)))
+    assert reply["choices"][0]["message"]["tool_calls"]
+    assert "s1" in backend.closed and backend.prompts[-1][0] == "s2"
+
+
+def superfill_turns(new_memory: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Turn 1 as the model saw it (text, a tool call, its result, then the answer), and turn 2 as Superfill rebuilds
+    it from what it stored: a new system message (another recalled memory), no tool messages, and the turn's text as
+    one assistant message."""
+    system1 = "You are Superfill.\nThe current date is 25 December 2026.\nMemory: likes short answers."
+    turn1 = [{"role": "system", "content": system1}, {"role": "user", "content": "what repos do i have"}]
+    system2 = system1 + f"\nMemory: {new_memory}"
+    turn2 = [
+        {"role": "system", "content": system2},
+        {"role": "user", "content": "what repos do i have"},
+        {"role": "assistant", "content": "Checking your repositories.\n\nYou have **3** repositories."},
+        {"role": "user", "content": "what is in vedo"},
+    ]
+    return turn1, turn2
+
+
+async def test_a_chats_next_turn_continues_its_session_with_only_the_new_message() -> None:
+    """81 of 109 Superfill chat calls replayed the whole conversation into a new session (about $9 of cache writes a
+    day): its system message changed every turn and it stores no tool messages. The turn now continues."""
+    replies = [
+        "Checking your repositories.\n" + call("terminal", {"command": "gh repo list"}),
+        "You have **3** repositories.",
+        "vedo is a Next.js app.",
+    ]
+    backend = FakeBackend(replies)
+    bridge = Bridge(backend)
+    turn1, turn2 = superfill_turns("works on the vedo app")
+    first = await bridge.complete(body(turn1))
+    await bridge.complete(body(next_step(turn1, first, 1)))
+    third = await bridge.complete(body(turn2))
+
+    assert third["choices"][0]["message"]["content"] == "vedo is a Next.js app."
+    assert [p[0] for p in backend.prompts] == ["s1", "s1", "s1"] and len(backend.sessions) == 1
+    sent = backend.prompts[-1][1]
+    assert "what is in vedo" in sent and "what repos do i have" not in sent, "only the new message"
+    assert "[context update" in sent and "works on the vedo app" in sent and "25 December" not in sent
+    assert bridge.stats["untagged"].chat_continued == 1
+
+
+async def test_a_chat_turn_with_a_large_system_change_or_another_model_starts_fresh() -> None:
+    backend = FakeBackend(["Hello.", "Hi again."])
+    bridge = Bridge(backend)
+    turn1, _ = superfill_turns("x")
+    await bridge.complete(body(turn1))
+    huge = [{"role": "system", "content": "\n".join(f"fact {i} " + "x" * 80 for i in range(200))},
+            turn1[1], {"role": "assistant", "content": "Hello."}, {"role": "user", "content": "and now?"}]  # fmt: skip
+    await bridge.complete(body(huge))
+    assert len(backend.sessions) == 2, "too much changed to send as a note"
+
+    other = FakeBackend(["Hello.", "Hi again."])
+    bridge = Bridge(other)
+    await bridge.complete(body(turn1, model="acp-sonnet"))
+    nxt = [turn1[0], turn1[1], {"role": "assistant", "content": "Hello."}, {"role": "user", "content": "and now?"}]
+    await bridge.complete(body(nxt, model="acp-opus"))
+    assert len(other.sessions) == 2, "a session belongs to one model"

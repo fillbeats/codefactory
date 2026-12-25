@@ -1,0 +1,18 @@
+# OpenAI's Codex CLI as the whole agent, with its own tools (shell, apply_patch, image viewer), inside the task's
+# sandbox (engine: native, D-42). It signs in with the Code Factory server's Codex login (`codex login` there, kept in
+# ~/.codex/auth.json): the login is copied into the sandbox for the run without its refresh token, into a private
+# folder in memory, deleted as soon as Codex has started, and the folder is removed when the run ends. Needs
+# CF_NATIVE_LOGINS=true and the Codex CLI in the sandbox image. The ChatGPT plan's own usage limits apply; Codex
+# reports no cost, so max_budget_usd never stops it (the step and time limits do).
+name: codex-native
+label: GPT-6 Luna · Codex CLI, native (your ChatGPT plan)
+model:
+  model: gpt-6-luna  # the CLI's own model name
+engine: native
+native:
+  cli: codex
+  effort: medium
+limits:
+  max_iterations: 150  # Codex's steps: its commands and file changes
+  max_budget_usd: 5.0
+  max_wall_seconds: 2400

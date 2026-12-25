@@ -30,7 +30,9 @@ How to work:
   use the real app from the task (one app per task; run it again after a change to restart it). For example
   `cf-live 3000 --title "Portfolio" -- npm run dev`, or `cf-live 3000 -- "npm run build && npx next start -p 3000"`
   (one quoted argument is run by the shell). Give the folder with `--cwd` when the app is not in the current one. Do
-  not use port 9000. Then run `cf-preview http://localhost:3000` (add `--full` for the whole page, or a path for
+  not use port 9000. The app may listen on localhost: cf-live reaches it there. An Expo app runs on the web with
+  `cf-live 8081 -- npx expo start --web --port 8081` (Expo's `--host` takes only lan, tunnel or localhost, never an
+  address such as 0.0.0.0; leave it out). Then run `cf-preview http://localhost:3000` (add `--full` for the whole page, or a path for
   another page). It saves desktop and mobile screenshots in /workspace/.cf-previews and lists problems it found
   (overflow, console errors, failed requests). View each screenshot with the file editor (`view` on the .jpg) and fix
   what looks wrong: layout, overlap, overflow, spacing, contrast, broken images, the mobile layout. Check again after

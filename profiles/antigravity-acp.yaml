@@ -1,0 +1,25 @@
+# Google's Antigravity CLI through the Agent Client Protocol, on the user's own Google account: the same model bridge
+# (`python -m codefactory.acpmodel`, packages/acpmodel), started with `agy acp` as its agent on its own port:
+#
+#   CF_ACP_AGENT="$HOME/.gemini/bin/agy acp" scripts/acp_bridge.sh --port 8794     # CF_ANTIGRAVITY_BRIDGE_URL in .env
+#
+# Sign in once with `agy login`. The bridge starts it with an app-data folder of its own (~/.gemini/cf-acpmodel) and
+# no default customizations; Antigravity asks before every command, edit and outside read, and the bridge refuses, so
+# the model only writes text. Models: `gemini-helium`, `gemini-4-hydrogen` (`agy models`); `name[effort]` sets the
+# thinking level, e.g. `gemini-helium[medium]`. The account's quota applies; the bridge reports no cost ($0).
+# Written `acp-<model>`: the bridge drops the prefix, and the SDK applies no model-family rules of its own.
+name: antigravity-acp
+label: Gemini Helium · Antigravity CLI through the Beats SDK (your Google account)
+model:
+  model: acp-gemini-helium
+  base_url_env: CF_ANTIGRAVITY_BRIDGE_URL
+  api_key_env: CF_ACP_BRIDGE_KEY
+  vision: true  # Gemini reads the screenshots the agent takes of its UI (cf-preview)
+tools: [terminal, file_editor, task_tracker]
+# No condenser (D-34): the bridge keeps one model session per conversation and sends it only the new messages, and
+# the ACP agent compacts its own context. A condensed history would start a new session and replay the summary.
+condenser: false
+limits:
+  max_iterations: 120
+  max_budget_usd: 5.0
+  max_wall_seconds: 2400

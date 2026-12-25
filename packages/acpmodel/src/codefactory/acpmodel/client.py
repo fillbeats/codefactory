@@ -5,7 +5,7 @@ replaces the agent's own and no tools of its own), ``session/prompt``, ``session
 collects ``agent_message_chunk`` text and ``usage_update`` cost for each prompt, refuses every permission request and
 every client-side capability (files, terminals), so the agent can only answer in text.
 
-Two agents are supported (``AgentKind``):
+Four agents are supported (``AgentKind``):
 
 - ``claude``: Claude Code through claude-agent-acp. Its tools, settings files and MCP servers are turned off per
   session (``_meta.claudeCode.options``) and the system prompt is replaced.
@@ -14,9 +14,20 @@ Two agents are supported (``AgentKind``):
   every tool, MCP server, skill and plugin denied, no project config, no Claude Code files, a text-only primary
   agent). Its system prompt cannot be replaced over ACP, so it leads the session's first prompt. The model is chosen
   with ``session/set_config_option``.
+- ``codex``: OpenAI's Codex CLI through codex-acp (``@agentclientprotocol/codex-acp``), signed in with the user's
+  ChatGPT plan or an API key. It runs in a Codex home of its own (``CODEX_HOME``: the user's sign-in linked in, none of
+  their AGENTS.md, MCP servers, skills, plugins or history), with every feature that brings a tool turned off
+  (``CODEX_LOCKDOWN``) and the read-only mode, so what is left (``apply_patch``) needs a permission this client never
+  grants. Sessions are ephemeral (kept out of Codex's history).
+- ``antigravity``: Google's Antigravity CLI (``agy acp``), signed in with the user's Google account. It asks before
+  every command, edit and read outside its (empty) working folder, and this client refuses; it runs with an app-data
+  folder of its own and without default customizations (``ANTIGRAVITY_FLAGS``).
 
-Whatever the agent, a reply in which it starts a tool call of its own is cancelled and fails: the model must only
-write text.
+Codex and Antigravity take the system prompt appended to their own (``systemPrompt`` mode ``append``) and the model
+with ``session/set_config_option``; ``name[effort]`` also sets the reasoning effort (``gpt-6-luna[high]``).
+
+Whatever the agent, a reply in which it starts a tool call of its own is cancelled and returned with
+``tool_attempt`` set: the model must only write text, and the bridge asks it again to write the call as text.
 """
 
 from __future__ import annotations
@@ -25,8 +36,11 @@ import asyncio
 import contextlib
 import json
 import os
+import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, cast
 
 from codefactory.core import get_logger
@@ -36,6 +50,14 @@ log = get_logger(__name__)
 PROTOCOL_VERSION = 1
 READ_LIMIT = 64 * 1024 * 1024
 REQUEST_TIMEOUT_S = 120.0
+IDLE_TIMEOUT_S = 120.0  # a reply that streams nothing for this long has hung
+IDLE_CHECK_S = 5.0
+
+
+class StalledError(TimeoutError):
+    """The agent sent nothing for the reply for too long."""
+
+
 # Environment the agent process must not inherit: running inside another Claude Code session would make it a nested
 # child of that session, and API keys would bypass the agent's own login.
 STRIPPED_ENV_PREFIXES = ("CLAUDE", "ANTHROPIC", "CF_")
@@ -55,13 +77,27 @@ class AcpError(Exception):
         self.retry_after_s = retry_after_s
 
 
-AgentKind = Literal["claude", "opencode"]
+AgentKind = Literal["claude", "opencode", "codex", "antigravity"]
+AGENT_LABELS: dict[AgentKind, str] = {
+    "claude": "Claude Code",
+    "opencode": "OpenCode",
+    "codex": "Codex",
+    "antigravity": "Antigravity",
+}
 
 
 def agent_kind(command: Sequence[str]) -> AgentKind:
-    """Which agent a command starts: ``opencode`` when the program is OpenCode, else Claude Code's adapter."""
-    program = os.path.basename(command[0]) if command else ""
-    return "opencode" if program.startswith("opencode") else "claude"
+    """Which agent a command starts, from its program or the package it runs (``npx -y <package>``): OpenCode,
+    Codex's adapter, Antigravity's CLI, else Claude Code's adapter."""
+    names = [os.path.basename(part) for part in command[:4]]
+    program = names[0] if names else ""
+    if program.startswith("opencode"):
+        return "opencode"
+    if program in ("agy", "antigravity") or program.startswith("agy-"):
+        return "antigravity"
+    if any("codex-acp" in name for name in names):
+        return "codex"
+    return "claude"
 
 
 # The text-only primary agent OpenCode sessions use (selected with the "mode" config option).
@@ -104,6 +140,103 @@ _OPENCODE_SWITCHES = {
 # The user's own OpenCode settings stay out (their config could re-enable tools); a Zen/Go API key may come in.
 _OPENCODE_KEPT = ("OPENCODE_API_KEY",)
 
+# Codex (codex-acp): every feature that brings a tool, reaches out or reads the user's own setup, off. The shell goes
+# with ``shell_tool`` and ``unified_exec``; ``apply_patch`` cannot be turned off, but the read-only mode makes it ask
+# for a permission, which this client refuses. Merged into each session's config (codex-acp's CODEX_CONFIG).
+CODEX_LOCKDOWN: dict[str, Any] = {
+    "features": {
+        name: False
+        for name in (
+            "shell_tool",
+            "unified_exec",
+            "shell_snapshot",
+            "view_image",
+            "image_generation",
+            "browser_use",
+            "browser_use_external",
+            "in_app_browser",
+            "computer_use",
+            "multi_agent",
+            "goals",
+            "apps",
+            "plugins",
+            "remote_plugin",
+            "hooks",
+            "memories",
+            "skill_mcp_dependency_install",
+            "sleep_tool",
+            "tool_suggest",
+            "workspace_dependencies",
+            "external_agent_memory_import",
+        )
+    },
+    "web_search": "disabled",
+    "project_doc_max_bytes": 0,
+    "mcp_servers": {},
+    "history": {"persistence": "none"},
+}
+CODEX_MODE = "read-only"
+# The user's own Codex settings stay out (CODEX_HOME, a CODEX_CONFIG of theirs); an API key may come in.
+_CODEX_KEPT = ("CODEX_API_KEY", "CODEX_PATH")
+# Antigravity (agy acp): an app-data folder of its own (its conversations stay out of the user's), no default
+# customizations (skills, rules), no telemetry. Added to the command when it does not set them.
+ANTIGRAVITY_FLAGS = (
+    ("--app-data-dir", "cf-acpmodel"),
+    ("--include-default-customizations", "false"),
+    ("--disable-telemetry", "true"),
+)
+ANTIGRAVITY_MODE = "default"  # ask before edits, commands and reads outside the workspace: this client refuses
+# The mode each configured agent's sessions use, and the option that holds the reasoning effort.
+_CONFIGURED_MODE: dict[AgentKind, str] = {"codex": CODEX_MODE, "antigravity": ANTIGRAVITY_MODE}
+# Codex's model uses only its own function tools unless told plainly that the listed tools are not among them: it
+# answered "no terminal tool is available" to the bare protocol, and wrote the <tool_call> block once told this.
+HARNESS_TOOLS_NOTE = (
+    "# The harness tools\n\n"
+    "The tools listed in these instructions are not your own function tools. They are harness tools: you call one by "
+    "writing a <tool_call> block as text in your reply, and the harness runs it and sends you the result. A listed "
+    "tool is always available this way, so never say it is not, and never use a function tool of your own instead."
+)
+_MODEL_SPEC = re.compile(r"^(?P<model>[^\[\]]+?)(?:\[(?P<effort>[A-Za-z0-9_-]+)\])?$")
+
+
+def split_model(spec: str) -> tuple[str, str | None]:
+    """``gpt-6-luna[high]`` as (``gpt-6-luna``, ``high``); a plain name has no effort."""
+    match = _MODEL_SPEC.match(spec.strip())
+    if match is None:
+        return spec, None
+    return match["model"], match["effort"]
+
+
+def default_codex_home() -> Path:
+    """Where the bridge keeps its own Codex home (CF_ACP_CODEX_HOME, else ~/.cache/codefactory/acp-codex-home)."""
+    configured = os.environ.get("CF_ACP_CODEX_HOME")
+    return Path(configured).expanduser() if configured else Path.home() / ".cache" / "codefactory" / "acp-codex-home"
+
+
+def prepare_codex_home(home: Path, source: Mapping[str, str] | None = None) -> Path:
+    """The bridge's Codex home: the user's sign-in (``auth.json`` of their CODEX_HOME, else ~/.codex) linked in, so
+    a token Codex refreshes is the user's own, and nothing else of theirs. Returns ``home``."""
+    env = os.environ if source is None else source
+    user_home = Path(env.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    link, auth = home / "auth.json", user_home / "auth.json"
+    if auth.resolve() != home.resolve() / "auth.json" and auth.exists():
+        if link.is_symlink() and link.resolve() == auth.resolve():
+            return home
+        if link.is_symlink() or not link.exists():
+            link.unlink(missing_ok=True)
+            link.symlink_to(auth)
+    return home
+
+
+def with_antigravity_flags(command: Sequence[str]) -> list[str]:
+    """``agy acp`` with ANTIGRAVITY_FLAGS the command does not already set."""
+    result = list(command)
+    for flag, value in ANTIGRAVITY_FLAGS:
+        if not any(part == flag or part.startswith(flag + "=") for part in result):
+            result.append(f"{flag}={value}")
+    return result
+
 
 @dataclass(slots=True)
 class PromptOutcome:
@@ -116,6 +249,7 @@ class PromptOutcome:
     cost_usd: float | None = None
     model: str | None = None
     cut_short: bool = False  # the reply ran past its ReplyLimits and was cancelled; ``text`` is its first part
+    tool_attempt: str | None = None  # the agent started a tool call of its own (this name): cancelled, not run
 
 
 @dataclass(slots=True)
@@ -131,6 +265,7 @@ class _Collector:
     invented: bool = False  # the reply began writing a tool result itself (see protocol.INVENTED_RESULT)
     stopped: bool = False  # the reply ran past its limits and was cancelled
     tool_attempt: str | None = None  # the agent started a tool call of its own: the reply was cancelled
+    last_update: float = field(default_factory=time.monotonic)  # when the agent last sent anything for this reply
 
 
 # Opening and closing tags of a tool call in either markup the bridge understands.
@@ -150,10 +285,13 @@ class ReplyLimits:
     max_chars: int = 60_000
 
 
-def agent_env(base: Mapping[str, str] | None = None, kind: AgentKind = "claude") -> dict[str, str]:
+def agent_env(
+    base: Mapping[str, str] | None = None, kind: AgentKind = "claude", *, codex_home: Path | None = None
+) -> dict[str, str]:
     """The agent's environment: no Claude, Anthropic or Code Factory variables, and no claude.ai connectors (they
     would add the user's own MCP tools, and ~17k tokens of their definitions, from the second turn on). For OpenCode:
-    none of the user's own OpenCode settings, and the lockdown config."""
+    none of the user's own OpenCode settings, and the lockdown config. For Codex: the bridge's own Codex home, the
+    lockdown config and the read-only mode."""
     source = os.environ if base is None else base
     env = {k: v for k, v in source.items() if not k.startswith(STRIPPED_ENV_PREFIXES)}
     env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
@@ -161,6 +299,13 @@ def agent_env(base: Mapping[str, str] | None = None, kind: AgentKind = "claude")
         env = {k: v for k, v in env.items() if not k.startswith("OPENCODE_") or k in _OPENCODE_KEPT}
         env.update(_OPENCODE_SWITCHES)
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(OPENCODE_LOCKDOWN)
+    elif kind == "codex":
+        env = {k: v for k, v in env.items() if not k.startswith("CODEX_") or k in _CODEX_KEPT}
+        env["CODEX_HOME"] = str(codex_home or default_codex_home())
+        env["CODEX_CONFIG"] = json.dumps(CODEX_LOCKDOWN)
+        env["INITIAL_AGENT_MODE"] = CODEX_MODE
+        env["NO_BROWSER"] = "1"  # never open a browser to sign in from the bridge
+        env.pop("APP_SERVER_LOGS", None)
     return env
 
 
@@ -174,11 +319,16 @@ class AcpClient:
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
         kind: AgentKind | None = None,
+        codex_home: Path | None = None,
     ) -> None:
-        self._command = list(command)
-        self.kind: AgentKind = kind or agent_kind(self._command)
-        self._env = agent_env(env, self.kind)
+        self.kind: AgentKind = kind or agent_kind(command)
+        self._command = with_antigravity_flags(command) if self.kind == "antigravity" else list(command)
+        self._codex_home = (codex_home or default_codex_home()) if self.kind == "codex" else None
+        self._auth_source = dict(os.environ if env is None else env)
+        self._env = agent_env(env, self.kind, codex_home=self._codex_home)
         self._first_prompt: dict[str, str] = {}  # OpenCode: the system prompt, sent ahead of a session's first prompt
+        self._session_model: dict[str, str] = {}  # Codex, Antigravity: the model each session was set to
+        self._first_note: set[str] = set()  # Codex sessions whose first prompt still gets HARNESS_TOOLS_NOTE
         self._cwd = cwd
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task[None] | None = None
@@ -186,6 +336,7 @@ class AcpClient:
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._collectors: dict[str, _Collector] = {}
+        self.idle_timeout_s = IDLE_TIMEOUT_S
         self._session_cost: dict[str, float] = {}
         self._write_lock = asyncio.Lock()
         self._start_lock = asyncio.Lock()
@@ -201,6 +352,8 @@ class AcpClient:
             if self.alive:
                 return
             await self._close_process()
+            if self._codex_home is not None:
+                await asyncio.to_thread(prepare_codex_home, self._codex_home, self._auth_source)
             self._proc = await asyncio.create_subprocess_exec(
                 *self._command,
                 stdin=asyncio.subprocess.PIPE,
@@ -248,6 +401,8 @@ class AcpClient:
         self._fail_pending(AcpError("the ACP agent process stopped"))
         self._collectors.clear()
         self._session_cost.clear()
+        self._session_model.clear()
+        self._first_note.clear()
 
     def _fail_pending(self, error: Exception) -> None:
         for future in self._pending.values():
@@ -341,6 +496,8 @@ class AcpClient:
         session_id = str(params.get("sessionId", ""))
         update = cast(dict[str, Any], params.get("update") or {})
         collector = self._collectors.get(session_id)
+        if collector is not None:
+            collector.last_update = time.monotonic()
         kind = update.get("sessionUpdate")
         if kind == "usage_update":
             cost = cast(dict[str, Any], update.get("cost") or {})
@@ -400,6 +557,8 @@ class AcpClient:
         await self.start()
         if self.kind == "opencode":
             return await self._new_opencode_session(cwd=cwd, system_prompt=system_prompt, model=model)
+        if self.kind in ("codex", "antigravity"):
+            return await self._new_configured_session(cwd=cwd, system_prompt=system_prompt, model=model)
         # No tools, no settings files, and only the MCP servers given here (none): the model can act only through
         # the tool calls it writes as text.
         options: dict[str, Any] = {"tools": [], "settingSources": [], "strictMcpConfig": True}
@@ -421,27 +580,67 @@ class AcpClient:
     async def _new_opencode_session(self, *, cwd: str, system_prompt: str, model: str | None) -> str:
         result = await self.request("session/new", {"cwd": cwd, "mcpServers": []})
         session_id = str(result["sessionId"])
-        options = {
-            str(o.get("id")): o
-            for o in cast(list[object], result.get("configOptions") or [])
-            if isinstance(o, dict)
-            for o in [cast(dict[str, Any], o)]
-        }
-        wanted = {"mode": OPENCODE_AGENT, **({"model": model} if model else {})}
-        for config_id, value in wanted.items():
-            option = options.get(config_id)
-            values = [str(v.get("value")) for v in cast(list[dict[str, Any]], (option or {}).get("options") or [])]
-            if option is None or value not in values:
-                await self.close_session(session_id)
-                what = "agent" if config_id == "mode" else "model"
-                raise AcpError(f"OpenCode has no {what} {value!r}; available: {', '.join(values) or 'none'}")
-            if option.get("currentValue") != value:
-                await self.request(
-                    "session/set_config_option", {"sessionId": session_id, "configId": config_id, "value": value}
-                )
+        wanted = [("mode", None, OPENCODE_AGENT), *([("model", None, model)] if model else [])]
+        await self._set_options(session_id, result, wanted)
         self._first_prompt[session_id] = system_prompt
         self._session_cost[session_id] = 0.0
         return session_id
+
+    async def _new_configured_session(self, *, cwd: str, system_prompt: str, model: str | None) -> str:
+        """A Codex or Antigravity session: the system prompt appended to the agent's own, its locked-down mode, and
+        the model (``name[effort]`` also sets the reasoning effort)."""
+        params: dict[str, Any] = {
+            "cwd": cwd,
+            "mcpServers": [],
+            "systemPrompt": {
+                "mode": "append",
+                "content": [{"type": "text", "text": f"{HARNESS_TOOLS_NOTE}\n\n{system_prompt}"}],
+            },
+        }
+        if self.kind == "codex":
+            params["_meta"] = {"codex": {"ephemeral": True}}  # kept out of Codex's history
+        result = await self.request("session/new", params)
+        session_id = str(result["sessionId"])
+        wanted: list[tuple[str, str | None, str]] = [("mode", None, _CONFIGURED_MODE[self.kind])]
+        if model:
+            name, effort = split_model(model)
+            wanted.append(("model", None, name))
+            if effort:
+                wanted.append(("", "thought_level", effort))
+        await self._set_options(session_id, result, wanted)
+        if model:
+            self._session_model[session_id] = model
+        if self.kind == "codex":
+            self._first_note.add(session_id)  # in the developer instructions alone, Codex's model ignored it
+        self._session_cost[session_id] = 0.0
+        return session_id
+
+    async def _set_options(
+        self, session_id: str, result: Mapping[str, Any], wanted: Sequence[tuple[str, str | None, str]]
+    ) -> None:
+        """Set session config options: (option id, or "" to find it by ``category``; category; value). A value the
+        agent does not offer closes the session and fails with what it does offer."""
+        found = [
+            cast(dict[str, Any], o)
+            for o in cast(list[object], result.get("configOptions") or [])
+            if isinstance(o, dict)
+        ]
+        for config_id, category, value in wanted:
+            option = next(
+                (o for o in found if (o.get("id") == config_id if config_id else o.get("category") == category)), None
+            )
+            values = [str(v.get("value")) for v in cast(list[dict[str, Any]], (option or {}).get("options") or [])]
+            if option is None or value not in values:
+                await self.close_session(session_id)
+                label = AGENT_LABELS[self.kind]
+                what = {"mode": "agent" if self.kind == "opencode" else "mode", "model": "model"}.get(
+                    config_id, "reasoning effort"
+                )
+                raise AcpError(f"{label} has no {what} {value!r}; available: {', '.join(values) or 'none'}")
+            if option.get("currentValue") != value:
+                await self.request(
+                    "session/set_config_option", {"sessionId": session_id, "configId": option.get("id"), "value": value}
+                )
 
     async def prompt(
         self,
@@ -460,22 +659,19 @@ class AcpClient:
                 blocks[0] = {**blocks[0], "text": head + str(blocks[0].get("text", ""))}
             else:
                 blocks.insert(0, {"type": "text", "text": head})
+        if session_id in self._first_note:
+            self._first_note.discard(session_id)
+            blocks.append({"type": "text", "text": f"\n\n[harness]\n{HARNESS_TOOLS_NOTE}"})
         collector = _Collector(limits=limits)
         self._collectors[session_id] = collector
         cost_before = self._session_cost.get(session_id, 0.0)
         try:
             try:
-                result = await self.request(
-                    "session/prompt",
-                    {"sessionId": session_id, "prompt": blocks},
-                    timeout_s=timeout_s,
-                )
+                result = await self._prompt_watched(session_id, blocks, collector, timeout_s=timeout_s)
             except TimeoutError:
                 with contextlib.suppress(AcpError):
                     await self.notify("session/cancel", {"sessionId": session_id})
                 raise
-            if collector.tool_attempt is not None:
-                raise AcpError(f"the ACP agent started a tool call of its own ({collector.tool_attempt}); refused")
             usage = cast(dict[str, Any], result.get("usage") or {})
             cost_after = self._session_cost.get(session_id)
             return PromptOutcome(
@@ -487,14 +683,38 @@ class AcpClient:
                 cached_read_tokens=int(usage.get("cachedReadTokens") or 0),
                 cached_write_tokens=int(usage.get("cachedWriteTokens") or 0),
                 cost_usd=(cost_after - cost_before) if cost_after is not None else None,
-                model=collector.model,
+                model=collector.model or self._session_model.get(session_id),
+                tool_attempt=collector.tool_attempt,
             )
         finally:
             self._collectors.pop(session_id, None)
 
+    async def _prompt_watched(
+        self, session_id: str, blocks: list[dict[str, Any]], collector: _Collector, *, timeout_s: float
+    ) -> Any:
+        """``session/prompt``, given up (``StalledError``) when the agent sends nothing for ``idle_timeout_s``: a reply
+        that streams nothing for that long has hung (one hung about 3 minutes, three times in a row, before failing)."""
+        request = asyncio.ensure_future(
+            self.request("session/prompt", {"sessionId": session_id, "prompt": blocks}, timeout_s=timeout_s)
+        )
+        try:
+            while True:
+                done, _ = await asyncio.wait({request}, timeout=min(IDLE_CHECK_S, self.idle_timeout_s))
+                if done:
+                    return request.result()
+                if time.monotonic() - collector.last_update > self.idle_timeout_s:
+                    raise StalledError(f"no reply for {int(self.idle_timeout_s)} s")
+        finally:
+            if not request.done():
+                request.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await request
+
     async def close_session(self, session_id: str) -> None:
         self._session_cost.pop(session_id, None)
         self._first_prompt.pop(session_id, None)
+        self._session_model.pop(session_id, None)
+        self._first_note.discard(session_id)
         if not self.alive:
             return
         try:

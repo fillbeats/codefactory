@@ -8,6 +8,9 @@ The baseline is the cloned ``HEAD``: no extra commit, ``had_git=True``.
 
 With ``work_branch`` (contracts 1.7.0) the clone starts from that branch when it exists on GitHub (work continues on
 a pull request's branch, as a developer would); otherwise from ``base_branch``. The baseline's ``branch`` says which.
+Continuing on a work branch, the base branch (the default branch when none is named) is fetched too, as
+``origin/<base>``, with history back to the two branches' merge base: the agent can merge it (resolve a pull request's
+conflicts) although it has no access to GitHub. The baseline's ``base_tip`` is that commit.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from codefactory.repo.local import LocalRepoSource
 log = get_logger(__name__)
 
 CLONE_DEPTH = 50
+BASE_DEEPEN = 500  # commits more, per side, when the work branch and its base share no commit in the shallow clone
 CLONE_TIMEOUT_S = 600
 SECRET_ROOT = "/tmp"  # noqa: S105, S108 - a directory inside the sandbox, not a secret
 GIT_USERNAME = "x-access-token"  # what GitHub expects as the user name for an installation token
@@ -97,6 +101,14 @@ class GitHubRepoSource:
             )
             if not ok(cloned):
                 raise failure(cloned, "clone_failed", f"Could not clone {spec.repository}.", token)
+            base_tip: str | None = None
+            base_name = spec.base_branch
+            if work is not None and wanted == work:
+                # Work continues on another branch (a pull request's): its base comes too, while the token is still
+                # here, so the agent can merge it (resolve the pull request's conflicts) with no access of its own.
+                base_name = base_name or await self._default_branch(target, auth)
+                if base_name is not None and base_name != work:
+                    base_tip = await self._fetch_base(target, auth, workdir, base_name, work)
         finally:
             await _remove_secrets(target, secret_dir)
 
@@ -108,8 +120,65 @@ class GitHubRepoSource:
         if wanted and base_branch != wanted:
             raise RepoError("baseline_failed", "The clone is not on the requested branch.")
         check_branch(base_branch)
-        log.info("repo_cloned", repository=spec.repository, branch=base_branch, sha=sha)
-        return RepoBaseline(workdir=workdir, baseline_sha=sha, had_git=True, branch=base_branch)
+        log.info("repo_cloned", repository=spec.repository, branch=base_branch, sha=sha, base_tip=base_tip)
+        return RepoBaseline(
+            workdir=workdir,
+            baseline_sha=sha,
+            had_git=True,
+            branch=base_branch,
+            base_branch=base_name if base_tip is not None else None,
+            base_tip=base_tip,
+        )
+
+    async def _default_branch(self, target: SandboxFiles, auth: str) -> str | None:
+        """The repository's default branch (``git ls-remote --symref``), or None when it cannot be told."""
+        listed = await target.execute(
+            f"{auth}{GIT} ls-remote --symref -- {q(self._remote)} HEAD", cwd="/", timeout_s=120
+        )
+        if not ok(listed):
+            return None
+        for line in listed.stdout.splitlines():
+            ref, _, name = line.partition("\t")
+            if ref.startswith("ref: refs/heads/") and name.strip() == "HEAD":
+                branch = ref.removeprefix("ref: refs/heads/").strip()
+                try:
+                    return check_branch(branch)
+                except RepoError:
+                    return None
+        return None
+
+    async def _fetch_base(self, target: SandboxFiles, auth: str, workdir: str, base: str, work: str) -> str | None:
+        """Fetch ``base`` as ``origin/<base>`` with enough history to merge it into the work branch (their merge base
+        must be in the shallow clone: deepened, then the whole history, until it is). Returns the base's commit, or
+        None when the base cannot be fetched (deleted, say): the task still runs, only without it."""
+        refspecs = " ".join(q(f"+refs/heads/{b}:refs/remotes/origin/{b}") for b in (base, work))
+        tip_ref = q(f"refs/remotes/origin/{base}")
+        fetched = await target.execute(
+            f"{auth}{GIT} fetch --quiet --no-tags --depth {self._depth} origin {refspecs}",
+            cwd=workdir,
+            timeout_s=CLONE_TIMEOUT_S,
+        )
+        if not ok(fetched):
+            log.warning("base_branch_not_fetched", branch=base, exit_code=fetched.exit_code)
+            return None
+        for deeper in (f"--deepen={BASE_DEEPEN}", "--unshallow"):
+            related = await target.execute(f"{GIT} merge-base HEAD {tip_ref}", cwd=workdir, timeout_s=60)
+            if ok(related):
+                break
+            deepened = await target.execute(
+                f"{auth}{GIT} fetch --quiet --no-tags {deeper} origin {refspecs}",
+                cwd=workdir,
+                timeout_s=CLONE_TIMEOUT_S,
+            )
+            if not ok(deepened):
+                log.warning("base_history_not_fetched", branch=base, exit_code=deepened.exit_code)
+                break
+        tip = await target.execute(
+            f"{GIT} rev-parse --verify {q(f'refs/remotes/origin/{base}^{{commit}}')}", cwd=workdir
+        )
+        if not ok(tip):
+            return None
+        return check_sha(tip.stdout.strip())
 
     async def _branch_exists(self, target: SandboxFiles, auth: str, branch: str, token: str) -> bool:
         """Whether ``branch`` is on GitHub (``git ls-remote``, exit 2 means "no such ref")."""

@@ -15,7 +15,7 @@ from codefactory.modelproxy import ModelProxy
 from codefactory.repo import SuperfillBroker
 from codefactory.repo.github_api import GitHubApi
 from codefactory.runner import EventSink, JsonlSink, LocalArtifactStore, ProfileStore, TaskRunner
-from codefactory.runner.composition import default_repo_sources
+from codefactory.runner.composition import build_engine, default_repo_sources
 from codefactory.sandbox.factory import sandbox_provider_from_settings
 from codefactory.sandbox.warm_pool import WarmPoolProvider
 from codefactory.store import PostgresTaskStore, TaskStore, async_database_url
@@ -48,8 +48,6 @@ async def build_worker(
     settings: Settings, *, worker_id: str | None = None, store: TaskStore | None = None
 ) -> AsyncGenerator[WorkerRuntime]:
     """Everything a worker process needs, started; stops and closes it all on exit."""
-    from codefactory.agent.openhands_engine import OpenHandsEngine  # loads the SDK only in the worker
-
     worker_id = worker_id or default_worker_id()
     if store is None:
         if settings.database_url is None:
@@ -76,7 +74,7 @@ async def build_worker(
         artifacts = LocalArtifactStore(settings.artifacts_dir)
         profiles = ProfileStore(settings.profiles_dir)
         repo_sources = default_repo_sources(settings)
-        engine = OpenHandsEngine(allow_version_mismatch=settings.allow_version_mismatch)
+        engine = build_engine(settings)  # the same engines as `cf run`: beats, or a native CLI (D-42)
 
         def runner_factory(sinks: Sequence[EventSink]) -> TaskRun:
             return TaskRunner(

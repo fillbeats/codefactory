@@ -246,6 +246,58 @@ def fingerprint(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> 
     return out
 
 
+def conversation_prints(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[str | None]:
+    """A rolling hash over the conversation alone: each user message, and each turn's assistant text joined (no
+    system message, tool calls or tool results; whitespace collapsed). ``result[i]`` identifies the conversation up to
+    ``messages[i]``, None for a message that is not part of it.
+
+    A chat app (Superfill) rebuilds every turn from what it stored: its system message changes (the date, recalled
+    memories), tool messages are not stored, and a turn's assistant text is stored as one message although the model
+    wrote it in parts around its tool calls. ``fingerprint`` never matches the turn before; this does."""
+    digest = hashlib.sha256(json.dumps(tools, sort_keys=True, ensure_ascii=False).encode())
+    out: list[str | None] = []
+    turn: list[str] = []  # the assistant's text so far in this turn
+
+    def commit_turn() -> None:
+        if turn:
+            digest.update(json.dumps(["assistant", " ".join(" ".join(turn).split())], ensure_ascii=False).encode())
+            turn.clear()
+
+    for message in messages:
+        role = message.get("role")
+        text = _text(message.get("content")).strip()
+        if role == "user":
+            commit_turn()
+            digest.update(json.dumps(["user", " ".join(text.split())], ensure_ascii=False).encode())
+            out.append(digest.copy().hexdigest())
+        elif role == "assistant" and text:
+            turn.append(text)
+            pending = digest.copy()
+            pending.update(json.dumps(["assistant", " ".join(" ".join(turn).split())], ensure_ascii=False).encode())
+            out.append(pending.hexdigest())
+        else:
+            out.append(None)
+    return out
+
+
+def own_system(messages: list[dict[str, Any]]) -> str:
+    """The request's own system message(s)."""
+    return "\n\n".join(_text(m.get("content")) for m in messages if m.get("role") in ("system", "developer")).strip()
+
+
+def context_update(before: str, now: str, *, max_chars: int) -> str | None:
+    """What a continued session must hear when the system message changed: its new lines. "" when it did not
+    change; None when the change is too large to send as a note (a new session is better then)."""
+    if before == now:
+        return ""
+    old = set(before.splitlines())
+    added = [line for line in now.splitlines() if line.strip() and line not in old]
+    if not added:
+        return ""
+    note = "[context update: the system instructions changed; new or changed lines follow]\n" + "\n".join(added)
+    return note if len(note) <= max_chars else None
+
+
 def _load_call(raw: str) -> dict[str, Any]:
     body = raw.strip()
     fenced = _FENCE.match(body)

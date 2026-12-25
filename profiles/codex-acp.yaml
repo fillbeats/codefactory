@@ -1,0 +1,27 @@
+# OpenAI's Codex CLI through the Agent Client Protocol, on the user's own ChatGPT plan (or an API key): the same model
+# bridge (`python -m codefactory.acpmodel`, packages/acpmodel), started with codex-acp as its agent on its own port:
+#
+#   CF_ACP_AGENT=".local-run/acp/agent/node_modules/.bin/codex-acp" scripts/acp_bridge.sh --port 8793
+#                                                                        # CF_CODEX_BRIDGE_URL in .env
+#
+# Sign in once with `codex login` (the bridge links that sign-in into a Codex home of its own and keeps out your
+# AGENTS.md, MCP servers, skills and plugins). Codex is started locked down: no shell, no web search, read-only mode;
+# the model only writes text. Models are what your plan offers (`gpt-6-luna`, `gpt-5.6-luna`, …); `name[effort]` sets
+# the reasoning effort, e.g. `gpt-6-luna[high]`. The plan's own usage limits apply; the bridge reports no cost ($0).
+# Written `acp-<model>`: the bridge drops the prefix; a bare `gpt-6…` name would make the OpenHands SDK call the
+# Responses API, which the bridge does not serve.
+name: codex-acp
+label: GPT-6 Luna · Codex CLI through the Beats SDK (your ChatGPT plan)
+model:
+  model: acp-gpt-6-luna
+  base_url_env: CF_CODEX_BRIDGE_URL
+  api_key_env: CF_ACP_BRIDGE_KEY
+  vision: true  # Codex reads the screenshots the agent takes of its UI (cf-preview)
+tools: [terminal, file_editor, task_tracker]
+# No condenser (D-34): the bridge keeps one model session per conversation and sends it only the new messages, and
+# the ACP agent compacts its own context. A condensed history would start a new session and replay the summary.
+condenser: false
+limits:
+  max_iterations: 120
+  max_budget_usd: 5.0
+  max_wall_seconds: 2400

@@ -19,8 +19,10 @@ from codefactory.repo import (
     commit_change,
     default_branch,
     default_commit_message,
+    merged_parent,
     push_bundle,
 )
+from codefactory.repo.delivery import bundle_prerequisites
 
 from .fake_files import LocalFiles
 
@@ -465,3 +467,150 @@ def test_network_failures_are_retryable() -> None:
     assert _transient("fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com")
     assert _transient("error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502")
     assert not _transient("! [rejected] codefactory/x -> codefactory/x (non-fast-forward)")
+
+
+@pytest.fixture
+def pr_origin(tmp_path: Path) -> tuple[Path, Path, str, str]:
+    """A pull request in conflict, as for "resolve the merge conflicts of PR #6": ``feature/pr`` and ``main`` both
+    changed the same line of app.py since they split. ``work`` is the sandbox's clone of the PR's branch with main
+    fetched as origin/main (what GitHubRepoSource does), and the agent's merge left staged, unfinished, as it does.
+
+    Returns (git root, work, the PR branch's commit (the baseline), main's commit)."""
+    root = tmp_path / "remote"
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    git(seed, "init", "-q", "-b", "main")
+    (seed / "app.py").write_text("print(1)\n")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-q", "-m", "first")
+    git(seed, "switch", "-q", "-c", "feature/pr")
+    (seed / "app.py").write_text("print('phase 7')\n")
+    (seed / "BROADCASTS.md").write_text("phase 7\n")
+    git(seed, "commit", "-qam", "phase 7")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-qm", "phase 7 docs")
+    git(seed, "switch", "-q", "main")
+    (seed / "app.py").write_text("print('phase 6')\n")
+    (seed / "STAFF.md").write_text("phase 6\n")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-qm", "phase 6")
+    (root / "acme").mkdir(parents=True)
+    git(tmp_path, "clone", "-q", "--bare", str(seed), str(root / "acme" / "web.git"))
+    remote = root / "acme" / "web.git"
+    work = tmp_path / "work"
+    url = f"file://{remote}"
+    git(tmp_path, "clone", "-q", "--single-branch", "--depth", "50", "--branch", "feature/pr", url, str(work))
+    git(work, "fetch", "-q", "--depth", "50", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    merged = subprocess.run(["git", "merge", "--no-commit", "origin/main"], cwd=work, capture_output=True)  # noqa: S607
+    assert merged.returncode == 1, "the fixture is a real conflict"
+    (work / "app.py").write_text("print('phase 6')\nprint('phase 7')\n")  # both sides kept
+    git(work, "add", "-A")
+    return root, work, git(remote, "rev-parse", "feature/pr"), git(remote, "rev-parse", "main")
+
+
+def merges_cleanly(remote: Path, into: str, branch: str) -> bool:
+    """What GitHub's "can be merged" says: a three-way merge from the branches' merge base, without conflicts."""
+    merged = subprocess.run(  # noqa: S603
+        ["git", "merge-tree", "--write-tree", into, branch],  # noqa: S607
+        cwd=remote,
+        capture_output=True,
+    )
+    return merged.returncode == 0
+
+
+async def test_an_unfinished_merge_no_longer_breaks_the_commit(pr_origin: tuple[Path, Path, str, str]) -> None:
+    """git refuses a soft reset in the middle of a merge: the commit step failed with commit_failed."""
+    _, work, base, _ = pr_origin
+    sha = await commit_change(LocalFiles(work), workdir=str(work), branch="feature/pr", message="Fix", base_sha=base)
+    assert git(work, "rev-list", "--parents", "-n", "1", sha).split()[1:] == [base]
+
+
+async def test_merged_parent_finds_the_agents_merge(pr_origin: tuple[Path, Path, str, str]) -> None:
+    _, work, base, main = pr_origin
+    files = LocalFiles(work)
+    assert await merged_parent(files, workdir=str(work), base_sha=base, merge_from=main) == main  # left staged
+    git(work, "commit", "-q", "--no-edit", "--no-gpg-sign")
+    assert await merged_parent(files, workdir=str(work), base_sha=base, merge_from=main) == main  # committed
+    git(work, "reset", "-q", "--hard", base)
+    assert await merged_parent(files, workdir=str(work), base_sha=base, merge_from=main) is None  # not merged
+    first = git(work, "rev-parse", f"{main}~1")
+    assert await merged_parent(files, workdir=str(work), base_sha=base, merge_from=first) is None  # already in
+
+
+async def test_a_merge_is_delivered_as_a_merge_commit_and_resolves_the_conflict(
+    pr_origin: tuple[Path, Path, str, str], tmp_path: Path
+) -> None:
+    """The merge reaches GitHub with main as its second parent: the pull request no longer conflicts. A squashed
+    single-parent commit would still conflict, because GitHub merges from the old merge base."""
+    root, work, base, main = pr_origin
+    files = LocalFiles(work)
+    parent = await merged_parent(files, workdir=str(work), base_sha=base, merge_from=main)
+    sha = await commit_change(
+        files, workdir=str(work), branch="feature/pr", message="Merge main\n", base_sha=base, merge_parent=parent
+    )
+    assert git(work, "rev-list", "--parents", "-n", "1", sha).split()[1:] == [base, main]
+    assert git(work, "log", "-1", "--format=%an <%ae>|%s", sha) == f"{AUTHOR_NAME} <{AUTHOR_EMAIL}>|Merge main"
+    assert git(work, "status", "--porcelain") == "", "nothing left over, no merge in progress"
+    staging = tmp_path / "sbx-tmp"
+    staging.mkdir()
+    data = await bundle_change(
+        files, workdir=str(work), base_sha=base, branch="feature/pr", staging_dir=str(staging), expected_sha=sha
+    )
+    path = tmp_path / "delivery.bundle"
+    path.write_bytes(data)
+    assert sorted(bundle_prerequisites(path)) == sorted([base, main]), "main is a prerequisite, not sent"
+
+    outcome = await push_bundle(
+        path,
+        repository="acme/web",
+        base_sha=base,
+        branch="feature/pr",
+        token=None,
+        git_url=str(root),
+        expected_sha=sha,
+        updates_existing=True,
+    )
+    remote = root / "acme" / "web.git"
+    assert (outcome.commit_sha, outcome.rebased_onto) == (sha, None)
+    assert git(remote, "rev-parse", "refs/heads/feature/pr") == sha
+    assert merges_cleanly(remote, "main", "feature/pr"), "the pull request merges cleanly now"
+
+
+async def test_a_moved_branch_keeps_the_merge_when_replayed(
+    pr_origin: tuple[Path, Path, str, str], tmp_path: Path
+) -> None:
+    root, work, base, main = pr_origin
+    files = LocalFiles(work)
+    sha = await commit_change(
+        files, workdir=str(work), branch="feature/pr", message="Merge main", base_sha=base, merge_parent=main
+    )
+    staging = tmp_path / "sbx-tmp"
+    staging.mkdir()
+    path = tmp_path / "delivery.bundle"
+    path.write_bytes(
+        await bundle_change(files, workdir=str(work), base_sha=base, branch="feature/pr", staging_dir=str(staging))
+    )
+    theirs = other_commit(root, tmp_path, "feature/pr", {"NOTES.md": "notes\n"})
+    outcome = await push_bundle(
+        path,
+        repository="acme/web",
+        base_sha=base,
+        branch="feature/pr",
+        token=None,
+        git_url=str(root),
+        expected_sha=sha,
+        updates_existing=True,
+    )
+    remote = root / "acme" / "web.git"
+    assert outcome.rebased_onto == theirs
+    assert git(remote, "rev-list", "--parents", "-n", "1", outcome.commit_sha).split()[1:] == [theirs, main]
+
+
+def test_bundle_prerequisites_refuses_a_broken_header(tmp_path: Path) -> None:
+    path = tmp_path / "x.bundle"
+    path.write_bytes(b"# v2 git bundle\n-nothex\n\n")
+    with pytest.raises(RepoError) as caught:
+        bundle_prerequisites(path)
+    assert caught.value.code == "bundle_invalid"
+    with pytest.raises(RepoError):
+        bundle_prerequisites(tmp_path / "missing.bundle")

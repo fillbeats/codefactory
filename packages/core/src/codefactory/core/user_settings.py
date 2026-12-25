@@ -37,6 +37,7 @@ class ProfileFacts:
     """What the fields need to know about this server's profiles."""
 
     names: tuple[str, ...]  # usable profiles, sorted
+    labels: dict[str, str]  # what users see for each (the profile's label, else its name)
     default: str
     budget_usd: float  # the default profile's max_budget_usd
     minutes: int  # the default profile's max_wall_seconds, in minutes
@@ -71,7 +72,8 @@ def profile_facts(settings: Settings) -> ProfileFacts:
     chosen = profiles.get(default)
     budget = chosen.limits.max_budget_usd if chosen and chosen.limits.max_budget_usd else DEFAULT_BUDGET_USD
     minutes = max(5, round(chosen.limits.max_wall_seconds / 60)) if chosen else DEFAULT_MINUTES
-    return ProfileFacts(names=names, default=default, budget_usd=float(budget), minutes=int(minutes))
+    labels = {n: profiles[n].label or n for n in names}
+    return ProfileFacts(names=names, labels=labels, default=default, budget_usd=float(budget), minutes=int(minutes))
 
 
 def settings_fields(settings: Settings, facts: ProfileFacts) -> list[SettingsField]:
@@ -115,7 +117,7 @@ def settings_fields(settings: Settings, facts: ProfileFacts) -> list[SettingsFie
             help="Which agent profile (model) runs your tasks.",
             type="select",
             default=facts.default or None,
-            options=[SettingsOption(value=n, label=n) for n in facts.names],
+            options=[SettingsOption(value=n, label=facts.labels.get(n, n)) for n in facts.names],
         ),
         SettingsField(
             key="max_budget_usd",

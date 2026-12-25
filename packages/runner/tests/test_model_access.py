@@ -12,7 +12,7 @@ from pydantic import SecretStr
 
 from codefactory.agent import AgentWorkspace
 from codefactory.agent.testing import LocalAgentWorkspace, Script, ScriptedAgentEngine
-from codefactory.contracts import LocalRepoSource, ModelRef, RepoSourceSpec, TaskSpec, TaskStatus
+from codefactory.contracts import AgentProfile, LocalRepoSource, ModelRef, RepoSourceSpec, TaskSpec, TaskStatus
 from codefactory.core import AgentError, ConfigError, Settings, new_id
 from codefactory.modelproxy import ModelProxy
 from codefactory.runner import JsonlSink, LocalArtifactStore, ModelAccess, ProfileStore, TaskRunner, build_task_runner
@@ -226,3 +226,82 @@ def test_composition_wires_the_model_proxy(tmp_path: Path) -> None:
     assert isinstance(vars(runner)["_model_access"], ModelProxy)
     off = build_task_runner(Settings(artifacts_dir=tmp_path / "runs"), console=False, sandboxes=FakeSandboxProvider())
     assert vars(off)["_model_access"] is None
+
+
+NATIVE_PROFILE_YAML = """\
+name: native
+model:
+  model: gpt-6-luna
+engine: native
+native:
+  cli: codex
+limits:
+  max_iterations: 50
+  max_budget_usd: 1.0
+  max_wall_seconds: 60
+"""
+
+
+async def test_a_native_profile_gets_no_model_grant(tmp_path: Path) -> None:
+    """D-42: a native CLI talks to its own service with the user's CLI login; no proxy token is made for it."""
+    rig = make(tmp_path, Script(act=write_hello))
+    (tmp_path / "profiles" / "native.yaml").write_text(NATIVE_PROFILE_YAML)
+    result = await rig.runner.run(spec(profile="native"))
+    assert result.status is TaskStatus.succeeded, result.error
+    assert rig.access.calls == []
+    assert rig.engine.model_endpoints == [None]
+
+
+def test_allowlist_mode_lets_a_native_cli_reach_its_service() -> None:
+    settings = Settings(_env_file=None, sandbox_network="allowlist", model_proxy=True)  # type: ignore[call-arg]
+    beats = sandbox_network_policy(settings, ProfileStoreLike.beats())
+    native = sandbox_network_policy(settings, ProfileStoreLike.native())
+    assert "chatgpt.com" not in beats.allow and "host.docker.internal" in beats.allow
+    assert {"chatgpt.com", "auth.openai.com"} <= set(native.allow)
+    assert sandbox_network_policy(Settings(_env_file=None), ProfileStoreLike.native()).mode == "open"  # type: ignore[call-arg]
+
+
+class ProfileStoreLike:
+    @staticmethod
+    def beats() -> AgentProfile:
+        return AgentProfile.model_validate({"name": "b", "model": {"model": "m"}})
+
+    @staticmethod
+    def native() -> AgentProfile:
+        return AgentProfile.model_validate(
+            {"name": "n", "model": {"model": "gpt-6-luna"}, "engine": "native", "native": {"cli": "codex"}}
+        )
+
+
+def test_every_runner_routes_native_profiles_to_the_native_engine() -> None:
+    """The worker built its own beats engine, so a native Codex task went to the beats agent, which sent the CLI's
+    model name to the model gateway ("The model gateway rejected a request"). Both now use build_engine."""
+    from codefactory.agent.native_engine import NativeEngine, ProfileEngines
+    from codefactory.runner.composition import build_engine
+
+    engine = build_engine(Settings(_env_file=None, native_logins=True))  # type: ignore[call-arg]
+    assert isinstance(engine, ProfileEngines)
+    assert isinstance(engine._engines["native"], NativeEngine)  # pyright: ignore[reportPrivateUsage]
+
+    import inspect
+
+    from codefactory.worker import composition as worker_composition
+
+    source = inspect.getsource(worker_composition.build_worker)
+    assert "build_engine(settings)" in source and "OpenHandsEngine(" not in source
+
+
+async def test_native_cli_steps_have_their_own_limits(tmp_path: Path) -> None:
+    """Codex works in many small commands: a live run stopped after 12 of them at the question limit of 25."""
+    rig = make(tmp_path, Script(act=write_hello))
+    (tmp_path / "profiles" / "native.yaml").write_text(
+        NATIVE_PROFILE_YAML.replace("max_iterations: 50", "max_iterations: 300")
+    )
+    await rig.runner.run(spec(profile="native", expect="answer", delivery={"mode": "none"}, checks=[]))
+    await rig.runner.run(spec(profile="native"))
+    settings = Settings()
+    assert [lim.max_iterations for lim in rig.engine.limits] == [
+        settings.native_answer_max_iterations,
+        settings.native_change_max_iterations,
+    ]
+    assert settings.native_answer_max_iterations > settings.answer_max_iterations

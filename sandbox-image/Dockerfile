@@ -15,6 +15,7 @@ ARG BEATS_COMMIT=unknown
 ARG PNPM_VERSION=12.30.1
 ARG YARN_VERSION=1.22.22
 ARG PLAYWRIGHT_CORE_VERSION=1.66.1
+ARG CODEX_VERSION=0.180.0
 
 USER root
 
@@ -61,6 +62,7 @@ COPY preview/cf-preview.mjs /usr/local/lib/codefactory-preview/cf-preview.mjs
 RUN cd /usr/local/lib/codefactory-preview \
     && npm init -y >/dev/null \
     && npm install --no-audit --no-fund --loglevel=error "playwright-core@${PLAYWRIGHT_CORE_VERSION}" \
+    && npm cache clean --force \
     && printf '#!/bin/sh\nexec node /usr/local/lib/codefactory-preview/cf-preview.mjs "$@"\n' > /usr/local/bin/cf-preview \
     && chmod 0755 /usr/local/bin/cf-preview \
     && command -v chromium
@@ -76,13 +78,20 @@ RUN printf '#!/bin/sh\nexec node /usr/local/lib/codefactory-live/cf-live.mjs "$@
     && chmod 0755 /usr/local/bin/cf-live
 EXPOSE 9000
 
+# The Codex CLI, for native profiles (engine: native, D-42): Codex is then the agent, with its own tools. It is never
+# signed in here: a task copies the login in for its run and removes it again (codefactory.agent.native).
+RUN npm install -g --no-audit --no-fund --loglevel=error "@openai/codex@${CODEX_VERSION}" \
+    && codex --version \
+    && npm cache clean --force
+
 # Read by `cf doctor` to compare the image with the installed SDK without starting a container.
 LABEL org.opencontainers.image.title="codefactory-sandbox" \
       org.opencontainers.image.description="Code Factory sandbox: beats agent-server plus coding toolchains" \
       org.opencontainers.image.version="${AGENT_SERVER_VERSION}" \
       codefactory.agent_server_version="${AGENT_SERVER_VERSION}" \
       codefactory.beats_commit="${BEATS_COMMIT}" \
-      codefactory.package_cache="1"
+      codefactory.package_cache="1" \
+      codefactory.codex_version="${CODEX_VERSION}"
 
 # Back to the base image's non-root user. The entrypoint (tini + agent-server) is inherited unchanged.
 USER openhands

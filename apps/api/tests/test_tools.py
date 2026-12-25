@@ -144,6 +144,7 @@ async def test_create_task_stores_a_github_task_and_returns_a_queued_card(
         "title": "Add a dark mode toggle to the settings page",
         "status": "queued",
         "detail": "Waiting for a free worker.",
+        "agent": "default",  # the coding agent (profile) it runs on, by its label
     }
     assert response["data"]["task_id"] == task_id
     assert "is queued" in response["summary"] and task_id not in response["summary"]  # shown on the card: plain words
@@ -358,6 +359,7 @@ async def test_failed_card_shows_the_error_message(superfill: Superfill, store: 
         "title": "Add a dark mode toggle to the settings page",
         "status": "failed",
         "detail": "npm test failed after the change.",
+        "agent": "default",  # the coding agent (profile) it runs on, by its label
     }
     assert response["data"]["error"] == {"code": "checks_failed", "message": "npm test failed after the change."}
 
@@ -402,6 +404,7 @@ async def test_cancel_a_running_task_asks_the_worker(superfill: Superfill, store
         "title": "Add a dark mode toggle to the settings page",
         "status": "running",
         "detail": "Cancelling…",
+        "agent": "default",  # the coding agent (profile) it runs on, by its label
     }
     record = await store.get_task(task_id)
     assert record is not None and record.cancel_requested

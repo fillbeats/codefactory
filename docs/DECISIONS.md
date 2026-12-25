@@ -671,9 +671,10 @@ settings need no Superfill change.
 - **Applied to new tasks.** `create_task`, `explain_code` and `run_app` get the user's profile and limits
   (`LimitOverrides` budget and time). In `create_task` the user's approval, delivery and checks replace the built-in
   defaults; Superfill sends every default, so a value counts as the model's own choice only when it differs from the
-  default (`require_approval: false`, `deliver: branch`, non-empty checks), and then it wins. `resume_task` keeps the
-  original profile but takes the user's current budget and time: raising the budget is how a task that ran out of
-  budget gets enough to finish. The worker records a live app already expired when the user turned live apps off,
+  default (`require_approval: false`, `deliver: branch`, non-empty checks), and then it wins. `resume_task` takes the
+  user's current profile, budget and time: raising the budget is how a task that ran out of budget gets enough to
+  finish, and switching the model is how it goes on with another one. (It first kept the original profile; a user who
+  switched from Claude to Codex saw the resume still run on Claude. The saved work is a patch any model can continue.) The worker records a live app already expired when the user turned live apps off,
   and uses their idle time; the gateway extends by their idle time too.
 
 Tests: core (fields from a profiles folder, every check, changes and resets, stale values fall back, live choice);
@@ -701,3 +702,132 @@ more than two builds at once. Changed:
 - **A faster model to choose.** `claude-acp-fast` (Sonnet) next to `claude-acp` (Opus), chosen in the user's settings.
   `CF_USER_PROFILES` limits the choice to models the deployment can run (a Vizhi or OpenCode profile without its
   service would fail every task).
+
+## D-40. Codex CLI and Antigravity CLI as models over ACP (2026-12-25)
+
+**Context.** Users have a ChatGPT plan or a Google account as well as Claude, and wanted to pick Codex or Antigravity
+for their tasks on Superfill's plugin page.
+
+**Decision.** The ACP model bridge (D-19) takes two more agents, each on its own port and profile:
+
+- `codex-acp` (port 8793, `CF_CODEX_BRIDGE_URL`): codex-acp (`@agentclientprotocol/codex-acp`), signed in with the
+  user's `codex login`. It runs in a Codex home of the bridge's own (`CF_ACP_CODEX_HOME`, default
+  `~/.cache/codefactory/acp-codex-home`) that links only the user's `auth.json`, so none of their AGENTS.md, MCP
+  servers, skills, plugins or history come in. `CODEX_CONFIG` turns off every feature that brings a tool (shell,
+  unified exec, image view and generation, browser and computer use, subagents, goals, apps, plugins, hooks, web
+  search); the read-only mode makes what is left (`apply_patch`) ask for a permission the bridge refuses. Sessions are
+  ephemeral.
+- `antigravity-acp` (port 8794, `CF_ANTIGRAVITY_BRIDGE_URL`): `agy acp`, signed in with `agy login`, started with an
+  app-data folder of its own (`~/.gemini/cf-acpmodel`) and no default customizations. Its default mode asks before
+  every command, edit and read outside the (empty) working folder; the bridge refuses.
+
+Both take the system prompt appended to their own (`systemPrompt` mode `append`, the only mode they accept) and the
+model by session config option; `name[effort]` also sets the reasoning effort. Profiles write the model `acp-<name>`
+(`acp-gpt-6-luna`, `acp-gemini-helium`): the bridge drops the prefix, and the OpenHands SDK, which sends any
+`gpt-6*` model to the Responses API, sees no model family it knows. Neither reports a cost ($0, the plan's own limits
+apply), so the budget never stops these tasks; iterations and time do.
+
+Profiles have an optional `label` (contracts, additive), shown as the profile's name on the plugin page.
+
+**What the first runs showed, and what changed.**
+- Codex's model uses only its own function tools: to the bare protocol it answered "the terminal tool isn't
+  available". The session's instructions now say plainly that the listed tools are harness tools called by writing
+  text (`HARNESS_TOOLS_NOTE`, also at the end of a Codex session's first prompt), and for Codex and Antigravity a plain
+  reply that says a listed tool is unavailable is asked again with the call written out. Five single-step runs: four
+  made the call; one still answered in plain text after two corrections. Codex is less reliable on this protocol than
+  Claude or Gemini; giving it the harness tools as MCP tools (native function calls) is the follow-up.
+- An agent that starts a tool of its own is no longer a 502: its tool is cancelled before it runs, and the bridge asks
+  for the call as text (a correction); only an agent that keeps doing it fails the request.
+- Adding `label` to profiles made the running worker (older code) refuse every profile ("label: Extra inputs are not
+  permitted") until it was restarted: profiles and the code that reads them change together; restart the worker and
+  API when a profile field is added.
+
+
+## D-41. A pull request's base branch comes with its clone, and a merge is delivered as a merge commit (2026-12-25)
+
+Both "resolve the merge conflicts of PR #6" tasks failed in under a minute. Continuing on a pull request's branch,
+`GitHubRepoSource` cloned only that branch (`--single-branch --depth 50`), and the agent has no access to GitHub, so
+the base branch it had to merge was not there and could not be fetched. The work was then rebuilt from scratch on
+`main` instead ($4.64, 13 minutes). Two more faults sat behind it: `commit_change` starts with `git reset --soft`, which
+git refuses in the middle of a merge (the agent leaves its merge staged, uncommitted, as told), and delivery always
+made one single-parent commit, so even a working merge would have reached GitHub squashed, which does not resolve a
+pull request's conflicts (GitHub still merges from the old merge base).
+
+- Continuing on a work branch, the clone also fetches the base branch (the default branch when none is named) as
+  `origin/<base>`, while the token is still in the sandbox, and deepens both until they share a merge base
+  (`--deepen=500`, then `--unshallow`). A base that cannot be fetched (deleted) is logged and the task runs without it.
+  `RepoBaseline` gained `base_branch` and `base_tip`; the agent's note says how to merge it and not to commit.
+- `commit_change` forgets an unfinished merge before its soft reset. When the agent merged `base_tip` (left staged,
+  or committed), `merged_parent` finds it and the commit is a merge commit with `base_tip` as its second parent.
+- `bundle_change` leaves the second parent out of the bundle (a prerequisite, already on GitHub). `push_bundle` reads
+  the bundle's prerequisites, fetches the merged commit too (at most one besides the base), accepts at most two
+  parents, and keeps the second parent when it replays the change onto a branch that moved.
+- No contract change: `DeliveryResult` is the same, and `base_sha` is still the commit's first parent.
+
+## D-42. Native CLI agents: the Codex CLI as the whole agent, signed in with the server's CLI login (2026-12-25)
+
+Through the Beats SDK (D-40) a CLI is only the model: it must write each tool call as text in our format. Claude does;
+Codex often did not ("the terminal tool isn't available"), took no screenshots, and once answered a run_app task with
+no tool call at all. A profile can now say `engine: native`: the CLI is then the agent, with its own tools, inside
+the task's sandbox. Beats stays the default engine; Codex gets a native profile (`codex-native`), Claude stays on Beats
+until a native Claude passes the coding evals, Gemini/Antigravity come next.
+
+The CLI must run in the sandbox: probed over ACP with the client's `fs`/`terminal` capabilities offered, Claude Code,
+codex-acp and agy all ran their tools themselves, on the machine they ran on (this one). So the login goes in, which
+the user chose over API keys (every user already has the login). What protects it (`codefactory.agent.native`):
+
+- Only `auth.json`, never the CLI's history, config, memories or skills; and with an empty refresh token: the copy
+  cannot renew the login, so it can never rotate (and break) the login of this machine, and it lapses with its
+  access token. A login that would lapse before the task could end is refused with a message to renew it.
+- Into a fresh 0700 folder in `/dev/shm` (memory, never the container's disk), after the clone, before anything the
+  agent runs exists; deleted as soon as Codex has started (it keeps the login in memory: verified with a real run).
+  Codex's memory is not readable by the agent's commands (`/proc/<pid>/mem` denied, verified).
+- Codex's config switches off what is linked to the account (apps, plugins, memories, memory import, history).
+- Before the run ends the repository is searched for fragments of the login (a fragment cannot sign in); a change
+  that holds one fails with `native_login_leaked` and is never delivered. Events are scrubbed of the login's values.
+- When the run ends, however it ends, Codex's process group is stopped and the folder removed, and checked to be
+  gone, before `wait` returns: the checks and a live app never run next to it. A failed removal fails the run.
+- Off unless `CF_NATIVE_LOGINS=true`; every user of the server then uses the server's login (per-user logins are a
+  follow-up). In `allowlist` network mode the CLI's hosts are added for native profiles. No model proxy grant.
+
+Verified end to end: a real Codex run in a real sandbox changed a site to gold & white in 62 s, using cf-live and
+cf-preview itself (screenshots on the result); afterwards `/dev/shm` was empty, no Codex process was left, and no
+fragment of either token was anywhere in the container or the run's artifacts. Codex reports no cost: the budget never
+stops a native run; the step limit (Codex's commands and file changes) and the time limit do.
+
+## D-43. What running the factory for a day showed, fixed (2026-12-25)
+
+Fixes for what a day of real tasks (UcsCrm phases, the Swarna app, Superfill chat) showed. Each comes with a test.
+
+- **Context compaction (claude-acp).** Phases grew to 180–205k tokens and every step re-read all of it: half of the
+  day's model cost ($32 of $64), and 2 of 9 phases stopped at the $5 budget. Claude Code compacted on its own only near
+  its limit (twice all day). The bridge now sends `/compact` to a Claude session whose context passed
+  `--compact-at` (110k), in the background while the agent's command runs; the next step waits for it and continues
+  the same, now small, session (verified over ACP: 60,525 → 983 tokens). Its cost is counted with the next reply, so
+  the task's budget sees it. A failed compaction starts a new session with the whole history.
+- **Chat turns continue their session.** 81 of 109 Superfill chat calls replayed the whole conversation into a new
+  session (about $9 of cache writes that day, a few seconds a reply): Superfill rebuilds each turn from what it stored,
+  with a new system message (date, recalled memories), no tool messages, and a turn's text as one assistant message.
+  When the exact match misses, the bridge now matches on the conversation alone (user messages and each turn's joined
+  assistant text) and sends the session the new message, after a note with the system message's new lines (a change
+  over 8,000 characters starts a new session instead).
+- **Failed and hung replies.** Three replies hung about 3 minutes each and failed with a bare `acp_error` (10 minutes
+  of a phase). The reason is now logged; a reply that streams nothing for 120 s is given up (`model_stalled`); a failed
+  or stalled reply is asked once more in a fresh session with the whole history before the agent's step fails.
+- **Codex through Beats.** More ways of saying "the tools are not available" are caught ("this session does not expose
+  the terminal…", "in a session where those tools are available", "no terminal access") and corrected.
+- **Native CLIs.** Each Codex command was counted twice (the command and its `exec` wrapper): a live run stopped after
+  12 of its 25 steps. Counted once now, and the wrapper is not shown. Native CLIs get their own step limits
+  (`native_answer_max_iterations` 60, `native_change_max_iterations` 200): they work in many small commands. The worker
+  built its own beats engine, so native tasks went to the beats agent, which sent the CLI's model name to the model
+  gateway; every runner now uses `build_engine`, and the beats engine refuses a native profile.
+- **Screenshots.** When the agent leaves an app running (cf-live) but took no screenshots, Code Factory takes them
+  (`cf-preview … --name app`), so the card shows the result.
+- **Which model did what.** Superfill's badge reads "chat · <model>", and a task card names its coding agent by the
+  plugin page's label (`TaskCard.agent`, additive).
+- **Expo.** Agents passed `--host 0.0.0.0` to Expo, which takes only lan, tunnel or localhost; the task and run_app
+  prompts now give the Expo web command for cf-live.
+- **Small ones.** pnpm 12 ignores `npm_config_store_dir` (the per-user pnpm cache never worked, and npm warned on every
+  run): `pnpm_config_store_dir`. The reaper's sweep failed whole on a 404 (a container removed while listing):
+  listing ignores removed containers, and each step runs on its own. The image no longer keeps npm's download cache
+  (210 MB). Worker slots 3 (8 GB of Docker memory holds 3 tasks with builds).

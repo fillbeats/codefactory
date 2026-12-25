@@ -9,6 +9,7 @@
 # skills, plugins, project config or Claude Code files; the model only writes text. Cost is what OpenCode reports
 # ($0 for free models).
 name: opencode-acp
+label: Big Pickle (free) · OpenCode
 model:
   model: opencode/big-pickle
   base_url_env: CF_OPENCODE_BRIDGE_URL

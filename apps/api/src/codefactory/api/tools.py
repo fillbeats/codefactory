@@ -47,6 +47,7 @@ from codefactory.contracts.tools import (
     SaveSettingsInput,
     SettingsField,
     SettingsForm,
+    TaskCard,
     TaskRefInput,
     ToolFailure,
     ToolRequest,
@@ -154,11 +155,24 @@ class ToolContext:
         text = summary or cards.summary(record, git_url=self.git_url)
         if live is not None:
             text += f" The app is running live at {live.url} (it stops after a while unused)."
+        card = cards.card(record, git_url=self.git_url, live=live)
+        label = self.agent_label(record.spec.profile)
+        if isinstance(card, TaskCard) and label:
+            card = card.model_copy(update={"agent": label})
         return ToolSuccess(
             data=cards.task_data(record, git_url=self.git_url, live=live),
             summary=cards.clip(text, 2000),
-            card=cards.card(record, git_url=self.git_url, live=live),
+            card=card,
         )
+
+    def agent_label(self, profile: str) -> str | None:
+        """What the plugin page calls a profile (its label), for the task card; None without per-user settings."""
+        if self.settings is None:
+            return None
+        try:
+            return user_settings.profile_facts(self.settings).labels.get(profile, profile)[:100]
+        except Exception:
+            return profile
 
     async def own_task(self, task_id: str, user_id: str) -> TaskRecord | None:
         record = await self.store.get_task(task_id)
@@ -254,6 +268,9 @@ Find out how it runs (README, package.json scripts, the folder it lives in), ins
 with `cf-live` so it keeps running after you finish. Prefer a development server or a local production start as the
 README describes. If it needs settings that are not in the repository (API keys, a database URL), give it safe local
 values only in the command's environment, never in files, and say which parts will not work without the real ones.
+Use cf-live's form `cf-live <port> --cwd <folder> -- <start command>`; the app may listen on localhost. An Expo app
+runs on the web with `cf-live 8081 --cwd <folder> -- npx expo start --web --port 8081` (Expo's `--host` takes only
+lan, tunnel or localhost, never an address such as 0.0.0.0; leave it out).
 Check it with `cf-preview` and fix how you start it until the main page loads.
 
 Your final message is for the user: what is running, what to open first (pages, demo logins from the README), and
@@ -434,12 +451,14 @@ async def resume_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         if record.spec.resume_from == previous.id and not record.status.is_terminal:
             return ctx.success(record)
     saved = cards.saved_work(previous)
-    # The same profile as before, but the user's budget and time as they are now: raising the budget on the plugin
-    # page is how a task that ran out of budget gets enough to finish.
-    _, limits = await ctx.task_options(request.user.id)
+    # The user's profile, budget and time as they are now: raising the budget on the plugin page is how a task that
+    # ran out of budget gets enough to finish, and switching the model there is how it goes on with another model
+    # (the saved work is a patch, which any model can continue from). Without per-user settings: the same profile.
+    profile, limits = await ctx.task_options(request.user.id)
     spec = previous.spec.model_copy(
         update={
             "id": new_id(),
+            "profile": profile if ctx.settings is not None else previous.spec.profile,
             # The connection used now, never the old one; the rest of the request is the same.
             "repo": repo.model_copy(update={"user_id": request.user.id, "connection_id": request.connection_id}),
             "resume_from": previous.id if saved else None,

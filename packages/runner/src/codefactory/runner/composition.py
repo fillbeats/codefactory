@@ -8,8 +8,10 @@ model proxy. Tests pass their own ``sandboxes``, ``repo_sources`` and ``model_ac
 
 from __future__ import annotations
 
+from pathlib import Path
 from urllib.parse import urlsplit
 
+from codefactory.agent import AgentEngine
 from codefactory.core import Settings
 from codefactory.modelproxy import ModelProxy
 from codefactory.repo import RepoSources, SuperfillBroker, repo_source_for
@@ -37,8 +39,6 @@ def build_task_runner(
     With ``settings.model_proxy`` and no ``model_access`` given, a ``ModelProxy`` from settings is used: it listens on
     ``model_proxy_bind`` while a task holds a grant (a long-running worker passes one it started itself).
     """
-    from codefactory.agent.openhands_engine import OpenHandsEngine  # loads the SDK only when a runner is built
-
     if model_access is None and settings.model_proxy:
         model_access = ModelProxy.from_settings(settings)
     if sandboxes is None:
@@ -51,7 +51,7 @@ def build_task_runner(
         sinks.insert(0, ConsoleSink())
     return TaskRunner(
         sandboxes=sandboxes,
-        engine=OpenHandsEngine(allow_version_mismatch=settings.allow_version_mismatch),
+        engine=build_engine(settings),
         repo_sources=repo_sources,
         profiles=ProfileStore(settings.profiles_dir),
         sinks=sinks,
@@ -60,6 +60,22 @@ def build_task_runner(
         owner=owner,
         keep_sandbox=keep_sandbox,
         model_access=model_access,
+    )
+
+
+def build_engine(settings: Settings) -> AgentEngine:
+    """The agent engine every runner uses (``cf run``, ``cf eval`` and the worker): each profile goes to the engine
+    it names, Code Factory's beats agent or a native CLI (D-42). Loads the SDK."""
+    from codefactory.agent.native import HostCliLogins
+    from codefactory.agent.native_engine import NativeEngine, ProfileEngines
+    from codefactory.agent.openhands_engine import OpenHandsEngine
+
+    return ProfileEngines(
+        beats=OpenHandsEngine(allow_version_mismatch=settings.allow_version_mismatch),
+        native=NativeEngine(
+            enabled=settings.native_logins,
+            logins=HostCliLogins(codex_home=Path(settings.codex_home) if settings.codex_home else None),
+        ),
     )
 
 

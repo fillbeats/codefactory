@@ -144,6 +144,11 @@ class OpenHandsEngine:
         workdir: str,
         model_endpoint: ModelEndpoint | None = None,
     ) -> OpenedAgent:
+        if profile.engine != "beats":
+            # A native profile's model is the CLI's own (D-42): never send it to a model gateway.
+            raise ConfigError(
+                "wrong_engine", f"Profile {profile.name!r} runs a native CLI; it cannot run on the beats agent."
+            )
         # With a model endpoint (the model proxy, step 5) the profile's key is never read here or sent to the sandbox.
         base_url = None if model_endpoint else lookup_env(profile.model.base_url_env)
         api_key = None if model_endpoint else lookup_secret(profile.model.api_key_env)

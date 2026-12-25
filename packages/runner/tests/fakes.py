@@ -76,9 +76,10 @@ class FakeRepoSource:
     With ``branch`` it behaves like a clone (the baseline knows its branch), as ``GitHubRepoSource`` does.
     """
 
-    def __init__(self, files: Mapping[str, str], *, branch: str | None = None) -> None:
+    def __init__(self, files: Mapping[str, str], *, branch: str | None = None, base_branch: str | None = None) -> None:
         self.files = files
         self.branch = branch
+        self.base_branch = base_branch
 
     async def materialize(self, target: SandboxFiles, *, workdir: str) -> RepoBaseline:
         for rel, text in self.files.items():
@@ -89,11 +90,31 @@ class FakeRepoSource:
             "-m 'codefactory: baseline' --no-verify && git rev-parse HEAD"
         )
         assert r.exit_code == 0, r.stderr
+        if self.base_branch is None:
+            return RepoBaseline(
+                workdir=workdir,
+                baseline_sha=r.stdout.strip().splitlines()[-1],
+                had_git=self.branch is not None,
+                branch=self.branch,
+            )
+        # A pull request's branch and the base it merges into, as GitHubRepoSource fetches it: both grew from the
+        # fixture commit; the base added BASE.md, the branch (the baseline) added PR.md.
+        c = "git -c user.name=cf -c user.email=cf@localhost"
+        r = await target.execute(
+            f"git switch -q -c cf-base && echo base > BASE.md && git add -A && {c} commit -q -m base --no-verify && "
+            f"git update-ref refs/remotes/origin/{self.base_branch} HEAD && git switch -q {self.branch} && "
+            f"git branch -q -D cf-base && echo pr > PR.md && git add -A && {c} commit -q -m pr --no-verify && "
+            f"git rev-parse HEAD refs/remotes/origin/{self.base_branch}"
+        )
+        assert r.exit_code == 0, r.stderr
+        head, tip = r.stdout.split()[-2:]
         return RepoBaseline(
             workdir=workdir,
-            baseline_sha=r.stdout.strip().splitlines()[-1],
-            had_git=self.branch is not None,
+            baseline_sha=head,
+            had_git=True,
             branch=self.branch,
+            base_branch=self.base_branch,
+            base_tip=tip,
         )
 
 
@@ -149,6 +170,7 @@ def make_rig(
     branch: str | None = None,
     settings: Settings | None = None,
     keep_live: bool = False,
+    base_branch: str | None = None,
 ) -> Rig:
     profiles = tmp_path / "profiles"
     profiles.mkdir(exist_ok=True)
@@ -164,7 +186,7 @@ def make_rig(
     )
 
     def repo_factory(spec: RepoSourceSpec) -> FakeRepoSource:
-        return FakeRepoSource(files, branch=branch)
+        return FakeRepoSource(files, branch=branch, base_branch=base_branch)
 
     artifacts = LocalArtifactStore(tmp_path / "runs")
     runner = TaskRunner(

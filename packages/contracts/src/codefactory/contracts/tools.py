@@ -121,6 +121,12 @@ class TaskCard(_Out):
         description="What the user can do from the card itself (1.8.0): approve a task waiting for approval.",
     )
     live: LiveCard | None = Field(default=None, description="The running app, while it is live (1.9.0).")
+    agent: str | None = Field(
+        default=None,
+        max_length=100,
+        description="The coding agent the task runs on: its profile's label (the plugin page's name for it), so the "
+        "user can tell it from the chat assistant's model.",
+    )
 
     @model_serializer(mode="wrap")
     def _without_empty_lists(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:

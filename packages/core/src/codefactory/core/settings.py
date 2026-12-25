@@ -59,6 +59,16 @@ class Settings(BaseSettings):
         description="Step limit for questions about the code (explain_code); lower than a coding task's. At the "
         "limit the agent is told to answer with what it has read.",
     )
+    native_answer_max_iterations: int = Field(
+        default=60,
+        ge=3,
+        le=500,
+        description="Step limit for questions and live runs on a native CLI (D-42): it works in many small commands "
+        "(each counts), and its steps do not re-send a growing history to a paid model.",
+    )
+    native_change_max_iterations: int = Field(
+        default=200, ge=5, le=1000, description="Step limit for coding tasks on a native CLI (a profile's lower wins)."
+    )
     change_max_iterations: int = Field(
         default=80,
         ge=5,
@@ -131,6 +141,15 @@ class Settings(BaseSettings):
             "files.pythonhosted.org",
         ],
         description="Hosts sandboxes may reach in allowlist mode (plus the model proxy).",
+    )
+    native_logins: bool = Field(
+        default=False,
+        description="Let native CLI profiles (engine: native, D-42) run: the CLI login of this machine (the Codex "
+        "CLI's ~/.codex/auth.json) is copied into the task's sandbox for the run, without its refresh token, and "
+        "deleted when the agent stops. Every user of this server then uses this machine's login.",
+    )
+    codex_home: str = Field(
+        default="", description="Where the Codex CLI login is (CODEX_HOME); empty: $CODEX_HOME, else ~/.codex."
     )
     vault_key: SecretStr | None = Field(
         default=None, description="Key that encrypts workspace secrets at rest (Fernet, urlsafe base64, 32 bytes)."

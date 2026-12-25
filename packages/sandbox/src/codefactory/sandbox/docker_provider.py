@@ -50,7 +50,8 @@ LIVE_PORT = "9000/tcp"
 CACHE_MOUNT = "/opt/cf-cache"
 CACHE_ENV = {
     "npm_config_cache": f"{CACHE_MOUNT}/npm",
-    "npm_config_store_dir": f"{CACHE_MOUNT}/pnpm",
+    # pnpm 12 reads only its own prefix (npm_config_store_dir was ignored by pnpm and made npm warn on every run).
+    "pnpm_config_store_dir": f"{CACHE_MOUNT}/pnpm",
     "YARN_CACHE_FOLDER": f"{CACHE_MOUNT}/yarn",
     "PIP_CACHE_DIR": f"{CACHE_MOUNT}/pip",
 }
@@ -501,7 +502,9 @@ class DockerSandboxProvider:
             filters.append(f"{LABEL_OWNER}={owner}")
 
         def query() -> list[SandboxInfo]:
-            containers = self._docker().containers.list(all=True, filters={"label": filters})
+            # ignore_removed: a container removed between the listing and its inspection (a live app being stopped)
+            # made the whole list fail with 404, and with it the reaper's sweep.
+            containers = self._docker().containers.list(all=True, filters={"label": filters}, ignore_removed=True)
             return [info_from_attrs(container.attrs) for container in containers]
 
         infos = await self._run(query, doing="list sandboxes")

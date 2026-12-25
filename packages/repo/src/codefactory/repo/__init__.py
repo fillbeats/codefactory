@@ -14,6 +14,7 @@ from codefactory.repo.delivery import (
     commit_change,
     default_branch,
     default_commit_message,
+    merged_parent,
     push_bundle,
 )
 from codefactory.repo.github import GitHubRepoSource, RepoSources
@@ -41,6 +42,7 @@ __all__ = [
     "commit_change",
     "default_branch",
     "default_commit_message",
+    "merged_parent",
     "push_bundle",
     "record_baseline",
     "repo_source_for",

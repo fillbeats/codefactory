@@ -148,3 +148,15 @@ def test_the_operator_limits_which_profiles_users_may_choose(settings: Settings)
     only_fast = settings.model_copy(update={"user_profiles": ["fast"]})
     assert profile_facts(only_fast).names == ("fast",)
     assert profile_facts(only_fast).default == "fast"  # the default must be one the user may choose
+
+
+def test_the_profile_choice_shows_each_profiles_label(settings: Settings) -> None:
+    (settings.profiles_dir / "codex-acp.yaml").write_text(
+        "name: codex-acp\nlabel: GPT-6 Luna · Codex CLI\nmodel:\n  model: acp-gpt-6-luna\n"
+        "  base_url_env: CF_X_URL\n  api_key_env: CF_X_KEY\n"
+    )
+    facts = profile_facts(settings)
+    field = next(f for f in settings_fields(settings, facts) if f.key == "profile")
+    labels = {o.value: o.label for o in field.options}
+    assert labels["codex-acp"] == "GPT-6 Luna · Codex CLI"
+    assert labels["claude-acp"] == "claude-acp"  # no label: the name

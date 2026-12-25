@@ -62,6 +62,8 @@ while True:
         text: str = params["prompt"][0]["text"]
         if "CRASH" in text:
             sys.exit(3)
+        if "HANG" in text:
+            continue  # never answers this prompt (and streams nothing)
         if "ASK_PERMISSION" in text:
             next_id += 1
             send(

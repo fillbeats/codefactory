@@ -68,11 +68,19 @@ class Reaper:
 
     async def sweep(self) -> SweepReport:
         report = SweepReport()
-        await self._live_apps(report)
-        await self._sandboxes_past_expiry(report)
-        await self._orphaned_jobs(report)
-        await self._stale_approvals(report)
-        await self._finished_bundles(report)
+        # Each step on its own: one that fails (Docker hiccups, say) no longer skips the others for this sweep.
+        steps = (
+            self._live_apps,
+            self._sandboxes_past_expiry,
+            self._orphaned_jobs,
+            self._stale_approvals,
+            self._finished_bundles,
+        )
+        for step in steps:
+            try:
+                await step(report)
+            except Exception:
+                log.exception("reaper_step_failed", step=step.__name__)
         if (
             report.sandboxes_destroyed
             or report.jobs_requeued

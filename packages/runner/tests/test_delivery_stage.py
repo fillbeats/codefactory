@@ -137,6 +137,49 @@ async def test_work_continues_on_an_existing_branch(tmp_path: Path) -> None:
     assert continuing_note("feature/pr") in rig.engine.sessions[0].prompts[0]
 
 
+async def merge_the_base(ws: AgentWorkspace) -> None:
+    """What the agent does to resolve a pull request's conflicts: merge the base and leave it staged."""
+    merged = await ws.execute("git merge --no-commit origin/main")
+    assert merged.exit_code == 0, merged.stderr
+
+
+async def test_a_merge_of_the_base_branch_is_delivered_as_a_merge_commit(tmp_path: Path) -> None:
+    """The pull request's base was fetched with it: the agent is told how to merge it, and its merge (left staged,
+    MERGE_HEAD set) becomes a merge commit whose second parent is the base. Before, git refused the commit step's
+    soft reset in the middle of a merge, and the base was not in the clone at all."""
+    rig = make_rig(tmp_path, Script(act=merge_the_base), branch="feature/pr", base_branch="main")
+    repo = GitHubRepoSource(
+        repository="acme/web", user_id="u-1", connection_id="c-1", base_branch="main", work_branch="feature/pr"
+    )
+    spec = gh_spec(repo=repo, checks=["test -f BASE.md"], delivery=Delivery(mode="branch", branch="feature/pr"))
+    result = await rig.runner.run(spec)
+
+    assert result.status is TaskStatus.succeeded, result.error
+    d = result.delivery
+    assert d is not None and d.updates_existing
+    project = rig.local()
+    base_tip = git(project, "rev-parse", "refs/remotes/origin/main")
+    assert git(project, "rev-list", "--parents", "-n", "1", d.commit_sha).split()[1:] == [d.base_sha, base_tip]
+    assert set(git(project, "ls-tree", "--name-only", d.commit_sha).splitlines()) >= {"BASE.md", "PR.md"}
+    prompt = rig.engine.sessions[0].prompts[0]
+    assert continuing_note("feature/pr", "main") in prompt and "git merge --no-commit origin/main" in prompt
+    bundle = rig.artifacts_root / spec.id / "delivery.bundle"
+    header = bundle.read_bytes().split(b"\n\n", 1)[0].decode()
+    assert f"-{d.base_sha}" in header and f"-{base_tip}" in header, "the base branch is a prerequisite, not sent"
+
+
+async def test_without_a_merge_the_commit_has_one_parent(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), branch="feature/pr", base_branch="main")
+    repo = GitHubRepoSource(
+        repository="acme/web", user_id="u-1", connection_id="c-1", base_branch="main", work_branch="feature/pr"
+    )
+    result = await rig.runner.run(gh_spec(repo=repo, delivery=Delivery(mode="branch", branch="feature/pr")))
+    assert result.status is TaskStatus.succeeded, result.error
+    d = result.delivery
+    assert d is not None
+    assert git(rig.local(), "rev-list", "--parents", "-n", "1", d.commit_sha).split()[1:] == [d.base_sha]
+
+
 async def test_a_new_branch_is_not_marked_as_existing(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(act=write_hello), branch="main")
     repo = GitHubRepoSource(repository="acme/web", user_id="u-1", connection_id="c-1", work_branch="feature/new")

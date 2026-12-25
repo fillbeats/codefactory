@@ -457,7 +457,8 @@ async def test_a_users_package_cache_is_mounted_and_used_by_the_package_managers
     assert kwargs["volumes"] == {"cf-cache-0123456789abcdef": {"bind": "/opt/cf-cache", "mode": "rw"}}
     env = kwargs["environment"]
     assert env["npm_config_cache"] == "/opt/cf-cache/npm" and env["PIP_CACHE_DIR"] == "/opt/cf-cache/pip"
-    assert env["YARN_CACHE_FOLDER"] == "/opt/cf-cache/yarn" and env["npm_config_store_dir"] == "/opt/cf-cache/pnpm"
+    assert env["YARN_CACHE_FOLDER"] == "/opt/cf-cache/yarn" and env["pnpm_config_store_dir"] == "/opt/cf-cache/pnpm"
+    assert "npm_config_store_dir" not in env, "pnpm ignores it and npm warns about it"
     volume = client.volumes.get("cf-cache-0123456789abcdef")
     assert volume.attrs["Labels"] == {"codefactory.managed": "true", "codefactory.component": "package-cache"}
     # The next task of the same user reuses it.

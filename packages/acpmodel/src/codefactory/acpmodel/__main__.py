@@ -21,7 +21,7 @@ from pathlib import Path
 import uvicorn
 
 from codefactory.acpmodel.app import create_app
-from codefactory.acpmodel.bridge import Bridge
+from codefactory.acpmodel.bridge import COMPACT_AT_TOKENS, Bridge
 from codefactory.acpmodel.client import AcpClient
 
 DEFAULT_AGENT = "npx -y @agentclientprotocol/claude-agent-acp@0.119.0"
@@ -35,6 +35,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--key-env", default="CF_ACP_BRIDGE_KEY", help="environment variable holding the bearer key")
     parser.add_argument("--max-sessions", type=int, default=32)
     parser.add_argument("--timeout", type=float, default=900.0, help="seconds per model reply")
+    parser.add_argument(
+        "--compact-at",
+        type=int,
+        default=COMPACT_AT_TOKENS,
+        help="compact a Claude session past this many tokens (0: never)",
+    )
     parser.add_argument("--transcripts", type=Path, default=None, help="write prompts and replies per task (debug)")
     args = parser.parse_args(argv)
 
@@ -43,7 +49,13 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"{args.key_env} is not set: the bridge needs a bearer key.\n")
         return 2
     client = AcpClient(shlex.split(args.agent))
-    bridge = Bridge(client, max_sessions=args.max_sessions, prompt_timeout_s=args.timeout, transcripts=args.transcripts)
+    bridge = Bridge(
+        client,
+        max_sessions=args.max_sessions,
+        prompt_timeout_s=args.timeout,
+        transcripts=args.transcripts,
+        compact_at_tokens=args.compact_at,
+    )
     app = create_app(bridge, api_key=key)
 
     async def serve() -> None:

@@ -39,6 +39,26 @@ async def test_expired_sandboxes_are_destroyed_and_live_ones_kept() -> None:
     assert new.id not in sandboxes.destroyed
 
 
+async def test_a_failing_step_does_not_skip_the_rest_of_the_sweep() -> None:
+    """Docker answered one listing with 404 (a container removed mid-list): the whole sweep failed, so orphaned jobs
+    were not retried that round. Each step now runs on its own."""
+    clock = FakeClock(NOW)
+    store = MemoryTaskStore(clock=clock)
+    await store.create_task(github_spec("t-dead"), owner="u1", title="t")
+    sandboxes = FakeSandboxProvider(clock=clock)
+
+    async def broken_list(*, owner: str | None = None) -> list[object]:
+        raise RuntimeError("404 Client Error: Not Found")
+
+    sandboxes.list = broken_list  # type: ignore[method-assign]
+    job = await store.claim_job(worker_id="gone", lease_s=30, per_user_running=1)
+    assert job is not None
+    await store.update_task("t-dead", status=TaskStatus.running_agent)
+    clock.advance(60)
+    report = await reaper(store, clock, sandboxes).sweep()
+    assert report.jobs_requeued == ["t-dead"]
+
+
 async def test_a_dead_workers_job_is_retried_then_failed() -> None:
     clock = FakeClock(NOW)
     store = MemoryTaskStore(clock=clock)
