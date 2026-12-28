@@ -47,6 +47,8 @@ async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
     numstat = await ws.execute(f"{_GIT} diff --no-renames --numstat {baseline_sha} {tree}", timeout_s=120)
     if numstat.exit_code != 0:
         raise RepoError("diff_failed", "Could not compute the diff.")
+    if numstat.cut:  # the list of files is what the user reviews: never a part of it
+        raise RepoError("change_too_large", "The change touches too many files to review.")
     insertions = deletions = 0
     files: list[str] = []
     for line in numstat.stdout.split("\n"):  # not splitlines: a name may hold a character it splits at

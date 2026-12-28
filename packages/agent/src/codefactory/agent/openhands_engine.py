@@ -27,10 +27,12 @@ from typing import Any
 
 os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")  # the SDK prints a banner on import otherwise
 
+import httpx
 from openhands.sdk import Agent, Conversation
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
+from codefactory.agent.bounded import bound_client, run_command
 from codefactory.agent.llm import build_agent, build_llm
 from codefactory.agent.mapping import agent_reply, finish_message, is_agent_step, map_record, slim_raw
 from codefactory.agent.types import AgentEvent, AgentOutcome, CommandResult, ModelEndpoint, OpenedAgent, OutcomeKind
@@ -160,7 +162,9 @@ class OpenHandsEngine:
             )
         key = sandbox.session_key.get_secret_value()
         try:
-            remote = await asyncio.to_thread(RemoteWorkspace, host=sandbox.url, api_key=key, working_dir=workdir)
+            remote = bound_client(
+                await asyncio.to_thread(RemoteWorkspace, host=sandbox.url, api_key=key, working_dir=workdir)
+            )
             info: dict[str, Any] = await asyncio.to_thread(remote.get_server_info)
         except Exception as e:
             raise AgentError(
@@ -209,9 +213,13 @@ class RemoteAgentWorkspace:
         return self._workdir
 
     async def upload(self, source: Path | bytes, destination: str) -> None:
-        result = await asyncio.to_thread(self._remote.file_upload, source, destination)
+        failed = AgentError("upload_failed", f"Could not copy a file into the sandbox ({destination}).")
+        try:
+            result = await asyncio.to_thread(self._remote.file_upload, source, destination)
+        except httpx.HTTPError as error:
+            raise failed from error
         if not result.success:
-            raise AgentError("upload_failed", f"Could not copy a file into the sandbox ({destination}).")
+            raise failed
 
     async def download(self, path: str) -> bytes:
         def fetch() -> bytes:
@@ -219,24 +227,21 @@ class RemoteAgentWorkspace:
             handle, name = tempfile.mkstemp(prefix="cf-download-")
             os.close(handle)
             local = Path(name)
+            failed = AgentError("download_failed", f"Could not copy a file out of the sandbox ({path}).")
             try:
                 result = self._remote.file_download(path, local)
                 if not result.success:
-                    raise AgentError("download_failed", f"Could not copy a file out of the sandbox ({path}).")
+                    raise failed
                 return local.read_bytes()
+            except httpx.HTTPError as error:  # not reachable, or larger than anything we copy out (bounded.py)
+                raise failed from error
             finally:
                 local.unlink(missing_ok=True)
 
         return await asyncio.to_thread(fetch)
 
     async def execute(self, command: str, *, cwd: str | None = None, timeout_s: float = 600) -> CommandResult:
-        r = await asyncio.to_thread(self._remote.execute_command, command, cwd or self._workdir, timeout_s)
-        return CommandResult(
-            exit_code=None if r.timeout_occurred else r.exit_code,
-            stdout=r.stdout,
-            stderr=r.stderr,
-            timed_out=bool(r.timeout_occurred),
-        )
+        return await asyncio.to_thread(run_command, self._remote, command, cwd or self._workdir, timeout_s)
 
 
 @dataclass(slots=True)

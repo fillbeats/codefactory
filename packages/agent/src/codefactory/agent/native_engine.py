@@ -31,11 +31,14 @@ async def remote_workspace(sandbox: SandboxHandle, workdir: str) -> AgentWorkspa
     """The sandbox's agent-server as a workspace (commands and files)."""
     from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
+    from codefactory.agent.bounded import bound_client
     from codefactory.agent.openhands_engine import RemoteAgentWorkspace
 
     key = sandbox.session_key.get_secret_value()
     try:
-        remote = await asyncio.to_thread(RemoteWorkspace, host=sandbox.url, api_key=key, working_dir=workdir)
+        remote = bound_client(
+            await asyncio.to_thread(RemoteWorkspace, host=sandbox.url, api_key=key, working_dir=workdir)
+        )
     except Exception as error:
         raise AgentError(
             "agent_server_unreachable", "Could not reach the agent server in the sandbox.", retryable=True

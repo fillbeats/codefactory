@@ -300,6 +300,10 @@ def _git_env(home: Path, remote: str, token: str) -> dict[str, str]:
         "protocol.ext.allow": "never",
         "http.followRedirects": "false",
         "advice.detachedHead": "false",
+        # The bundle comes from the sandbox. A file of 500 MB of zeros is 0.5 MB in it, and git reads a file whole into
+        # memory unless it is "big": from this size on it streams it (measured: 5 MB of memory instead of 505).
+        "core.bigFileThreshold": "16m",
+        "pack.threads": "1",
     }
     if token:
         basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()

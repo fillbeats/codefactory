@@ -69,6 +69,8 @@ class CommandResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    cut: bool = False
+    """The output was larger than what is kept of it: the middle of ``stdout`` or ``stderr`` is left out."""
 
 
 class AgentWorkspace(Protocol):

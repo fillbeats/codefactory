@@ -22,7 +22,7 @@ from codefactory.repo import (
     merged_parent,
     push_bundle,
 )
-from codefactory.repo.delivery import bundle_prerequisites
+from codefactory.repo.delivery import _git_env, bundle_prerequisites  # pyright: ignore[reportPrivateUsage]
 
 from .fake_files import LocalFiles
 
@@ -380,6 +380,14 @@ async def test_a_protected_branch_says_so(origin: tuple[Path, Path, str], tmp_pa
         )  # fmt: skip
     assert caught.value.code == "branch_protected"
     assert git(root / "acme" / "web.git", "rev-parse", "refs/heads/main") == base
+
+
+def test_the_servers_git_streams_big_files_instead_of_loading_them(tmp_path: Path) -> None:
+    """A 0.5 MB bundle can hold a 500 MB file; git took 505 MB of memory for it, and takes 5 MB with these."""
+    env = _git_env(tmp_path, "https://github.com/", "")
+    config = {env[f"GIT_CONFIG_KEY_{n}"]: env[f"GIT_CONFIG_VALUE_{n}"] for n in range(int(env["GIT_CONFIG_COUNT"]))}
+    assert config["core.bigFileThreshold"] == "16m"
+    assert config["pack.threads"] == "1"
 
 
 async def test_push_rejects_wrong_base_and_missing_bundle(origin: tuple[Path, Path, str], tmp_path: Path) -> None:
