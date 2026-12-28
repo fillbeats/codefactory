@@ -35,6 +35,7 @@ from typing import Any
 import httpx
 import websockets
 from attacks import ATTACKS
+from live_gateway import links_lead_only_to_their_app
 from sqlalchemy import text
 
 from codefactory.api.signing import sign, tool_message
@@ -49,7 +50,17 @@ from codefactory.contracts import (
     TaskSpec,
     TaskStatus,
 )
-from codefactory.contracts.machines import Auth, CancelJob, Events, Finished, Machine, RunJob, auth_message, fingerprint
+from codefactory.contracts.machines import (
+    PROTOCOL_VERSION,
+    Auth,
+    CancelJob,
+    Events,
+    Finished,
+    Machine,
+    RunJob,
+    auth_message,
+    fingerprint,
+)
 from codefactory.core import Settings, new_id
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import MachineConfig
@@ -550,6 +561,27 @@ async def s13_forged_auth_variants(ctx: Ctx) -> str:
     return f"{refused} forged signatures refused"
 
 
+async def s15_other_versions_are_told_what_to_do(ctx: Ctx) -> str:
+    """A machine of another version gets the one line that fixes it; new fields alone do not shut a machine out."""
+    config, key, machine = await ctx.machine()
+    for version in (0, PROTOCOL_VERSION + 1):
+        async with websockets.connect(RAW_WS) as ws:
+            challenge = json.loads(await ws.recv())
+            message = auth_message(server_url=challenge["server_url"], machine_id=machine.id, nonce=challenge["nonce"])
+            auth = Auth(machine_id=machine.id, signature=key.sign(message), role="client", version="e", platform="e")
+            await ws.send(json.dumps(auth.model_dump(mode="json") | {"protocol": version}))
+            answer = json.loads(await asyncio.wait_for(ws.recv(), 10))
+            check(answer.get("type") == "bye", f"protocol {version} was let in")
+            check(f"{config.gateway_url}/install.sh" in answer.get("message", ""), f"no way out given: {answer}")
+    return "protocols 0 and next refused with the install command"
+
+
+async def g1_a_live_link_leads_only_to_its_app(ctx: Ctx) -> str:
+    owner = f"eval-{new_id()[:8]}"
+    ctx.owners.add(owner)
+    return await links_lead_only_to_their_app(ctx.store, await ctx.task(owner, runs_on="nowhere"))
+
+
 # --------------------------------------------------------------------------------------------------------- disrupt
 
 
@@ -701,6 +733,8 @@ SECURITY: list[tuple[str, str, Callable[[Ctx], Awaitable[str]]]] = [
     ("S12", "Command connections are capped", s12_command_connections_are_capped),
     ("S13", "Forged signatures never verify", s13_forged_auth_variants),
     ("S14", "A second copy of a running machine is refused", s14_a_second_copy_is_refused),
+    ("S15", "Other versions are told what to do", s15_other_versions_are_told_what_to_do),
+    ("G1", "A live link leads only to its app", g1_a_live_link_leads_only_to_its_app),
     ("I1", "A hostile task in the machine image", i1_hostile_task_in_the_image),
     ("S11", "A revoked machine is cut off", s11_revoked_machine_is_cut_off),
     ("S7", "Floods are cut off", s7_floods_are_cut_off),

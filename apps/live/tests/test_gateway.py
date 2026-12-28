@@ -214,6 +214,24 @@ async def test_the_app_sees_itself_at_localhost_its_port(live: Live) -> None:
     assert headers["x-forwarded-for"] == "127.0.0.1"
 
 
+async def test_a_visitor_cannot_tell_the_app_who_asks_or_where_it_is_served(live: Live) -> None:
+    forged = {
+        "forwarded": "host=evil.example;proto=https",
+        "x-forwarded-host": "evil.example",
+        "x_forwarded_host": "evil.example",
+        "x-forwarded-proto": "https",
+        "x-forwarded-port": "1",
+        "x-forwarded-prefix": "//evil.example",
+        "x-forwarded-server": "evil.example",
+        "x-real-ip": "10.0.0.1",
+    }
+    async with live.client() as client:
+        got = (await client.get("/echo", headers=forged)).json()
+    assert "evil.example" not in str(got["headers"])
+    ours = sorted((k, v) for k, v in got["headers"] if "forwarded" in k or k == "x-real-ip")
+    assert ours == [("x-forwarded-for", "127.0.0.1"), ("x-forwarded-host", live.host), ("x-forwarded-proto", "http")]
+
+
 async def test_hop_by_hop_headers_never_pass_either_way(live: Live) -> None:
     async with live.client() as client:
         got = (

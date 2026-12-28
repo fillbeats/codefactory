@@ -60,7 +60,16 @@ _HOP_BY_HOP: Final = frozenset(
     }
 )
 # Set by the gateway itself, never taken from the client.
-_REPLACED: Final = frozenset({"host", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"})
+_REPLACED: Final = frozenset({"host", "forwarded", "x-real-ip"})
+
+
+def _names_the_visit(name: str) -> bool:
+    """Headers by which a proxy tells an app who asks and under which address. An app believes them, so the gateway
+    writes its own and passes on none a visitor sent, in either spelling (many apps read ``_`` as ``-``)."""
+    low = name.lower().replace("_", "-")
+    return low in _REPLACED or low.startswith("x-forwarded-")
+
+
 _LOOPBACK_URL = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::(\d+))?(/[^\s]*)?$", re.I)
 # A cookie's Domain attribute (never its name and value, which come first): with it an app could set cookies for every
 # other live app, and for Superfill when both are below one domain. Without it a cookie stays with the app's own host.
@@ -164,12 +173,12 @@ class _Target:
 
 def upstream_headers(headers: list[tuple[str, str]], target: _Target, *, client: str | None) -> list[tuple[str, str]]:
     """The request headers the app gets: hop-by-hop dropped, served at ``localhost:<port>``, forwarded-for added."""
-    dropped = _dropped(headers) | _REPLACED
+    dropped = _dropped(headers)
     out: list[tuple[str, str]] = [("host", target.local_host)]
     public_host = target.public_origin.split("://", 1)[1]
     for name, value in headers:
         low = name.lower()
-        if low in dropped:
+        if low in dropped or _names_the_visit(low):
             continue
         if low == "origin":
             value = target.local_origin if value.rstrip("/") == target.public_origin else value
