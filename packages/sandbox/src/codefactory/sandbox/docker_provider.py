@@ -37,6 +37,7 @@ from codefactory.sandbox.base import (
     SandboxInfo,
 )
 from codefactory.sandbox.connection import connect
+from codefactory.sandbox.firewall import firewall_args
 from codefactory.sandbox.network import LABEL_COMPONENT, SANDBOX_NETWORK, EgressManager, network_url, proxy_env
 
 log = get_logger(__name__)
@@ -64,6 +65,7 @@ NOFILE_LIMIT = 65536
 READY_LOG_LINES = 50
 PROBE_TIMEOUT_S = 2.0
 PORT_POLL_S = 0.1
+FIREWALL_WAIT_S = 60
 # How long Docker may take to show a started container's published port. A deadline, not a count of attempts: on a
 # busy Docker Desktop one inspect took 3 s (harness run 2026-12-24, P4).
 PORT_WAIT_S = 20.0
@@ -322,10 +324,14 @@ class DockerSandboxProvider:
             network=self._egress.network,
         )
 
+        # The allowlist network has no route out but its proxy; an open one is cut off from private addresses (D-45).
+        blocked = spec.network.mode == "open" and spec.network.private == "blocked"
+        firewall = firewall_args(spec.network.private_allow) if blocked else None
+
         abandoned = threading.Event()
         work = asyncio.ensure_future(
             self._run(
-                lambda: self._create_sync(kwargs, abandoned),
+                lambda: self._create_sync(kwargs, abandoned, firewall=firewall),
                 code="sandbox_create_failed",
                 doing="start the sandbox",
             )
@@ -349,7 +355,9 @@ class DockerSandboxProvider:
             expires_at=expires_at,
         )
 
-    def _create_sync(self, kwargs: dict[str, Any], abandoned: threading.Event | None = None) -> tuple[str, str]:
+    def _create_sync(
+        self, kwargs: dict[str, Any], abandoned: threading.Event | None = None, *, firewall: list[str] | None = None
+    ) -> tuple[str, str]:
         client = self._docker()
         image = str(kwargs["image"])
         try:
@@ -367,7 +375,7 @@ class DockerSandboxProvider:
         # miss one while the next container starts fine.
         for attempt in (1, 2):
             try:
-                return self._start_container(client, kwargs, image, abandoned)
+                return self._start_container(client, kwargs, image, abandoned, firewall)
             except _PortNotPublished:
                 if attempt == 2:
                     raise SandboxError(
@@ -378,7 +386,12 @@ class DockerSandboxProvider:
         raise AssertionError("unreachable")
 
     def _start_container(
-        self, client: docker.DockerClient, kwargs: dict[str, Any], image: str, abandoned: threading.Event | None
+        self,
+        client: docker.DockerClient,
+        kwargs: dict[str, Any],
+        image: str,
+        abandoned: threading.Event | None,
+        firewall: list[str] | None = None,
     ) -> tuple[str, str]:
         try:
             container: Container = client.containers.run(**kwargs)
@@ -395,10 +408,48 @@ class DockerSandboxProvider:
         try:
             if abandoned is not None and abandoned.is_set():
                 raise SandboxError("sandbox_create_cancelled", "Sandbox creation was cancelled.")
+            if firewall is not None:
+                self._set_firewall(client, container.id or "", image, firewall)
             return container.id or "", self._read_url(container)
         except BaseException:
             self._remove_sync(container.id or "")
             raise
+
+    @staticmethod
+    def _set_firewall(client: docker.DockerClient, container_id: str, image: str, args: list[str]) -> None:
+        """Cut the sandbox off from private addresses (``firewall.py``), before anything runs in it. Fails closed."""
+        detail = ""
+        helper: Any = None
+        try:
+            helper = client.containers.run(
+                image=image,
+                entrypoint=["sh"],
+                command=args,
+                network_mode=f"container:{container_id}",
+                user="root",
+                cap_drop=["ALL"],
+                cap_add=["NET_ADMIN", "NET_RAW"],
+                security_opt=["no-new-privileges"],
+                labels={LABEL_MANAGED: "true", LABEL_COMPONENT: "firewall"},
+                detach=True,
+            )
+            # The exit code is the answer: what a container printed cannot be read back with every log driver.
+            if int(helper.wait(timeout=FIREWALL_WAIT_S)["StatusCode"]) == 0:
+                return
+            with contextlib.suppress(Exception):
+                detail = helper.logs(tail=5).decode("utf-8", "replace")[-300:]
+        except (docker.errors.DockerException, OSError) as error:
+            detail = type(error).__name__
+        finally:
+            if helper is not None:
+                with contextlib.suppress(docker.errors.DockerException, OSError):
+                    helper.remove(force=True)
+        log.error("sandbox_firewall_failed", sandbox_id=container_id[:12], detail=detail)
+        raise SandboxError(
+            "sandbox_firewall_failed",
+            "The sandbox could not be cut off from this computer's private network, so it was not used. Rebuild the "
+            "sandbox image (sandbox-image/build.sh), or set CF_SANDBOX_PRIVATE_NETWORK=open to run without.",
+        )
 
     @staticmethod
     def _ensure_cache_volume(client: docker.DockerClient, name: str) -> None:

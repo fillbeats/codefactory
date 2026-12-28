@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from codefactory.agent import AgentEngine
 from codefactory.contracts.machines import MachineMode
 from codefactory.core import ConfigError, Settings
+from codefactory.machine.remote import sandbox_side_url
 from codefactory.runner import SandboxProvider
 from codefactory.runner.composition import build_engine
+from codefactory.runner.safety import host_port
 from codefactory.sandbox import DockerSandboxProvider
 from codefactory.sandbox.connection import connect
+from codefactory.sandbox.firewall import firewall_args
 from codefactory.sandbox.process_provider import AgentUser, ProcessSandboxProvider
 
 ISOLATED_ENV = "CODEFACTORY_ISOLATED"
@@ -57,6 +61,26 @@ def agent_user() -> AgentUser | None:
     return AgentUser(uid=entry.pw_uid, gid=entry.pw_gid, home=entry.pw_dir)
 
 
+def block_private_network(uid: int, targets: list[str]) -> None:
+    """In the machine image: the agent's user reaches the internet, not the user's computer or its network (D-45). The
+    rules are for that user only, in this container's network; setting them needs ``--cap-add NET_ADMIN``, which this
+    (root) process has and the agent does not. Refuses to go on without."""
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed script, checked arguments
+            ["/bin/sh", *firewall_args(targets, uid=uid)], capture_output=True, text=True, timeout=60, check=False
+        )
+        ok, detail = done.returncode == 0, done.stderr.strip().splitlines()[-1:] or [""]
+    except (OSError, subprocess.SubprocessError) as error:
+        ok, detail = False, [type(error).__name__]
+    if not ok:
+        raise ConfigError(
+            "private_network_open",
+            "Tasks could reach this computer and its network, so none were started. Add --cap-add NET_ADMIN to docker "
+            "run (codefactory then blocks private addresses for the agent), or pass --allow-private-network to run "
+            f"without that protection. ({detail[0][:200]})",
+        )
+
+
 def in_isolated_container() -> bool:
     return os.environ.get(ISOLATED_ENV) == "1"
 
@@ -97,10 +121,18 @@ class MachineRuntime:
 
 
 def build_runtime(
-    *, mode: MachineMode, sandbox_image: str, runs_dir: Path, sandboxes_dir: Path, native_logins: bool = False
+    *,
+    mode: MachineMode,
+    sandbox_image: str,
+    runs_dir: Path,
+    sandboxes_dir: Path,
+    gateway_url: str,
+    native_logins: bool = False,
+    allow_private_network: bool = False,
 ) -> MachineRuntime:
     """The runner's settings for this machine: its own CLI logins only when the user shares them (--share-cli-logins),
     no live links (the user opens their app on the machine), the open network (the machine's own)."""
+    target = host_port(sandbox_side_url(gateway_url))
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue] - pydantic-settings' constructor option
         sandbox_image=sandbox_image,
@@ -109,6 +141,10 @@ def build_runtime(
         model_proxy=False,
         live_enabled=False,
         sandbox_network="open",
+        # The sandbox reaches the internet, not this computer or its network (D-45): only the gateway, where the
+        # task's model calls go (a public address in production, where this changes nothing).
+        sandbox_private_network="open" if allow_private_network else "blocked",
+        sandbox_private_allow=[target] if target else [],
         package_cache=mode == "docker",
         superfill_url=None,
         internal_service_token=None,
@@ -117,9 +153,12 @@ def build_runtime(
     if mode == "docker":
         sandboxes = DockerSandboxProvider(extra_hosts={"host.docker.internal": "host-gateway"})
     else:
+        user = agent_user()
+        if user is not None and not allow_private_network:
+            block_private_network(user.uid, [target] if target else [])
         server = os.environ.get(AGENT_SERVER_ENV)
         work = Path(os.environ[WORK_DIR_ENV]) if os.environ.get(WORK_DIR_ENV) else sandboxes_dir
-        sandboxes = ProcessSandboxProvider(work, command=[server] if server else None, run_as=agent_user())
+        sandboxes = ProcessSandboxProvider(work, command=[server] if server else None, run_as=user)
     return MachineRuntime(mode=mode, settings=settings, sandboxes=sandboxes, engine=build_engine(settings))
 
 

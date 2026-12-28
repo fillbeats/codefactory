@@ -176,3 +176,25 @@ async def test_a_task_sent_before_the_executor_exists_waits_for_it() -> None:
     slot.set(Executor())  # pyright: ignore[reportArgumentType]
     await asyncio.wait_for(waiting, 5)
     assert received == [TASK]
+
+
+def test_the_agent_does_not_start_when_the_private_network_cannot_be_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without NET_ADMIN the rules cannot be set: refuse, and say what to add (D-45)."""
+    import subprocess
+
+    from codefactory.core import ConfigError
+    from codefactory.machine import runtime
+
+    seen: list[list[str]] = []
+
+    def run(args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(args)
+        return subprocess.CompletedProcess(args, returncode, "", "iptables: Permission denied")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    returncode = 4
+    with pytest.raises(ConfigError, match="--cap-add NET_ADMIN"):
+        runtime.block_private_network(10001, ["gw.internal:443"])
+    returncode = 0
+    runtime.block_private_network(10001, ["gw.internal:443"])
+    assert seen[-1][-2:] == ["10001", "gw.internal:443"]

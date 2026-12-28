@@ -733,7 +733,8 @@ async def live_setup(ctx: Ctx, live: Live) -> str:
         "chown -R 0:0 /k; chmod 700 /k; chmod 600 /k/*"
     )
     _docker("run", "--rm", "-u", "root", "-v", f"{live.volume}:/k", "--entrypoint", "sh", IMAGE, "-c", script)
-    _docker("run", "-d", "--name", live.container, "--memory", "6g", "-v", f"{live.volume}:/var/lib/codefactory",
+    volume = f"{live.volume}:/var/lib/codefactory"
+    _docker("run", "-d", "--cap-add", "NET_ADMIN", "--name", live.container, "--memory", "6g", "-v", volume,
             IMAGE, "up", "--slots", "2")  # fmt: skip
     logs = ""
     for _ in range(60):
@@ -750,13 +751,15 @@ def _pem_args() -> tuple[Any, Any, Any]:
     return serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
 
 
-async def live_task(ctx: Ctx, live: Live, prompt: str, *, answer: bool, checks: list[str] | None = None) -> str:
+async def live_task(
+    ctx: Ctx, live: Live, prompt: str, *, answer: bool, checks: list[str] | None = None, cloud: bool = False
+) -> str:
     spec = TaskSpec(
         id=new_id(),
         prompt=prompt,
         repo=GitHubRepoSource(repository=live.repo, user_id=live.user, connection_id=live.connection),
         profile="claude-acp",
-        runs_on=live.machine_id,
+        runs_on=None if cloud else live.machine_id,
         checks=checks or [],
         limits=LimitOverrides(max_budget_usd=2, max_wall_seconds=900),
         expect="answer" if answer else "changes",
@@ -771,6 +774,16 @@ async def l1_question(ctx: Ctx, live: Live) -> str:
     status = await ctx.until(task_id, TERMINAL, 600)
     check(status == "succeeded", f"ended {status}")
     return "answered"
+
+
+async def l7_question_in_the_cloud(ctx: Ctx, live: Live) -> str:
+    """Code Factory's own worker: its sandboxes are cut off from the private network too, and still work."""
+    task_id = await live_task(ctx, live, "In one sentence: what is in this repository?", answer=True, cloud=True)
+    status = await ctx.until(task_id, TERMINAL, 600)
+    record = await ctx.store.get_task(task_id)
+    why = record.error.message if record is not None and record.error is not None else ""
+    check(status == "succeeded", f"ended {status}: {why}")
+    return "answered by a sandbox on the worker"
 
 
 async def l2_project_with_check(ctx: Ctx, live: Live) -> str:
@@ -829,9 +842,28 @@ async def l5_agent_cannot_reach_the_key(ctx: Ctx, live: Live) -> str:
     return "key, sudo, daemon environment and setuid programs out of reach"
 
 
+async def l6_agent_cannot_reach_this_computer(ctx: Ctx, live: Live) -> str:
+    """The agent's user reaches the internet and the gateway, nothing else on this computer or its network."""
+    probe = (
+        "import socket,urllib.request\n"
+        "def t(h,p):\n"
+        "    try: socket.create_connection((h,p),2).close(); return True\n"
+        "    except OSError: return False\n"
+        "h,g='host.docker.internal','gateway.docker.internal'\n"
+        "print([f'{x}:{p}' for x,p in [(h,3000),(h,8780),(h,8791),('169.254.169.254',80),(g,80)]"
+        " if t(x,p)], t(h,8782), "
+        "urllib.request.urlopen('https://api.github.com/zen',timeout=10).status)"
+    )
+    out = _docker("exec", "-u", "openhands", live.container, "python3", "-c", probe)
+    check(out.strip() == "[] True 200", f"private addresses reached, gateway, internet: {out.strip()}")
+    return "host services, metadata and Docker addresses blocked; gateway and internet open"
+
+
 LIVE: list[tuple[str, str, Callable[[Ctx, Live], Awaitable[str]]]] = [
+    ("L6", "The agent cannot reach this computer", l6_agent_cannot_reach_this_computer),
     ("L5", "The agent user cannot reach the key", l5_agent_cannot_reach_the_key),
     ("L1", "A question on a machine", l1_question),
+    ("L7", "A question on Code Factory's own worker", l7_question_in_the_cloud),
     ("L2", "A project with a check, to approval", l2_project_with_check),
     ("L4", "Cancel mid-task", l4_cancel_mid_task),
     ("L3", "Machine killed mid-task", l3_kill_mid_task),
@@ -883,8 +915,12 @@ async def run(selected: set[str] | None, live_on: bool, disrupt_on: bool) -> lis
             check(live.user and live.connection and live.repo, missing)
             await one("L0", "Live machine container starts", live_setup(ctx, live))
             if outcomes[-1].passed:
-                for sid, title, scenario in LIVE:
-                    if selected is None or sid in selected:
+                wanted = [item for item in LIVE if selected is None or item[0] in selected]
+                # Side by side, except the ones that stop the machine or count its processes.
+                alone = {"L3", "L4"}
+                await asyncio.gather(*(one(s, t, work(ctx, live)) for s, t, work in wanted if s not in alone))
+                for sid, title, scenario in wanted:
+                    if sid in alone:
                         await one(sid, title, scenario(ctx, live))
             if live.machine_id:
                 with contextlib.suppress(Exception):

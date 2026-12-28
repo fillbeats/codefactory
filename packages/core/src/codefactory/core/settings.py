@@ -159,6 +159,16 @@ class Settings(BaseSettings):
     sandbox_network: Literal["open", "allowlist"] = Field(
         default="open", description="open, or allowlist: sandboxes reach only network_allowlist via the egress proxy."
     )
+    sandbox_private_network: Literal["blocked", "open"] = Field(
+        default="blocked",
+        description="Whether sandboxes may reach private addresses: this host, its network, a cloud's metadata service "
+        "(D-45). blocked: only the model endpoint and sandbox_private_allow. Docker sandboxes in open network mode; "
+        "Kubernetes uses NetworkPolicies.",
+    )
+    sandbox_private_allow: list[str] = Field(
+        default_factory=lambda: [],
+        description='host:port pairs on private addresses sandboxes may reach, e.g. ["npm.internal.example:443"].',
+    )
     network_allowlist: list[str] = Field(
         default_factory=lambda: [
             "github.com",

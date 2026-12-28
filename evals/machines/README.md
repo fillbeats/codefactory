@@ -1,0 +1,20 @@
+# Machines harness
+
+Attacks and failure scenarios for users' own machines (D-44) and the sandbox network (D-45), run against a local
+stack. Every gap found in review or in use gets a scenario here, so it stays closed.
+
+| Group | Flag | What it does | Model cost |
+|---|---|---|---|
+| Security (S) | none | 14 attacks on the gateway: junk and flood, forged signatures, other owners' tasks, path-like ids, a push to main, revocation, a second copy | none |
+| Outages (D) | `--disrupt` | kills a gateway of its own mid-task; pauses Postgres for 8 s | none |
+| Live (L) | `--live` | a machine container runs real tasks: question, project with a check, cancel, kill mid-task; what the agent can reach; one task on Code Factory's own worker | about $1 |
+
+```bash
+uv run python evals/machines/harness.py                 # about 35 s
+uv run python evals/machines/harness.py --disrupt       # about 45 s; pauses the local Postgres briefly
+CF_EVAL_USER=… CF_EVAL_CONNECTION=… CF_EVAL_REPO=owner/name uv run python evals/machines/harness.py --live  # 4 min
+```
+
+It needs Postgres, the API and the machine gateway running with this checkout's `.env`; `--live` also needs a worker,
+Docker and `codefactory-machine:local`. It makes its own owners, machines, containers and tasks and removes them;
+live tasks stop at approval, so nothing is pushed. Reports go to `results/`. Exit code 1 when a scenario fails.

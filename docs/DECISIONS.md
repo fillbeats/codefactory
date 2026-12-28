@@ -893,3 +893,29 @@ carries it.
 
 Not done yet: several gateway replicas (one machine's connection must land on one process; one replica with
 `Recreate` for now), live links for apps a machine runs, creating tasks from the command line.
+
+## D-45. Sandboxes reach the internet, not the private network they run in (2026-12-29)
+
+**What was found.** From a sandbox (open network mode, the default) every service on the host answered: with Docker
+Desktop even those listening only on 127.0.0.1 (Superfill, the API, the CLI bridges). On a cloud Docker host the same
+holds for the internal network and the metadata service, which hands out the host's credentials. The code in a
+sandbox is chosen by an agent that reads untrusted repositories.
+
+**Decision.** Private, link-local, multicast and host addresses are refused for every Docker sandbox in open mode; the
+internet stays open, because agents need registries and documentation. What stays reachable on private addresses: the
+sandbox's DNS server (port 53) and `NetworkPolicy.private_allow`, which the runner fills with the model endpoint and
+`CF_SANDBOX_PRIVATE_ALLOW` (an internal npm registry, for example). `CF_SANDBOX_PRIVATE_NETWORK=open` turns it off.
+
+**How.** iptables rules in the sandbox's own network namespace, set by a helper container that joins it with
+`NET_ADMIN`, applies them and exits (about 0.5 s). The sandbox has no capabilities, so the agent cannot change them; the
+helper needs nothing on the host. It is done before the sandbox is handed out, and fails closed: a sandbox whose rules
+were not set is removed. Docker's own network options were not enough: an internal network has no internet at all,
+and `/etc/hosts` entries only hide names, not addresses.
+
+**In the machine image** the agent shares the container's network with `codefactory`, so the rules apply to the agent's
+user only (`-m owner`). Setting them needs `docker run --cap-add NET_ADMIN`, which the root process has and the agent
+does not; without it `codefactory up` refuses to start (`--allow-private-network` to go on without). Host mode on a
+bare computer cannot have this: there the agent is the user, which is what its question says.
+
+Kubernetes sandboxes use NetworkPolicies (`KubernetesOptions`). A host's own public address is reachable like any
+internet client reaches it.

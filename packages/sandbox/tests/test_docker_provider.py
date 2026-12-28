@@ -203,6 +203,8 @@ async def test_unpublished_port_removes_the_container(monkeypatch: pytest.Monkey
 
     def run_without_port(**kwargs: object) -> FakeContainer:
         container = original_run(**kwargs)
+        if not isinstance(container, FakeContainer):
+            return container  # the firewall helper
         container.host_port = None
         return container
 
@@ -227,6 +229,8 @@ async def test_a_port_docker_never_published_is_retried_once_with_a_new_containe
 
     def first_without_port(**kwargs: object) -> FakeContainer:
         container = original_run(**kwargs)
+        if not isinstance(container, FakeContainer):
+            return container  # the firewall helper
         calls.append(container.id)
         if len(calls) == 1:
             container.host_port = None
@@ -247,6 +251,8 @@ async def test_a_container_that_exited_is_reported_as_exited_not_retried(monkeyp
 
     def exits(**kwargs: object) -> FakeContainer:
         container = original_run(**kwargs)
+        if not isinstance(container, FakeContainer):
+            return container  # the firewall helper
         container.host_port = None
         container.status = "exited"
         return container

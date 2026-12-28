@@ -333,6 +333,14 @@ class NetworkPolicy(_Input):
         default_factory=list,
         description='Host names (exact, or "*.example.com" for subdomains) reachable in allowlist mode.',
     )
+    private: Literal["blocked", "open"] = Field(
+        default="blocked",
+        description="open mode: whether the sandbox may reach private addresses (1.10.0, D-45): its host, the network "
+        "the host is in, a cloud's metadata service. blocked: only ``private_allow``.",
+    )
+    private_allow: list[str] = Field(
+        default_factory=list, description="host:port pairs on private addresses it may reach (its model endpoint)."
+    )
 
 
 class SandboxSpec(_Input):

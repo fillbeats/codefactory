@@ -15,7 +15,7 @@
 #     -t codefactory-machine:local .
 # Use:
 #   docker run -it --rm -v codefactory:/var/lib/codefactory codefactory-machine:local login
-#   docker run -d --restart unless-stopped -v codefactory:/var/lib/codefactory codefactory-machine:local up
+#   docker run -d --restart unless-stopped --cap-add NET_ADMIN -v codefactory:/var/lib/codefactory codefactory-machine:local up
 
 ARG SANDBOX_IMAGE=codefactory-sandbox:local
 FROM ${SANDBOX_IMAGE}

@@ -109,7 +109,7 @@ def main_callback(
             say(ctx.get_help())
             raise typer.Exit(0)
         _logging()
-        _execute(_run_one(task_id, mode=None, gateway=None, share=False))
+        _execute(_run_one(task_id, mode=None, gateway=None, share=False, private=False))
 
 
 # ---------------------------------------------------------------------------------------------------------- login
@@ -249,10 +249,19 @@ def up(
             help="Let tasks whose agent is a CLI (Codex) use this computer's own login for it. Off: such tasks fail.",
         ),
     ] = False,
+    allow_private_network: Annotated[
+        bool,
+        typer.Option(
+            "--allow-private-network",
+            help="Let tasks reach this computer and its network (blocked by default; the internet stays open).",
+        ),
+    ] = False,
 ) -> None:
     """Run your Code Factory tasks on this computer until stopped (Ctrl-C)."""
     _logging()
-    _execute(_up(_mode(mode), slots=slots, yes=yes, gateway=gateway, share=share_cli_logins))
+    _execute(
+        _up(_mode(mode), slots=slots, yes=yes, gateway=gateway, share=share_cli_logins, private=allow_private_network)
+    )
 
 
 @app.command()
@@ -263,10 +272,19 @@ def run(
     share_cli_logins: Annotated[
         bool, typer.Option("--share-cli-logins", help="See codefactory up --share-cli-logins.")
     ] = False,
+    allow_private_network: Annotated[
+        bool,
+        typer.Option(
+            "--allow-private-network",
+            help="Let tasks reach this computer and its network (blocked by default; the internet stays open).",
+        ),
+    ] = False,
 ) -> None:
     """Run one queued task on this computer now, and show its progress."""
     _logging()
-    _execute(_run_one(task_id, mode=_mode(mode), gateway=gateway, share=share_cli_logins))
+    _execute(
+        _run_one(task_id, mode=_mode(mode), gateway=gateway, share=share_cli_logins, private=allow_private_network)
+    )
 
 
 def _mode(value: str | None) -> MachineMode | None:
@@ -288,7 +306,9 @@ def _confirm_host(mode: MachineMode, yes: bool) -> None:
         raise ConfigError("host_not_confirmed", "Not confirmed. Pass --yes to run in host mode without asking.")
 
 
-async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: str | None, share: bool) -> int:
+async def _up(
+    requested: MachineMode | None, *, slots: int, yes: bool, gateway: str | None, share: bool, private: bool
+) -> int:
     home = MachineHome.default()
     config, key = home.load()
     mode = await pick_mode(requested)
@@ -321,7 +341,9 @@ async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: 
                 sandbox_image=welcome.sandbox_image,
                 runs_dir=ensure_runs_dir(home.runs_dir),
                 sandboxes_dir=home.sandboxes_dir,
+                gateway_url=config.gateway_url,
                 native_logins=share,
+                allow_private_network=private,
             )
             if not swept:
                 with contextlib.suppress(Exception):
@@ -366,7 +388,7 @@ async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: 
     return 0
 
 
-async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | None, share: bool) -> int:
+async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | None, share: bool, private: bool) -> int:
     home = MachineHome.default()
     config, key = home.load()
     chosen = await pick_mode(mode)
@@ -392,7 +414,9 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
         sandbox_image=welcome.sandbox_image,
         runs_dir=ensure_runs_dir(home.runs_dir),
         sandboxes_dir=home.sandboxes_dir,
+        gateway_url=config.gateway_url,
         native_logins=share,
+        allow_private_network=private,
     )
     with contextlib.suppress(Exception):
         await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_name))

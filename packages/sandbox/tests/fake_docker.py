@@ -52,15 +52,39 @@ class FakeContainer:
         return b"\n".join(self.log_bytes.splitlines()[-int(tail) :])
 
 
+class FakeHelper:
+    """A helper container that already exited."""
+
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+    def wait(self, timeout: float | None = None) -> dict[str, int]:
+        return {"StatusCode": self.code}
+
+    def logs(self, tail: int = 0) -> bytes:
+        return b"iptables: not found"
+
+    def remove(self, force: bool = False) -> None:
+        return None
+
+
 class FakeContainers:
     def __init__(self, client: FakeClient) -> None:
         self.client = client
         self.by_id: dict[str, FakeContainer] = {}
         self.run_error: Exception | None = None
+        self.firewalls: list[dict[str, Any]] = []  # the helpers that set a sandbox's network rules
+        self.firewall_error: Exception | None = None
+        self.firewall_exit = 0
         self.next_status = "running"
         self.next_logs = b""
 
-    def run(self, **kwargs: Any) -> FakeContainer:
+    def run(self, **kwargs: Any) -> Any:
+        if str(kwargs.get("network_mode", "")).startswith("container:"):  # the firewall helper (D-45): runs and exits
+            self.firewalls.append(kwargs)
+            if self.firewall_error is not None:
+                raise self.firewall_error
+            return FakeHelper(self.firewall_exit)
         if self.run_error is not None:
             raise self.run_error
         name = kwargs.get("name")
