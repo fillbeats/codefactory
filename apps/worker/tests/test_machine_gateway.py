@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -20,8 +21,18 @@ import websockets
 from pydantic import SecretStr
 
 from codefactory.contracts import TaskEvent, TaskEventKind, TaskStatus
-from codefactory.contracts.machines import CONNECT_PATH, CancelJob, Events, Finished, Machine, RunJob, fingerprint
-from codefactory.core import Settings, SystemClock, new_id
+from codefactory.contracts.machines import (
+    CONNECT_PATH,
+    Auth,
+    CancelJob,
+    Events,
+    Finished,
+    Machine,
+    RunJob,
+    auth_message,
+    fingerprint,
+)
+from codefactory.core import ConfigError, Settings, SystemClock, new_id
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import MachineConfig
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
@@ -33,6 +44,7 @@ from codefactory.repo import GitToken
 from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import MemoryTaskStore
 from codefactory.worker.machines import Gateway, GatewayDeps, HandshakeGate
+from codefactory.worker.machines.composition import build_gateway
 
 from .fakes import delivery_for, github_spec, run_result
 
@@ -286,6 +298,39 @@ def test_the_handshake_gate_caps_pending_sockets_and_penalizes_one_at_a_time() -
     assert not gate.penalized("a", now=20)  # the window passed
     assert gate.admit("a", now=20) and gate.admit("a", now=20)
     assert not gate.penalized("never-failed") and "never-failed" not in gate._failures  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("change", [{"protocol": 99}, {"protocol": 99, "new_field": 1}, {"new_field": 1}])
+async def test_a_machine_of_another_version_is_told_how_to_install_this_one(env: Env, change: dict[str, Any]) -> None:
+    config, key, _machine = await env.machine()
+    async with websockets.connect(f"{env.url.replace('http', 'ws')}/v1/machines/connect") as ws:
+        challenge = json.loads(await ws.recv())
+        message = auth_message(server_url=env.url, machine_id=config.machine_id, nonce=challenge["nonce"])
+        auth = Auth(
+            machine_id=config.machine_id, signature=key.sign(message), role="client", version="9", platform="test"
+        )
+        await ws.send(json.dumps(auth.model_dump(mode="json") | change))
+        answer = json.loads(await ws.recv())
+    assert answer["type"] == "bye" and f"{env.url}/install.sh" in answer["message"]
+
+
+async def test_the_welcome_names_the_git_host(env: Env) -> None:
+    config, key, _machine = await env.machine()
+    settings = env.deps.settings.model_copy(update={"github_git_url": "https://git.corp.example"})
+    env.gateway.deps = replace(env.deps, settings=settings)
+    async with client(config, key) as connection:
+        assert connection.welcome is not None and connection.welcome.git_url == "https://git.corp.example"
+
+
+async def test_a_git_host_machines_cannot_use_is_found_at_the_start_not_at_the_first_machine() -> None:
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        machine_public_url="https://machines.example.com",
+        github_git_url="ssh://git.corp.example",
+    )
+    with pytest.raises(ConfigError, match="CF_GITHUB_GIT_URL"):
+        async with build_gateway(settings, store=MemoryTaskStore()):
+            pass
 
 
 async def test_a_browser_page_cannot_open_the_socket(env: Env) -> None:

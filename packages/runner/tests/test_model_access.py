@@ -209,6 +209,21 @@ def test_network_policy_allowlist_adds_the_model_proxy_host() -> None:
     assert without_proxy.allow == ["github.com", "*.github.com"]
 
 
+def test_a_git_server_of_your_own_is_reachable_and_github_needs_no_exception() -> None:
+    """Private addresses are blocked (D-45), but not the one the repositories are on."""
+    own = Settings(_env_file=None, github_git_url="https://git.corp.internal")  # pyright: ignore[reportCallIssue]
+    assert "git.corp.internal:443" in sandbox_network_policy(own).private_allow
+    odd_port = own.model_copy(update={"github_git_url": "https://10.0.0.5:8443/scm"})
+    assert "10.0.0.5:8443" in sandbox_network_policy(odd_port).private_allow
+    listed = own.model_copy(update={"sandbox_network": "allowlist", "network_allowlist": ["pypi.org"]})
+    assert sandbox_network_policy(listed).allow == ["pypi.org", "git.corp.internal"]
+
+    github = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+    assert not any("github.com" in target for target in sandbox_network_policy(github).private_allow)
+    listed = github.model_copy(update={"sandbox_network": "allowlist", "network_allowlist": ["pypi.org"]})
+    assert sandbox_network_policy(listed).allow == ["pypi.org"], "the operator's list decides about github.com"
+
+
 async def test_runner_passes_the_policy_to_the_sandbox(tmp_path: Path) -> None:
     settings = Settings(sandbox_network="allowlist", network_allowlist=["pypi.org"])
     rig = make(tmp_path, Script(act=write_hello), settings=settings, with_access=False)

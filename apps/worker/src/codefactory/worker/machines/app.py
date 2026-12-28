@@ -215,6 +215,7 @@ class Gateway:
                     heartbeat_s=self.deps.settings.machine_heartbeat_s,
                     server_version=self.deps.server_version,
                     sandbox_image=self.deps.settings.sandbox_image,
+                    git_url=self.deps.settings.github_git_url,
                 )
             )
         except Exception:
@@ -229,12 +230,18 @@ class Gateway:
         await ws.send_text(Challenge(nonce=nonce, server_url=self.deps.public_url).model_dump_json())
         try:
             text = await asyncio.wait_for(ws.receive_text(), timeout=AUTH_TIMEOUT_S)
-            auth = Auth.model_validate_json(text)
-        except (TimeoutError, WebSocketDisconnect, ValidationError, RuntimeError, KeyError):
+        except (TimeoutError, WebSocketDisconnect, RuntimeError, KeyError):
             return await self._refuse(ws, address, "The machine did not authenticate.", reason="no_auth")
-        if auth.protocol != PROTOCOL_VERSION:
+        try:
+            auth = Auth.model_validate_json(text)
+        except ValidationError:
+            auth = None  # another version's message, or not a machine at all: the same answer helps the first
+        if auth is None or auth.protocol != PROTOCOL_VERSION:
             return await self._refuse(
-                ws, address, "This codefactory version is not supported here: update it.", reason="protocol"
+                ws,
+                address,
+                f"This codefactory is too old or too new for the server. Install its version: {self._install_hint()}",
+                reason="protocol",
             )
         machine = await self.deps.store.get_machine(auth.machine_id)
         message = auth_message(server_url=self.deps.public_url, machine_id=auth.machine_id, nonce=nonce)
@@ -248,6 +255,9 @@ class Gateway:
             return await self._refuse(ws, address, "A runner must say how it runs tasks.", reason="no_mode")
         log.info("machine_authenticated", machine_id=machine.id, role=auth.role, version=auth.version)
         return machine, auth
+
+    def _install_hint(self) -> str:
+        return f"curl -fsSL {self.deps.public_url}/install.sh | sh"
 
     async def _refuse(self, ws: WebSocket, address: str, message: str, *, reason: str) -> None:
         self.gate.failed(address)

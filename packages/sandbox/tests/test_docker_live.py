@@ -22,7 +22,8 @@ from codefactory.sandbox.testing import AgentServerFiles
 pytestmark = pytest.mark.docker
 
 IMAGE = os.environ.get("CF_SANDBOX_IMAGE", "codefactory-sandbox:local")
-OWNER = "pytest-docker"
+# of this run only: the cleanup removes every container of its owner, so runs side by side need their own
+OWNER = f"pytest-docker-{os.getpid()}"
 
 
 @pytest.fixture

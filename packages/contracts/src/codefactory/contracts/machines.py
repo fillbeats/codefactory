@@ -52,6 +52,7 @@ PUBLIC_KEY_PATTERN = r"^[A-Za-z0-9_-]{43}$"
 MACHINE_ID_PATTERN = r"^[A-Za-z0-9-]{1,64}$"
 TASK_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{0,99}$"
 """A task id as it travels between gateway and machine: it names folders on the machine, so nothing path-like."""
+GIT_URL_PATTERN = r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._/-]*)?$"  # no user, no query
 RUN_ID_PATTERN = r"^[0-9a-f]{16}$"
 """One start of a task. A task can start again on the same connection while its earlier run is still stopping: what
 the earlier one still reports must not count for the new one."""
@@ -139,6 +140,10 @@ class Machine(BaseModel):
 
 
 class _Msg(BaseModel):
+    """Unknown fields are refused, so the gateway takes nothing it does not know from a machine. A machine reads the
+    gateway's messages with ``extra="ignore"``: a newer server may add optional fields. A field an older machine must
+    not ignore needs a new ``PROTOCOL_VERSION``."""
+
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
@@ -159,6 +164,12 @@ class Welcome(_Msg):
     heartbeat_s: float = Field(gt=0)
     server_version: str = Field(max_length=40)
     sandbox_image: str = Field(max_length=300, description="The image docker-mode machines create sandboxes from.")
+    git_url: str = Field(
+        default="https://github.com",
+        max_length=300,
+        pattern=GIT_URL_PATTERN,
+        description="Where repositories are cloned from: the machine sends its repository tokens to this host only.",
+    )
 
 
 class RunJob(_Msg):

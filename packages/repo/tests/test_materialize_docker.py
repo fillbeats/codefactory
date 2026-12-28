@@ -35,7 +35,7 @@ async def files() -> AsyncIterator[ServerFiles]:
         pytest.skip(f"Docker not reachable: {error.message}")
     if labels is None:
         pytest.skip(f"{IMAGE} not built (sandbox-image/build.sh)")
-    handle = await provider.create(SandboxSpec(image=IMAGE), owner="pytest-docker", task_id=new_id())
+    handle = await provider.create(SandboxSpec(image=IMAGE), owner=f"pytest-docker-{os.getpid()}", task_id=new_id())
     try:
         await provider.wait_ready(handle)
         yield ServerFiles(handle, workdir=WORKDIR)

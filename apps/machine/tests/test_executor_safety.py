@@ -10,8 +10,10 @@ import pytest
 from pydantic import ValidationError
 
 from codefactory.contracts import AgentProfile, GitHubRepoSource, LocalRepoSource, ModelRef, TaskSpec
-from codefactory.contracts.machines import ArtifactPut, CancelJob, Events, RunJob
-from codefactory.machine.executor import refuse, remove_run_folder
+from codefactory.contracts.machines import ArtifactPut, CancelJob, Events, RunJob, Welcome
+from codefactory.machine.executor import MachineExecutor, refuse, remove_run_folder
+from codefactory.machine.runtime import build_runtime
+from codefactory.runner.safety import sandbox_network_policy
 
 TASK = "01a2be15-0846-72f1-9734-b0f3bbe01729"
 RUN = "0123456789abcdef"
@@ -208,3 +210,42 @@ def test_the_agent_does_not_start_when_the_private_network_cannot_be_blocked(mon
     assert seen[-1][-2:] == ["1-4294967294", "gw.internal:443"]  # everyone but root
     runtime.block_private_network(["gw.internal:443"])
     assert len(seen) == 2  # once per process: a reconnect never touches the rules
+
+
+def test_the_servers_git_host_never_opens_this_computers_network(tmp_path: Path) -> None:
+    """A server could name an address in the user's own network as its Git host. The machine clones from there if it
+    can, but the firewall keeps that address closed: it is not in the settings the sandbox's rules come from."""
+    runtime = build_runtime(
+        mode="host",
+        sandbox_image="i:1",
+        runs_dir=tmp_path / "runs",
+        sandboxes_dir=tmp_path / "sandboxes",
+        gateway_url="https://machines.example.com",
+    )
+    executor = MachineExecutor(
+        settings=runtime.settings,
+        sandboxes=runtime.sandboxes,
+        engine=runtime.engine,
+        mode="host",
+        runs_dir=tmp_path / "runs",
+        machine_id="m-1",
+        git_url="https://192.168.1.10:8443",
+    )
+    policy = sandbox_network_policy(executor._settings)  # pyright: ignore[reportPrivateUsage]
+    assert policy.private == "blocked" and policy.private_allow == ["machines.example.com:443"]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://github.com",
+        "https://user:pw@github.com",
+        "file:///etc",
+        "https://h/x?y=1",
+        "https://h\n.evil",
+        "ssh://h",
+    ],
+)
+def test_a_git_host_is_a_plain_https_address(url: str) -> None:
+    with pytest.raises(ValidationError):
+        Welcome(machine_id="m", name="n", heartbeat_s=5, server_version="1", sandbox_image="i", git_url=url)

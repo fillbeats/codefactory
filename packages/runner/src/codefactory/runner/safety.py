@@ -16,7 +16,7 @@ NATIVE_CLI_HOSTS: dict[str, tuple[str, ...]] = {
 def sandbox_network_policy(settings: Settings, profile: AgentProfile | None = None) -> NetworkPolicy:
     """``open`` (the default), or ``allowlist`` with ``network_allowlist`` plus the model proxy's host when the model
     proxy is on (the agent's model calls then leave the sandbox through the egress proxy too), or a native CLI's own
-    hosts for a native profile."""
+    hosts for a native profile. A Git server of your own (``github_git_url``) is reachable in both modes."""
     if settings.sandbox_network == "open":
         return NetworkPolicy(
             mode="open",
@@ -31,13 +31,19 @@ def sandbox_network_policy(settings: Settings, profile: AgentProfile | None = No
         host = urlsplit(settings.model_proxy_url).hostname
         if host and host not in allow:
             allow.append(host)
+    git_host = urlsplit(settings.github_git_url).hostname
+    if git_host and git_host != "github.com" and git_host not in allow:  # github.com: as the operator's list says
+        allow.append(git_host)
     return NetworkPolicy(mode="allowlist", allow=allow)
 
 
 def _private_allow(settings: Settings, profile: AgentProfile | None) -> list[str]:
-    """The private ``host:port`` pairs a sandbox needs (D-45): where its model calls go, and what the operator added.
-    A public endpoint in the list changes nothing: only private addresses are blocked."""
+    """The private ``host:port`` pairs a sandbox needs (D-45): where its model calls go, where it clones from, and
+    what the operator added. A public endpoint in the list changes nothing: only private addresses are blocked."""
     allow = list(settings.sandbox_private_allow)
+    git_host = host_port(settings.github_git_url)
+    if git_host is not None and git_host not in (*allow, "github.com:443"):
+        allow.append(git_host)
     endpoint: str | None = None
     if profile is not None and profile.engine == "native":
         pass  # a native CLI talks to its own public service
@@ -54,6 +60,7 @@ def _private_allow(settings: Settings, profile: AgentProfile | None) -> list[str
 def host_port(url: str) -> str | None:
     """``host:port`` of a URL (the scheme's port when it names none)."""
     parts = urlsplit(url)
-    if not parts.hostname or parts.scheme not in ("http", "https"):
+    default = {"https": 443, "http": 80, "git": 9418}.get(parts.scheme)
+    if not parts.hostname or default is None:
         return None
-    return f"{parts.hostname}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
+    return f"{parts.hostname}:{parts.port or default}"

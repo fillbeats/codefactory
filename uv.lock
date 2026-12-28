@@ -1150,7 +1150,7 @@ requires-dist = [
     { name = "codefactory-sandbox", editable = "packages/sandbox" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "openhands-agent-server", git = "https://github.com/fillbeats/beats?subdirectory=openhands-agent-server&rev=e677905b39d15d3a112caa5f046aa98a39c72a1a" },
-    { name = "pydantic", specifier = ">=2.11" },
+    { name = "pydantic", specifier = ">=2.12" },
     { name = "typer", specifier = ">=0.16" },
     { name = "websockets", specifier = ">=15" },
 ]

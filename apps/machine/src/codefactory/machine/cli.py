@@ -342,6 +342,7 @@ async def _up(
                 connect_url=gateway,
                 on_run=slot.on_run,
                 on_cancel=slot.on_cancel,
+                on_unreadable=slot.on_unreadable,
             )
             welcome = await connection.open()
             runtime = build_runtime(
@@ -366,6 +367,7 @@ async def _up(
                 mode=mode,
                 runs_dir=home.runs_dir,
                 machine_id=config.machine_id,
+                git_url=welcome.git_url,
                 share_cli_logins=share,
                 slots=slots,
             )
@@ -416,6 +418,7 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
         connect_url=gateway,
         on_run=slot.on_run,
         on_cancel=slot.on_cancel,
+        on_unreadable=slot.on_unreadable,
     )
     welcome = await connection.open()
     runtime = build_runtime(
@@ -436,6 +439,7 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
         mode=chosen,
         runs_dir=home.runs_dir,
         machine_id=config.machine_id,
+        git_url=welcome.git_url,
         console=True,
         share_cli_logins=share,
         slots=1,

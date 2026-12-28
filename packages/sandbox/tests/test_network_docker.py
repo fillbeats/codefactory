@@ -29,7 +29,8 @@ pytestmark = pytest.mark.docker
 IMAGE = os.environ.get("CF_SANDBOX_IMAGE", "codefactory-sandbox:local")
 TARGET_IMAGE = "python:3.12-alpine"
 EGRESS_CONTEXT = Path(__file__).resolve().parents[3] / "sandbox-image" / "egress-proxy"
-OWNER = "pytest-docker"
+# of this run only: the cleanup removes every container of its owner, so runs side by side need their own
+OWNER = f"pytest-docker-{os.getpid()}"
 
 
 @pytest.fixture

@@ -12,16 +12,18 @@ import asyncio
 import contextlib
 import itertools
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import websockets
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from websockets.asyncio.client import ClientConnection
 
 from codefactory.contracts.machines import (
     CONNECT_PATH,
     MAX_MESSAGE_BYTES,
+    RUN_ID_PATTERN,
+    TASK_ID_PATTERN,
     Auth,
     Bye,
     Call,
@@ -74,7 +76,30 @@ def ws_url(gateway_url: str) -> str:
     return urlunsplit((scheme, parts.netloc, parts.path + CONNECT_PATH, "", ""))
 
 
+class UnreadableMessage(ConnectError):
+    """A message this version does not understand: the server is newer, or something else answers there."""
+
+    def __init__(self, raw: str | bytes) -> None:
+        super().__init__("Code Factory sent an invalid message.", permanent=True)
+        self.raw = raw
+
+    def run(self) -> tuple[str, str] | None:
+        """The task and run ids when it was a task to run, so it can be handed back."""
+        try:
+            found = _RunIds.model_validate_json(self.raw)
+        except ValidationError:
+            return None
+        return found.task_id, found.run_id
+
+
+class _RunIds(BaseModel):
+    type: Literal["run"]
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
+
+
 OnRun = Callable[[RunJob], Awaitable[None]]
+OnUnreadable = Callable[[str, str], Awaitable[None]]
 OnCancel = Callable[[CancelJob], Awaitable[None]]
 
 
@@ -93,9 +118,11 @@ class GatewayConnection:
         connect_url: str | None = None,
         on_run: OnRun | None = None,
         on_cancel: OnCancel | None = None,
+        on_unreadable: OnUnreadable | None = None,
     ) -> None:
         """``connect_url``: reach the gateway at another address than the approved one (a container reaching this
-        computer); the gateway must still present the approved address. Only to this computer or the Docker host."""
+        computer); the gateway must still present the approved address. Only to this computer or the Docker host.
+        ``on_unreadable``: a task of a newer server this version cannot read (its task id and run id)."""
         self._config = config
         self._key = key
         self._role = role
@@ -111,6 +138,7 @@ class GatewayConnection:
         self._url = ws_url(check_server_url(connect_url or config.gateway_url, what="The gateway address"))
         self._on_run = on_run
         self._on_cancel = on_cancel
+        self._on_unreadable = on_unreadable
         self._ws: ClientConnection | None = None
         self._ids = itertools.count(1)
         self._pending: dict[int, asyncio.Future[Reply]] = {}
@@ -195,9 +223,9 @@ class GatewayConnection:
         except websockets.exceptions.ConnectionClosed:
             raise ConnectError("Code Factory closed the connection.") from None
         try:
-            return _SERVER_MESSAGE.validate_json(raw)
+            return _SERVER_MESSAGE.validate_json(raw, extra="ignore")  # a newer server's optional fields
         except ValidationError:
-            raise ConnectError("Code Factory sent an invalid message.", permanent=True) from None
+            raise UnreadableMessage(raw) from None
 
     async def send(self, message: BaseModel) -> None:
         if self._ws is None:
@@ -252,7 +280,15 @@ class GatewayConnection:
     async def _read(self) -> None:
         try:
             while True:
-                message = await self._next()
+                try:
+                    message = await self._next()
+                except UnreadableMessage as error:
+                    # From a newer server. Closing would only bring it again after the next connect.
+                    run = error.run()
+                    log.warning("gateway_message_not_understood", task_id=run[0] if run else None)
+                    if run is not None and self._on_unreadable is not None:
+                        self._spawn(self._on_unreadable(*run))
+                    continue
                 if isinstance(message, Reply):
                     future = self._pending.get(message.id)
                     if future is not None and not future.done():

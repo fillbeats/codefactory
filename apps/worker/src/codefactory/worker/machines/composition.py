@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import AsyncGenerator
 from importlib.metadata import PackageNotFoundError, version
 
+from codefactory.contracts.machines import GIT_URL_PATTERN
 from codefactory.core import ConfigError, Settings, SystemClock
 from codefactory.modelproxy.app import ModelProxyApp
 from codefactory.modelproxy.grants import ModelGrants
@@ -33,6 +35,8 @@ async def build_gateway(settings: Settings, *, store: TaskStore | None = None) -
         raise ConfigError(
             "machines_not_configured", "Set CF_MACHINE_PUBLIC_URL to the address machines reach the gateway at."
         )
+    if re.fullmatch(GIT_URL_PATTERN, settings.github_git_url) is None:
+        raise ConfigError("bad_git_url", "CF_GITHUB_GIT_URL must be an https address for machines to clone from it.")
     if store is None:
         if settings.database_url is None:
             raise ConfigError("database_not_configured", "Set CF_DATABASE_URL to the Code Factory Postgres database.")

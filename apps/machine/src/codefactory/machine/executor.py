@@ -67,15 +67,19 @@ class MachineExecutor:
         mode: MachineMode,
         runs_dir: Path,
         machine_id: str,
+        git_url: str = "https://github.com",
         console: bool = False,
         keep_runs: bool = False,
         share_cli_logins: bool = False,
         slots: int = 1,
         repo_sources: Callable[[GatewayConnection, str], RepoSourceFactory] | None = None,
     ) -> None:
-        """``repo_sources`` (tests): where a task's repository comes from, instead of a GitHub clone with a token
+        """``git_url``: the server's Git host (its welcome message). Only cloned from, never an exception in the
+        firewall: a server must not open this computer's own network by naming an address in it.
+        ``repo_sources`` (tests): where a task's repository comes from, instead of a GitHub clone with a token
         from the gateway."""
         self._settings = settings
+        self._git_url = git_url
         self._sandboxes = sandboxes
         self._engine = engine
         self._mode = mode
@@ -93,6 +97,13 @@ class MachineExecutor:
 
     def bind(self, connection: GatewayConnection) -> None:
         self._connection = connection
+
+    async def on_unreadable(self, task_id: str, run_id: str) -> None:
+        """A task this version cannot read: it ends with "update codefactory" instead of being offered forever."""
+        if self._connection is not None:
+            result = failed_result(task_id, OUTDATED, "")
+            with contextlib.suppress(ConnectError):
+                await self._connection.send(Finished(task_id=task_id, run_id=run_id, result=result))
 
     @property
     def busy(self) -> int:
@@ -186,7 +197,7 @@ class MachineExecutor:
             repo_sources=(
                 self._repo_sources(connection, job.task_id)
                 if self._repo_sources is not None
-                else RepoSources(RemoteBroker(connection, job.task_id), git_url=self._settings.github_git_url)
+                else RepoSources(RemoteBroker(connection, job.task_id), git_url=self._git_url)
             ),
             profiles=FixedProfiles(job.profile),
             sinks=sinks,
@@ -253,6 +264,12 @@ class ExecutorSlot:
         if self._executor is not None:
             await self._executor.on_cancel(message)
 
+    async def on_unreadable(self, task_id: str, run_id: str) -> None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._ready.wait(), timeout=EXECUTOR_READY_S)
+        if self._executor is not None:
+            await self._executor.on_unreadable(task_id, run_id)
+
 
 def sandbox_owner(machine_id: str) -> str:
     """The owner label of this machine's sandboxes (``sweep_leftovers`` finds them by it). By id: two logins on one
@@ -274,6 +291,13 @@ def refuse(job: RunJob, *, share_cli_logins: bool = False) -> ErrorInfo | None:
             "Start it with codefactory up --share-cli-logins, or pick another model.",
         )
     return None
+
+
+OUTDATED = ErrorInfo(
+    code="machine_outdated",
+    message="The codefactory command on this machine is too old for this task. Update it with the install command on "
+    "the Code Factory plugin page, then start the task again.",
+)
 
 
 def failed_result(task_id: str, error: ErrorInfo, artifacts_path: str) -> RunResult:
