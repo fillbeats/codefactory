@@ -48,14 +48,24 @@ async def test_a_session_has_no_tools_no_settings_no_mcp_and_the_given_system_pr
     assert outcome.model == "fake-model"
     assert outcome.cost_usd == 0.25 and second.cost_usd == 0.25  # per prompt, not the session's running total
     logged = entries(log)
-    assert logged[0]["env"] == {"ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
-    params = logged[1]["session_new"]
+    assert logged[0]["files"] == [], "it starts in an empty folder, not in the server's (its code, its .env)"
+    assert Path(str(logged[0]["cwd"])) != Path.cwd()
+    assert logged[1]["env"] == {
+        "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
+        "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",  # "@/a/path" in a prompt stays text
+    }
+    params = logged[2]["session_new"]
     assert isinstance(params, dict)
     assert params["systemPrompt"] == {"mode": "override", "content": [{"type": "text", "text": "Be a model."}]}
     assert params["mcpServers"] == []
-    assert params["_meta"] == {
-        "claudeCode": {"options": {"tools": [], "settingSources": [], "strictMcpConfig": True, "model": "opus"}}
+    options = params["_meta"]["claudeCode"]["options"]  # pyright: ignore[reportUnknownVariableType]
+    assert {k: options[k] for k in ("tools", "settingSources", "strictMcpConfig", "model")} == {
+        "tools": [],
+        "settingSources": [],
+        "strictMcpConfig": True,
+        "model": "opus",
     }
+    assert "Read(//**)" in options["settings"]["permissions"]["deny"], "the second lock on this computer's files"
 
 
 async def test_permission_requests_are_refused(tmp_path: Path) -> None:
@@ -83,7 +93,7 @@ async def test_a_crashed_agent_fails_the_prompt_and_restarts_on_the_next_session
 
 def test_agent_env_strips_credentials_and_turns_off_connectors() -> None:
     env = agent_env({"HOME": "/h", "ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_SESSION_ID": "s", "CF_VIZHI_API_KEY": "v"})
-    assert env == {"HOME": "/h", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+    assert env == {"HOME": "/h", "ENABLE_CLAUDEAI_MCP_SERVERS": "false", "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
 
 
 async def test_a_reply_past_its_limits_is_cancelled_and_kept_in_part(tmp_path: Path) -> None:

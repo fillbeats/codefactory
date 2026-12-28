@@ -75,7 +75,11 @@ def create_app(bridge: Bridge, *, api_key: str) -> Starlette:
         payload = cast(dict[str, Any], body)
         started = time.monotonic()
         try:
-            completion = await bridge.complete(payload, tags=request.headers.get("x-vizhi-tags"))
+            completion = await bridge.complete(
+                payload,
+                tags=request.headers.get("x-vizhi-tags"),
+                conversation=request.headers.get("x-vizhi-conversation-id"),
+            )
         except BridgeError as error:
             log.warning("acp completion failed", code=error.code, status=error.status, reason=str(error)[:300])
             return _error(error.status, error.code, str(error), retry_after_s=error.retry_after_s)

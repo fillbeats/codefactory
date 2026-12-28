@@ -229,12 +229,13 @@ def render_all(messages: list[dict[str, Any]]) -> str:
     return "\n\n".join(render(m) for m in messages if m.get("role") not in ("system", "developer"))
 
 
-def fingerprint(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[str]:
-    """A rolling hash per prefix: ``result[i]`` identifies ``messages[: i + 1]`` (with the tools).
+def fingerprint(messages: list[dict[str, Any]], tools: list[dict[str, Any]], scope: str = "") -> list[str]:
+    """A rolling hash per prefix: ``result[i]`` identifies ``messages[: i + 1]`` (with the tools), within ``scope``
+    (whose conversation it is: two chats that read the same are still two).
 
     Tool call ids are left out (the agent may renumber them), so a replayed history matches the turns it came from.
     """
-    digest = hashlib.sha256(json.dumps(tools, sort_keys=True, ensure_ascii=False).encode())
+    digest = hashlib.sha256(json.dumps([scope, tools], sort_keys=True, ensure_ascii=False).encode())
     out: list[str] = []
     for message in messages:
         calls = [_call_parts(c)[1:] for c in cast(list[object], message.get("tool_calls") or [])]
@@ -246,7 +247,9 @@ def fingerprint(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> 
     return out
 
 
-def conversation_prints(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> list[str | None]:
+def conversation_prints(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]], scope: str = ""
+) -> list[str | None]:
     """A rolling hash over the conversation alone: each user message, and each turn's assistant text joined (no
     system message, tool calls or tool results; whitespace collapsed). ``result[i]`` identifies the conversation up to
     ``messages[i]``, None for a message that is not part of it.
@@ -254,7 +257,7 @@ def conversation_prints(messages: list[dict[str, Any]], tools: list[dict[str, An
     A chat app (Superfill) rebuilds every turn from what it stored: its system message changes (the date, recalled
     memories), tool messages are not stored, and a turn's assistant text is stored as one message although the model
     wrote it in parts around its tool calls. ``fingerprint`` never matches the turn before; this does."""
-    digest = hashlib.sha256(json.dumps(tools, sort_keys=True, ensure_ascii=False).encode())
+    digest = hashlib.sha256(json.dumps([scope, tools], sort_keys=True, ensure_ascii=False).encode())
     out: list[str | None] = []
     turn: list[str] = []  # the assistant's text so far in this turn
 

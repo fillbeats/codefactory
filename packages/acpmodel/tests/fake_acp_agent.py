@@ -38,6 +38,7 @@ def read() -> dict[str, Any]:
     return value
 
 
+log({"cwd": os.getcwd(), "files": os.listdir(".")})
 log({"env": {k: v for k, v in os.environ.items() if k.startswith(("CLAUDE", "ANTHROPIC", "CF_", "ENABLE_"))}})
 while True:
     msg = read()
