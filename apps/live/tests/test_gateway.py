@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gzip
+import json
 import socket
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.types import ASGIApp
 from starlette.websockets import WebSocket
 from websockets.asyncio.client import connect
-from websockets.typing import Subprotocol
+from websockets.typing import Origin, Subprotocol
 
 from codefactory.contracts import LiveApp, LiveState, LocalRepoSource, TaskRecord, TaskSpec
 from codefactory.core import Settings, new_id
@@ -65,6 +66,13 @@ async def redirect_elsewhere(_: Request) -> Response:
     return Response(status_code=302, headers={"location": "https://example.com/login"})
 
 
+async def cookies(_: Request) -> Response:
+    answer = Response("ok")
+    for value in ("sid=1; Domain=example.com; Path=/; HttpOnly", "theme=dark;DOMAIN=.example.com", "domain=x; Secure"):
+        answer.headers.append("set-cookie", value)
+    return answer
+
+
 async def hop(_: Request) -> Response:
     return Response(
         "hop",
@@ -93,6 +101,7 @@ fake_app = Starlette(
         Route("/redirect", redirect),
         Route("/elsewhere", redirect_elsewhere),
         Route("/hop", hop),
+        Route("/cookies", cookies),
         WebSocketRoute("/hmr", ws_echo),
     ]
 )
@@ -220,6 +229,60 @@ async def test_hop_by_hop_headers_never_pass_either_way(live: Live) -> None:
     assert "proxy-authenticate" not in response.headers
     assert "x-private" not in response.headers  # named by the app's Connection header
     assert response.headers["x-kept"] == "yes"
+
+
+async def raw_request(port: int, target: str, host: str, method: str = "GET") -> tuple[int, bytes]:
+    """A request line as an attacker writes it: no client library cleans the target up."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(f"{method} {target} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n".encode("latin-1"))
+    await writer.drain()
+    answer = await asyncio.wait_for(reader.read(), 10)
+    writer.close()
+    return int(answer.split(b" ", 2)[1]), answer
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "@127.0.0.1:{other}/secret",
+        "@localhost:{other}/secret",
+        ":pw@127.0.0.1:{other}/secret",
+        "http://127.0.0.1:{other}/secret",
+        "//127.0.0.1:{other}/secret",
+        "/\\\\127.0.0.1:{other}/secret",
+        "/..@127.0.0.1:{other}/secret",
+        "0/../../@127.0.0.1:{other}/secret",
+        "*",
+    ],
+)
+async def test_a_request_never_leaves_for_another_server(live: Live, target: str) -> None:
+    """The link's holder chooses the path, never the host: anything else on the gateway's network (a cloud's metadata
+    service, Code Factory's own API) must stay out of reach."""
+    reached: list[str] = []
+
+    async def other(request: Request) -> Response:
+        reached.append(str(request.url))
+        return Response("internal secret")
+
+    async with serve(Starlette(routes=[Route("/{path:path}", other)])) as port:
+        status, answer = await raw_request(live.gateway_port, target.format(other=port), live.host)
+    assert reached == [] and b"internal secret" not in answer
+    assert status in (400, 404), answer[:200]
+
+
+async def test_odd_but_honest_paths_reach_the_app_as_they_are(live: Live) -> None:
+    async with live.client() as client:
+        for path in ("/echo?next=http://other.example/@x", "/echo?a=1&a=2&b=%2F%20", "/%65cho"):
+            assert (await client.get(path)).status_code == 200, path
+    status, answer = await raw_request(live.gateway_port, "/echo?q=a@b:80/c", live.host)
+    assert status == 200 and b'"query":"q=a@b:80/c"' in answer
+
+
+async def test_an_app_cannot_set_cookies_for_other_sites(live: Live) -> None:
+    """``Domain=`` would reach every other live app, and Superfill itself when it shares the parent domain."""
+    async with live.client() as client:
+        answer = await client.get("/cookies")
+    assert answer.headers.get_list("set-cookie") == ["sid=1; Path=/; HttpOnly", "theme=dark", "domain=x; Secure"]
 
 
 async def test_compressed_bodies_pass_through_untouched(live: Live) -> None:
@@ -374,8 +437,6 @@ async def test_websockets_pass_both_ways_with_the_subprotocol(live: Live) -> Non
 
 
 async def test_websocket_origin_is_rewritten(live: Live) -> None:
-    from websockets.typing import Origin
-
     async with connect(
         f"ws://{live.host}/hmr",
         host="127.0.0.1",
@@ -385,6 +446,30 @@ async def test_websocket_origin_is_rewritten(live: Live) -> None:
     ) as ws:
         first = str(await asyncio.wait_for(ws.recv(), 5)).replace(" ", "")
     assert f'"origin":"http://localhost:{APP_PORT}"' in first
+
+
+async def test_another_sites_page_is_not_passed_off_as_the_apps_own(live: Live) -> None:
+    async with connect(
+        f"ws://{live.host}/hmr",
+        host="127.0.0.1",
+        port=live.gateway_port,
+        origin=Origin("https://evil.example"),
+        proxy=None,
+    ) as ws:
+        assert json.loads(await ws.recv())["origin"] == "https://evil.example", "the app decides, knowing who asks"
+
+
+@pytest.mark.parametrize("target", ["@127.0.0.1/hmr", "http://127.0.0.1/hmr"])
+async def test_a_websocket_target_must_be_a_path(live: Live, target: str) -> None:
+    reader, writer = await asyncio.open_connection("127.0.0.1", live.gateway_port)
+    writer.write(
+        f"GET {target} HTTP/1.1\r\nhost: {live.host}\r\nupgrade: websocket\r\nconnection: Upgrade\r\n"
+        "sec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
+    )
+    await writer.drain()
+    answer = await asyncio.wait_for(reader.read(1000), 10)
+    writer.close()
+    assert b" 101 " not in answer.split(b"\r\n")[0]
 
 
 async def test_a_websocket_to_no_live_app_is_refused(live: Live) -> None:

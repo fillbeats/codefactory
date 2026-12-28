@@ -62,6 +62,9 @@ _HOP_BY_HOP: Final = frozenset(
 # Set by the gateway itself, never taken from the client.
 _REPLACED: Final = frozenset({"host", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"})
 _LOOPBACK_URL = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::(\d+))?(/[^\s]*)?$", re.I)
+# A cookie's Domain attribute (never its name and value, which come first): with it an app could set cookies for every
+# other live app, and for Superfill when both are below one domain. Without it a cookie stays with the app's own host.
+_COOKIE_DOMAIN = re.compile(r"(?<=[^;])\s*;\s*domain\s*=[^;]*", re.I)
 _TIMEOUT = httpx.Timeout(connect=5.0, read=None, write=None, pool=5.0)
 
 
@@ -107,6 +110,7 @@ STOPPED = _page(
     "This live app has stopped",
     "This live app has stopped. Ask Code Factory in Superfill to run the task again to get a new one.",
 )
+BAD_REQUEST = _page("This request cannot be read", "The address of this request is not a page of the app.")
 NOT_ANSWERING = _page(
     "The app is not answering", "The app is not answering right now (it may be restarting). Try again in a moment."
 )
@@ -180,6 +184,29 @@ def upstream_headers(headers: list[tuple[str, str]], target: _Target, *, client:
     return out
 
 
+def _path(scope: Scope) -> str | None:
+    """The request's path as it was sent, or None when its target is anything else than a path."""
+    raw = scope.get("raw_path") or str(scope.get("path") or "").encode()
+    path = raw.decode("latin-1") if isinstance(raw, bytes) else str(raw)
+    return path if path.startswith("/") else None
+
+
+def upstream_url(base: str, scope: Scope) -> httpx.URL | None:
+    """The app's address with the request's path and query, or None for a request that is not for a path. HTTP lets a
+    client send anything as the target: appended to the address, ``@169.254.169.254/`` turned the app's address into a
+    user name and went to that host instead. The path is set on its own, and the host checked to be the app's."""
+    path = _path(scope)
+    if path is None:
+        return None
+    query: bytes = scope.get("query_string") or b""
+    app = httpx.URL(base)
+    try:
+        url = app.copy_with(raw_path=path.encode("latin-1") + (b"?" + query if query else b""))
+    except (httpx.InvalidURL, ValueError):
+        return None
+    return url if (url.scheme, url.host, url.port, url.userinfo) == (app.scheme, app.host, app.port, b"") else None
+
+
 def rewrite_location(value: str, target: _Target) -> str:
     """An absolute redirect to the app's own ``localhost:<port>`` (or no port) points at the public link instead."""
     found = _LOOPBACK_URL.match(value.strip())
@@ -202,6 +229,8 @@ def downstream_headers(headers: Iterable[tuple[str, str]], target: _Target) -> l
             continue
         if low == "location":
             value = rewrite_location(value, target)
+        elif low == "set-cookie":
+            value = _COOKIE_DOMAIN.sub("", value)
         out.append((low.encode("latin-1"), value.encode("latin-1")))
     out.append((b"x-robots-tag", b"noindex"))
     return out
@@ -333,10 +362,11 @@ class LiveGateway:
                 return
             await _send_page(send, status, STOPPED if status == 410 else NOT_FOUND)
             return
-        raw_path = request.scope.get("raw_path") or request.url.path.encode()
-        path = raw_path.decode("latin-1") if isinstance(raw_path, bytes) else str(raw_path)
-        query = request.url.query
-        url = target.live.app.upstream_url + path + (f"?{query}" if query else "")
+        url = upstream_url(target.live.app.upstream_url, request.scope)
+        if url is None:
+            _log.warning("live.bad_target", task_id=target.record.id)
+            await _send_page(send, 400, BAD_REQUEST)
+            return
         client = request.client.host if request.client else None
         headers = upstream_headers(list(request.headers.items()), target, client=client)
         has_body = request.method not in ("GET", "HEAD", "OPTIONS") or "content-length" in request.headers
@@ -376,8 +406,11 @@ class LiveGateway:
             await ws.close(code=1008)
             return
         upstream = urlsplit(target.live.app.upstream_url)
-        raw_path = ws.scope.get("raw_path") or ws.url.path.encode()
-        path = raw_path.decode("latin-1") if isinstance(raw_path, bytes) else str(raw_path)
+        path = _path(ws.scope)
+        if path is None:
+            _log.warning("live.bad_target", task_id=target.record.id)
+            await ws.close(code=1008)
+            return
         query = ws.url.query
         # The URI names localhost:<app port> (the Host the app expects); the TCP connection goes to the upstream.
         uri = f"ws://{target.local_host}{path}{'?' + query if query else ''}"
@@ -389,13 +422,17 @@ class LiveGateway:
             )
             if name not in ("host", "origin") and not name.startswith("sec-websocket-")
         ]
+        # The app's own page is at the public link, which the app knows as localhost. Another site's page keeps its
+        # name: dev servers and frameworks refuse a foreign origin, and must see that it is one.
         origin = ws.headers.get("origin")
+        if origin is not None and origin.rstrip("/").lower() == target.public_origin:
+            origin = target.local_origin
         try:
             conn = await connect(
                 uri,
                 host=upstream.hostname,
                 port=upstream.port,
-                origin=Origin(target.local_origin) if origin else None,
+                origin=Origin(origin) if origin else None,
                 subprotocols=[Subprotocol(p) for p in requested] or None,
                 additional_headers=extra,
                 open_timeout=10,
