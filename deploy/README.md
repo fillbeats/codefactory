@@ -6,7 +6,8 @@ Two ways to run Code Factory: **one Docker host** with Compose (sandboxes are si
 | Image | Dockerfile | Runs | Contains |
 |---|---|---|---|
 | `codefactory-api` | `api.Dockerfile` | `python -m codefactory.api` (port 8080), and `python -m codefactory.store.migrate` | api, store, core, contracts. No OpenHands, Docker SDK or git (D-14) |
-| `codefactory-worker` | `worker.Dockerfile` | `python -m codefactory.worker` (model proxy on 8790) | everything the runner needs, git, `profiles/` |
+| `codefactory-worker` | `worker.Dockerfile` | `python -m codefactory.worker` (model proxy on 8790), and the machine gateway `python -m codefactory.worker.machines` (8782) | everything the runner needs, git, `profiles/`, the `codefactory` command's wheels for `/install.sh` |
+| `codefactory-machine` | `machine.Dockerfile` | `codefactory up` on a user's computer (D-44) | the sandbox image plus `codefactory`; built after `build_machine_dist.sh` |
 
 Both images are built with `uv sync --frozen` from `uv.lock`, run as UID 10001 and take all configuration from `CF_*`
 environment variables (D-9, D-12). Nothing is read from the working directory.
@@ -166,6 +167,22 @@ whose sandbox spec matches the pool's (same image, resources, network, env) gets
 in the background. Pooled sandboxes have the owner label `pool` until handed over; on Kubernetes their labels are then
 rewritten to the real owner and task. The pool's sandboxes count against the ResourceQuota: size the quota for
 `workers × (CF_WORKER_SLOTS + CF_WARM_POOL_SIZE)`.
+
+## The machine gateway (D-44)
+
+Users' own computers connect to it, so it is the one part that faces the internet:
+
+- Run it with the worker image (`k8s/machine-gateway.yaml`, Compose service `machine-gateway`); it shares the
+  artifacts volume with the workers (a machine's bundle lands there and a worker pushes it after approval).
+- Publish it only over TLS (`k8s/optional/machine-gateway-ingress.yaml`; WebSockets with long read timeouts) and set
+  `CF_MACHINE_PUBLIC_URL` to exactly that `https://` address: machines sign every connection to it and refuse others.
+  Set `CF_MACHINE_TRUST_FORWARDED=true` only behind a proxy that replaces `X-Forwarded-For`.
+- It needs what a worker needs for a task (database, `CF_SUPERFILL_URL` + `CF_INTERNAL_SERVICE_TOKEN` for GitHub
+  tokens, the profiles' model settings for its model proxy, `CF_VAULT_KEY` for check secrets), but no Docker or
+  Kubernetes access.
+- One replica (`Recreate`): during a rollout machines reconnect by themselves and their tasks continue.
+- Push `codefactory-machine` (`machine.Dockerfile`) where users can pull it and set `CF_MACHINE_IMAGE`; the plugin
+  page shows the commands with it.
 
 ## Status
 

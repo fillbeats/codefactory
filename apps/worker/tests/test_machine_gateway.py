@@ -1,0 +1,589 @@
+"""The machine gateway end to end (D-44): a real WebSocket server and the real ``codefactory`` connection, with a
+memory store. Checks who may connect, what a machine may ask for, and that a task run on a machine goes through the
+same lifecycle as on Code Factory's own workers (approval, cancel, disconnect, revoke)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import socket
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+import pytest
+import uvicorn
+import websockets
+from pydantic import SecretStr
+
+from codefactory.contracts import TaskEvent, TaskEventKind, TaskStatus
+from codefactory.contracts.machines import CONNECT_PATH, Events, Finished, Machine, RunJob, fingerprint
+from codefactory.core import Settings, SystemClock, new_id
+from codefactory.core.machine_keys import MachineKey
+from codefactory.machine.config import MachineConfig
+from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
+from codefactory.machine.remote import upload
+from codefactory.modelproxy.app import ModelProxyApp
+from codefactory.modelproxy.grants import ModelGrants
+from codefactory.modelproxy.upstream import Upstream
+from codefactory.repo import GitToken
+from codefactory.runner import LocalArtifactStore, ProfileStore
+from codefactory.store import MemoryTaskStore
+from codefactory.worker.machines import Gateway, GatewayDeps
+
+from .fakes import delivery_for, github_spec, run_result
+
+PROFILE = """\
+name: default
+model:
+  model: test-model
+  base_url_env: CF_TEST_MODEL_URL
+  api_key_env: CF_TEST_MODEL_KEY
+tools: [terminal, file_editor]
+limits:
+  max_iterations: 50
+  max_budget_usd: 1.5
+  max_wall_seconds: 600
+"""
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@dataclass
+class FakeBroker:
+    calls: list[dict[str, str]] = field(default_factory=lambda: [])
+
+    async def repo_token(self, *, user_id: str, connection_id: str, repository: str, access: str) -> GitToken:
+        self.calls.append({"user": user_id, "connection": connection_id, "repository": repository, "access": access})
+        return GitToken(token=SecretStr("ghs_repo_token"), expires_at=datetime.now(UTC) + timedelta(hours=1))
+
+
+@dataclass
+class Env:
+    url: str
+    store: MemoryTaskStore
+    deps: GatewayDeps
+    broker: FakeBroker
+    grants: ModelGrants
+    gateway: Gateway
+
+    async def machine(self, owner: str = "u1", *, name: str = "laptop") -> tuple[MachineConfig, MachineKey, Machine]:
+        key = MachineKey.generate()
+        machine = await self.store.create_machine(
+            Machine(
+                id=new_id(),
+                owner=owner,
+                name=name,
+                platform="linux",
+                public_key=key.public_key,
+                fingerprint=fingerprint(key.public_key),
+                created_at=datetime.now(UTC),
+            )
+        )
+        config = MachineConfig(
+            server="http://localhost:3000",
+            gateway_url=self.url,
+            machine_id=machine.id,
+            machine_name=machine.name,
+            fingerprint=machine.fingerprint,
+        )
+        return config, key, machine
+
+    async def task(self, owner: str = "u1", *, runs_on: str | None = None) -> str:
+        spec = github_spec(new_id()).model_copy(update={"runs_on": runs_on})
+        if owner != "u1":
+            spec = spec.model_copy(update={"repo": spec.repo.model_copy(update={"user_id": owner})})
+        record = await self.store.create_task(spec, owner=owner, title="Dark mode")
+        return record.id
+
+
+@pytest.fixture
+async def env(tmp_path: Path) -> AsyncIterator[Env]:
+    port = free_port()
+    url = f"http://127.0.0.1:{port}"
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "default.yaml").write_text(PROFILE)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "codefactory_machine-0.1.0-py3-none-any.whl").write_bytes(b"wheel bytes")
+    (dist / "constraints.txt").write_text("httpx==0.28.1\n")
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        machine_public_url=url,
+        machine_heartbeat_s=1,
+        profiles_dir=profiles,
+        artifacts_dir=tmp_path / "artifacts",
+        machine_dist_dir=dist,
+        sandbox_image="codefactory-sandbox:test",
+    )
+    store = MemoryTaskStore()
+    grants = ModelGrants(
+        public_base_url=f"{url}/model",
+        upstream_for=lambda _m: Upstream(base_url="http://upstream.invalid", api_key=SecretStr("real-key")),
+    )
+    broker = FakeBroker()
+    deps = GatewayDeps(
+        settings=settings,
+        store=store,
+        profiles=ProfileStore(profiles),
+        artifacts=LocalArtifactStore(tmp_path / "artifacts"),
+        uploads_dir=tmp_path / "artifacts" / ".machine-uploads",
+        broker=broker,  # pyright: ignore[reportArgumentType]
+        grants=grants,
+        vault=None,
+        clock=SystemClock(),
+        public_url=url,
+        server_version="test",
+    )
+    gateway = Gateway(deps, model_app=ModelProxyApp(grants))
+    server = uvicorn.Server(
+        uvicorn.Config(gateway.app, host="127.0.0.1", port=port, ws="websockets-sansio", log_config=None, lifespan="on")
+    )
+    serving = asyncio.create_task(server.serve())
+    for _ in range(200):
+        if server.started:
+            break
+        await asyncio.sleep(0.02)
+    try:
+        yield Env(url=url, store=store, deps=deps, broker=broker, grants=grants, gateway=gateway)
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serving, timeout=30)
+
+
+async def eventually(check: Callable[[], Awaitable[bool]], *, within: float = 15) -> None:
+    deadline = asyncio.get_running_loop().time() + within
+    while not await check():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("condition not met in time")
+        await asyncio.sleep(0.05)
+
+
+def client(config: MachineConfig, key: MachineKey) -> GatewayConnection:
+    return GatewayConnection(config, key, role="client", version="test", platform="linux")
+
+
+def runner(
+    config: MachineConfig,
+    key: MachineKey,
+    on_run: Callable[[RunJob], Awaitable[None]],
+    *,
+    only_task: str | None = None,
+    cancels: list[str] | None = None,
+    mode: Literal["docker", "host"] = "docker",
+) -> GatewayConnection:
+    async def on_cancel(task_id: str) -> None:
+        if cancels is not None:
+            cancels.append(task_id)
+
+    return GatewayConnection(
+        config,
+        key,
+        role="runner",
+        version="test",
+        platform="linux",
+        mode=mode,
+        slots=1,
+        only_task=only_task,
+        on_run=on_run,
+        on_cancel=on_cancel,
+    )
+
+
+def event(task_id: str, seq: int, status: TaskStatus) -> TaskEvent:
+    return TaskEvent(
+        task_id=task_id,
+        seq=seq,
+        at=datetime.now(UTC),
+        kind=TaskEventKind.status,
+        summary=status.value,
+        data={"status": status.value, "note": "token ghp_" + "a" * 36},
+    )
+
+
+async def status_of(env: Env, task_id: str) -> TaskStatus:
+    record = await env.store.get_task(task_id)
+    assert record is not None
+    return record.status
+
+
+# ------------------------------------------------------------------------------------------------------------ who
+
+
+async def test_a_machine_with_its_key_gets_in_and_sees_only_its_owners_tasks(env: Env) -> None:
+    config, key, machine = await env.machine()
+    mine = await env.task()
+    theirs = await env.task("u2")
+    async with client(config, key) as connection:
+        assert connection.welcome is not None and connection.welcome.sandbox_image == "codefactory-sandbox:test"
+        who = await connection.call("whoami")
+        assert who["machine"]["id"] == machine.id
+        listed = await connection.call("tasks_list", {"limit": 10})
+        assert [t["id"] for t in listed["tasks"]] == [mine]
+        with pytest.raises(CallFailed) as refused:
+            await connection.call("task_get", {"task_id": theirs})
+        assert refused.value.code == "not_found"
+        with pytest.raises(CallFailed):
+            await connection.call("task_cancel", {"task_id": theirs})
+    touched = await env.store.get_machine(machine.id)
+    assert touched is not None and touched.last_seen_at is not None
+
+
+async def test_a_wrong_key_an_unknown_or_a_revoked_machine_is_refused(env: Env) -> None:
+    config, _key, machine = await env.machine()
+    with pytest.raises(ConnectError) as wrong:
+        await client(config, MachineKey.generate()).open()
+    assert wrong.value.permanent and wrong.value.code == "auth_failed"
+    unknown = config.model_copy(update={"machine_id": new_id()})
+    with pytest.raises(ConnectError):
+        await client(unknown, MachineKey.generate()).open()
+    _, key2, machine2 = await env.machine(name="other")
+    await env.store.revoke_machine(machine2.id, owner="u1")
+    config2 = config.model_copy(update={"machine_id": machine2.id})
+    with pytest.raises(ConnectError, match="removed"):
+        await client(config2, key2).open()
+    assert machine.id != machine2.id
+
+
+async def test_too_many_failures_block_the_address(env: Env) -> None:
+    config, _key, _ = await env.machine()
+    for _ in range(env.gateway.limiter.max_failures):
+        with pytest.raises(ConnectError):
+            await client(config, MachineKey.generate()).open()
+    _, good_key, good = await env.machine(name="good")
+    with pytest.raises(ConnectError):
+        await client(config.model_copy(update={"machine_id": good.id}), good_key).open()
+
+
+async def test_a_browser_page_cannot_open_the_socket(env: Env) -> None:
+    url = env.url.replace("http://", "ws://") + CONNECT_PATH
+    with pytest.raises(websockets.exceptions.InvalidStatus):
+        await websockets.connect(url, additional_headers={"Origin": "https://evil.example"})
+
+
+async def test_a_gateway_at_another_address_is_not_signed_in_to(env: Env) -> None:
+    config, key, _ = await env.machine()
+    elsewhere = config.model_copy(update={"gateway_url": env.url.replace("127.0.0.1", "localhost")})
+    with pytest.raises(ConnectError, match="approved for"):
+        await client(elsewhere, key).open()
+
+
+async def test_a_new_connection_of_the_same_machine_replaces_the_old(env: Env) -> None:
+    config, key, _ = await env.machine()
+
+    async def ignore(_job: RunJob) -> None:
+        return None
+
+    first = runner(config, key, ignore)
+    await first.open()
+    second = runner(config, key, ignore)
+    await second.open()
+    await asyncio.wait_for(first.closed.wait(), timeout=10)
+    assert first.bye is not None and first.bye.code == "replaced"
+    assert not second.closed.is_set()
+    await second.close()
+
+
+# ------------------------------------------------------------------------------------------------------------ running
+
+
+async def test_a_task_runs_on_its_machine_and_waits_for_approval(env: Env) -> None:
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    seen: dict[str, Any] = {}
+    done = asyncio.Event()
+    holder: dict[str, GatewayConnection] = {}
+
+    async def on_run(job: RunJob) -> None:
+        connection = holder["c"]
+        seen["job"] = job
+        seen["token"] = await connection.call("github_token", {"task_id": job.task_id})
+        seen["grant"] = await connection.call("model_grant", {"task_id": job.task_id})
+        await connection.send(
+            Events(task_id=job.task_id, events=[event(job.task_id, job.first_seq, TaskStatus.running_agent)])
+        )
+        await eventually(lambda: _is(env, job.task_id, TaskStatus.running_agent))
+        seen["status_during"] = await status_of(env, job.task_id)
+        await upload(connection, job.task_id, "delivery.bundle", b"B" * 700_000)  # two chunks
+        await upload(connection, job.task_id, "previews/home.png", b"\x89PNG....")
+        with pytest.raises(CallFailed) as refused:
+            await upload(connection, job.task_id, "../../etc/passwd", b"x")
+        seen["bad_name"] = refused.value.code
+        result = run_result(job.task_id, TaskStatus.succeeded, delivery=_delivery(job.task_id))
+        await connection.send(
+            Finished(task_id=job.task_id, result=result.model_copy(update={"artifacts_path": "/home/me"}))
+        )
+        done.set()
+
+    connection = runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        await asyncio.wait_for(done.wait(), timeout=20)
+        await eventually(lambda: _is(env, task_id, TaskStatus.awaiting_approval))
+
+    job: RunJob = seen["job"]
+    assert job.spec.id == task_id and job.profile.name == "default" and job.first_seq == 1
+    assert seen["token"]["token"] == "ghs_repo_token"  # noqa: S105 - the fake broker's value
+    assert env.broker.calls == [{"user": "u1", "connection": "c1", "repository": "acme/web", "access": "pull"}]
+    assert seen["grant"]["base_url"] == f"{env.url}/model/v1" and seen["grant"]["model"] == "test-model"
+    assert seen["status_during"] is TaskStatus.running_agent
+    assert seen["bad_name"] == "bad_request"
+    assert len(env.grants) == 0  # the model token ended with the run
+    record = await env.store.get_task(task_id)
+    assert record is not None and record.result is not None and record.delivery is not None
+    assert record.result.artifacts_path == env.deps.artifacts.location(task_id)  # the machine's path is not kept
+    assert await env.deps.artifacts.read_bytes(task_id, "delivery.bundle") == b"B" * 700_000
+    events = await env.store.list_events(task_id)
+    assert "ghp_" not in str([e.data for e in events])  # what a machine sends is redacted too
+
+
+async def test_a_result_whose_bundle_never_arrived_delivers_nothing(env: Env) -> None:
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    holder: dict[str, GatewayConnection] = {}
+
+    async def on_run(job: RunJob) -> None:
+        result = run_result(job.task_id, TaskStatus.succeeded, delivery=_delivery(job.task_id))
+        await holder["c"].send(Finished(task_id=job.task_id, result=result))
+
+    connection = runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+    record = await env.store.get_task(task_id)
+    assert record is not None and record.error is not None and record.error.code == "delivery_missing"
+
+
+async def test_a_machine_gets_nothing_for_a_task_it_is_not_running(env: Env) -> None:
+    config, key, _ = await env.machine()
+    other = await env.task()
+    theirs = await env.task("u2")
+    async with client(config, key) as connection:
+        for method in ("github_token", "model_grant"):
+            with pytest.raises(CallFailed) as refused:
+                await connection.call(method, {"task_id": other})
+            assert refused.value.code == "not_running"
+        with pytest.raises(CallFailed):
+            await upload(connection, other, "delivery.bundle", b"x")
+        with pytest.raises(CallFailed) as no_read:
+            await connection.call("artifact_get", {"task_id": theirs, "name": "diff.patch"})
+        assert no_read.value.code == "not_found"
+        with pytest.raises(CallFailed) as not_readable:
+            await connection.call("artifact_get", {"task_id": other, "name": "delivery.bundle"})
+        assert not_readable.value.code == "artifact_refused"
+        with pytest.raises(CallFailed) as not_runner:
+            await connection.call("task_take", {"task_id": other})
+        assert not_runner.value.code == "not_runner"
+    assert env.broker.calls == []
+
+
+async def test_cancel_reaches_the_machine(env: Env) -> None:
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    started = asyncio.Event()
+    cancels: list[str] = []
+    holder: dict[str, GatewayConnection] = {}
+
+    async def on_run(job: RunJob) -> None:
+        started.set()
+        await eventually(lambda: _true(bool(cancels)))
+        await holder["c"].send(Finished(task_id=job.task_id, result=run_result(job.task_id, TaskStatus.cancelled)))
+
+    connection = runner(config, key, on_run, cancels=cancels)
+    holder["c"] = connection
+    async with connection:
+        await asyncio.wait_for(started.wait(), timeout=20)
+        await env.store.update_task(task_id, status=TaskStatus.running_agent)  # as the machine's first event would
+        await env.store.request_cancel(task_id)
+        await eventually(lambda: _true(bool(cancels)))
+        await eventually(lambda: _is(env, task_id, TaskStatus.cancelled))
+    assert cancels == [task_id]
+
+
+async def test_a_machine_that_disconnects_gives_its_task_back(env: Env) -> None:
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    started = asyncio.Event()
+
+    async def on_run(_job: RunJob) -> None:
+        started.set()
+
+    connection = runner(config, key, on_run)
+    await connection.open()
+    await asyncio.wait_for(started.wait(), timeout=20)
+    await env.store.update_task(task_id, status=TaskStatus.running_agent)
+    await connection.close()
+    await eventually(lambda: _is(env, task_id, TaskStatus.queued), within=45)
+    # It starts again when the machine is back.
+    again = asyncio.Event()
+
+    async def on_run_again(job: RunJob) -> None:
+        if job.task_id == task_id:
+            again.set()
+
+    async with runner(config, key, on_run_again):
+        await asyncio.wait_for(again.wait(), timeout=20)
+
+
+async def test_revoking_a_machine_cuts_it_off_and_fails_its_task(env: Env) -> None:
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    started = asyncio.Event()
+
+    async def on_run(_job: RunJob) -> None:
+        started.set()
+
+    connection = runner(config, key, on_run)
+    await connection.open()
+    await asyncio.wait_for(started.wait(), timeout=20)
+    await env.store.revoke_machine(machine.id, owner="u1")
+    await asyncio.wait_for(connection.closed.wait(), timeout=15)
+    assert connection.bye is not None and connection.bye.code == "revoked"
+    await eventually(lambda: _is(env, task_id, TaskStatus.failed), within=45)
+    record = await env.store.get_task(task_id)
+    assert record is not None and record.error is not None and record.error.code == "machine_revoked"
+
+
+async def test_run_id_takes_a_queued_cloud_task_and_only_that_one(env: Env) -> None:
+    config, key, machine = await env.machine()
+    first = await env.task(runs_on=machine.id)
+    wanted = await env.task()
+    got: list[str] = []
+
+    async def on_run(job: RunJob) -> None:
+        got.append(job.task_id)
+
+    async with runner(config, key, on_run, only_task=wanted) as connection:
+        taken = await connection.call("task_take", {"task_id": wanted})
+        assert taken["task"]["machine_id"] == machine.id
+        await eventually(lambda: _true(bool(got)))
+        await asyncio.sleep(1.5)
+    assert got == [wanted]
+    assert await status_of(env, first) is TaskStatus.queued
+
+
+async def test_run_id_of_a_task_already_meant_for_the_machine_is_not_refused(env: Env) -> None:
+    """Its job may be claimed the moment the machine connects, before the command asks to take it."""
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    started = asyncio.Event()
+
+    async def on_run(_job: RunJob) -> None:
+        started.set()
+
+    async with runner(config, key, on_run, only_task=task_id) as connection:
+        await asyncio.wait_for(started.wait(), timeout=20)
+        taken = await connection.call("task_take", {"task_id": task_id})
+        assert taken["task"]["id"] == task_id
+
+
+# ------------------------------------------------------------------------------------------------------------ installer
+
+
+async def test_the_installer_and_its_package_index(env: Env) -> None:
+    async with httpx.AsyncClient(base_url=env.url) as http:
+        script = await http.get("/install.sh")
+        assert script.status_code == 200
+        assert f"GATEWAY={env.url}" in script.text
+        assert '--index "codefactory=$GATEWAY/dist/simple/"' in script.text
+        projects = await http.get("/dist/simple/")
+        assert 'href="codefactory-machine/"' in projects.text
+        page = await http.get("/dist/simple/codefactory-machine/")
+        digest = hashlib.sha256(b"wheel bytes").hexdigest()
+        assert f"codefactory_machine-0.1.0-py3-none-any.whl#sha256={digest}" in page.text
+        assert '--constraints "$GATEWAY/dist/constraints.txt"' in script.text
+        assert (await http.get("/dist/constraints.txt")).text == "httpx==0.28.1\n"
+        wheel = await http.get("/dist/files/codefactory_machine-0.1.0-py3-none-any.whl")
+        assert wheel.content == b"wheel bytes"
+        for bad in ("/dist/files/..%2Fsecret.whl", "/dist/files/.hidden.whl", "/dist/simple/Bad_Name/"):
+            assert (await http.get(bad)).status_code == 404
+
+
+# ------------------------------------------------------------------------------------------------------------ helpers
+
+
+def _delivery(task_id: str) -> Any:
+    return delivery_for(task_id)
+
+
+async def _is(env: Env, task_id: str, status: TaskStatus) -> bool:
+    return await status_of(env, task_id) is status
+
+
+async def _true(value: bool) -> bool:
+    return value
+
+
+# ------------------------------------------------------------------------------------------------ machine side
+
+
+async def test_the_codefactory_command_runs_a_task_through_to_approval(env: Env, tmp_path: Path) -> None:
+    """The machine's own side: the real TaskRunner on the machine (with a scripted agent and a fake sandbox), its
+    events, token, bundle and result going through the gateway."""
+    from codefactory.agent.testing import LocalAgentWorkspace, Script, ScriptedAgentEngine
+    from codefactory.machine.executor import MachineExecutor
+    from codefactory.machine.remote import RemoteBroker
+    from codefactory.repo import RepoBaseline
+    from codefactory.sandbox.testing import FakeSandboxProvider
+
+    config, key, machine = await env.machine()
+    spec = github_spec(new_id())
+    spec = spec.model_copy(
+        update={"runs_on": machine.id, "checks": [], "repo": spec.repo.model_copy(update={"base_branch": "main"})}
+    )
+    task_id = (await env.store.create_task(spec, owner="u1", title="Hello")).id
+
+    class TokenThenFixture:
+        """Asks the gateway for the clone token, as a GitHub clone would, then makes a small repository."""
+
+        def __init__(self, broker: RemoteBroker) -> None:
+            self.broker = broker
+
+        async def materialize(self, target: Any, *, workdir: str) -> RepoBaseline:
+            await self.broker.repo_token(user_id="x", connection_id="x", repository="x", access="push")
+            await target.upload(b"# fixture\n", f"{workdir}/README.md")
+            done = await target.execute(
+                "git init -q -b main && git add -A && git -c user.name=cf -c user.email=cf@localhost "
+                "commit -q -m base && git rev-parse HEAD"
+            )
+            return RepoBaseline(workdir=workdir, baseline_sha=done.stdout.strip().splitlines()[-1], had_git=True)
+
+    async def write_hello(ws: Any) -> None:
+        await ws.upload(b"hello\n", f"{ws.workdir}/HELLO.md")
+
+    engine = ScriptedAgentEngine(
+        Script(act=write_hello, summary="Added HELLO.md"),
+        workspace_factory=lambda workdir: LocalAgentWorkspace(tmp_path / "sandbox", workdir=workdir),
+    )
+    runs = tmp_path / "machine-runs"
+    executor = MachineExecutor(
+        settings=Settings(_env_file=None, artifacts_dir=runs),  # pyright: ignore[reportCallIssue]
+        sandboxes=FakeSandboxProvider(),
+        engine=engine,
+        mode="host",
+        runs_dir=runs,
+        machine_name="laptop",
+        repo_sources=lambda connection, task: lambda _spec: TokenThenFixture(RemoteBroker(connection, task)),
+    )
+    connection = runner(config, key, executor.on_run, mode="host")
+    executor.bind(connection)
+    async with connection:
+        await eventually(lambda: _is(env, task_id, TaskStatus.awaiting_approval), within=30)
+    record = await env.store.get_task(task_id)
+    assert record is not None and record.delivery is not None and record.result is not None
+    assert record.result.summary == "Added HELLO.md"
+    bundle = await env.deps.artifacts.read_bytes(task_id, "delivery.bundle")
+    assert bundle.startswith(b"# v2 git bundle") or bundle.startswith(b"# v3 git bundle")
+    assert b"diff" in await env.deps.artifacts.read_bytes(task_id, "diff.patch")
+    statuses = [e.data.get("status") for e in await env.store.list_events(task_id) if e.kind is TaskEventKind.status]
+    assert "preparing_repo" in statuses and "running_agent" in statuses
+    assert env.broker.calls and env.broker.calls[0]["access"] == "pull"
+    assert not (runs / task_id).exists()  # nothing of the task stays on the machine

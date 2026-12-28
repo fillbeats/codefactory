@@ -18,6 +18,7 @@ from typing import Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, model_serializer
 
+from codefactory.contracts.machines import MACHINE_ID_PATTERN, MACHINE_NAME_MAX, PLATFORM_MAX, PUBLIC_KEY_PATTERN
 from codefactory.contracts.models import REPOSITORY_PATTERN, BranchName
 
 PLUGIN_ID = "code-factory"
@@ -127,6 +128,11 @@ class TaskCard(_Out):
         description="The coding agent the task runs on: its profile's label (the plugin page's name for it), so the "
         "user can tell it from the chat assistant's model.",
     )
+    machine: str | None = Field(
+        default=None,
+        max_length=64,
+        description="The user's machine the task runs on, by name (1.10.0); None on Code Factory's own workers.",
+    )
 
     @model_serializer(mode="wrap")
     def _without_empty_lists(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -135,7 +141,7 @@ class TaskCard(_Out):
         return {
             k: v
             for k, v in data.items()
-            if not ((k in ("previews", "actions") and v == []) or (k == "live" and v is None))
+            if not ((k in ("previews", "actions") and v == []) or (k in ("live", "machine") and v is None))
         }
 
 
@@ -237,6 +243,13 @@ class CreateTaskInput(_In):
     checks: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(
         default_factory=list, max_length=10, description="Shell commands that must pass, e.g. 'npm test'."
     )
+    machine: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="Where to run it (1.10.0): one of the user's machines, by name or id (list_machines), or "
+        "'cloud'. Left out: the user's default from the plugin settings.",
+    )
 
 
 class ExplainCodeInput(_In):
@@ -253,6 +266,13 @@ class ExplainCodeInput(_In):
         description="What to explain, in the user's words. Default: a summary of the whole repository.",
     )
     base_branch: BranchName | None = Field(default=None, description="Default: the default branch.")
+    machine: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="Where to run it (1.10.0): one of the user's machines, by name or id (list_machines), or "
+        "'cloud'. Left out: the user's default from the plugin settings.",
+    )
 
 
 class RunAppInput(_In):
@@ -316,6 +336,26 @@ class ListTasksInput(_In):
     limit: int = Field(default=10, ge=1, le=CARD_LIST_MAX_ITEMS)
 
 
+class RegisterMachineInput(_In):
+    """``register_machine`` (write; 1.10.0, D-44): Superfill calls it when the user approves ``codefactory login`` on
+    a machine. Never offered to the model. The machine proves it holds the key's private half on every connect."""
+
+    name: str = Field(min_length=1, max_length=MACHINE_NAME_MAX)
+    platform: str = Field(min_length=1, max_length=PLATFORM_MAX)
+    public_key: str = Field(pattern=PUBLIC_KEY_PATTERN, description="Ed25519, raw 32 bytes in base64url.")
+
+
+class ListMachinesInput(_In):
+    """``list_machines`` (read; 1.10.0): the user's machines, for the plugin page and the model (to route a task)."""
+
+
+class RevokeMachineInput(_In):
+    """``revoke_machine`` (write; 1.10.0): the machine can never connect again; a connected one is cut off within
+    seconds, and its running tasks go back to the queue. Plugin page only."""
+
+    machine_id: str = Field(pattern=MACHINE_ID_PATTERN)
+
+
 ToolName = Literal[
     "create_task",
     "explain_code",
@@ -328,6 +368,9 @@ ToolName = Literal[
     "get_preview",
     "get_settings",
     "save_settings",
+    "register_machine",
+    "list_machines",
+    "revoke_machine",
 ]
 
 TOOL_INPUTS: dict[str, type[BaseModel]] = {
@@ -342,4 +385,7 @@ TOOL_INPUTS: dict[str, type[BaseModel]] = {
     "get_preview": GetPreviewInput,
     "get_settings": GetSettingsInput,
     "save_settings": SaveSettingsInput,
+    "register_machine": RegisterMachineInput,
+    "list_machines": ListMachinesInput,
+    "revoke_machine": RevokeMachineInput,
 }

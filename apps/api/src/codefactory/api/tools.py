@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
 from codefactory.api import cards
+from codefactory.api import machines as machine_tools
 from codefactory.api.signing import SignatureError, tool_message, verify
 from codefactory.contracts import (
     PREVIEWS_ARTIFACT_DIR,
@@ -41,8 +42,11 @@ from codefactory.contracts.tools import (
     GetPreviewInput,
     GetSettingsInput,
     GetTaskInput,
+    ListMachinesInput,
     ListTasksInput,
+    RegisterMachineInput,
     ResumeTaskInput,
+    RevokeMachineInput,
     RunAppInput,
     SaveSettingsInput,
     SettingsField,
@@ -127,15 +131,21 @@ class ToolContext:
     live_url_template: str | None = None  # Settings.live_url_template: the links of live apps (1.9.0)
     settings: Settings | None = None  # for each user's settings (D-38); None: no per-user settings (tests)
 
-    def settings_fields(self) -> list[SettingsField]:
-        """The settings form's fields on this server (read each time: profiles can change without a restart)."""
+    async def settings_fields(self, user_id: str) -> list[SettingsField]:
+        """The user's settings form on this server (read each time: profiles can change without a restart; the
+        "Run tasks on" choice lists the user's own machines, D-44)."""
         if self.settings is None:
             return []
-        return user_settings.settings_fields(self.settings, user_settings.profile_facts(self.settings))
+        machines: list[tuple[str, str]] = []
+        if machine_tools.enabled(self.settings):
+            machines = [(m.id, m.name) for m in await self.store.list_machines(owner=user_id)]
+        return user_settings.settings_fields(
+            self.settings, user_settings.profile_facts(self.settings), machines=machines
+        )
 
     async def preferences(self, user_id: str) -> user_settings.UserSettings | None:
         """The user's settings in force, or None when this server has none configured."""
-        fields = self.settings_fields()
+        fields = await self.settings_fields(user_id)
         if not fields:
             return None
         stored, _ = await self.store.get_user_settings(user_id)
@@ -149,16 +159,37 @@ class ToolContext:
         limits = LimitOverrides(max_budget_usd=prefs.max_budget_usd, max_wall_seconds=prefs.max_minutes * 60)
         return prefs.profile or self.profile, limits
 
-    def success(self, record: TaskRecord, summary: str | None = None) -> ToolSuccess:
+    async def respond(self, record: TaskRecord, summary: str | None = None) -> ToolSuccess:
+        """``success`` with the name of the machine the task runs on (D-44)."""
+        machine = None
+        if record.machine_id is not None:
+            found = await self.store.get_machine(record.machine_id)
+            machine = found.name if found is not None else None
+        return self.success(record, summary, machine=machine)
+
+    def success(self, record: TaskRecord, summary: str | None = None, *, machine: str | None = None) -> ToolSuccess:
         now = (self.clock or SystemClock()).now()
         live = cards.live_card(record, template=self.live_url_template, now=now)
         text = summary or cards.summary(record, git_url=self.git_url)
+        if machine is not None and record.status is TaskStatus.queued and not record.cancel_requested:
+            text = (
+                f'"{cards.clip(record.title, 120)}" waits for the machine "{machine}": it starts as soon as that '
+                "computer runs codefactory up."
+            )
         if live is not None:
             text += f" The app is running live at {live.url} (it stops after a while unused)."
         card = cards.card(record, git_url=self.git_url, live=live)
         label = self.agent_label(record.spec.profile)
         if isinstance(card, TaskCard) and label:
             card = card.model_copy(update={"agent": label})
+        if isinstance(card, TaskCard) and machine is not None:
+            update: dict[str, Any] = {"machine": machine[:64]}
+            if record.status is TaskStatus.queued and not record.cancel_requested:
+                update["detail"] = (
+                    f'Waiting for "{machine[:64]}". Start it there with: codefactory up '
+                    f"(or run just this task: codefactory run --id {record.id})"
+                )
+            card = card.model_copy(update=update)
         return ToolSuccess(
             data=cards.task_data(record, git_url=self.git_url, live=live),
             summary=cards.clip(text, 2000),
@@ -189,6 +220,11 @@ async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         return ToolFailure(code="github_not_connected", message="Connect GitHub in Superfill first, then ask again.")
     profile, limits = await ctx.task_options(request.user.id)
     prefs = await ctx.preferences(request.user.id)
+    machine, refused = await machine_tools.choose_machine(
+        ctx.store, ctx.settings, owner=request.user.id, asked=payload.machine, prefs=prefs
+    )
+    if refused is not None:
+        return refused
 
     # The user's settings replace the built-in defaults; a value the model chose (not the default) wins. Superfill
     # sends every default, so "chosen" means: set and different from the default.
@@ -218,6 +254,7 @@ async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         checks=checks,
         profile=profile,
         limits=limits,
+        runs_on=machine.id if machine is not None else None,
     )
     record = await ctx.store.create_task(
         spec,
@@ -226,7 +263,7 @@ async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         chat_id=request.chat_id,
         call_id=request.call_id,
     )
-    return ctx.success(record)
+    return await ctx.respond(record)
 
 
 async def explain_code(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
@@ -236,8 +273,17 @@ async def explain_code(ctx: ToolContext, request: ToolRequest, payload: BaseMode
         return ToolFailure(code="github_not_connected", message="Connect GitHub in Superfill first, then ask again.")
     existing = await _same_question(ctx, request.user.id, payload)
     if existing is not None:
-        return ctx.success(existing)
+        return await ctx.respond(existing)
     profile, limits = await ctx.task_options(request.user.id)
+    machine, refused = await machine_tools.choose_machine(
+        ctx.store,
+        ctx.settings,
+        owner=request.user.id,
+        asked=payload.machine,
+        prefs=await ctx.preferences(request.user.id),
+    )
+    if refused is not None:
+        return refused
     spec = TaskSpec(
         id=new_id(),
         prompt=payload.question,
@@ -250,6 +296,7 @@ async def explain_code(ctx: ToolContext, request: ToolRequest, payload: BaseMode
         expect="answer",  # read-only: nothing is committed, pushed or delivered
         profile=profile,
         limits=limits,
+        runs_on=machine.id if machine is not None else None,
     )
     record = await ctx.store.create_task(
         spec,
@@ -258,7 +305,7 @@ async def explain_code(ctx: ToolContext, request: ToolRequest, payload: BaseMode
         chat_id=request.chat_id,
         call_id=request.call_id,
     )
-    return ctx.success(record)
+    return await ctx.respond(record)
 
 
 RUN_APP_PROMPT = """Start the app in this repository so the user can open and use it live, like a preview deployment.
@@ -307,7 +354,7 @@ async def run_app(ctx: ToolContext, request: ToolRequest, payload: BaseModel) ->
         chat_id=request.chat_id,
         call_id=request.call_id,
     )
-    return ctx.success(record)
+    return await ctx.respond(record)
 
 
 def _question_key(text: str) -> str:
@@ -397,7 +444,7 @@ async def approve_task(ctx: ToolContext, request: ToolRequest, payload: BaseMode
     if record.status is TaskStatus.awaiting_approval:
         record = await ctx.store.approve(record.id)
     if record.status in (TaskStatus.pushing, TaskStatus.succeeded):
-        return ctx.success(record)  # approved now, or a retry of an approval that already went through
+        return await ctx.respond(record)  # approved now, or a retry of an approval that already went through
     if record.status.is_terminal:
         return _finished(record, "approve")
     return ToolFailure(
@@ -414,10 +461,10 @@ async def cancel_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
     if record is None:
         return _not_found()
     if record.status is TaskStatus.cancelled:
-        return ctx.success(record)  # a retried cancel
+        return await ctx.respond(record)  # a retried cancel
     if record.status.is_terminal:
         return _finished(record, "cancel")
-    return ctx.success(await ctx.store.request_cancel(record.id))
+    return await ctx.respond(await ctx.store.request_cancel(record.id))
 
 
 Handler = Callable[[ToolContext, ToolRequest, BaseModel], Awaitable[ToolOutcome]]
@@ -449,14 +496,27 @@ async def resume_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
     # The same retry asked twice (a repeated call, a chat model looping) returns the attempt already running.
     for record in await ctx.store.list_tasks(owner=request.user.id, repository=repo.repository, limit=20):
         if record.spec.resume_from == previous.id and not record.status.is_terminal:
-            return ctx.success(record)
+            return await ctx.respond(record)
     saved = cards.saved_work(previous)
     # The user's profile, budget and time as they are now: raising the budget on the plugin page is how a task that
     # ran out of budget gets enough to finish, and switching the model there is how it goes on with another model
     # (the saved work is a patch, which any model can continue from). Without per-user settings: the same profile.
     profile, limits = await ctx.task_options(request.user.id)
+    # The same machine when it is still the user's, else where their tasks run now (D-44).
+    machine, _ = await machine_tools.choose_machine(
+        ctx.store,
+        ctx.settings,
+        owner=request.user.id,
+        asked=None,
+        prefs=await ctx.preferences(request.user.id),
+    )
+    if previous.spec.runs_on is not None:
+        kept = await ctx.store.get_machine(previous.spec.runs_on)
+        if kept is not None and not kept.revoked and kept.owner == request.user.id:
+            machine = kept
     spec = previous.spec.model_copy(
         update={
+            "runs_on": machine.id if machine is not None else None,
             "id": new_id(),
             "profile": profile if ctx.settings is not None else previous.spec.profile,
             # The connection used now, never the old one; the rest of the request is the same.
@@ -473,7 +533,7 @@ async def resume_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         chat_id=request.chat_id,
         call_id=request.call_id,
     )
-    return ctx.success(record)
+    return await ctx.respond(record)
 
 
 PREVIEW_MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png"}
@@ -506,7 +566,7 @@ async def get_settings(ctx: ToolContext, request: ToolRequest, payload: BaseMode
     """The user's settings form (D-38), for Superfill's plugin page (never offered to the model)."""
     if not isinstance(payload, GetSettingsInput):
         raise TypeError("get_settings needs GetSettingsInput")
-    fields = ctx.settings_fields()
+    fields = await ctx.settings_fields(request.user.id)
     stored, updated = await ctx.store.get_user_settings(request.user.id)
     return _settings_success(fields, stored, updated, "Your Code Factory settings.")
 
@@ -515,7 +575,7 @@ async def save_settings(ctx: ToolContext, request: ToolRequest, payload: BaseMod
     """Change some of the user's settings: every value checked against its field, nothing saved if one is wrong."""
     if not isinstance(payload, SaveSettingsInput):
         raise TypeError("save_settings needs SaveSettingsInput")
-    fields = ctx.settings_fields()
+    fields = await ctx.settings_fields(request.user.id)
     stored, _ = await ctx.store.get_user_settings(request.user.id)
     try:
         values = user_settings.apply_changes(fields, stored, payload.values)
@@ -536,6 +596,30 @@ def _settings_success(
     return ToolSuccess(data=form.model_dump(mode="json"), summary=summary)
 
 
+async def register_machine(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    if not isinstance(payload, RegisterMachineInput):
+        raise TypeError("register_machine needs RegisterMachineInput")
+    return await machine_tools.register_machine(
+        ctx.store, ctx.settings, request, payload, now=(ctx.clock or SystemClock()).now()
+    )
+
+
+async def list_machines(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    if not isinstance(payload, ListMachinesInput):
+        raise TypeError("list_machines needs ListMachinesInput")
+    return await machine_tools.list_machines(
+        ctx.store, ctx.settings, request, payload, now=(ctx.clock or SystemClock()).now()
+    )
+
+
+async def revoke_machine(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -> ToolOutcome:
+    if not isinstance(payload, RevokeMachineInput):
+        raise TypeError("revoke_machine needs RevokeMachineInput")
+    return await machine_tools.revoke_machine(
+        ctx.store, ctx.settings, request, payload, now=(ctx.clock or SystemClock()).now()
+    )
+
+
 HANDLERS: dict[str, Handler] = {
     "create_task": create_task,
     "explain_code": explain_code,
@@ -548,6 +632,9 @@ HANDLERS: dict[str, Handler] = {
     "get_preview": get_preview,
     "get_settings": get_settings,
     "save_settings": save_settings,
+    "register_machine": register_machine,
+    "list_machines": list_machines,
+    "revoke_machine": revoke_machine,
 }
 
 

@@ -1,0 +1,663 @@
+"""One machine's connection to the gateway, after it proved its key (D-44).
+
+A ``runner`` connection gets a ``Worker`` of its own that claims only this machine's jobs and runs each through a
+``RemoteRunner`` (the machine does the work; leases, cancels, approval and pushing stay here, exactly as for the
+cloud). A ``client`` connection only answers commands (``codefactory tasks``, ``logs``, ``approve``).
+
+Every request is checked against the machine's owner and, for a task's credentials, against the jobs this connection
+is running: a machine can never get a GitHub token, a model grant or an artifact of a task that is not its own
+current one. The connection ends when the machine goes, when it is revoked (checked every ``heartbeat_s``), when the
+same machine connects again (the newer one wins) or when it breaks the protocol.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import contextlib
+import os
+import secrets
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from pydantic import BaseModel, TypeAdapter, ValidationError
+from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
+
+from codefactory.contracts import (
+    AgentProfile,
+    ErrorInfo,
+    RunMetrics,
+    RunResult,
+    TaskEvent,
+    TaskRecord,
+    TaskSpec,
+    TaskStatus,
+)
+from codefactory.contracts.machines import (
+    ARTIFACT_CHUNK_BYTES,
+    MAX_ARTIFACT_BYTES,
+    ArtifactGet,
+    ArtifactPut,
+    Auth,
+    Bye,
+    Call,
+    CancelJob,
+    Events,
+    Finished,
+    Machine,
+    MachineMessage,
+    Reply,
+    RunJob,
+    TaskGet,
+    TaskParams,
+    TasksList,
+)
+from codefactory.core import CodeFactoryError, get_logger, log_context, redact_record
+from codefactory.runner import EventSink
+from codefactory.worker.machines.deps import (
+    CANCEL_WAIT_S,
+    MAX_BAD_MESSAGES,
+    MAX_PENDING_CALLS,
+    MESSAGE_RATE,
+    READABLE,
+    SHUTDOWN_WAIT_S,
+    UPLOADABLE,
+    GatewayDeps,
+    RateLimit,
+)
+from codefactory.worker.ports import Emit
+from codefactory.worker.worker import Worker, WorkerConfig
+
+log = get_logger(__name__)
+
+_MACHINE_MESSAGE: TypeAdapter[MachineMessage] = TypeAdapter(MachineMessage)
+ByeCode = Literal["revoked", "replaced", "shutdown", "protocol_error", "auth_failed"]
+
+
+class CallError(Exception):
+    """A request the gateway refuses; ``code`` and ``message`` go back to the machine."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def empty_result(task_id: str, status: TaskStatus, error: ErrorInfo | None, artifacts_path: str) -> RunResult:
+    """A run the machine never reported on (it went away, or never started it)."""
+    return RunResult(
+        task_id=task_id,
+        status=status,
+        agent_finished=False,
+        summary=None,
+        diff_stats=None,
+        checks=[],
+        metrics=RunMetrics(
+            duration_s=0,
+            agent_duration_s=0,
+            iterations=None,
+            prompt_tokens=None,
+            completion_tokens=None,
+            cost_usd=None,
+            model="",
+        ),
+        error=error,
+        artifacts_path=artifacts_path,
+    )
+
+
+MACHINE_LEFT = ErrorInfo(code="machine_disconnected", message="The machine running the task disconnected.")
+MACHINE_REVOKED = ErrorInfo(code="machine_revoked", message="The machine running the task was removed.")
+
+
+@dataclass(slots=True)
+class _Job:
+    """A task this connection is running."""
+
+    record: TaskRecord
+    profile: AgentProfile
+    sinks: Sequence[EventSink]
+    next_seq: int
+    finished: asyncio.Future[RunResult]
+    granted: bool = False
+
+
+@dataclass(slots=True)
+class _Upload:
+    path: str
+    size: int = 0
+
+
+@dataclass(slots=True, eq=False)  # one per connection: compared and hashed by identity
+class MachineSession:
+    ws: WebSocket
+    deps: GatewayDeps
+    machine: Machine
+    auth: Auth
+    on_close: Callable[[MachineSession], None] = lambda _s: None
+    connection_id: str = field(default_factory=lambda: secrets.token_hex(4))
+    closed: asyncio.Event = field(default_factory=asyncio.Event)
+    revoked: bool = False
+    _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _jobs: dict[str, _Job] = field(default_factory=lambda: {})
+    _uploads: dict[tuple[str, str], _Upload] = field(default_factory=lambda: {})
+    _calls: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(MAX_PENDING_CALLS))
+    _tasks: set[asyncio.Task[None]] = field(default_factory=lambda: set())
+    _bad: int = 0
+    _rate: RateLimit = field(default_factory=lambda: RateLimit(*MESSAGE_RATE))
+
+    # ------------------------------------------------------------------------------------------------ lifecycle
+
+    @property
+    def role(self) -> str:
+        return self.auth.role
+
+    async def serve(self) -> None:
+        """Run the connection until it ends, then stop its work (its running tasks go back to the queue)."""
+        stop = asyncio.Event()
+        worker_task: asyncio.Task[None] | None = None
+        if self.role == "runner":
+            worker_task = asyncio.create_task(
+                self._worker().run_forever(stop), name=f"machine-worker-{self.machine.id}"
+            )
+        watchdog = asyncio.create_task(self._watchdog(), name=f"machine-watchdog-{self.machine.id}")
+        with log_context(machine_id=self.machine.id):
+            log.info(
+                "machine_connected",
+                role=self.role,
+                mode=self.auth.mode,
+                slots=self.auth.slots,
+                connection=self.connection_id,
+            )
+            try:
+                await self._read()
+            finally:
+                self.closed.set()
+                stop.set()
+                watchdog.cancel()
+                if worker_task is not None:
+                    with contextlib.suppress(Exception):
+                        await worker_task
+                for task in list(self._tasks):
+                    task.cancel()
+                self._drop_uploads()
+                self.on_close(self)
+                log.info("machine_disconnected", revoked=self.revoked)
+
+    async def close(self, code: ByeCode, message: str) -> None:
+        """Say why, then end the connection."""
+        if code == "revoked":
+            self.revoked = True
+        with contextlib.suppress(Exception):
+            await self.send(Bye(code=code, message=message))
+        with contextlib.suppress(Exception):
+            if self.ws.application_state is WebSocketState.CONNECTED:
+                await self.ws.close(code=4000 + {"revoked": 403, "replaced": 409, "shutdown": 503}.get(code, 400))
+        self.closed.set()
+
+    async def send(self, message: BaseModel) -> None:
+        async with self._send_lock:
+            await self.ws.send_text(message.model_dump_json())
+
+    def _worker(self) -> Worker:
+        settings = self.deps.settings
+        slots = min(self.auth.slots or 1, settings.machine_max_slots)
+        config = WorkerConfig(
+            worker_id=f"machine-{self.machine.id}-{self.connection_id}",
+            slots=slots,
+            per_user_running=slots,
+            poll_s=1.0,
+            cancel_poll_s=1.0,
+            machine_id=self.machine.id,
+            only_task=self.auth.only_task,
+        )
+
+        def runner_factory(sinks: Sequence[EventSink]) -> RemoteRunner:
+            return RemoteRunner(self, sinks)
+
+        return Worker(
+            store=self.deps.store,
+            runner_factory=runner_factory,
+            deliverer=_RunOnly(self.deps),
+            config=config,
+            vault=self.deps.vault,
+            clock=self.deps.clock,
+        )
+
+    async def _watchdog(self) -> None:
+        """Every heartbeat: still not revoked? Then record that the machine is here."""
+        interval = self.deps.settings.machine_heartbeat_s
+        while not self.closed.is_set():
+            try:
+                current = await self.deps.store.get_machine(self.machine.id)
+                if current is None or current.revoked:
+                    await self.close("revoked", "This machine was removed. Run codefactory login to add it again.")
+                    return
+                await self.deps.store.touch_machine(
+                    self.machine.id,
+                    platform=self.auth.platform,
+                    mode=self.auth.mode,
+                    version=self.auth.version,
+                    slots=self.auth.slots,
+                )
+            except Exception as error:  # the database is briefly unreachable: try again next beat
+                log.warning("machine_watchdog_failed", error=type(error).__name__)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.closed.wait(), timeout=interval)
+
+    # ------------------------------------------------------------------------------------------------ reading
+
+    async def _read(self) -> None:
+        while not self.closed.is_set():
+            try:
+                text = await self.ws.receive_text()
+            except (WebSocketDisconnect, RuntimeError, KeyError):
+                return
+            if not self._rate.allow():
+                await self.close("protocol_error", "Too many messages.")
+                return
+            try:
+                message = _MACHINE_MESSAGE.validate_json(text)
+            except ValidationError:
+                if await self._bad_message("not a valid message"):
+                    return
+                continue
+            if isinstance(message, Auth):
+                if await self._bad_message("already authenticated"):
+                    return
+            elif isinstance(message, Events):
+                await self._events(message)
+            elif isinstance(message, Finished):
+                self._finished(message)
+            else:
+                self._spawn(self._call(message))
+
+    async def _bad_message(self, reason: str) -> bool:
+        self._bad += 1
+        log.warning("machine_bad_message", reason=reason, count=self._bad)
+        if self._bad >= MAX_BAD_MESSAGES:
+            await self.close("protocol_error", "Too many invalid messages.")
+            return True
+        return False
+
+    def _spawn(self, work: Awaitable[None]) -> None:
+        async def guarded() -> None:
+            async with self._calls:
+                await work
+
+        task = asyncio.create_task(guarded())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _events(self, message: Events) -> None:
+        job = self._jobs.get(message.task_id)
+        if job is None:
+            await self._bad_message("events for a task it is not running")
+            return
+        for event in message.events:
+            if event.task_id != message.task_id or event.seq < job.next_seq:
+                await self._bad_message("event out of order or for another task")
+                return
+            job.next_seq = event.seq + 1
+            clean = TaskEvent.model_validate(event.model_dump() | {"data": redact_record(dict(event.data))})
+            for sink in job.sinks:
+                try:
+                    await sink.emit(clean)
+                except Exception as error:
+                    log.warning("machine_event_not_stored", task_id=message.task_id, error=type(error).__name__)
+
+    def _finished(self, message: Finished) -> None:
+        job = self._jobs.get(message.task_id)
+        if job is None or job.finished.done():
+            log.warning("machine_finished_unknown_task", task_id=message.task_id)
+            return
+        job.finished.set_result(message.result)
+
+    # ------------------------------------------------------------------------------------------------ calls
+
+    async def _call(self, call: Call) -> None:
+        try:
+            data = await self._answer(call)
+            reply = Reply(id=call.id, ok=True, data=data)
+        except CallError as error:
+            reply = Reply(id=call.id, ok=False, error=ErrorInfo(code=error.code, message=error.message))
+        except ValidationError:
+            reply = Reply(id=call.id, ok=False, error=ErrorInfo(code="bad_request", message="Invalid parameters."))
+        except CodeFactoryError as error:
+            reply = Reply(id=call.id, ok=False, error=error.to_info())
+        except Exception:
+            log.exception("machine_call_failed", method=call.method)
+            reply = Reply(id=call.id, ok=False, error=ErrorInfo(code="internal_error", message="The gateway failed."))
+        with contextlib.suppress(Exception):
+            await self.send(reply)
+
+    async def _answer(self, call: Call) -> dict[str, Any]:
+        handler = _HANDLERS[call.method]
+        return await handler(self, call.params)
+
+    def _job(self, params: Mapping[str, Any]) -> _Job:
+        job = self._jobs.get(TaskParams.model_validate({"task_id": params.get("task_id")}).task_id)
+        if job is None:
+            raise CallError("not_running", "This machine is not running that task.")
+        return job
+
+    async def _owned(self, task_id: str) -> TaskRecord:
+        record = await self.deps.store.get_task(task_id)
+        if record is None or record.owner != self.machine.owner:
+            raise CallError("not_found", "No such task.")
+        return record
+
+    async def _github_token(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        job = self._job(params)
+        repo = job.record.spec.repo
+        if repo.kind != "github":
+            raise CallError("not_github", "The task's repository is not on GitHub.")
+        # Read access only: the clone happens on the machine, the push after approval happens here.
+        token = await self.deps.broker.repo_token(
+            user_id=repo.user_id, connection_id=repo.connection_id, repository=repo.repository, access="pull"
+        )
+        return {"token": token.token.get_secret_value(), "expires_at": token.expires_at.isoformat()}
+
+    async def _model_grant(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        job = self._job(params)
+        if job.profile.engine != "beats":
+            raise CallError("no_grant", "This task's agent uses its own login.")
+        limits = job.profile.limits.with_overrides(job.record.spec.limits)
+        job.granted = True
+        grant = self.deps.grants.grant(
+            task_id=job.record.id, owner=job.record.owner, model=job.profile.model, budget_usd=limits.max_budget_usd
+        )
+        return {"base_url": grant.base_url, "api_key": grant.api_key.get_secret_value(), "model": grant.model}
+
+    async def _model_revoke(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        job = self._job(params)
+        if job.granted:
+            self.deps.grants.revoke(job.record.id)
+            job.granted = False
+        return {}
+
+    async def _artifact_put(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        put = ArtifactPut.model_validate(params)
+        job = self._job({"task_id": put.task_id})
+        if not UPLOADABLE.fullmatch(put.name):
+            raise CallError("artifact_refused", f"{put.name} is not something Code Factory keeps.")
+        try:
+            chunk = base64.b64decode(put.data, validate=True)
+        except (binascii.Error, ValueError):
+            raise CallError("bad_request", "The chunk is not base64.") from None
+        key = (job.record.id, put.name)
+        upload = self._uploads.get(key)
+        if put.offset == 0:
+            if upload is not None:
+                _unlink(upload.path)
+            self.deps.uploads_dir.mkdir(parents=True, exist_ok=True)
+            upload = _Upload(path=str(self.deps.uploads_dir / f"{secrets.token_hex(12)}.part"))
+            self._uploads[key] = upload
+        if upload is None or put.offset != upload.size:
+            raise CallError("bad_offset", "The chunk does not continue the upload.")
+        if len(chunk) > ARTIFACT_CHUNK_BYTES or upload.size + len(chunk) > MAX_ARTIFACT_BYTES:
+            _unlink(upload.path)
+            self._uploads.pop(key, None)
+            raise CallError("too_large", "The artifact is too large.")
+        await asyncio.to_thread(_append, upload.path, chunk)
+        upload.size += len(chunk)
+        if put.final:
+            data = await asyncio.to_thread(_read_and_remove, upload.path)
+            self._uploads.pop(key, None)
+            await self.deps.artifacts.write_bytes(job.record.id, put.name, data)
+        return {"size": upload.size}
+
+    async def _artifact_get(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        get = ArtifactGet.model_validate(params)
+        if get.name not in READABLE:
+            raise CallError("artifact_refused", f"{get.name} cannot be read back.")
+        await self._owned(get.task_id)
+        try:
+            data = await self.deps.artifacts.read_bytes(get.task_id, get.name)
+        except (FileNotFoundError, KeyError):
+            raise CallError("not_found", "The earlier attempt saved nothing.") from None
+        chunk = data[get.offset : get.offset + ARTIFACT_CHUNK_BYTES]
+        return {
+            "data": base64.b64encode(chunk).decode(),
+            "size": len(data),
+            "eof": get.offset + len(chunk) >= len(data),
+        }
+
+    async def _whoami(self, _params: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "machine": {
+                "id": self.machine.id,
+                "name": self.machine.name,
+                "platform": self.machine.platform,
+                "fingerprint": self.machine.fingerprint,
+            },
+            "gateway": self.deps.public_url,
+        }
+
+    async def _tasks_list(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        query = TasksList.model_validate(params)
+        records = await self.deps.store.list_tasks(
+            owner=self.machine.owner, repository=query.repository, limit=query.limit
+        )
+        return {"tasks": [task_summary(r) for r in records]}
+
+    async def _task_get(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        query = TaskGet.model_validate(params)
+        record = await self._owned(query.task_id)
+        events = await self.deps.store.list_events(record.id, after_seq=query.after_seq, limit=200)
+        return {"task": task_summary(record), "events": [e.model_dump(mode="json") for e in events]}
+
+    async def _task_approve(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        record = await self._owned(TaskParams.model_validate(params).task_id)
+        if record.status is not TaskStatus.awaiting_approval:
+            raise CallError("not_awaiting_approval", f"The task is {record.status.value}, not waiting for approval.")
+        return {"task": task_summary(await self.deps.store.approve(record.id))}
+
+    async def _task_cancel(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        record = await self._owned(TaskParams.model_validate(params).task_id)
+        return {"task": task_summary(await self.deps.store.request_cancel(record.id))}
+
+    async def _task_take(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        if self.role != "runner":
+            raise CallError("not_runner", "Only a machine that runs tasks can take one.")
+        task_id = TaskParams.model_validate(params).task_id
+        current = await self._owned(task_id)
+        if current.machine_id == self.machine.id and not current.status.is_terminal:
+            return {"task": task_summary(current)}  # already this machine's (it may be starting right now)
+        try:
+            record = await self.deps.store.take_task(task_id, owner=self.machine.owner, machine_id=self.machine.id)
+        except KeyError:
+            raise CallError("not_found", "No such task.") from None
+        except ValueError as error:
+            raise CallError("not_takeable", str(error)) from None
+        return {"task": task_summary(record)}
+
+    async def _revoke_self(self, _params: Mapping[str, Any]) -> dict[str, Any]:
+        await self.deps.store.revoke_machine(self.machine.id, owner=self.machine.owner)
+        log.info("machine_logged_out")
+        self._spawn(self.close("revoked", "Logged out."))
+        return {}
+
+    # ------------------------------------------------------------------------------------------------ jobs
+
+    def start_job(self, record: TaskRecord, profile: AgentProfile, sinks: Sequence[EventSink], first_seq: int) -> _Job:
+        job = _Job(
+            record=record,
+            profile=profile,
+            sinks=sinks,
+            next_seq=first_seq,
+            finished=asyncio.get_running_loop().create_future(),
+        )
+        self._jobs[record.id] = job
+        return job
+
+    def end_job(self, task_id: str) -> None:
+        job = self._jobs.pop(task_id, None)
+        if job is not None and job.granted:
+            self.deps.grants.revoke(task_id)
+        for key in [k for k in self._uploads if k[0] == task_id]:
+            _unlink(self._uploads.pop(key).path)
+
+    def _drop_uploads(self) -> None:
+        for upload in self._uploads.values():
+            _unlink(upload.path)
+        self._uploads.clear()
+
+
+_Handler = Callable[[MachineSession, Mapping[str, Any]], Awaitable[dict[str, Any]]]
+_HANDLERS: dict[str, _Handler] = {
+    "github_token": MachineSession._github_token,  # pyright: ignore[reportPrivateUsage]
+    "model_grant": MachineSession._model_grant,  # pyright: ignore[reportPrivateUsage]
+    "model_revoke": MachineSession._model_revoke,  # pyright: ignore[reportPrivateUsage]
+    "artifact_put": MachineSession._artifact_put,  # pyright: ignore[reportPrivateUsage]
+    "artifact_get": MachineSession._artifact_get,  # pyright: ignore[reportPrivateUsage]
+    "whoami": MachineSession._whoami,  # pyright: ignore[reportPrivateUsage]
+    "tasks_list": MachineSession._tasks_list,  # pyright: ignore[reportPrivateUsage]
+    "task_get": MachineSession._task_get,  # pyright: ignore[reportPrivateUsage]
+    "task_approve": MachineSession._task_approve,  # pyright: ignore[reportPrivateUsage]
+    "task_cancel": MachineSession._task_cancel,  # pyright: ignore[reportPrivateUsage]
+    "task_take": MachineSession._task_take,  # pyright: ignore[reportPrivateUsage]
+    "revoke_self": MachineSession._revoke_self,  # pyright: ignore[reportPrivateUsage]
+}
+
+
+def task_summary(record: TaskRecord) -> dict[str, Any]:
+    """What the command line shows of a task. No secrets: the spec's repository, never its connection."""
+    spec = record.spec
+    return {
+        "id": record.id,
+        "title": record.title,
+        "status": record.status.value,
+        "repository": spec.repo.repository if spec.repo.kind == "github" else None,
+        "machine_id": record.machine_id,
+        "created_at": record.created_at.isoformat(),
+        "finished_at": record.finished_at.isoformat() if record.finished_at else None,
+        "branch": record.delivery.branch if record.delivery else None,
+        "pr_url": record.delivery.pr_url if record.delivery else None,
+        "summary": record.result.summary if record.result else None,
+        "error": record.error.model_dump() if record.error else None,
+        "cancel_requested": record.cancel_requested,
+    }
+
+
+class RemoteRunner:
+    """A ``TaskRun`` whose work happens on the machine at the other end of ``session``."""
+
+    def __init__(self, session: MachineSession, sinks: Sequence[EventSink]) -> None:
+        self._session = session
+        self._sinks = sinks
+
+    async def run(
+        self, spec: TaskSpec, *, cancel: asyncio.Event, first_seq: int, check_env: Mapping[str, str]
+    ) -> RunResult:
+        session = self._session
+        deps = session.deps
+        artifacts_path = deps.artifacts.location(spec.id)
+        record = await deps.store.get_task(spec.id)
+        if record is None:
+            return empty_result(
+                spec.id, TaskStatus.failed, ErrorInfo(code="task_missing", message="Gone."), artifacts_path
+            )
+        try:
+            profile = deps.profiles.get(spec.profile)
+        except CodeFactoryError as error:
+            return empty_result(spec.id, TaskStatus.failed, error.to_info(), artifacts_path)
+        job = session.start_job(record, profile, self._sinks, first_seq)
+        try:
+            await session.send(
+                RunJob(task_id=spec.id, first_seq=first_seq, spec=spec, profile=profile, check_env=dict(check_env))
+            )
+            if await _first(job.finished, cancel, session.closed) == 1 and not session.closed.is_set():
+                with contextlib.suppress(Exception):
+                    await session.send(CancelJob(task_id=spec.id))
+                await _first(job.finished, session.closed, wait_s=CANCEL_WAIT_S)
+            if job.finished.done():
+                return await self._accept(spec.id, job.finished.result(), artifacts_path)
+            if session.revoked:
+                return empty_result(spec.id, TaskStatus.failed, MACHINE_REVOKED, artifacts_path)
+            # The connection is gone: the worker is stopping and will put the task back in the queue once it sees
+            # this as cancelled. Wait for it to notice first, so the task is never cancelled for good by mistake.
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(cancel.wait(), timeout=SHUTDOWN_WAIT_S)
+            status = TaskStatus.cancelled if cancel.is_set() else TaskStatus.failed
+            return empty_result(spec.id, status, MACHINE_LEFT, artifacts_path)
+        except Exception:
+            log.exception("remote_run_failed", task_id=spec.id)
+            return empty_result(
+                spec.id, TaskStatus.failed, ErrorInfo(code="internal_error", message="Code Factory hit an error."),
+                artifacts_path,
+            )  # fmt: skip
+        finally:
+            session.end_job(spec.id)
+
+    async def _accept(self, task_id: str, result: RunResult, artifacts_path: str) -> RunResult:
+        """The machine's result, made safe to store: its own paths and live apps mean nothing here, and a delivery
+        counts only when its bundle actually arrived."""
+        if result.task_id != task_id or not result.status.is_terminal:
+            return empty_result(
+                task_id, TaskStatus.failed, ErrorInfo(code="machine_bad_result", message="The machine's result was "
+                "not valid."), artifacts_path,
+            )  # fmt: skip
+        delivery = result.delivery
+        if delivery is not None:
+            if delivery.bundle_artifact != "delivery.bundle" or delivery.pushed:
+                delivery = None
+            else:
+                try:
+                    await self._session.deps.artifacts.read_bytes(task_id, delivery.bundle_artifact)
+                except (FileNotFoundError, KeyError, OSError):
+                    delivery = None
+        return result.model_copy(update={"live": None, "artifacts_path": artifacts_path, "delivery": delivery})
+
+
+async def _first(*waits: asyncio.Future[Any] | asyncio.Event, wait_s: float | None = None) -> int | None:
+    """Wait until the first of these is done (a future resolved, an event set); its position, or None on timeout."""
+    tasks = [
+        asyncio.create_task(item.wait())
+        if isinstance(item, asyncio.Event)
+        else asyncio.ensure_future(asyncio.shield(item))
+        for item in waits
+    ]
+    try:
+        done, _ = await asyncio.wait(tasks, timeout=wait_s, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            task.cancel()
+    return next((index for index, task in enumerate(tasks) if task in done), None)
+
+
+class _RunOnly:
+    """The deliverer of a machine's worker: it only runs tasks (pushing is Code Factory's), but may drop a bundle."""
+
+    def __init__(self, deps: GatewayDeps) -> None:
+        self._deps = deps
+
+    async def deliver(self, record: TaskRecord, *, emit: Emit) -> Any:
+        raise CallError("not_supported", "Machines do not push.")
+
+    async def discard(self, record: TaskRecord) -> None:
+        if record.delivery is not None:
+            await self._deps.artifacts.delete(record.id, record.delivery.bundle_artifact)
+
+
+def _append(path: str, chunk: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, chunk)
+    finally:
+        os.close(fd)
+
+
+def _read_and_remove(path: str) -> bytes:
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    finally:
+        _unlink(path)
+
+
+def _unlink(path: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)

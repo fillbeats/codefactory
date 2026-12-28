@@ -147,13 +147,31 @@ def configure_logging(settings: Settings) -> None:
 
 
 def get_logger(name: str) -> FilteringBoundLogger:
-    """A logger that carries ``logger=<name>`` on every line."""
-    return cast(FilteringBoundLogger, structlog.get_logger().bind(logger=name))
+    """A logger that carries ``logger=<name>`` on every line. Lazy: it follows ``configure_logging`` even when it was
+    made at import time, before the process configured logging (the ``codefactory`` command's quiet default)."""
+    return cast(FilteringBoundLogger, _NamedLogger(name))
+
+
+class _NamedLogger:
+    """Resolves structlog's configuration at each call (``logger`` cannot be a lazy initial value: it is the name of
+    one of ``structlog.get_logger``'s own parameters)."""
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(structlog.get_logger().bind(logger=self._name), attr)
 
 
 @contextmanager
-def log_context(*, task_id: str | None = None, sandbox_id: str | None = None) -> Generator[None]:
-    """Bind ``task_id`` and ``sandbox_id`` to every log line in this context (also across ``await``)."""
-    values = {k: v for k, v in (("task_id", task_id), ("sandbox_id", sandbox_id)) if v is not None}
+def log_context(
+    *, task_id: str | None = None, sandbox_id: str | None = None, machine_id: str | None = None
+) -> Generator[None]:
+    """Bind ``task_id``, ``sandbox_id`` and ``machine_id`` to every log line in this context (also across
+    ``await``)."""
+    pairs = (("task_id", task_id), ("sandbox_id", sandbox_id), ("machine_id", machine_id))
+    values = {k: v for k, v in pairs if v is not None}
     with structlog.contextvars.bound_contextvars(**values):
         yield

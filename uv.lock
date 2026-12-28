@@ -22,6 +22,7 @@ members = [
     "codefactory-contracts",
     "codefactory-core",
     "codefactory-live",
+    "codefactory-machine",
     "codefactory-modelproxy",
     "codefactory-repo",
     "codefactory-runner",
@@ -53,6 +54,7 @@ dev = [
     { name = "codefactory-contracts", editable = "packages/contracts" },
     { name = "codefactory-core", editable = "packages/core" },
     { name = "codefactory-live", editable = "apps/live" },
+    { name = "codefactory-machine", editable = "apps/machine" },
     { name = "codefactory-modelproxy", editable = "packages/modelproxy" },
     { name = "codefactory-repo", editable = "packages/repo" },
     { name = "codefactory-runner", editable = "packages/runner" },
@@ -1076,6 +1078,7 @@ version = "0.1.0"
 source = { editable = "packages/core" }
 dependencies = [
     { name = "codefactory-contracts" },
+    { name = "cryptography" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "python-dotenv" },
@@ -1086,6 +1089,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "codefactory-contracts", editable = "packages/contracts" },
+    { name = "cryptography", specifier = ">=44" },
     { name = "pydantic", specifier = ">=2.11" },
     { name = "pydantic-settings", specifier = ">=2.10" },
     { name = "python-dotenv", specifier = ">=1.1" },
@@ -1116,6 +1120,39 @@ requires-dist = [
     { name = "starlette", specifier = ">=0.49.1" },
     { name = "uvicorn", specifier = ">=0.34" },
     { name = "websockets", specifier = ">=14" },
+]
+
+[[package]]
+name = "codefactory-machine"
+version = "0.1.0"
+source = { editable = "apps/machine" }
+dependencies = [
+    { name = "codefactory-agent" },
+    { name = "codefactory-contracts" },
+    { name = "codefactory-core" },
+    { name = "codefactory-repo" },
+    { name = "codefactory-runner" },
+    { name = "codefactory-sandbox" },
+    { name = "httpx" },
+    { name = "openhands-agent-server" },
+    { name = "pydantic" },
+    { name = "typer" },
+    { name = "websockets" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "codefactory-agent", editable = "packages/agent" },
+    { name = "codefactory-contracts", editable = "packages/contracts" },
+    { name = "codefactory-core", editable = "packages/core" },
+    { name = "codefactory-repo", editable = "packages/repo" },
+    { name = "codefactory-runner", editable = "packages/runner" },
+    { name = "codefactory-sandbox", editable = "packages/sandbox" },
+    { name = "httpx", specifier = ">=0.28" },
+    { name = "openhands-agent-server", git = "https://github.com/fillbeats/beats?subdirectory=openhands-agent-server&rev=e677905b39d15d3a112caa5f046aa98a39c72a1a" },
+    { name = "pydantic", specifier = ">=2.11" },
+    { name = "typer", specifier = ">=0.16" },
+    { name = "websockets", specifier = ">=15" },
 ]
 
 [[package]]
@@ -1240,6 +1277,9 @@ dependencies = [
     { name = "codefactory-sandbox" },
     { name = "codefactory-store" },
     { name = "pydantic" },
+    { name = "starlette" },
+    { name = "uvicorn" },
+    { name = "websockets" },
 ]
 
 [package.metadata]
@@ -1252,6 +1292,9 @@ requires-dist = [
     { name = "codefactory-sandbox", editable = "packages/sandbox" },
     { name = "codefactory-store", editable = "packages/store" },
     { name = "pydantic", specifier = ">=2.11" },
+    { name = "starlette", specifier = ">=0.49.1" },
+    { name = "uvicorn", specifier = ">=0.35" },
+    { name = "websockets", specifier = ">=15" },
 ]
 
 [[package]]

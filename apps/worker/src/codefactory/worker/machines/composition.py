@@ -1,0 +1,59 @@
+"""Building the machine gateway from settings (D-44)."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import AsyncGenerator
+from importlib.metadata import PackageNotFoundError, version
+
+from codefactory.core import ConfigError, Settings, SystemClock
+from codefactory.modelproxy.app import ModelProxyApp
+from codefactory.modelproxy.grants import ModelGrants
+from codefactory.repo import SuperfillBroker
+from codefactory.runner import LocalArtifactStore, ProfileStore
+from codefactory.store import PostgresTaskStore, TaskStore, async_database_url
+from codefactory.store.vault import Vault
+from codefactory.worker.machines.app import Gateway
+from codefactory.worker.machines.deps import GatewayDeps
+
+UPLOADS_DIRNAME = ".machine-uploads"
+
+
+def server_version() -> str:
+    try:
+        return version("codefactory-worker")
+    except PackageNotFoundError:
+        return "0+unknown"
+
+
+@contextlib.asynccontextmanager
+async def build_gateway(settings: Settings, *, store: TaskStore | None = None) -> AsyncGenerator[Gateway]:
+    """The gateway with its store, broker, profiles, artifacts and model proxy; closes the store on exit."""
+    if settings.machine_public_url is None:
+        raise ConfigError(
+            "machines_not_configured", "Set CF_MACHINE_PUBLIC_URL to the address machines reach the gateway at."
+        )
+    if store is None:
+        if settings.database_url is None:
+            raise ConfigError("database_not_configured", "Set CF_DATABASE_URL to the Code Factory Postgres database.")
+        store = PostgresTaskStore.connect(async_database_url(settings.database_url.get_secret_value()))
+    public_url = settings.machine_public_url.rstrip("/")
+    grants = ModelGrants(public_base_url=f"{public_url}/model")
+    deps = GatewayDeps(
+        settings=settings,
+        store=store,
+        profiles=ProfileStore(settings.profiles_dir),
+        artifacts=LocalArtifactStore(settings.artifacts_dir),
+        uploads_dir=settings.artifacts_dir / UPLOADS_DIRNAME,
+        broker=SuperfillBroker.from_settings(settings),
+        grants=grants,
+        vault=Vault(settings.vault_key) if settings.vault_key is not None else None,
+        clock=SystemClock(),
+        public_url=public_url,
+        server_version=server_version(),
+    )
+    try:
+        yield Gateway(deps, model_app=ModelProxyApp(grants))
+    finally:
+        grants.revoke_all()
+        await store.close()

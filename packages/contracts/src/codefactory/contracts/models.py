@@ -27,7 +27,7 @@ from pydantic import (
     model_validator,
 )
 
-CONTRACT_VERSION = "1.9.0"
+CONTRACT_VERSION = "1.10.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
@@ -218,6 +218,11 @@ class TaskSpec(_Input):
         description="Id of an earlier attempt at this task that stopped early: its saved work is applied to the "
         "repository before the agent starts, and the agent continues from it (1.6.0).",
     )
+    runs_on: str | None = Field(
+        default=None,
+        pattern=r"^[A-Za-z0-9-]{1,64}$",
+        description="Id of the user's machine that runs this task (1.10.0, D-44). None: Code Factory's own workers.",
+    )
 
     @model_validator(mode="after")
     def _delivery_needs_github(self) -> TaskSpec:
@@ -358,6 +363,11 @@ class SandboxHandle(_Value):
     session_key: SecretStr = Field(description="The agent-server's SESSION_API_KEY. Never log or store it.")
     created_at: AwareDatetime = Field(description="When the sandbox was created.")
     expires_at: AwareDatetime = Field(description="When the reaper may destroy it.")
+    root: str = Field(
+        default="/workspace",
+        description="The sandbox's work folder (1.10.0): the repository is <root>/project. A container's is always "
+        "/workspace; a machine running tasks directly on itself has one folder per task.",
+    )
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -598,3 +608,8 @@ class TaskRecord(_Value):
     cancel_requested: bool = Field(default=False, description="A cancel was asked for and not yet acted on.")
     last_event_seq: int = Field(default=0, ge=0, description="Sequence number of the newest stored TaskEvent.")
     live: LiveState | None = Field(default=None, description="The live app and its link, once there is one (1.9.0).")
+    machine_id: str | None = Field(
+        default=None,
+        description="The user's machine that runs (or will run) it (1.10.0): spec.runs_on, or the machine that took "
+        "it with codefactory run --id. None: Code Factory's own workers.",
+    )

@@ -10,6 +10,7 @@
 !apps/*/README.md
 !apps/*/src/**
 !profiles/**
+!deploy/build_machine_dist.sh
 **/__pycache__
 **/*.py[cod]
 **/.env

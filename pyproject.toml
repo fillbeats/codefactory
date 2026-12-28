@@ -40,6 +40,7 @@ dev = [
     "codefactory-api",
     "codefactory-worker",
     "codefactory-live",
+    "codefactory-machine",
     "ruff>=0.14",
     "pyright[nodejs]>=1.1.400",
     "pytest>=8.4",
@@ -58,6 +59,7 @@ codefactory-runner = { workspace = true }
 codefactory-cli = { workspace = true }
 codefactory-store = { workspace = true }
 codefactory-modelproxy = { workspace = true }
+codefactory-machine = { workspace = true }
 codefactory-acpmodel = { workspace = true }
 codefactory-api = { workspace = true }
 codefactory-worker = { workspace = true }
@@ -125,10 +127,10 @@ root_packages = ["codefactory"]
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
-name = "Layers: (cli | worker | api | live) > runner > (agent | sandbox | repo | store | modelproxy | acpmodel) > core > contracts"
+name = "Layers: (cli | worker | api | live | machine) > runner > (agent | sandbox | repo | store | modelproxy | acpmodel) > core > contracts"
 type = "layers"
 layers = [
-    "codefactory.cli | codefactory.worker | codefactory.api | codefactory.live",
+    "codefactory.cli | codefactory.worker | codefactory.api | codefactory.live | codefactory.machine",
     "codefactory.runner",
     "codefactory.agent | codefactory.sandbox | codefactory.repo | codefactory.store | codefactory.modelproxy | codefactory.acpmodel",
     "codefactory.core",
@@ -146,6 +148,7 @@ forbidden_modules = [
     "codefactory.repo",
     "codefactory.worker",
     "codefactory.cli",
+    "codefactory.machine",
 ]
 
 [[tool.importlinter.contracts]]
@@ -160,6 +163,7 @@ forbidden_modules = [
     "codefactory.worker",
     "codefactory.cli",
     "codefactory.api",
+    "codefactory.machine",
 ]
 
 [[tool.importlinter.contracts]]
@@ -178,6 +182,7 @@ source_modules = [
     "codefactory.api",
     "codefactory.worker",
     "codefactory.live",
+    "codefactory.machine",
 ]
 forbidden_modules = ["openhands"]
 allow_indirect_imports = true
@@ -198,6 +203,7 @@ source_modules = [
     "codefactory.api",
     "codefactory.worker",
     "codefactory.live",
+    "codefactory.machine",
 ]
 forbidden_modules = ["docker"]
 allow_indirect_imports = true

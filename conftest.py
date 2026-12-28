@@ -8,9 +8,11 @@ each test starts in an empty temporary directory. Tests that exercise ``.env`` h
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import structlog
 
 
 @pytest.fixture(autouse=True)
@@ -20,3 +22,11 @@ def _no_local_env(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.Temp
         monkeypatch.delenv(name)
     if Path(".env").exists():  # an empty fresh directory, by construction
         raise RuntimeError("test isolation failed: .env in the test directory")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_logging() -> Iterator[None]:
+    """A test that configured logging (``cf`` commands do) bound the output stream pytest captured for it, which is
+    closed afterwards; the next test's log lines would fail on it. Every test starts with structlog's defaults."""
+    yield
+    structlog.reset_defaults()

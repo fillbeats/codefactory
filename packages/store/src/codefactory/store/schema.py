@@ -46,6 +46,7 @@ tasks = Table(
     Column("finished_at", DateTime(timezone=True), nullable=True),
     Column("live", JSONB, nullable=True),  # 0002: LiveState
     Column("live_token", Text, nullable=True),  # 0002: the live link's token, for the gateway's lookup
+    Column("machine_id", Text, nullable=True),  # 0004: the user's machine that runs it (D-44)
     UniqueConstraint("owner", "call_id", name="uq_tasks_owner_call_id"),
     UniqueConstraint("live_token", name="uq_tasks_live_token"),
     Index("ix_tasks_owner_created", "owner", "created_at"),
@@ -76,7 +77,9 @@ jobs = Table(
     Column("available_at", DateTime(timezone=True), nullable=False),
     Column("worker_id", Text, nullable=True),
     Column("lease_until", DateTime(timezone=True), nullable=True),
+    Column("machine_id", Text, nullable=True),  # 0004: only this machine may claim it; None: cloud workers only
     Index("ix_jobs_claim", "worker_id", "created_at"),
+    Index("ix_jobs_machine", "machine_id", "created_at"),
     Index("ix_jobs_task", "task_id"),
 )
 
@@ -97,4 +100,23 @@ user_settings = Table(  # 0003: each user's Code Factory settings (D-38), checke
     Column("owner", Text, primary_key=True),
     Column("values", JSONB, nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+machines = Table(  # 0004: users' own computers that run their tasks (D-44)
+    "machines",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("owner", Text, nullable=False),
+    Column("name", Text, nullable=False),
+    Column("platform", Text, nullable=False),
+    Column("public_key", Text, nullable=False),
+    Column("fingerprint", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("last_seen_at", DateTime(timezone=True), nullable=True),
+    Column("revoked_at", DateTime(timezone=True), nullable=True),
+    Column("mode", Text, nullable=True),
+    Column("version", Text, nullable=True),
+    Column("slots", Integer, nullable=True),
+    UniqueConstraint("public_key", name="uq_machines_public_key"),
+    Index("ix_machines_owner", "owner", "created_at"),
 )

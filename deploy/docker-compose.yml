@@ -111,6 +111,30 @@ services:
     restart: unless-stopped
     <<: *hardening
 
+  # The machine gateway (D-44): users' own computers connect here. Put it behind TLS at CF_MACHINE_PUBLIC_URL (set
+  # in deploy/.env) before letting machines on other networks connect; it shares the artifacts volume with the worker.
+  machine-gateway:
+    image: codefactory-worker:local
+    command: ["python", "-m", "codefactory.worker.machines"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CF_DATABASE_URL: *database-url
+      CF_MACHINE_BIND: 0.0.0.0:8782
+      CF_ARTIFACTS_DIR: /data/runs
+      CF_LOG_FORMAT: json
+    ports:
+      - "127.0.0.1:${MACHINE_GATEWAY_PORT:-8782}:8782"
+    volumes:
+      - artifacts:/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 1m
+    restart: unless-stopped
+    <<: *hardening
+
   # The allowlist network mode's egress proxy (owned by WS-P: sandbox-image/egress-proxy/). Only started with
   # --profile allowlist. Sandboxes in allowlist mode join only the internal network below and reach the internet
   # through this proxy.

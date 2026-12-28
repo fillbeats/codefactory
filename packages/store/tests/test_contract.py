@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -22,6 +23,7 @@ from codefactory.contracts import (
     TaskSpec,
     TaskStatus,
 )
+from codefactory.contracts.machines import Machine, fingerprint
 from codefactory.core import new_id
 from codefactory.core.testing import FakeClock
 from codefactory.store import TaskCounts, TaskStore
@@ -592,3 +594,148 @@ async def test_user_settings_are_saved_per_owner_and_replaced_whole(store: TaskS
     values, _ = await store.get_user_settings("user-a")
     values["live_enabled"] = True  # the caller's copy, never the stored one
     assert (await store.get_user_settings("user-a"))[0] == {"live_enabled": False}
+
+
+# ------------------------------------------------------------------------------------------------ machines (D-44)
+
+
+def a_machine(owner: str = "user-a", *, key_byte: int = 1, name: str = "laptop", at: datetime | None = None) -> Machine:
+    public_key = base64.urlsafe_b64encode(bytes([key_byte]) * 32).decode().rstrip("=")
+    return Machine(
+        id=new_id(),
+        owner=owner,
+        name=name,
+        platform="darwin-arm64",
+        public_key=public_key,
+        fingerprint=fingerprint(public_key),
+        created_at=at or datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+
+def machine_spec(machine_id: str | None, *, user: str = "user-a") -> TaskSpec:
+    return gh_spec(user=user).model_copy(update={"runs_on": machine_id})
+
+
+async def test_machines_are_created_listed_newest_first_and_owner_scoped(store: TaskStore) -> None:
+    older = await store.create_machine(a_machine(key_byte=1, name="old", at=datetime(2026, 1, 1, tzinfo=UTC)))
+    newer = await store.create_machine(a_machine(key_byte=2, name="new", at=datetime(2026, 1, 2, tzinfo=UTC)))
+    await store.create_machine(a_machine("user-b", key_byte=3))
+    assert [m.id for m in await store.list_machines(owner="user-a")] == [newer.id, older.id]
+    assert await store.get_machine(older.id) == older
+    assert await store.get_machine("nope") is None
+
+
+async def test_a_public_key_registers_only_once(store: TaskStore) -> None:
+    await store.create_machine(a_machine(key_byte=7))
+    with pytest.raises(ValueError, match="already registered"):
+        await store.create_machine(a_machine("user-b", key_byte=7))
+
+
+async def test_touch_records_when_and_how_a_machine_connected(store: TaskStore, clock: FakeClock) -> None:
+    machine = await store.create_machine(a_machine())
+    await store.touch_machine(machine.id, platform="linux-x86_64 (docker)", mode="host", version="0.2.0", slots=2)
+    touched = await store.get_machine(machine.id)
+    assert touched is not None
+    assert touched.last_seen_at == clock.now()
+    assert (touched.platform, touched.mode, touched.version, touched.slots) == (
+        "linux-x86_64 (docker)",
+        "host",
+        "0.2.0",
+        2,
+    )
+
+
+async def test_cloud_workers_never_claim_a_machines_job_and_machines_only_their_own(store: TaskStore) -> None:
+    mine = await store.create_machine(a_machine(key_byte=1))
+    other = await store.create_machine(a_machine(key_byte=2))
+    on_machine = await create(store, machine_spec(mine.id))
+    record = await store.get_task(on_machine)
+    assert record is not None and record.machine_id == mine.id
+    assert await store.pending_jobs() == 0  # nothing waits for Code Factory's own workers
+    assert await store.claim_job(worker_id="cloud", lease_s=30, per_user_running=5) is None
+    assert await store.claim_job(worker_id="m2", lease_s=30, per_user_running=5, machine_id=other.id) is None
+    job = await store.claim_job(worker_id="m1", lease_s=30, per_user_running=5, machine_id=mine.id)
+    assert job is not None and job.task_id == on_machine
+
+
+async def test_tasks_on_a_machine_do_not_count_against_the_cloud_limit(store: TaskStore) -> None:
+    machine = await store.create_machine(a_machine())
+    on_machine = await create(store, machine_spec(machine.id))
+    await store.claim_job(worker_id="m1", lease_s=30, per_user_running=1, machine_id=machine.id)
+    await store.update_task(on_machine, status=TaskStatus.running_agent)
+    cloud = await create(store)
+    job = await store.claim_job(worker_id="cloud", lease_s=30, per_user_running=1)
+    assert job is not None and job.task_id == cloud
+
+
+async def test_a_machine_takes_its_owners_queued_task(store: TaskStore) -> None:
+    machine = await store.create_machine(a_machine())
+    task_id = await create(store)
+    taken = await store.take_task(task_id, owner="user-a", machine_id=machine.id)
+    assert taken.machine_id == machine.id
+    assert (await store.take_task(task_id, owner="user-a", machine_id=machine.id)).machine_id == machine.id
+    assert await store.claim_job(worker_id="cloud", lease_s=30, per_user_running=5) is None
+    job = await store.claim_job(worker_id="m", lease_s=30, per_user_running=5, machine_id=machine.id)
+    assert job is not None and job.task_id == task_id
+
+
+async def test_take_task_refuses_what_it_cannot_take(store: TaskStore) -> None:
+    mine = await store.create_machine(a_machine(key_byte=1))
+    other = await store.create_machine(a_machine(key_byte=2))
+    started = await create(store)
+    claimed = await store.claim_job(worker_id="cloud", lease_s=30, per_user_running=5)
+    assert claimed is not None and claimed.task_id == started
+    with pytest.raises(ValueError, match="already being started"):
+        await store.take_task(started, owner="user-a", machine_id=mine.id)
+    task_id = await create(store)
+    with pytest.raises(KeyError):
+        await store.take_task(task_id, owner="user-b", machine_id=mine.id)
+    with pytest.raises(KeyError):
+        await store.take_task("missing", owner="user-a", machine_id=mine.id)
+    meant_for_other = await create(store, machine_spec(other.id))
+    with pytest.raises(ValueError, match="another of your machines"):
+        await store.take_task(meant_for_other, owner="user-a", machine_id=mine.id)
+    await store.request_cancel(task_id)
+    with pytest.raises(ValueError, match="not waiting"):
+        await store.take_task(task_id, owner="user-a", machine_id=mine.id)
+
+
+async def test_revoking_a_machine_fails_its_waiting_tasks_and_hides_it(store: TaskStore) -> None:
+    machine = await store.create_machine(a_machine())
+    waiting = await create(store, machine_spec(machine.id))
+    assert await store.revoke_machine(machine.id, owner="user-b") is None
+    revoked = await store.revoke_machine(machine.id, owner="user-a")
+    assert revoked is not None and revoked.revoked
+    assert await store.list_machines(owner="user-a") == []
+    record = await store.get_task(waiting)
+    assert record is not None and record.status is TaskStatus.failed
+    assert record.error is not None and record.error.code == "machine_revoked"
+    assert await store.claim_job(worker_id="m", lease_s=30, per_user_running=5, machine_id=machine.id) is None
+    again = await store.revoke_machine(machine.id, owner="user-a")
+    assert again is not None and again.revoked_at == revoked.revoked_at
+
+
+async def test_a_deliver_job_of_a_machine_task_goes_to_cloud_workers(store: TaskStore) -> None:
+    machine = await store.create_machine(a_machine())
+    task_id = await create(store, machine_spec(machine.id))
+    job = await store.claim_job(worker_id="m", lease_s=30, per_user_running=5, machine_id=machine.id)
+    assert job is not None
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval, result=run_result(task_id))
+    await store.complete_job(job.id, worker_id="m")
+    await store.approve(task_id)
+    deliver = await store.claim_job(worker_id="cloud", lease_s=30, per_user_running=1)
+    assert deliver is not None and (deliver.task_id, deliver.kind) == (task_id, "deliver")
+
+
+async def test_claim_can_be_limited_to_one_task(store: TaskStore) -> None:
+    machine = await store.create_machine(a_machine())
+    first = await create(store, machine_spec(machine.id))
+    second = await create(store, machine_spec(machine.id))
+    job = await store.claim_job(worker_id="m", lease_s=30, per_user_running=5, machine_id=machine.id, task_id=second)
+    assert job is not None and job.task_id == second
+    assert (
+        await store.claim_job(worker_id="m", lease_s=30, per_user_running=5, machine_id=machine.id, task_id=second)
+        is None
+    )
+    rest = await store.claim_job(worker_id="m", lease_s=30, per_user_running=5, machine_id=machine.id)
+    assert rest is not None and rest.task_id == first

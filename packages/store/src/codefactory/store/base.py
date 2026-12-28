@@ -35,6 +35,7 @@ from codefactory.contracts import (
     TaskSpec,
     TaskStatus,
 )
+from codefactory.contracts.machines import Machine
 
 JobKind = Literal["run", "deliver"]
 """run: provision, run the agent, check, commit (TaskRunner). deliver: push the approved bundle and open the PR."""
@@ -138,8 +139,20 @@ class TaskStore(Protocol):
 
     # ------------------------------------------------------------------------------------------------ queue
 
-    async def claim_job(self, *, worker_id: str, lease_s: float, per_user_running: int) -> Job | None:
-        """The next job this worker may take, leased to it, or None."""
+    async def claim_job(
+        self,
+        *,
+        worker_id: str,
+        lease_s: float,
+        per_user_running: int,
+        machine_id: str | None = None,
+        task_id: str | None = None,
+    ) -> Job | None:
+        """The next job this worker may take, leased to it, or None. ``task_id``: only that task's job.
+
+        ``machine_id`` None (Code Factory's workers): only jobs no machine is meant for, and ``per_user_running``
+        counts only tasks on Code Factory's workers. A machine id (the machine gateway, for that machine): only that
+        machine's jobs, without the per-user limit (the machine's own slots limit it)."""
         ...
 
     async def renew_lease(self, job_id: str, *, worker_id: str, lease_s: float) -> bool:
@@ -167,7 +180,7 @@ class TaskStore(Protocol):
         ...
 
     async def pending_jobs(self) -> int:
-        """Jobs waiting to be claimed (for autoscaling and ``/metrics``)."""
+        """Jobs waiting for Code Factory's workers (for autoscaling and ``/metrics``); a machine's are left out."""
         ...
 
     async def count_tasks_by_status(self) -> dict[TaskStatus, int]:
@@ -192,6 +205,35 @@ class TaskStore(Protocol):
 
     async def get_secrets(self, *, owner: str, repository: str) -> dict[str, bytes]:
         """Every secret of the workspace, still encrypted."""
+        ...
+
+    # ------------------------------------------------------------------------------------------------ machines (D-44)
+
+    async def take_task(self, task_id: str, *, owner: str, machine_id: str) -> TaskRecord:
+        """Route ``owner``'s queued task to this machine (``codefactory run --id``). Raises ``KeyError`` for an
+        unknown task or another owner's, and ``ValueError`` (message safe to show) when it cannot be taken: not
+        queued any more, already being started, or meant for another machine."""
+        ...
+
+    async def create_machine(self, machine: Machine) -> Machine:
+        """Store a new machine. Raises ``ValueError`` when its public key is already registered."""
+        ...
+
+    async def get_machine(self, machine_id: str) -> Machine | None: ...
+
+    async def list_machines(self, *, owner: str) -> list[Machine]:
+        """The owner's machines that are not revoked, newest first."""
+        ...
+
+    async def touch_machine(
+        self, machine_id: str, *, platform: str, mode: str | None, version: str | None, slots: int | None
+    ) -> None:
+        """Record that the machine is connected now, and how it said it runs tasks."""
+        ...
+
+    async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
+        """Revoke the owner's machine (None when it is not theirs). Its tasks no worker holds yet fail at once (their
+        jobs are dropped); the gateway ends the ones it is running. Revoking twice changes nothing."""
         ...
 
     # ------------------------------------------------------------------------------------------------ lifecycle

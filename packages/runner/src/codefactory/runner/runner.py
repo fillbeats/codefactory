@@ -16,7 +16,9 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import posixpath
 import re
+import shlex
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -94,6 +96,8 @@ from codefactory.runner.workspace_ops import (
 log = get_logger(__name__)
 
 WORKDIR = "/workspace/project"
+"""The repository in a container sandbox. A sandbox with another root (a machine's host mode, D-44) has
+``<root>/project``: use ``workdir_for(handle)``."""
 # After cancel(), how long the agent gets to report its outcome before the runner stops waiting.
 CANCEL_GRACE_S = 30.0
 # After the run, how long to wait for the last events to be forwarded.
@@ -103,7 +107,8 @@ BUNDLE_ARTIFACT = "delivery.bundle"
 PREVIEW_MAX_BYTES = 3 * 1024 * 1024
 # cf-live --ensure may start the app again (a build can take a while); its own wait is 180 s.
 LIVE_ENSURE_TIMEOUT_S = 210
-LIVE_STATE_FILE = "/workspace/.cf-live/state.json"  # cf-live records the app it shares here
+LIVE_STATE_NAME = ".cf-live/state.json"  # cf-live records the app it shares here, under the sandbox root
+PREVIEWS_NAME = posixpath.basename(PREVIEWS_DIR)  # cf-preview's screenshots, under the sandbox root
 DIFF_ARTIFACT = "diff.patch"  # the agent's change, saved even when a run stops early (resume_from reads it)
 
 T = TypeVar("T")
@@ -112,6 +117,16 @@ _LIMIT_STATUS = {
     OutcomeKind.budget_exceeded: TaskStatus.budget_exceeded,
     OutcomeKind.cancelled: TaskStatus.cancelled,
 }
+
+
+def workdir_for(handle: SandboxHandle) -> str:
+    """Where the repository is in this sandbox: ``<root>/project``."""
+    return f"{handle.root.rstrip('/')}/project"
+
+
+def _root_of(ws: AgentWorkspace) -> str:
+    """The sandbox root of a workspace opened on ``workdir_for``: the repository's parent folder."""
+    return posixpath.dirname(ws.workdir.rstrip("/")) or "/"
 
 
 class _Cancelled(Exception):
@@ -327,6 +342,7 @@ class TaskRunner:
         )
         # Not raced against cancel: an interrupted create could leave a container nobody knows about.
         state.handle = await self._sandboxes.create(sandbox_spec, owner=self._owner, task_id=spec.id)
+        workdir = workdir_for(state.handle)
         with log_context(task_id=spec.id, sandbox_id=state.handle.id):
             await self._unless_cancelled(self._sandboxes.wait_ready(state.handle), cancel)
 
@@ -344,11 +360,11 @@ class TaskRunner:
                 profile=profile,
                 limits=limits,
                 task_id=spec.id,
-                workdir=WORKDIR,
+                workdir=workdir,
                 model_endpoint=endpoint,
             )
             baseline = await self._unless_cancelled(
-                self._repo_sources(spec.repo).materialize(state.opened.workspace, workdir=WORKDIR), cancel
+                self._repo_sources(spec.repo).materialize(state.opened.workspace, workdir=workdir), cancel
             )
             await exclude_build_output(state.opened.workspace)
             if spec.resume_from:
@@ -439,7 +455,7 @@ class TaskRunner:
             if state.commit is not None and self._verdict(state)[0] is TaskStatus.succeeded:
                 bundle = await bundle_change(
                     ws,
-                    workdir=WORKDIR,
+                    workdir=workdir,
                     base_sha=state.commit.base_sha,
                     branch=state.commit.branch,
                     expected_sha=state.commit.commit_sha,  # the checks may not alter what the user approves
@@ -529,8 +545,9 @@ class TaskRunner:
         try:
             # Chosen in the sandbox: only regular files (not a symlink out of the folder, not a directory) within the
             # size limit, newest first, so nothing big is ever copied out.
+            previews_dir = f"{_root_of(ws)}/{PREVIEWS_NAME}"
             listed = await ws.execute(
-                f"cd {PREVIEWS_DIR} 2>/dev/null && ls -1t "
+                f"cd {shlex.quote(previews_dir)} 2>/dev/null && ls -1t "
                 "| grep -E '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\\.(jpg|jpeg|png)$' "
                 f'| while IFS= read -r n; do [ -f "$n" ] && [ ! -L "$n" ] '
                 f'&& [ "$(wc -c < "$n")" -le {PREVIEW_MAX_BYTES} ] && echo "$n"; done | head -n {PREVIEWS_MAX}',
@@ -543,7 +560,7 @@ class TaskRunner:
         kept: list[str] = []
         for name in names:
             try:  # one file going wrong costs that file, not the others
-                data = await ws.download(f"{PREVIEWS_DIR}/{name}")
+                data = await ws.download(f"{previews_dir}/{name}")
                 if not data or len(data) > PREVIEW_MAX_BYTES or not data.startswith((b"\xff\xd8", b"\x89PNG")):
                     continue
                 await self._artifacts.write_bytes(spec.id, f"{PREVIEWS_ARTIFACT_DIR}/{name}", data)
@@ -556,8 +573,9 @@ class TaskRunner:
         """The agent left an app running (cf-live) but took no screenshots of it (Codex often did not): Code Factory
         takes them itself, so the user sees the result with the task. True when it did. Never fails the run."""
         try:
+            state_file = shlex.quote(f"{_root_of(ws)}/{LIVE_STATE_NAME}")
             out = await ws.execute(
-                f"test -f {LIVE_STATE_FILE} && command -v cf-live >/dev/null 2>&1 && cf-live --ensure --json",
+                f"test -f {state_file} && command -v cf-live >/dev/null 2>&1 && cf-live --ensure --json",
                 timeout_s=LIVE_ENSURE_TIMEOUT_S,
             )
             line = next((ln for ln in reversed(out.stdout.splitlines()) if ln.startswith("{")), "")
@@ -628,11 +646,11 @@ class TaskRunner:
         if baseline.base_tip is not None:
             # The agent merged the pull request's base (origin/<base>): the commit keeps it as its second parent.
             merge_parent = await merged_parent(
-                ws, workdir=WORKDIR, base_sha=baseline.baseline_sha, merge_from=baseline.base_tip
+                ws, workdir=ws.workdir, base_sha=baseline.baseline_sha, merge_from=baseline.base_tip
             )
         commit_sha = await commit_change(
             ws,
-            workdir=WORKDIR,
+            workdir=ws.workdir,
             branch=branch,
             message=delivery.commit_message or default_commit_message(spec.prompt, spec.id),
             base_sha=baseline.baseline_sha,
@@ -688,7 +706,7 @@ class TaskRunner:
         checks = checks_note(spec.checks) if spec.expect != "answer" else ""
         prompt = render_task_prompt(
             prompt=spec.prompt,
-            workdir=WORKDIR,
+            workdir=state.opened.workspace.workdir,
             prompt_additions="\n\n".join(p for p in (profile.prompt_additions.strip(), checks, state.resume_note) if p),
             expect=spec.expect,
             max_steps=limits.max_iterations,

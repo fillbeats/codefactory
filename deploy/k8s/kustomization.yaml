@@ -1,6 +1,7 @@
 # kubectl apply -k deploy/k8s    (after creating the codefactory-secrets Secret and running the migrations Job)
 # Not included on purpose: secret.example.yaml (placeholders), migrations-job.yaml (immutable, run per release),
-# autoscaling/ (needs KEDA or a metrics adapter), optional/ (egress proxy for the allowlist mode).
+# autoscaling/ (needs KEDA or a metrics adapter), optional/ (egress proxy for the allowlist mode; the machine
+# gateway's TLS ingress).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -10,6 +11,7 @@ resources:
   - sandbox-defaults.yaml
   - api.yaml
   - worker.yaml
+  - machine-gateway.yaml
 images:
   - name: registry.example.com/codefactory-api
     newTag: 0.1.0

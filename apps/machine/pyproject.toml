@@ -1,0 +1,38 @@
+[project]
+name = "codefactory-machine"
+version = "0.1.0"
+description = "Code Factory on your own computer: the codefactory command (login, up, run --id) (D-44)."
+requires-python = ">=3.12"
+dependencies = [
+    "codefactory-contracts",
+    "codefactory-core",
+    "codefactory-runner",
+    "codefactory-sandbox",
+    "codefactory-repo",
+    "codefactory-agent",
+    # The agent-server a host-mode machine starts per task (the same pinned beats build as the sandbox image).
+    "openhands-agent-server==1.73.1",
+    "typer>=0.16",
+    "httpx>=0.28",
+    "websockets>=15",
+    "pydantic>=2.11",
+]
+
+[project.scripts]
+codefactory = "codefactory.machine.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "codefactory.machine"
+
+[tool.uv.sources]
+codefactory-contracts = { workspace = true }
+codefactory-core = { workspace = true }
+codefactory-runner = { workspace = true }
+codefactory-sandbox = { workspace = true }
+codefactory-repo = { workspace = true }
+codefactory-agent = { workspace = true }
+openhands-agent-server = { git = "https://github.com/fillbeats/beats", subdirectory = "openhands-agent-server", rev = "e677905b39d15d3a112caa5f046aa98a39c72a1a" }

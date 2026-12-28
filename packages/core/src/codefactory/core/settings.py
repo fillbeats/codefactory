@@ -114,6 +114,34 @@ class Settings(BaseSettings):
         description="The link a live app gets. Production: https://{token}.<wildcard domain>/ behind TLS (Caddy, "
         "Cloudflare); the live gateway (python -m codefactory.live) answers every host under that domain.",
     )
+    # --- machines (1.10.0, D-44): users' own computers run their tasks ------------------------------------------
+    machine_public_url: str | None = Field(
+        default=None,
+        pattern=r"^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$",
+        description="The machine gateway's public base URL, e.g. https://machines.codefactory.example (TLS in "
+        "production; machines refuse plain http except to this computer). Unset: no machines.",
+    )
+    machine_bind: str = Field(
+        default="127.0.0.1:8782", description="host:port the machine gateway listens on (behind the TLS proxy)."
+    )
+    machine_image: str = Field(
+        default="ghcr.io/fillbeats/codefactory-machine:latest",
+        description="The Code Factory machine image shown to users who run a machine in Docker.",
+    )
+    machine_max_slots: int = Field(default=4, ge=1, le=8, description="Tasks at once one machine may take.")
+    machine_heartbeat_s: float = Field(
+        default=20.0, ge=1, le=120, description="Ping interval on machine connections; two missed pongs close one."
+    )
+    machine_trust_forwarded: bool = Field(
+        default=False,
+        description="Take a machine's address from X-Forwarded-For (only behind a proxy that sets it), for the "
+        "limit on failed connects.",
+    )
+    machine_dist_dir: Path | None = Field(
+        default=None,
+        description="Folder of the codefactory command's wheels, served at /dist/ with /install.sh (deploy/"
+        "build_machine_dist.sh fills it). Unset: the gateway serves no installer.",
+    )
     approval_ttl_hours: int = Field(
         default=72,
         ge=1,

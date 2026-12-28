@@ -7,14 +7,23 @@ file API: the CLI is the agent). ``ProfileEngines`` is what the runner holds: it
 from __future__ import annotations
 
 import asyncio
+import posixpath
 from collections.abc import Awaitable, Callable
 
-from codefactory.agent.native import HostCliLogins, NativeCodexSession, NativeLogins
+from codefactory.agent.native import HOME_ROOT, HostCliLogins, NativeCodexSession, NativeLogins
 from codefactory.agent.types import AgentEngine, AgentWorkspace, ModelEndpoint, OpenedAgent
 from codefactory.contracts import AgentProfile, Limits, SandboxHandle
 from codefactory.core import AgentError, ConfigError
 
 WorkspaceFactory = Callable[[SandboxHandle, str], Awaitable[AgentWorkspace]]
+
+
+def login_home_root(sandbox: SandboxHandle) -> str:
+    """Where the CLI's login copy goes. A container: memory (``/dev/shm``). A machine's host sandbox (D-44): its own
+    0700 task folder, which ``destroy`` deletes (a Mac has no ``/dev/shm``; the copy is of the machine's own login)."""
+    if sandbox.provider == "process":
+        return posixpath.dirname(sandbox.root.rstrip("/")) or HOME_ROOT
+    return HOME_ROOT
 
 
 async def remote_workspace(sandbox: SandboxHandle, workdir: str) -> AgentWorkspace:
@@ -79,6 +88,7 @@ class NativeEngine:
             effort=native.effort,
             limits=limits,
             codex=self._codex,
+            home_root=login_home_root(sandbox),
         )
         return OpenedAgent(session=session, workspace=workspace)
 

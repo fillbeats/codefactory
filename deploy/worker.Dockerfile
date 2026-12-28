@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1.7
 # Code Factory worker image: claims jobs, drives sandboxes (Docker or Kubernetes), pushes bundles (D-15), and serves
-# the per-task model proxy on 8790 (D-16). Includes git (push from a temporary bare repository) and the agent
-# profiles. The OpenHands SDK comes from the pinned beats commit (D-3), fetched with git at build time.
+# the per-task model proxy on 8790 (D-16). The same image runs the machine gateway (D-44) on 8782 with
+# `python -m codefactory.worker.machines`, and carries the wheels its installer serves (/app/machine-dist).
+# Includes git (push from a temporary bare repository) and the agent profiles. The OpenHands SDK comes from the
+# pinned beats commit (D-3), fetched with git at build time.
 #
 # Build from the repository root:
 #   docker build -f deploy/worker.Dockerfile -t codefactory-worker:local .
@@ -35,7 +37,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
                GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
                GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "$(cat /run/secrets/github_token)" | base64 -w0)"; \
     fi; \
-    cd /src && uv sync --frozen --no-dev --no-editable --package codefactory-worker
+    cd /src && uv sync --frozen --no-dev --no-editable --package codefactory-worker; \
+    # What `curl <machine gateway>/install.sh | sh` installs (D-44), served by the machine gateway from this image.
+    sh /src/deploy/build_machine_dist.sh /app/machine-dist
 
 # -------------------------------------------------------------------------------------------------------------- runtime
 FROM ${PYTHON_IMAGE}
@@ -47,14 +51,16 @@ RUN apt-get update \
     && mkdir -p /data/runs \
     && chown 10001:10001 /data/runs
 COPY --from=build /app/.venv /app/.venv
+COPY --from=build /app/machine-dist /app/machine-dist
 COPY profiles/ /app/profiles/
 ENV PATH=/app/.venv/bin:${PATH} \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     CF_LOG_FORMAT=json \
     CF_PROFILES_DIR=/app/profiles \
-    CF_ARTIFACTS_DIR=/data/runs
+    CF_ARTIFACTS_DIR=/data/runs \
+    CF_MACHINE_DIST_DIR=/app/machine-dist
 WORKDIR /home/codefactory
 USER 10001:10001
-EXPOSE 8790
+EXPOSE 8790 8782
 CMD ["python", "-m", "codefactory.worker"]

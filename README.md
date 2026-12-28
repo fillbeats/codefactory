@@ -113,6 +113,31 @@ Add `evals/tasks/<id>.yaml` (`id`, `fixture`, `kind`, `expect`, `max_minutes`, `
 hidden checks in `evals/hidden/<id>/` (copied to `.cf-hidden/` only for the check stage), and a reference solution
 in `evals/solutions/<id>.patch`. Verify it without a model with `evals/verify.py` (see that file).
 
+## Running tasks on your own computer
+
+A user can let their own computer (or a container on it) run their Code Factory tasks (D-44). Tasks are still created
+and approved in Superfill, and Code Factory still pushes; the machine does the work in between.
+
+```bash
+curl -fsSL https://<machine gateway>/install.sh | sh   # installs `codefactory` for this user (uv, no root)
+codefactory login            # approve this computer in Superfill (check the code and the key's fingerprint)
+codefactory up               # run your tasks here until Ctrl-C; reconnects by itself
+codefactory run --id <task>  # run one queued task here now and show its progress (also: codefactory --id <task>)
+codefactory tasks | logs --id <task> [-f] | approve --id <task> | cancel --id <task> | status | logout
+```
+
+Each task runs in a sandbox container on the machine (`--mode docker`, the default when Docker runs) or directly on
+it in a folder of its own (`--mode host`, asks first). In Docker:
+
+```bash
+docker run -it --rm -v codefactory:/home/openhands/.codefactory <machine image> login
+docker run -d --restart unless-stopped -v codefactory:/home/openhands/.codefactory <machine image> up
+```
+
+In Superfill a task goes to a machine when the user says so (`machine: "laptop"`) or chose it under "Run tasks on" on
+the plugin page, where they also see their machines and remove one. How login and the connection are secured:
+docs/DECISIONS.md D-44.
+
 ## Repository layout
 
 ```
@@ -124,6 +149,8 @@ packages/agent       codefactory.agent       the OpenHands adapter (only package
 packages/runner      codefactory.runner      TaskRunner: composes sandbox, repo, agent, checks, artifacts
 packages/acpmodel    codefactory.acpmodel    model over ACP: chat completions answered by an ACP agent (claude-acp, opencode-acp, codex-acp, antigravity-acp)
 apps/cli             codefactory.cli         the `cf` command
+apps/machine         codefactory.machine     the `codefactory` command: a user's own computer runs their tasks (D-44)
+apps/worker          codefactory.worker      the worker, and the machine gateway (codefactory.worker.machines)
 profiles/            agent profiles (YAML)
 sandbox-image/       sandbox image; VERSION holds the beats pin
 evals/               benchmark fixtures, tasks and results

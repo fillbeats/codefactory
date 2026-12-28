@@ -108,7 +108,7 @@ async def test_migrations_downgrade_and_upgrade_cleanly(postgres_url: str) -> No
         finally:
             await target.dispose()
         assert {"tasks", "task_events", "jobs", "workspace_secrets"} <= tables
-        assert revision == "0003"
+        assert revision == "0004"
     finally:
         async with admin.connect() as conn:
             await conn.execute(text(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)'))

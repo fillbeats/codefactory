@@ -101,7 +101,7 @@ async def store(request: pytest.FixtureRequest, clock: FakeClock) -> AsyncIterat
     url: str = request.getfixturevalue("postgres_url")
     postgres = PostgresTaskStore.connect(url, clock=clock)
     async with postgres.engine.begin() as conn:
-        await conn.execute(text("TRUNCATE tasks, task_events, jobs, workspace_secrets"))
+        await conn.execute(text("TRUNCATE tasks, task_events, jobs, workspace_secrets, user_settings, machines"))
     try:
         yield postgres
     finally:

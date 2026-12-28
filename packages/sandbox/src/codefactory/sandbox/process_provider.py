@@ -1,0 +1,276 @@
+"""``ProcessSandboxProvider``: a sandbox that is a folder and an agent-server process on this computer (D-44).
+
+A machine in host mode runs each task this way: no container, the agent's commands run as the machine's own user in
+``<base>/<sandbox id>/workspace`` (the repository in ``workspace/project``, the same layout as a container's
+``/workspace``). Inside the Code Factory machine image the container itself is the isolation; on a bare computer the
+user chose to let the agent work directly on it (``codefactory up --mode host`` asks first).
+
+What it still keeps: the agent-server listens on 127.0.0.1 only, on a port picked per sandbox, and accepts only the
+sandbox's session key (it gets the key's hash, never the key). The process gets a small, fixed environment, not the
+machine's: nothing in the user's shell (tokens, cloud keys) is passed on unless named in ``pass_env``. Every
+sandbox is a process group of its own; ``destroy`` ends the whole group and deletes the folder.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import secrets
+import shutil
+import signal
+import socket
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from pydantic import SecretStr
+
+from codefactory.contracts import SandboxHandle, SandboxSpec
+from codefactory.core import SandboxError, get_logger, redact_text
+from codefactory.sandbox.base import SandboxInfo
+from codefactory.sandbox.docker_provider import DEFAULT_ENV, PROBE_TIMEOUT_S, Probe, http_status, session_key_hash
+
+log = get_logger(__name__)
+
+PROVIDER_NAME = "process"
+BIND_HOST = "127.0.0.1"
+STOP_GRACE_S = 5.0
+READY_POLL_S = 0.2
+LOG_NAME = "agent-server.log"
+
+PASS_ENV_DEFAULT: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "TZ",
+    # Toolchains the user installed for themselves (version managers, SDKs, the Code Factory image's tools).
+    "NVM_DIR",
+    "NODE_PATH",
+    "COREPACK_HOME",
+    "PNPM_HOME",
+    "JAVA_HOME",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "GOPATH",
+    "GOROOT",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "PYENV_ROOT",
+    "VIRTUAL_ENV",
+    "LD_PRELOAD",
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "CODEX_HOME",
+)
+"""Variables of the machine's own environment a host sandbox gets. Anything else (API keys, cloud credentials,
+GitHub tokens in the user's shell) stays out."""
+
+
+def free_port(host: str = BIND_HOST) -> int:
+    """A port nothing listens on right now (another process could still take it before the agent-server does; then
+    ``wait_ready`` fails and the task reports it)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+@dataclass(slots=True)
+class _Running:
+    handle: SandboxHandle
+    folder: Path
+    process: asyncio.subprocess.Process
+    owner: str
+    task_id: str
+    labels: dict[str, str] = field(default_factory=lambda: {})
+
+
+class ProcessSandboxProvider:
+    """Sandboxes as agent-server processes in folders under ``base_dir``. Satisfies ``SandboxProvider``."""
+
+    name = PROVIDER_NAME
+
+    def __init__(
+        self,
+        base_dir: Path,
+        *,
+        command: Sequence[str] | None = None,
+        pass_env: Sequence[str] = PASS_ENV_DEFAULT,
+        probe: Probe = http_status,
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
+        """``command``: how to start an agent-server (``--host``/``--port`` are added). Default: this Python's
+        ``-m openhands.agent_server``, which the ``codefactory`` package installs."""
+        self._base = base_dir
+        self._command = list(command) if command else [sys.executable, "-m", "openhands.agent_server"]
+        self._pass_env = tuple(pass_env)
+        self._probe = probe
+        self._environ = os.environ if environ is None else environ
+        self._running: dict[str, _Running] = {}
+
+    # ------------------------------------------------------------------------------------------------ protocol
+
+    async def create(self, spec: SandboxSpec, *, owner: str, task_id: str) -> SandboxHandle:
+        sandbox_id = f"proc-{secrets.token_hex(6)}"
+        self._base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        folder = self._base / sandbox_id
+        root = folder / "workspace"
+        (root / "project").mkdir(parents=True, mode=0o700)
+        os.chmod(folder, 0o700)
+        port = free_port()
+        session_key = secrets.token_urlsafe(32)
+        env = self._env(spec, folder, session_key)
+        log_file = (folder / LOG_NAME).open("ab")
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *self._command,
+                "--host",
+                BIND_HOST,
+                "--port",
+                str(port),
+                cwd=folder,
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,  # its own process group: destroy ends everything it started
+            )
+        except OSError as error:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise SandboxError("sandbox_create_failed", f"Could not start the agent-server: {error}") from error
+        finally:
+            log_file.close()
+        now = datetime.now(UTC)
+        handle = SandboxHandle(
+            id=sandbox_id,
+            provider=PROVIDER_NAME,
+            url=f"http://{BIND_HOST}:{port}",
+            session_key=SecretStr(session_key),
+            created_at=now,
+            expires_at=now + timedelta(seconds=spec.ttl_seconds),
+            root=str(root),
+        )
+        self._running[sandbox_id] = _Running(handle, folder, process, owner, task_id, dict(spec.labels))
+        log.info("sandbox_created", sandbox_id=sandbox_id, provider=PROVIDER_NAME, port=port)
+        return handle
+
+    async def wait_ready(self, handle: SandboxHandle, *, timeout_s: float = 120) -> None:
+        running = self._running.get(handle.id)
+        if running is None:
+            raise SandboxError("sandbox_not_found", "The sandbox is gone.")
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if running.process.returncode is not None:
+                await self._fail(handle, "The agent-server stopped before it was ready.")
+            if await asyncio.to_thread(self._probe, f"{handle.url}/ready") == 200:
+                break
+            if time.monotonic() > deadline:
+                await self._fail(handle, f"The agent-server was not ready after {timeout_s:.0f}s.")
+            await asyncio.sleep(READY_POLL_S)
+        log.info("sandbox_ready", sandbox_id=handle.id)
+
+    async def destroy(self, sandbox_id: str) -> None:
+        running = self._running.pop(sandbox_id, None)
+        if running is None:
+            return
+        await _stop_group(running.process)
+        await asyncio.to_thread(_remove_folder, self._base, running.folder)
+        log.info("sandbox_destroyed", sandbox_id=sandbox_id, provider=PROVIDER_NAME)
+
+    async def list(self, *, owner: str | None = None) -> list[SandboxInfo]:
+        return [
+            SandboxInfo(
+                id=r.handle.id,
+                provider=PROVIDER_NAME,
+                status="running" if r.process.returncode is None else "exited",
+                image="",
+                owner=r.owner,
+                task_id=r.task_id,
+                url=r.handle.url,
+                created_at=r.handle.created_at,
+                expires_at=r.handle.expires_at,
+                labels=r.labels,
+            )
+            for r in self._running.values()
+            if owner is None or r.owner == owner
+        ]
+
+    async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
+        running = self._running.get(sandbox_id)
+        if running is None:
+            return ""
+        path = running.folder / LOG_NAME
+        try:
+            lines = (await asyncio.to_thread(path.read_text, "utf-8", "replace")).splitlines()
+        except OSError:
+            return ""
+        return redact_text("\n".join(lines[-tail:]))
+
+    async def live_url(self, sandbox_id: str) -> str | None:
+        """None: a machine's app is not shared through Code Factory's live links (the user opens it on the machine)."""
+        return None
+
+    async def close(self) -> None:
+        """Destroy every sandbox this provider still has (the machine is shutting down)."""
+        for sandbox_id in list(self._running):
+            await self.destroy(sandbox_id)
+
+    # ------------------------------------------------------------------------------------------------ helpers
+
+    def _env(self, spec: SandboxSpec, folder: Path, session_key: str) -> dict[str, str]:
+        env = {name: self._environ[name] for name in self._pass_env if self._environ.get(name)}
+        env |= DEFAULT_ENV
+        env |= {k: v for k, v in spec.env.items() if not k.startswith(("SESSION_API_KEY", "OH_SESSION_API_KEY"))}
+        env |= {
+            "OH_SESSION_API_KEY_HASHES_0": session_key_hash(session_key),
+            "OH_CONVERSATION_WORKTREE_ROOT": str(folder / "worktrees"),
+            "OPENHANDS_SUPPRESS_BANNER": "1",
+            "PYTHONUNBUFFERED": "1",
+            "CF_SANDBOX_ROOT": str(folder / "workspace"),
+            # cf-preview and cf-live (the Code Factory image's tools) keep their files under this task's root.
+            "CF_PREVIEWS_DIR": str(folder / "workspace" / ".cf-previews"),
+            "CF_LIVE_DIR": str(folder / "workspace" / ".cf-live"),
+        }
+        return env
+
+    async def _fail(self, handle: SandboxHandle, reason: str) -> None:
+        tail = await self.logs(handle.id, tail=30)
+        await self.destroy(handle.id)
+        detail = f" Last output:\n{tail}" if tail.strip() else ""
+        raise SandboxError("sandbox_not_ready", f"{reason}{detail}")
+
+
+async def _stop_group(process: asyncio.subprocess.Process) -> None:
+    """SIGTERM the process group, then SIGKILL whatever is left after ``STOP_GRACE_S``."""
+    if process.returncode is not None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)  # children may outlive the server
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGTERM)
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(process.wait(), timeout=STOP_GRACE_S)
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(process.wait(), timeout=STOP_GRACE_S)
+
+
+def _remove_folder(base: Path, folder: Path) -> None:
+    """Delete a sandbox folder, only ever one directly under ``base`` (never follow a link out of it)."""
+    resolved_base = base.resolve()
+    if folder.is_symlink() or folder.resolve().parent != resolved_base:
+        log.error("sandbox_folder_not_removed", folder=str(folder))
+        return
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+__all__ = ["PROBE_TIMEOUT_S", "PROVIDER_NAME", "ProcessSandboxProvider", "free_port"]

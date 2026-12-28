@@ -9,6 +9,15 @@ from codefactory.contracts import ErrorInfo, TaskSpec, TaskStatus
 CANCELLED_BY_USER = ErrorInfo(code="cancelled", message="The task was cancelled.")
 """The error a task carries when ``request_cancel`` cancels it directly (queued or awaiting approval)."""
 
+MACHINE_REVOKED = ErrorInfo(
+    code="machine_revoked", message="The machine this task was meant to run on was removed. Run the task again."
+)
+"""The error a waiting task gets when its machine is revoked (D-44)."""
+
+TAKE_NOT_QUEUED = "The task is not waiting to start any more."
+TAKE_STARTING = "The task is already being started elsewhere."
+TAKE_OTHER_MACHINE = "The task is meant for another of your machines."
+
 CANCEL_AT_ONCE: frozenset[TaskStatus] = frozenset({TaskStatus.queued, TaskStatus.awaiting_approval})
 """Statuses ``request_cancel`` turns into ``cancelled`` immediately: no worker is acting on the task."""
 

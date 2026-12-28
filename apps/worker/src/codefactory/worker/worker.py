@@ -39,6 +39,10 @@ class WorkerConfig:
     live_idle_s: float = 1800.0  # Settings.live_idle_s (1.9.0)
     live_max_s: float = 3 * 3600.0  # Settings.live_max_s
     live_per_user: int = 2  # Settings.live_per_user
+    machine_id: str | None = None
+    """D-44: this worker runs one machine's jobs (the machine gateway, one per connected machine); None: the cloud's."""
+    only_task: str | None = None
+    """With ``machine_id``: take only this task's job (``codefactory run --id``)."""
 
 
 class _LeaseLost(Exception):
@@ -133,6 +137,8 @@ class Worker:
             worker_id=self._config.worker_id,
             lease_s=self._config.lease_s,
             per_user_running=self._config.per_user_running,
+            machine_id=self._config.machine_id,
+            task_id=self._config.only_task,
         )
 
     async def handle(self, job: Job) -> None:

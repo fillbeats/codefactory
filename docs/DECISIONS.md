@@ -839,3 +839,57 @@ Fixes for what a day of real tasks (UcsCrm phases, the Swarna app, Superfill cha
   reached … Resets in 157h1m50s" as its reply, so two tasks "finished without changing anything". The bridge now
   answers such a short notice with 429 (`rate_limited`, Retry-After from "Resets in …"), and the quota error no
   longer names the Vizhi gateway: it says to pick another model or wait for the reset.
+
+## D-44. Machines: users' own computers run their tasks (2026-12-29)
+
+A user can run Code Factory tasks on their own computer, directly on it or in a container, instead of on Code
+Factory's workers: `curl -fsSL <gateway>/install.sh | sh`, `codefactory login`, `codefactory up` (or
+`codefactory run --id <task>` for one task). Everything else stays as it was: tasks are created in Superfill, the user
+approves there, and Code Factory pushes.
+
+**Login: a device login in Superfill, a key on the machine.** `codefactory login` makes an Ed25519 key, sends only the
+public half to Superfill (`POST /api/cli/device`, RFC 8628 style) and shows a code and the key's fingerprint
+(`SHA256:…`, as OpenSSH shows keys). The user opens `/cli/activate` signed in, checks both, and approves; approving
+needs a second factor or, without one, a sign-in from the last 10 minutes (Superfill's step-up). Superfill then calls
+Code Factory's `register_machine` (signed, as every tool), and the command's polling gets the machine's id once. No
+secret is ever issued: the private key (0600 in a 0700 folder) is the machine's only credential, so nothing on the
+server, in Superfill's database or in transit can be replayed as the machine. Superfill users never hand out tokens.
+
+**Connection: a WebSocket the machine opens.** The machine gateway (`python -m codefactory.worker.machines`, the only
+internet-facing part, behind TLS at `CF_MACHINE_PUBLIC_URL`) sends a one-time challenge naming its own public address;
+the machine refuses an address other than the one it was approved for, then signs
+`codefactory-machine-auth/1 · address · machine id · nonce`. A relaying server or a captured signature gets nowhere.
+The machine connects outward only (no port opened on it), sends no Origin and no cookie; the gateway refuses any
+request with an Origin (no browser page can open it), limits failed connects per address, messages per connection and
+their size (2 MiB), pings every 20 s and checks every heartbeat that the machine is not revoked: a removed machine is
+cut off within seconds, and connecting again replaces the earlier connection.
+
+**Work: the same lifecycle, a remote runner.** Jobs get a `machine_id`: Code Factory's workers never claim a
+machine's job, and a machine claims only its own. For each runner connection the gateway runs a `Worker` of the
+machine's jobs whose `TaskRunner` is a `RemoteRunner`: the job goes to the machine, which runs the real `TaskRunner`
+there, and leases, cancels, approval, retries and the final status stay exactly the cloud's. The machine asks for what
+a run needs, and the gateway answers only for the task it is running for it: a read-only GitHub token for that task's
+repository (the push happens on Code Factory after approval), a model-proxy token for that task's profile and budget,
+an earlier attempt's diff to resume. It sends back events (redacted again), the delivery bundle, screenshots, check
+logs and the diff (named artifacts only, 64 MiB at most); a result counts as deliverable only when its bundle
+arrived. A machine that disconnects stops its tasks; they go back to the queue and continue when it is back. Tasks on a
+machine do not count against the user's cloud limit (`per_user_running`): they use none of Code Factory's capacity.
+
+**Where a task runs.** `create_task` and `explain_code` take `machine` (a name or id, or "cloud"); the plugin page's
+"Run tasks on" setting is the default. A saved choice whose machine is gone falls back to the cloud. `run_app` stays in
+the cloud (live links need it). The task card names the machine and, while waiting, how to start it.
+
+**Two ways to run tasks on a machine.** *docker* (the default when Docker runs): each task in a sandbox container on
+the machine, the same image as the cloud's. *host*: each task in a folder of its own (0700), with an agent-server
+process group started for it on 127.0.0.1 with a session key (its hash only), a fixed environment (the user's tokens
+in their shell stay out), and everything deleted afterwards. On a bare computer host mode asks first (`--yes`); in the
+Code Factory machine image (`deploy/machine.Dockerfile`, the sandbox image plus `codefactory`) the container is the
+isolation and host mode is the default. Native CLIs use the machine's own login (their user's own).
+
+**Installer.** The gateway serves `/install.sh` (uv, then `uv tool install`) and a PEP 503 index of the command's
+wheels with `constraints.txt` (uv.lock's versions). The index is named first, so uv never takes a `codefactory-*` or
+`openhands-*` package from PyPI (no dependency confusion). `deploy/build_machine_dist.sh` builds it; the worker image
+carries it.
+
+Not done yet: several gateway replicas (one machine's connection must land on one process; one replica with
+`Recreate` for now), live links for apps a machine runs, creating tasks from the command line.

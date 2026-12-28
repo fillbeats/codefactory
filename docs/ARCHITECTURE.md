@@ -195,6 +195,9 @@ Each hop has its own narrow, short-lived credential:
 | Code Factory → sandbox | Random session key per sandbox (`SESSION_API_KEY`) | 1 |
 | Sandbox → GitHub | 1-hour installation token for one repository | 2 |
 | Sandbox → Vizhi | Dedicated Code Factory Vizhi token with its own budget (step 1); per-task token or proxy (step 5) | 1 / 5 |
+| User → their machine (`codefactory login`) | Device login in Superfill (second factor or a fresh sign-in); the machine keeps an Ed25519 key, Code Factory its public half | D-44 |
+| Machine → machine gateway | TLS WebSocket; the key signs a one-time challenge bound to the gateway's address; revocation cuts it off | D-44 |
+| Machine → GitHub, model | Per task, from the gateway: a read-only token for that task's repository, a model-proxy token for its budget | D-44 |
 
 Sandbox rules from step 1: runs as the image's non-root user; no host directory mounts (the repo is copied in);
 CPU, memory and process limits; the agent server's port is published on `127.0.0.1` only; labels identify owner,

@@ -1,0 +1,35 @@
+# EXAMPLE: the machine gateway on the internet, TLS only (ingress-nginx and cert-manager shown; adapt to yours).
+# Not in kustomization.yaml: the host, issuer and class are yours to choose. Machines refuse plain http, and the
+# gateway signs every connection to CF_MACHINE_PUBLIC_URL, which must be exactly https://<this host>.
+# Set CF_MACHINE_TRUST_FORWARDED=true behind it, so the limit on failed connects counts real client addresses (this
+# controller replaces X-Forwarded-For; do not set it behind a proxy that passes a client's own value through).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: codefactory-machine-gateway
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/part-of: codefactory
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # Machine connections stay open for hours; pings every 20 s keep them alive through the proxy.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: 4m
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [machines.codefactory.example.com]
+      secretName: codefactory-machine-gateway-tls
+  rules:
+    - host: machines.codefactory.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: codefactory-machine-gateway
+                port:
+                  name: machines

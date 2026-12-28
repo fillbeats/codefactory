@@ -27,7 +27,8 @@ function within(promise, what) {
 }
 
 function parse(argv) {
-  const opts = { url: null, out: "/workspace/.cf-previews", name: null, only: null, full: false, wait: 1500 };
+  // CF_PREVIEWS_DIR: a machine running tasks directly on itself has a folder per task (D-44).
+  const opts = { url: null, out: process.env.CF_PREVIEWS_DIR || "/workspace/.cf-previews", name: null, only: null, full: false, wait: 1500 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--out") opts.out = argv[++i];

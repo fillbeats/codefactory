@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -76,10 +77,34 @@ def profile_facts(settings: Settings) -> ProfileFacts:
     return ProfileFacts(names=names, labels=labels, default=default, budget_usd=float(budget), minutes=int(minutes))
 
 
-def settings_fields(settings: Settings, facts: ProfileFacts) -> list[SettingsField]:
-    """The settings, in the order Superfill shows them (grouped by ``group``)."""
+CLOUD = "cloud"
+"""``run_on``: Code Factory's own workers (D-44)."""
+
+
+def settings_fields(
+    settings: Settings, facts: ProfileFacts, *, machines: Sequence[tuple[str, str]] = ()
+) -> list[SettingsField]:
+    """The settings, in the order Superfill shows them (grouped by ``group``). ``machines``: the user's machines as
+    ``(id, name)``; with the machine gateway on, the form lets them choose where their tasks run (D-44)."""
     cap = float(settings.user_max_budget_usd)
-    return [
+    where: list[SettingsField] = []
+    if settings.machine_public_url:
+        where.append(
+            SettingsField(
+                key="run_on",
+                group="Agent",
+                label="Run tasks on",
+                help="Code Factory's cloud, or one of your own computers running codefactory up (a task can still "
+                "name another).",
+                type="select",
+                default=CLOUD,
+                options=[
+                    SettingsOption(value=CLOUD, label="Code Factory cloud"),
+                    *(SettingsOption(value=machine_id, label=f"My machine: {name}") for machine_id, name in machines),
+                ],
+            )
+        )
+    fields = [
         SettingsField(
             key="require_approval",
             group="Pull requests",
@@ -143,6 +168,7 @@ def settings_fields(settings: Settings, facts: ProfileFacts) -> list[SettingsFie
             step=5,
             unit="min",
         ),
+        *where,
         SettingsField(
             key="live_enabled",
             group="Live apps",
@@ -163,6 +189,7 @@ def settings_fields(settings: Settings, facts: ProfileFacts) -> list[SettingsFie
             unit="min",
         ),
     ]
+    return fields
 
 
 def _number(value: float) -> int | float:
@@ -263,6 +290,7 @@ class UserSettings:
     max_minutes: int
     live_enabled: bool
     live_idle_minutes: int
+    run_on: str = CLOUD
 
 
 def typed(values: dict[str, SettingsValue]) -> UserSettings:
@@ -276,6 +304,7 @@ def typed(values: dict[str, SettingsValue]) -> UserSettings:
         max_minutes=int(values.get("max_minutes") or DEFAULT_MINUTES),  # pyright: ignore[reportArgumentType]
         live_enabled=values.get("live_enabled") is not False,
         live_idle_minutes=int(values.get("live_idle_minutes") or 30),  # pyright: ignore[reportArgumentType]
+        run_on=str(values.get("run_on") or CLOUD),
     )
 
 

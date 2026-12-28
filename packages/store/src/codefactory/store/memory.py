@@ -23,9 +23,18 @@ from codefactory.contracts import (
     TaskSpec,
     TaskStatus,
 )
+from codefactory.contracts.machines import Machine
 from codefactory.core import Clock, SystemClock, new_id
 from codefactory.store.base import RUNNING_STATUSES, Job, JobKind
-from codefactory.store.common import CANCEL_AT_ONCE, CANCELLED_BY_USER, repository_of
+from codefactory.store.common import (
+    CANCEL_AT_ONCE,
+    CANCELLED_BY_USER,
+    MACHINE_REVOKED,
+    TAKE_NOT_QUEUED,
+    TAKE_OTHER_MACHINE,
+    TAKE_STARTING,
+    repository_of,
+)
 
 
 @dataclass(slots=True)
@@ -47,6 +56,7 @@ class _JobRow:
     available_at: datetime
     worker_id: str | None = None
     lease_until: datetime | None = None
+    machine_id: str | None = None
 
     def to_job(self) -> Job:
         if self.lease_until is None:
@@ -73,6 +83,7 @@ class MemoryTaskStore:
         self._jobs: dict[str, _JobRow] = {}
         self._secrets: dict[tuple[str, str], dict[str, bytes]] = {}
         self._user_settings: dict[str, tuple[dict[str, Any], datetime]] = {}
+        self._machines: dict[str, Machine] = {}
 
     # ------------------------------------------------------------------------------------------------ tasks
 
@@ -93,11 +104,12 @@ class MemoryTaskStore:
                 spec=spec,
                 created_at=now,
                 updated_at=now,
+                machine_id=spec.runs_on,
             )
             self._tasks[spec.id] = _TaskRow(record, repository_of(spec), chat_id, call_id)
             if call_id is not None:
                 self._by_call[(owner, call_id)] = spec.id
-            self._enqueue(spec.id, owner, "run", now)
+            self._enqueue(spec.id, owner, "run", now, machine_id=spec.runs_on)
             return record
 
     async def get_task(self, task_id: str) -> TaskRecord | None:
@@ -227,15 +239,30 @@ class MemoryTaskStore:
 
     # ------------------------------------------------------------------------------------------------ queue
 
-    async def claim_job(self, *, worker_id: str, lease_s: float, per_user_running: int) -> Job | None:
+    async def claim_job(
+        self,
+        *,
+        worker_id: str,
+        lease_s: float,
+        per_user_running: int,
+        machine_id: str | None = None,
+        task_id: str | None = None,
+    ) -> Job | None:
         async with self._lock:
             now = self._clock.now()
             waiting = sorted(
-                (j for j in self._jobs.values() if j.worker_id is None and j.available_at <= now),
+                (
+                    j
+                    for j in self._jobs.values()
+                    if j.worker_id is None
+                    and j.available_at <= now
+                    and j.machine_id == machine_id
+                    and (task_id is None or j.task_id == task_id)
+                ),
                 key=lambda j: (j.created_at, j.id),
             )
             for job in waiting:
-                if job.kind == "run" and self._running_count(job.owner) >= per_user_running:
+                if machine_id is None and job.kind == "run" and self._running_count(job.owner) >= per_user_running:
                     continue
                 claimed = replace(
                     job, worker_id=worker_id, lease_until=now + timedelta(seconds=lease_s), attempts=job.attempts + 1
@@ -286,7 +313,7 @@ class MemoryTaskStore:
 
     async def pending_jobs(self) -> int:
         async with self._lock:
-            return sum(1 for j in self._jobs.values() if j.worker_id is None)
+            return sum(1 for j in self._jobs.values() if j.worker_id is None and j.machine_id is None)
 
     # ------------------------------------------------------------------------------------------------ approvals
 
@@ -329,6 +356,86 @@ class MemoryTaskStore:
                 counts[row.record.status] = counts.get(row.record.status, 0) + 1
             return counts
 
+    # ------------------------------------------------------------------------------------------------ machines
+
+    async def take_task(self, task_id: str, *, owner: str, machine_id: str) -> TaskRecord:
+        async with self._lock:
+            row = self._tasks.get(task_id)
+            if row is None or row.record.owner != owner:
+                raise KeyError(task_id)
+            if row.record.status is not TaskStatus.queued or row.record.cancel_requested:
+                raise ValueError(TAKE_NOT_QUEUED)
+            if row.record.machine_id not in (None, machine_id):
+                raise ValueError(TAKE_OTHER_MACHINE)
+            job = next((j for j in self._jobs.values() if j.task_id == task_id and j.kind == "run"), None)
+            if job is None:
+                raise ValueError(TAKE_NOT_QUEUED)
+            if job.worker_id is not None:
+                raise ValueError(TAKE_STARTING)
+            self._jobs[job.id] = replace(job, machine_id=machine_id, available_at=self._clock.now())
+            row.record = row.record.model_copy(update={"machine_id": machine_id})
+            return row.record
+
+    async def create_machine(self, machine: Machine) -> Machine:
+        async with self._lock:
+            if any(m.public_key == machine.public_key for m in self._machines.values()):
+                raise ValueError("this key is already registered")
+            if machine.id in self._machines:
+                raise ValueError("a machine with this id already exists")
+            self._machines[machine.id] = machine
+            return machine
+
+    async def get_machine(self, machine_id: str) -> Machine | None:
+        async with self._lock:
+            return self._machines.get(machine_id)
+
+    async def list_machines(self, *, owner: str) -> list[Machine]:
+        async with self._lock:
+            found = [m for m in self._machines.values() if m.owner == owner and m.revoked_at is None]
+        found.sort(key=lambda m: (m.created_at, m.id), reverse=True)
+        return found
+
+    async def touch_machine(
+        self, machine_id: str, *, platform: str, mode: str | None, version: str | None, slots: int | None
+    ) -> None:
+        async with self._lock:
+            machine = self._machines.get(machine_id)
+            if machine is None:
+                return
+            self._machines[machine_id] = machine.model_copy(
+                update={
+                    "last_seen_at": self._clock.now(),
+                    "platform": platform or machine.platform,
+                    "mode": mode,
+                    "version": version,
+                    "slots": slots,
+                }
+            )
+
+    async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
+        async with self._lock:
+            machine = self._machines.get(machine_id)
+            if machine is None or machine.owner != owner:
+                return None
+            if machine.revoked_at is not None:
+                return machine
+            now = self._clock.now()
+            machine = machine.model_copy(update={"revoked_at": now})
+            self._machines[machine_id] = machine
+            for job in [j for j in self._jobs.values() if j.machine_id == machine_id and j.worker_id is None]:
+                del self._jobs[job.id]
+                row = self._tasks.get(job.task_id)
+                if row is not None and not row.record.status.is_terminal:
+                    row.record = row.record.model_copy(
+                        update={
+                            "status": TaskStatus.failed,
+                            "error": MACHINE_REVOKED,
+                            "updated_at": now,
+                            "finished_at": row.record.finished_at or now,
+                        }
+                    )
+            return machine
+
     async def close(self) -> None:
         return None
 
@@ -340,10 +447,19 @@ class MemoryTaskStore:
             raise KeyError(task_id)
         return row
 
-    def _enqueue(self, task_id: str, owner: str, kind: JobKind, now: datetime) -> None:
+    def _enqueue(
+        self, task_id: str, owner: str, kind: JobKind, now: datetime, *, machine_id: str | None = None
+    ) -> None:
         job_id = new_id()
         self._jobs[job_id] = _JobRow(
-            id=job_id, task_id=task_id, owner=owner, kind=kind, attempts=0, created_at=now, available_at=now
+            id=job_id,
+            task_id=task_id,
+            owner=owner,
+            kind=kind,
+            attempts=0,
+            created_at=now,
+            available_at=now,
+            machine_id=machine_id,
         )
 
     def _unclaimed(self, job: _JobRow, retry_in_s: float) -> _JobRow:
@@ -351,10 +467,13 @@ class MemoryTaskStore:
         return replace(job, worker_id=None, lease_until=None, available_at=available)
 
     def _running_count(self, owner: str) -> int:
-        """Tasks of ``owner`` in a running status, or whose job a worker holds (claimed, status not yet moved)."""
+        """Tasks of ``owner`` on Code Factory's workers in a running status, or whose job a worker holds (claimed,
+        status not yet moved). Tasks on the user's machines use none of Code Factory's capacity (D-44)."""
         held = {j.task_id for j in self._jobs.values() if j.worker_id is not None and j.owner == owner}
         return sum(
             1
             for row in self._tasks.values()
-            if row.record.owner == owner and (row.record.status in RUNNING_STATUSES or row.record.id in held)
+            if row.record.owner == owner
+            and row.record.machine_id is None
+            and (row.record.status in RUNNING_STATUSES or row.record.id in held)
         )

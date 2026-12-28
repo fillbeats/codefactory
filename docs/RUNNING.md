@@ -84,7 +84,25 @@ uv run python -m codefactory.store.migrate          # create the tables
 uv run python -m codefactory.api                    # the API on 127.0.0.1:8780
 uv run python -m codefactory.worker                 # a worker (another terminal)
 uv run python -m codefactory.live --port 8781       # the live gateway: links of live apps (D-36)
+uv run python -m codefactory.worker.machines        # the machine gateway on 8782 (D-44), with CF_MACHINE_* below
 ```
+
+**Machines (D-44), on one computer.** Set `CF_MACHINE_PUBLIC_URL=http://host.docker.internal:8782`,
+`CF_MACHINE_DIST_DIR=<repo>/dist/machine` and `CF_MACHINE_IMAGE=codefactory-machine:local`, then build what the
+installer serves and the machine image:
+
+```bash
+deploy/build_machine_dist.sh dist/machine
+docker build -f deploy/machine.Dockerfile --build-arg SANDBOX_IMAGE=codefactory-sandbox:local -t codefactory-machine:local .
+docker run -it --rm --add-host=host.docker.internal:host-gateway -v codefactory:/home/openhands/.codefactory \
+  codefactory-machine:local login --server http://host.docker.internal:3000     # approve at localhost:3000/cli/activate
+docker run -d --add-host=host.docker.internal:host-gateway -v codefactory:/home/openhands/.codefactory \
+  codefactory-machine:local up
+```
+
+`host.docker.internal` does not resolve on a Mac itself: there, `codefactory` reaches the same gateway with
+`CODEFACTORY_GATEWAY=http://127.0.0.1:8782` (`--gateway` on `up` and `run`), which is allowed only for this computer.
+Production uses one https address for both (`CF_MACHINE_PUBLIC_URL`, behind TLS).
 
 **Live apps on your domain.** The worker and the gateway must have the same `CF_LIVE_URL_TEMPLATE`. Point a wildcard
 DNS record (`*.live.example.com`) at the machine and terminate TLS for it in front of the gateway, for example with

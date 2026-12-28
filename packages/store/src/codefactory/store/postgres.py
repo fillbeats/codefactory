@@ -29,12 +29,22 @@ from codefactory.contracts import (
     TaskSpec,
     TaskStatus,
 )
+from codefactory.contracts.machines import Machine
 from codefactory.core import Clock, SystemClock, new_id
 from codefactory.store.base import RUNNING_STATUSES, Job, JobKind
-from codefactory.store.common import CANCEL_AT_ONCE, CANCELLED_BY_USER, repository_of
-from codefactory.store.schema import jobs, task_events, tasks, user_settings, workspace_secrets
+from codefactory.store.common import (
+    CANCEL_AT_ONCE,
+    CANCELLED_BY_USER,
+    MACHINE_REVOKED,
+    TAKE_NOT_QUEUED,
+    TAKE_OTHER_MACHINE,
+    TAKE_STARTING,
+    repository_of,
+)
+from codefactory.store.schema import jobs, machines, task_events, tasks, user_settings, workspace_secrets
 
 _RUNNING = [status.value for status in RUNNING_STATUSES]
+_TERMINAL = [status for status in TaskStatus if status.is_terminal]
 _CLAIM_CANDIDATES = 10
 """How many candidates one ``claim_job`` call tries before giving up (each one lost to a fairness race)."""
 
@@ -65,8 +75,13 @@ def _record(row: RowMapping) -> TaskRecord:
             "cancel_requested": row["cancel_requested"],
             "last_event_seq": row["last_event_seq"],
             "live": row["live"],
+            "machine_id": row["machine_id"],
         }
     )
+
+
+def _machine(row: RowMapping) -> Machine:
+    return Machine.model_validate(dict(row))
 
 
 def _job(row: RowMapping) -> Job:
@@ -85,11 +100,12 @@ def _json(model: RunResult | DeliveryResult | ErrorInfo | TaskSpec | LiveState) 
 
 
 def _running_count(owner: Any) -> Select[Any]:
-    """Tasks of ``owner`` in a running status, or whose job a worker holds (claimed, status not yet moved)."""
+    """Tasks of ``owner`` on Code Factory's workers in a running status, or whose job a worker holds (claimed, status
+    not yet moved). Tasks on the user's machines use none of Code Factory's capacity (D-44)."""
     held_jobs = jobs.alias("held_jobs")
     held = exists().where(held_jobs.c.task_id == tasks.c.id, held_jobs.c.worker_id.is_not(None))
     busy = or_(tasks.c.status.in_(_RUNNING), held)
-    return select(func.count()).select_from(tasks).where(tasks.c.owner == owner, busy)
+    return select(func.count()).select_from(tasks).where(tasks.c.owner == owner, tasks.c.machine_id.is_(None), busy)
 
 
 class PostgresTaskStore:
@@ -127,6 +143,7 @@ class PostgresTaskStore:
             "last_event_seq": 0,
             "created_at": now,
             "updated_at": now,
+            "machine_id": spec.runs_on,
         }
         statement = (
             pg_insert(tasks)
@@ -138,7 +155,7 @@ class PostgresTaskStore:
             async with self._engine.begin() as conn:
                 inserted = (await conn.execute(statement)).mappings().first()
                 if inserted is not None:
-                    await self._enqueue(conn, spec.id, owner, "run", now)
+                    await self._enqueue(conn, spec.id, owner, "run", now, machine_id=spec.runs_on)
                     return _record(inserted)
                 existing = (
                     (await conn.execute(select(tasks).where(tasks.c.owner == owner, tasks.c.call_id == call_id)))
@@ -362,7 +379,15 @@ class PostgresTaskStore:
 
     # ------------------------------------------------------------------------------------------------ queue
 
-    async def claim_job(self, *, worker_id: str, lease_s: float, per_user_running: int) -> Job | None:
+    async def claim_job(
+        self,
+        *,
+        worker_id: str,
+        lease_s: float,
+        per_user_running: int,
+        machine_id: str | None = None,
+        task_id: str | None = None,
+    ) -> Job | None:
         """Oldest claimable job first, ``FOR UPDATE SKIP LOCKED`` so workers never wait on each other.
 
         Fairness under concurrency: after locking a ``run`` candidate, take a transaction-level advisory lock on its
@@ -373,15 +398,18 @@ class PostgresTaskStore:
         for _ in range(_CLAIM_CANDIDATES):
             now = self._clock.now()
             async with self._engine.begin() as conn:
+                fair = (
+                    or_(jobs.c.kind == "deliver", _running_count(jobs.c.owner).scalar_subquery() < per_user_running)
+                    if machine_id is None
+                    else jobs.c.machine_id == machine_id
+                )
                 candidate_query = (
                     select(jobs)
                     .where(
                         jobs.c.worker_id.is_(None),
                         jobs.c.available_at <= now,
-                        or_(
-                            jobs.c.kind == "deliver",
-                            _running_count(jobs.c.owner).scalar_subquery() < per_user_running,
-                        ),
+                        jobs.c.machine_id.is_(None) if machine_id is None else jobs.c.machine_id == machine_id,
+                        fair,
                     )
                     .order_by(jobs.c.created_at, jobs.c.id)
                     .limit(1)
@@ -389,10 +417,12 @@ class PostgresTaskStore:
                 )
                 if skipped:
                     candidate_query = candidate_query.where(jobs.c.id.not_in(skipped))
+                if task_id is not None:
+                    candidate_query = candidate_query.where(jobs.c.task_id == task_id)
                 candidate = (await conn.execute(candidate_query)).mappings().first()
                 if candidate is None:
                     return None
-                if candidate["kind"] == "run":
+                if candidate["kind"] == "run" and machine_id is None:
                     await conn.execute(
                         text("SELECT pg_advisory_xact_lock(hashtextextended(:owner, 0))"), {"owner": candidate["owner"]}
                     )
@@ -463,7 +493,9 @@ class PostgresTaskStore:
 
     async def pending_jobs(self) -> int:
         async with self._engine.connect() as conn:
-            query = select(func.count()).select_from(jobs).where(jobs.c.worker_id.is_(None))
+            query = (
+                select(func.count()).select_from(jobs).where(jobs.c.worker_id.is_(None), jobs.c.machine_id.is_(None))
+            )
             return (await conn.execute(query)).scalar_one()
 
     # ------------------------------------------------------------------------------------------------ approvals
@@ -533,13 +565,144 @@ class PostgresTaskStore:
         async with self._engine.connect() as conn:
             await conn.execute(select(1))
 
+    # ------------------------------------------------------------------------------------------------ machines
+
+    async def take_task(self, task_id: str, *, owner: str, machine_id: str) -> TaskRecord:
+        now = self._clock.now()
+        async with self._engine.begin() as conn:
+            row = (await conn.execute(select(tasks).where(tasks.c.id == task_id).with_for_update())).mappings().first()
+            if row is None or row["owner"] != owner:
+                raise KeyError(task_id)
+            if row["status"] != TaskStatus.queued.value or row["cancel_requested"]:
+                raise ValueError(TAKE_NOT_QUEUED)
+            if row["machine_id"] not in (None, machine_id):
+                raise ValueError(TAKE_OTHER_MACHINE)
+            job = (
+                (
+                    await conn.execute(
+                        select(jobs).where(jobs.c.task_id == task_id, jobs.c.kind == "run").with_for_update()
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if job is None:
+                raise ValueError(TAKE_NOT_QUEUED)
+            if job["worker_id"] is not None:
+                raise ValueError(TAKE_STARTING)
+            await conn.execute(
+                update(jobs).where(jobs.c.id == job["id"]).values(machine_id=machine_id, available_at=now)
+            )
+            taken = (
+                (
+                    await conn.execute(
+                        update(tasks).where(tasks.c.id == task_id).values(machine_id=machine_id).returning(*tasks.c)
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            return _record(taken)
+
+    async def create_machine(self, machine: Machine) -> Machine:
+        values = machine.model_dump()
+        try:
+            async with self._engine.begin() as conn:
+                await conn.execute(insert(machines).values(values))
+        except IntegrityError as error:
+            raise ValueError("this key is already registered") from error
+        return machine
+
+    async def get_machine(self, machine_id: str) -> Machine | None:
+        async with self._engine.connect() as conn:
+            row = (await conn.execute(select(machines).where(machines.c.id == machine_id))).mappings().first()
+            return _machine(row) if row else None
+
+    async def list_machines(self, *, owner: str) -> list[Machine]:
+        query = (
+            select(machines)
+            .where(machines.c.owner == owner, machines.c.revoked_at.is_(None))
+            .order_by(machines.c.created_at.desc(), machines.c.id.desc())
+        )
+        async with self._engine.connect() as conn:
+            return [_machine(row) for row in (await conn.execute(query)).mappings()]
+
+    async def touch_machine(
+        self, machine_id: str, *, platform: str, mode: str | None, version: str | None, slots: int | None
+    ) -> None:
+        changes: dict[str, Any] = {"last_seen_at": self._clock.now(), "mode": mode, "version": version, "slots": slots}
+        if platform:
+            changes["platform"] = platform
+        async with self._engine.begin() as conn:
+            await conn.execute(update(machines).where(machines.c.id == machine_id).values(changes))
+
+    async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
+        now = self._clock.now()
+        async with self._engine.begin() as conn:
+            row = (
+                (
+                    await conn.execute(
+                        select(machines).where(machines.c.id == machine_id, machines.c.owner == owner).with_for_update()
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if row is None:
+                return None
+            if row["revoked_at"] is not None:
+                return _machine(row)
+            revoked = (
+                (
+                    await conn.execute(
+                        update(machines)
+                        .where(machines.c.id == machine_id)
+                        .values(revoked_at=now)
+                        .returning(*machines.c)
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            waiting = (
+                (
+                    await conn.execute(
+                        delete(jobs)
+                        .where(jobs.c.machine_id == machine_id, jobs.c.worker_id.is_(None))
+                        .returning(jobs.c.task_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if waiting:
+                await conn.execute(
+                    update(tasks)
+                    .where(tasks.c.id.in_(list(waiting)), tasks.c.status.not_in([s.value for s in _TERMINAL]))
+                    .values(
+                        status=TaskStatus.failed.value,
+                        error=_json(MACHINE_REVOKED),
+                        updated_at=now,
+                        finished_at=func.coalesce(tasks.c.finished_at, now),
+                    )
+                )
+            return _machine(revoked)
+
     async def close(self) -> None:
         await self._engine.dispose()
 
     # ------------------------------------------------------------------------------------------------ helpers
 
     @staticmethod
-    async def _enqueue(conn: AsyncConnection, task_id: str, owner: str, kind: JobKind, now: datetime) -> None:
+    async def _enqueue(
+        conn: AsyncConnection,
+        task_id: str,
+        owner: str,
+        kind: JobKind,
+        now: datetime,
+        *,
+        machine_id: str | None = None,
+    ) -> None:
         await conn.execute(
             insert(jobs).values(
                 id=new_id(),
@@ -551,6 +714,7 @@ class PostgresTaskStore:
                 available_at=now,
                 worker_id=None,
                 lease_until=None,
+                machine_id=machine_id,
             )
         )
 
