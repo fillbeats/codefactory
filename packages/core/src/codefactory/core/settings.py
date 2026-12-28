@@ -169,6 +169,11 @@ class Settings(BaseSettings):
         default_factory=lambda: [],
         description='host:port pairs on private addresses sandboxes may reach, e.g. ["npm.internal.example:443"].',
     )
+    sandbox_block: list[str] = Field(
+        default_factory=lambda: [],
+        description="Further addresses or networks sandboxes may not reach: public addresses of your own servers, for "
+        "example. The Docker host's own addresses are blocked by themselves when the worker can see them.",
+    )
     network_allowlist: list[str] = Field(
         default_factory=lambda: [
             "github.com",

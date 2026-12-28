@@ -87,7 +87,12 @@ class GitHubRepoSource:
             )
             if not ok(chmod):
                 raise failure(chmod, "clone_failed", "Could not prepare the clone in the sandbox.")
-            auth = f"GIT_ASKPASS={q(askpass_path)} GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never "
+            # No personal git configuration while the token is in play: a rule there (url.<x>.insteadOf) can send the
+            # clone, token included, to another server.
+            auth = (
+                f"GIT_CONFIG_GLOBAL=/dev/null GIT_ASKPASS={q(askpass_path)} GIT_TERMINAL_PROMPT=0 "
+                "GCM_INTERACTIVE=never "
+            )
             wanted = spec.base_branch
             work = spec.work_branch
             if work and work != spec.base_branch and await self._branch_exists(target, auth, work, token):

@@ -20,7 +20,7 @@ from codefactory.core import Clock, CodeFactoryError, SystemClock, get_logger, l
 from codefactory.store import MACHINE_MAX_ATTEMPTS, Job, TaskStore
 from codefactory.store.vault import Vault
 from codefactory.worker.events import StoreEventSink, TaskEvents
-from codefactory.worker.ports import Deliverer, RunnerFactory
+from codefactory.worker.ports import Deliverer, RunnerFactory, TaskNotStarted
 
 log = get_logger(__name__)
 
@@ -71,6 +71,9 @@ class Worker:
         self._vault = vault
         self._clock = clock or SystemClock()
         self._shutdown = asyncio.Event()
+        # Whether being stopped mid-task counts as one of a task's starts: a machine that went away does, a planned
+        # restart (a deploy of this worker or of the gateway) does not.
+        self.count_interrupted = config.machine_id is not None
 
     # ------------------------------------------------------------------------------------------------ loop
 
@@ -223,6 +226,13 @@ class Worker:
             result = await runner.run(
                 record.spec, cancel=cancel, first_seq=record.last_event_seq + 1, check_env=check_env
             )
+        except TaskNotStarted as busy:
+            log.info("task_not_started", task_id=record.id, reason=str(busy), retry_in_s=busy.retry_in_s)
+            await self._store.update_task(record.id, status=TaskStatus.queued)
+            await self._store.release_job(
+                job.id, worker_id=self._config.worker_id, retry_in_s=busy.retry_in_s, counted=False
+            )
+            return
         finally:
             watcher.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -241,7 +251,7 @@ class Worker:
             await events.emit(
                 TaskEventKind.status, "Worker restarting; the task will start again", {"status": "queued"}
             )
-            await self._store.release_job(job.id, worker_id=self._config.worker_id)
+            await self._store.release_job(job.id, worker_id=self._config.worker_id, counted=self.count_interrupted)
             return
         latest = await self._store.get_task(record.id)
         if latest is not None and latest.status.is_terminal:

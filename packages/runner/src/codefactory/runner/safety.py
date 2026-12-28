@@ -19,7 +19,10 @@ def sandbox_network_policy(settings: Settings, profile: AgentProfile | None = No
     hosts for a native profile."""
     if settings.sandbox_network == "open":
         return NetworkPolicy(
-            mode="open", private=settings.sandbox_private_network, private_allow=_private_allow(settings, profile)
+            mode="open",
+            private=settings.sandbox_private_network,
+            private_allow=_private_allow(settings, profile),
+            block=list(settings.sandbox_block),
         )
     allow = list(settings.network_allowlist)
     if profile is not None and profile.native is not None:

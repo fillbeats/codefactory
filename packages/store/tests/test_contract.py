@@ -774,3 +774,29 @@ async def test_a_machines_orphaned_jobs_are_given_back(store: TaskStore) -> None
     assert again is not None and (again.task_id, again.attempts) == (task_id, 2)
     assert await store.claim_job(worker_id="x", lease_s=60, per_user_running=5, machine_id=other.id) is None
     assert (await store.get_task(others)) is not None
+
+
+async def test_a_planned_stop_does_not_count_as_a_start(store: TaskStore) -> None:
+    task_id = await create(store)
+    for _ in range(3):
+        job = await store.claim_job(worker_id="w", lease_s=30, per_user_running=5)
+        assert job is not None and (job.task_id, job.attempts) == (task_id, 1)
+        await store.release_job(job.id, worker_id="w", counted=False)
+    job = await store.claim_job(worker_id="w", lease_s=30, per_user_running=5)
+    assert job is not None
+    await store.release_job(job.id, worker_id="w")
+    again = await store.claim_job(worker_id="w", lease_s=30, per_user_running=5)
+    assert again is not None and again.attempts == 2
+
+
+@pytest.mark.parametrize("status", [TaskStatus.awaiting_approval, TaskStatus.pushing, TaskStatus.succeeded])
+async def test_recovery_never_runs_a_finished_task_again(store: TaskStore, status: TaskStatus) -> None:
+    """The gateway can crash between storing a run's result and removing its job."""
+    machine = await store.create_machine(a_machine())
+    task_id = await create(store, machine_spec(machine.id))
+    await store.claim_job(worker_id="gone", lease_s=600, per_user_running=5, machine_id=machine.id)
+    await store.update_task(task_id, status=status)
+    assert await store.release_machine_jobs(machine.id) == []
+    record = await store.get_task(task_id)
+    assert record is not None and record.status is status
+    assert await store.claim_job(worker_id="new", lease_s=60, per_user_running=5, machine_id=machine.id) is None

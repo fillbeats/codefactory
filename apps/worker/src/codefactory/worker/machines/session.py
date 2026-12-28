@@ -19,6 +19,7 @@ import contextlib
 import json
 import os
 import secrets
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +65,7 @@ from codefactory.repo import GitToken
 from codefactory.repo.delivery import default_branch
 from codefactory.runner import EventSink
 from codefactory.worker.machines.deps import (
+    BUSY_RETRY_S,
     CANCEL_WAIT_S,
     MAX_BAD_MESSAGES,
     MAX_EVENT_DATA_BYTES,
@@ -82,7 +84,7 @@ from codefactory.worker.machines.deps import (
     GatewayDeps,
     RateLimit,
 )
-from codefactory.worker.ports import Emit
+from codefactory.worker.ports import Emit, TaskNotStarted
 from codefactory.worker.worker import Worker, WorkerConfig
 
 log = get_logger(__name__)
@@ -131,8 +133,9 @@ MACHINE_REVOKED = ErrorInfo(code="machine_revoked", message="The machine running
 
 @dataclass(slots=True)
 class _Job:
-    """A task this connection is running."""
+    """One run of a task on this connection."""
 
+    run_id: str
     record: TaskRecord
     profile: AgentProfile
     sinks: Sequence[EventSink]
@@ -170,6 +173,8 @@ class MachineSession:
     _calls: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(MAX_PENDING_CALLS))
     _tasks: set[asyncio.Task[None]] = field(default_factory=lambda: set())
     _bad: int = 0
+    _over: deque[str] = field(default_factory=lambda: deque(maxlen=256))  # runs that ended here
+    _worker_ref: Worker | None = None
     _rate: RateLimit = field(default_factory=lambda: RateLimit(*MESSAGE_RATE))
 
     # ------------------------------------------------------------------------------------------------ lifecycle
@@ -227,6 +232,8 @@ class MachineSession:
         """Say why, then end the connection."""
         if code == "revoked":
             self.revoked = True
+        if code == "shutdown" and self._worker_ref is not None:
+            self._worker_ref.count_interrupted = False  # a planned restart is not the machine's failure
         with contextlib.suppress(Exception):
             await self.send(Bye(code=code, message=message))
         with contextlib.suppress(Exception):
@@ -254,7 +261,7 @@ class MachineSession:
         def runner_factory(sinks: Sequence[EventSink]) -> RemoteRunner:
             return RemoteRunner(self, sinks)
 
-        return Worker(
+        self._worker_ref = Worker(
             store=self.deps.store,
             runner_factory=runner_factory,
             deliverer=_RunOnly(self.deps),
@@ -262,6 +269,7 @@ class MachineSession:
             vault=self.deps.vault,
             clock=self.deps.clock,
         )
+        return self._worker_ref
 
     async def _watchdog(self) -> None:
         """Every heartbeat: still not revoked? Then record that the machine is here."""
@@ -338,8 +346,10 @@ class MachineSession:
         task.add_done_callback(self._tasks.discard)
 
     async def _events(self, message: Events) -> None:
+        if message.run_id in self._over:
+            return  # the last words of a run that was given up here
         job = self._jobs.get(message.task_id)
-        if job is None:
+        if job is None or job.run_id != message.run_id:
             await self._bad_message("events for a task it is not running")
             return
         for event in message.events:
@@ -366,7 +376,7 @@ class MachineSession:
 
     def _finished(self, message: Finished) -> None:
         job = self._jobs.get(message.task_id)
-        if job is None or job.finished.done():
+        if job is None or job.run_id != message.run_id or job.finished.done():
             log.warning("machine_finished_unknown_task", task_id=message.task_id)
             return
         job.started.set()
@@ -572,6 +582,7 @@ class MachineSession:
             with contextlib.suppress(OSError, ValueError):
                 await self.deps.artifacts.clear(record.id, folder)
         job = _Job(
+            run_id=secrets.token_hex(8),
             record=record,
             profile=profile,
             sinks=sinks,
@@ -581,9 +592,13 @@ class MachineSession:
         self._jobs[record.id] = job
         return job
 
-    def end_job(self, task_id: str) -> None:
-        job = self._jobs.pop(task_id, None)
-        if job is not None and job.granted:
+    def end_job(self, job: _Job) -> None:
+        task_id = job.record.id
+        self._over.append(job.run_id)
+        if self._jobs.get(task_id) is not job:
+            return  # the task already runs again: its grant and uploads are the new run's
+        del self._jobs[task_id]
+        if job.granted:
             self.deps.grants.revoke(task_id)
         for key in [k for k in self._uploads if k[0] == task_id]:
             _unlink(self._uploads.pop(key).path)
@@ -670,9 +685,20 @@ class RemoteRunner:
         deadline = profile.limits.with_overrides(spec.limits).max_wall_seconds + RUN_GRACE_S
         job = await session.start_job(record, profile, self._sinks, first_seq)
         try:
-            await session.send(
-                RunJob(task_id=spec.id, first_seq=first_seq, spec=spec, profile=profile, check_env=dict(check_env))
-            )
+            try:
+                await session.send(
+                    RunJob(
+                        task_id=spec.id,
+                        run_id=job.run_id,
+                        first_seq=first_seq,
+                        spec=spec,
+                        profile=profile,
+                        check_env=dict(check_env),
+                    )
+                )
+            except Exception as error:  # the connection went at this very moment: the task goes back to the queue
+                log.info("machine_send_failed", task_id=spec.id, error=type(error).__name__)
+                await session.close("protocol_error", "The connection broke.")
             if await _first(job.started, cancel, session.closed, wait_s=START_TIMEOUT_S) is None:
                 # Given a task, a machine reports its first step within seconds. Silence means it lost it (or never
                 # took it): end the connection, the task goes back to the queue and starts again on reconnect.
@@ -682,8 +708,14 @@ class RemoteRunner:
             if first in (1, None) and not session.closed.is_set():
                 # Cancelled here, or the machine went quiet past the task's time: ask it to stop and report.
                 with contextlib.suppress(Exception):
-                    await session.send(CancelJob(task_id=spec.id))
-                await _first(job.finished, session.closed, wait_s=CANCEL_WAIT_S)
+                    await session.send(CancelJob(task_id=spec.id, run_id=job.run_id))
+                if await _first(job.finished, session.closed, wait_s=CANCEL_WAIT_S) is None:
+                    # It does not stop: the machine still holds the slot, and would turn away every next task. A new
+                    # connection makes it stop everything it runs.
+                    log.warning("machine_did_not_stop", task_id=spec.id)
+                    await session.close("protocol_error", "The machine did not stop a task it was told to stop.")
+                    if first == 1:
+                        return empty_result(spec.id, TaskStatus.cancelled, MACHINE_LEFT, artifacts_path)
             if first is None and not job.finished.done():
                 log.warning("machine_run_unresponsive", task_id=spec.id, after_s=deadline)
                 return empty_result(
@@ -693,6 +725,9 @@ class RemoteRunner:
                     artifacts_path,
                 )
             if job.finished.done():
+                said = job.finished.result()
+                if said.error is not None and said.error.code == "machine_busy":
+                    raise TaskNotStarted("the machine is still busy", retry_in_s=BUSY_RETRY_S)
                 return await self._accept(spec.id, job.finished.result(), artifacts_path)
             if session.revoked:
                 return empty_result(spec.id, TaskStatus.failed, MACHINE_REVOKED, artifacts_path)
@@ -702,6 +737,8 @@ class RemoteRunner:
                 await asyncio.wait_for(cancel.wait(), timeout=SHUTDOWN_WAIT_S)
             status = TaskStatus.cancelled if cancel.is_set() else TaskStatus.failed
             return empty_result(spec.id, status, MACHINE_LEFT, artifacts_path)
+        except TaskNotStarted:
+            raise
         except Exception:
             log.exception("remote_run_failed", task_id=spec.id)
             return empty_result(
@@ -709,7 +746,7 @@ class RemoteRunner:
                 artifacts_path,
             )  # fmt: skip
         finally:
-            session.end_job(spec.id)
+            session.end_job(job)
 
     async def _accept(self, task_id: str, result: RunResult, artifacts_path: str) -> RunResult:
         """The machine's result, made safe to store: its own paths and live apps mean nothing here, and a delivery

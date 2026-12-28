@@ -20,7 +20,7 @@ import websockets
 from pydantic import SecretStr
 
 from codefactory.contracts import TaskEvent, TaskEventKind, TaskStatus
-from codefactory.contracts.machines import CONNECT_PATH, Events, Finished, Machine, RunJob, fingerprint
+from codefactory.contracts.machines import CONNECT_PATH, CancelJob, Events, Finished, Machine, RunJob, fingerprint
 from codefactory.core import Settings, SystemClock, new_id
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import MachineConfig
@@ -180,9 +180,9 @@ def runner(
     cancels: list[str] | None = None,
     mode: Literal["docker", "host"] = "docker",
 ) -> GatewayConnection:
-    async def on_cancel(task_id: str) -> None:
+    async def on_cancel(message: CancelJob) -> None:
         if cancels is not None:
-            cancels.append(task_id)
+            cancels.append(message.task_id)
 
     return GatewayConnection(
         config,
@@ -359,7 +359,11 @@ async def test_a_task_runs_on_its_machine_and_waits_for_approval(env: Env) -> No
         seen["token"] = await connection.call("github_token", {"task_id": job.task_id})
         seen["grant"] = await connection.call("model_grant", {"task_id": job.task_id})
         await connection.send(
-            Events(task_id=job.task_id, events=[event(job.task_id, job.first_seq, TaskStatus.running_agent)])
+            Events(
+                task_id=job.task_id,
+                run_id=job.run_id,
+                events=[event(job.task_id, job.first_seq, TaskStatus.running_agent)],
+            )
         )
         await eventually(lambda: _is(env, job.task_id, TaskStatus.running_agent))
         seen["status_during"] = await status_of(env, job.task_id)
@@ -370,7 +374,9 @@ async def test_a_task_runs_on_its_machine_and_waits_for_approval(env: Env) -> No
         seen["bad_name"] = refused.value.code
         result = run_result(job.task_id, TaskStatus.succeeded, delivery=_delivery(job.task_id))
         await connection.send(
-            Finished(task_id=job.task_id, result=result.model_copy(update={"artifacts_path": "/home/me"}))
+            Finished(
+                task_id=job.task_id, run_id=job.run_id, result=result.model_copy(update={"artifacts_path": "/home/me"})
+            )
         )
         done.set()
 
@@ -403,7 +409,7 @@ async def test_a_result_whose_bundle_never_arrived_delivers_nothing(env: Env) ->
 
     async def on_run(job: RunJob) -> None:
         result = run_result(job.task_id, TaskStatus.succeeded, delivery=_delivery(job.task_id))
-        await holder["c"].send(Finished(task_id=job.task_id, result=result))
+        await holder["c"].send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
 
     connection = runner(config, key, on_run)
     holder["c"] = connection
@@ -422,7 +428,7 @@ async def test_a_result_naming_another_branch_is_never_pushed(env: Env) -> None:
     async def on_run(job: RunJob) -> None:
         await upload(holder["c"], job.task_id, "delivery.bundle", b"bundle")
         result = run_result(job.task_id, TaskStatus.succeeded, delivery=_delivery(job.task_id, branch="main"))
-        await holder["c"].send(Finished(task_id=job.task_id, result=result))
+        await holder["c"].send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
 
     connection = runner(config, key, on_run)
     holder["c"] = connection
@@ -465,7 +471,9 @@ async def test_cancel_reaches_the_machine(env: Env) -> None:
     async def on_run(job: RunJob) -> None:
         started.set()
         await eventually(lambda: _true(bool(cancels)))
-        await holder["c"].send(Finished(task_id=job.task_id, result=run_result(job.task_id, TaskStatus.cancelled)))
+        await holder["c"].send(
+            Finished(task_id=job.task_id, run_id=job.run_id, result=run_result(job.task_id, TaskStatus.cancelled))
+        )
 
     connection = runner(config, key, on_run, cancels=cancels)
     holder["c"] = connection
@@ -645,7 +653,7 @@ async def test_the_codefactory_command_runs_a_task_through_to_approval(env: Env,
         engine=engine,
         mode="host",
         runs_dir=runs,
-        machine_name="laptop",
+        machine_id="laptop",
         repo_sources=lambda connection, task: lambda _spec: TokenThenFixture(RemoteBroker(connection, task)),
     )
     connection = runner(config, key, executor.on_run, mode="host")
@@ -705,9 +713,15 @@ async def test_a_run_gets_one_model_token_and_one_github_token(env: Env) -> None
         except CallFailed as error:
             seen["second_grant"] = error.code
         await c.send(
-            Events(task_id=job.task_id, events=[event(job.task_id, job.first_seq + 5, TaskStatus.running_agent)])
+            Events(
+                task_id=job.task_id,
+                run_id=job.run_id,
+                events=[event(job.task_id, job.first_seq + 5, TaskStatus.running_agent)],
+            )
         )
-        await c.send(Finished(task_id=job.task_id, result=run_result(job.task_id, TaskStatus.failed)))
+        await c.send(
+            Finished(task_id=job.task_id, run_id=job.run_id, result=run_result(job.task_id, TaskStatus.failed))
+        )
 
     connection = runner(config, key, on_run)
     holder["c"] = connection
@@ -772,3 +786,132 @@ async def test_a_task_that_keeps_taking_its_machine_down_stops_after_a_few_start
 
 async def _any(env: Env, task_id: str, statuses: set[TaskStatus]) -> bool:
     return await status_of(env, task_id) in statuses
+
+
+async def test_a_busy_machine_gets_the_task_again_later_and_it_does_not_count(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A machine still stopping one task turned the next ones away, and each of them failed for good."""
+    import codefactory.worker.machines.session as session_module
+    from codefactory.contracts import ErrorInfo
+
+    monkeypatch.setattr(session_module, "BUSY_RETRY_S", 0.2)
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    holder: dict[str, GatewayConnection] = {}
+    offers = 0
+
+    async def on_run(job: RunJob) -> None:
+        nonlocal offers
+        offers += 1
+        result = run_result(job.task_id, TaskStatus.failed)
+        if offers <= 7:  # more than the 5 starts a task gets: being turned away is not a start
+            result = result.model_copy(update={"error": ErrorInfo(code="machine_busy", message="busy")})
+        await holder["c"].send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
+
+    connection = runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        await eventually(lambda: _is(env, task_id, TaskStatus.failed), within=30)
+    assert offers == 8
+    record = await env.store.get_task(task_id)
+    assert record is not None and record.error is not None and record.error.code != "machine_busy"
+
+
+async def test_what_an_earlier_run_still_says_does_not_count_for_the_new_one(env: Env) -> None:
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    holder: dict[str, GatewayConnection] = {}
+
+    async def on_run(job: RunJob) -> None:
+        stale = run_result(job.task_id, TaskStatus.cancelled)
+        await holder["c"].send(Finished(task_id=job.task_id, run_id="f" * 16, result=stale))
+        await asyncio.sleep(0.3)
+        assert await status_of(env, task_id) is TaskStatus.queued
+        await holder["c"].send(
+            Finished(task_id=job.task_id, run_id=job.run_id, result=run_result(job.task_id, TaskStatus.failed))
+        )
+
+    connection = runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+
+
+async def test_a_machine_that_does_not_stop_a_task_loses_its_connection(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It would keep the slot and turn every next task away; reconnecting makes it stop everything."""
+    import codefactory.worker.machines.session as session_module
+
+    monkeypatch.setattr(session_module, "CANCEL_WAIT_S", 0.5)
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    started = asyncio.Event()
+    holder: dict[str, GatewayConnection] = {}
+
+    async def on_run(job: RunJob) -> None:
+        first = event(job.task_id, job.first_seq, TaskStatus.running_agent)
+        await holder["c"].send(Events(task_id=job.task_id, run_id=job.run_id, events=[first]))
+        started.set()  # and never answers the cancel
+
+    connection = runner(config, key, on_run)
+    holder["c"] = connection
+    await connection.open()
+    await asyncio.wait_for(started.wait(), 20)
+    await eventually(lambda: _is(env, task_id, TaskStatus.running_agent))
+    await env.store.request_cancel(task_id)
+    await asyncio.wait_for(connection.closed.wait(), 15)
+    await eventually(lambda: _is(env, task_id, TaskStatus.cancelled))  # the user's cancel stands
+    await connection.close()
+
+
+async def test_a_planned_gateway_restart_does_not_use_up_a_tasks_starts(env: Env) -> None:
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    for _ in range(7):  # more than the 5 starts a task gets
+        started = asyncio.Event()
+
+        async def on_run(_job: RunJob, started: asyncio.Event = started) -> None:
+            started.set()
+
+        connection = runner(config, key, on_run)
+        await connection.open()
+        await asyncio.wait_for(started.wait(), 20)
+        await env.gateway.hub.close_all()
+        await asyncio.wait_for(connection.closed.wait(), 10)
+        await connection.close()
+        await eventually(lambda: _is(env, task_id, TaskStatus.queued), within=20)
+        assert connection.bye is not None and connection.bye.code == "shutdown"
+
+
+async def test_a_task_sent_into_a_breaking_connection_goes_back_to_the_queue(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It failed for good (internal_error) when the connection broke in the very moment it was sent."""
+    from codefactory.worker.machines.session import MachineSession
+
+    config, key, machine = await env.machine()
+    real_send = MachineSession.send
+    broken = asyncio.Event()
+
+    async def send(self: MachineSession, message: Any) -> None:
+        if isinstance(message, RunJob) and not broken.is_set():
+            broken.set()
+            raise ConnectionResetError
+        await real_send(self, message)
+
+    monkeypatch.setattr(MachineSession, "send", send)
+    task_id = await env.task(runs_on=machine.id)
+
+    async def ignore(_job: RunJob) -> None:
+        return None
+
+    connection = runner(config, key, ignore)
+    await connection.open()
+    await asyncio.wait_for(broken.wait(), 20)
+    await asyncio.wait_for(connection.closed.wait(), 10)
+    await eventually(lambda: _is(env, task_id, TaskStatus.queued), within=20)
+    await asyncio.sleep(0.5)
+    assert await status_of(env, task_id) is TaskStatus.queued
+    await connection.close()

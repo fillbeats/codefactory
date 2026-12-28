@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import signal
 import sys
 import urllib.request
 from pathlib import Path
@@ -12,7 +14,13 @@ import pytest
 
 from codefactory.contracts import SandboxSpec
 from codefactory.core import SandboxError
-from codefactory.sandbox.process_provider import ProcessSandboxProvider
+from codefactory.sandbox.process_provider import (
+    AgentUser,
+    ProcessSandboxProvider,
+    link_tools,
+    read_tail,
+    user_processes,
+)
 
 FAKE = Path(__file__).with_name("fake_agent_server.py")
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX")
@@ -108,16 +116,107 @@ async def test_live_url_is_none_and_close_destroys_all(tmp_path: Path) -> None:
     assert not Path(one.root).parent.exists() and not Path(two.root).parent.exists()
 
 
-def test_a_separate_agent_user_gets_its_identity_and_home(tmp_path: Path) -> None:
-    from codefactory.sandbox.process_provider import AgentUser
+def users(n: int) -> list[AgentUser]:
+    return [AgentUser(uid=10100 + i, gid=10100 + i, name=f"cf-agent-{i}") for i in range(1, n + 1)]
 
+
+def test_each_task_has_its_own_home_and_temporary_files(tmp_path: Path) -> None:
     sandboxes = ProcessSandboxProvider(
-        tmp_path, run_as=AgentUser(uid=10001, gid=10001, home="/home/agent"), environ={"HOME": "/root", "PATH": "/bin"}
+        tmp_path, run_as=users(2), environ={"HOME": "/root", "PATH": "/bin", "COREPACK_HOME": "/opt/corepack"}
     )
-    assert sandboxes._identity() == {"user": 10001, "group": 10001, "extra_groups": []}  # pyright: ignore[reportPrivateUsage]
-    env = sandboxes._env(spec(), tmp_path / "t", "key")  # pyright: ignore[reportPrivateUsage]
-    assert env["HOME"] == "/home/agent"  # never the privileged process's home (its key lives there)
-    assert ProcessSandboxProvider(tmp_path)._identity() == {}  # pyright: ignore[reportPrivateUsage]
+    env = sandboxes._env(spec(), tmp_path / "t", "key", users(1)[0])  # pyright: ignore[reportPrivateUsage]
+    assert env["HOME"] == str(tmp_path / "t" / "home")  # never root's, never another task's
+    assert env["TMPDIR"] == str(tmp_path / "t" / "tmp") and env["USER"] == "cf-agent-1"
+    assert env["COREPACK_HOME"].startswith(env["HOME"])
+    plain = ProcessSandboxProvider(tmp_path, environ={"HOME": "/home/me"})
+    assert plain._env(spec(), tmp_path / "t", "key", None)["HOME"] == "/home/me"  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_running_tasks_never_share_a_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Users are given out one per running task, given back only once everything of the task is gone, and one whose
+    processes could not be ended is never used again."""
+    import codefactory.sandbox.process_provider as module
+
+    ended: list[str] = []
+    stubborn: set[str] = set()
+
+    def end(user: AgentUser) -> bool:
+        ended.append(user.name)
+        return user.name not in stubborn
+
+    monkeypatch.setattr(module, "end_user", end)
+    monkeypatch.setattr(module, "remove_user_files", lambda _user: None)  # pyright: ignore[reportUnknownLambdaType]
+    monkeypatch.setattr(module, "_identity", lambda _user: {})  # pyright: ignore[reportUnknownLambdaType]
+    monkeypatch.setattr(os, "chown", lambda *_a, **_k: None)  # pyright: ignore[reportUnknownLambdaType]
+    sandboxes = ProcessSandboxProvider(
+        tmp_path / "s", command=[sys.executable, str(FAKE)], run_as=users(2), environ={"PATH": os.environ["PATH"]}
+    )
+    # At the same moment, as a machine with two slots does when it connects (found in the image: both got the first).
+    one, two = await asyncio.gather(
+        sandboxes.create(spec(), owner="u", task_id="a"), sandboxes.create(spec(), owner="u", task_id="b")
+    )
+    holders = [r.user.name for r in sandboxes._running.values() if r.user]  # pyright: ignore[reportPrivateUsage]
+    assert sorted(holders) == ["cf-agent-1", "cf-agent-2"]
+    if sandboxes._running[one.id].user != users(1)[0]:  # pyright: ignore[reportPrivateUsage]
+        one, two = two, one
+    with pytest.raises(SandboxError, match="No free user"):
+        await sandboxes.create(spec(), owner="u", task_id="c")
+    stubborn.add("cf-agent-1")
+    await sandboxes.destroy(one.id)
+    with pytest.raises(SandboxError, match="No free user"):
+        await sandboxes.create(spec(), owner="u", task_id="d")  # cf-agent-1 still has a process of the last task
+    await sandboxes.destroy(two.id)
+    again = await sandboxes.create(spec(), owner="u", task_id="e")
+    assert ended[-1] == "cf-agent-2"  # swept clean before it is used again
+    await sandboxes.destroy(again.id)
+
+
+def test_only_a_plain_log_file_is_read_and_only_its_end(tmp_path: Path) -> None:
+    log = tmp_path / "x.log"
+    log.write_bytes(b"a" * 300_000 + b"the end")
+    assert len(read_tail(log)) == 256 * 1024 and read_tail(log).endswith("the end")
+    os.mkfifo(tmp_path / "pipe")
+    assert read_tail(tmp_path / "pipe") == ""  # returns at once: nobody ever writes to it
+    (tmp_path / "link").symlink_to("/dev/zero")
+    with pytest.raises(OSError):
+        read_tail(tmp_path / "link")
+
+
+def test_shared_tools_are_linked_not_copied_or_writable(tmp_path: Path) -> None:
+    source = tmp_path / "corepack"
+    (source / "v1" / "pnpm" / "12.0.0" / "bin").mkdir(parents=True)
+    (source / "lastKnownGood.json").write_text("{}")
+    link_tools(source, tmp_path / "mine")
+    assert (tmp_path / "mine" / "v1" / "pnpm" / "12.0.0").is_symlink()
+    assert not (tmp_path / "mine" / "v1" / "pnpm").is_symlink()  # another version can be added beside it
+    assert not (tmp_path / "mine" / "lastKnownGood.json").is_symlink()
+
+
+def test_processes_of_a_user_are_found_by_any_of_their_ids(tmp_path: Path) -> None:
+    for pid, uid, state in (
+        (10, "10101\t10101", "S"),
+        (11, "0\t10101", "S"),
+        (12, "10102\t10102", "S"),
+        (13, "10101", "Z"),
+    ):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "status").write_text(f"Name:\tx\nState:\t{state} (x)\nUid:\t{uid}\n")
+    (tmp_path / "self").mkdir()
+    assert sorted(user_processes(10101, tmp_path)) == [10, 11]
+
+
+async def test_a_process_that_left_its_group_ends_with_its_task(tmp_path: Path) -> None:
+    """cf-live starts dev servers in a session of their own: they outlived the task (and its agent-server)."""
+    sandboxes = provider(tmp_path)
+    handle = await sandboxes.create(spec(), owner="u", task_id="t")
+    await sandboxes.wait_ready(handle, timeout_s=20)
+    detached = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import time; time.sleep(300)", start_new_session=True,
+        env={"PATH": os.environ["PATH"], "CF_SANDBOX_ROOT": handle.root},
+    )  # fmt: skip
+    assert alive(detached.pid)
+    await sandboxes.destroy(handle.id)
+    assert await asyncio.wait_for(detached.wait(), timeout=10) == -signal.SIGKILL
 
 
 async def test_folders_of_a_process_that_died_are_removed_on_the_next_start(tmp_path: Path) -> None:

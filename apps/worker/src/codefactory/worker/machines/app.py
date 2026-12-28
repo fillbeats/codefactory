@@ -75,13 +75,18 @@ class MachineHub:
             self._all.add(session)
             return True
         machine_id = session.machine.id
-        async with self._locks.setdefault(machine_id, asyncio.Lock()):
+        lock = self._locks.setdefault(machine_id, asyncio.Lock())
+        if lock.locked():
+            return False  # another connection of this machine is being decided: never a line of waiting sockets
+        async with lock:
             old = self._runners.get(machine_id)
             if old is not None and await old.alive(within_s=ALIVE_WAIT_S):
                 return False
+            # Also none that was replaced and is still putting its tasks back.
+            others = any(s.role == "runner" and s.machine.id == machine_id for s in self._all)
             self._all.add(session)
             self._runners[machine_id] = session
-            if old is None:
+            if not others:
                 # No other connection of this machine: a job it still holds is from a gateway that crashed. Start it
                 # again now instead of after its lease ran out.
                 with contextlib.suppress(Exception):

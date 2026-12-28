@@ -17,7 +17,7 @@ from codefactory.runner.composition import build_engine
 from codefactory.runner.safety import host_port
 from codefactory.sandbox import DockerSandboxProvider
 from codefactory.sandbox.connection import connect
-from codefactory.sandbox.firewall import firewall_args
+from codefactory.sandbox.firewall import UNPRIVILEGED, firewall_args
 from codefactory.sandbox.process_provider import AgentUser, ProcessSandboxProvider
 
 ISOLATED_ENV = "CODEFACTORY_ISOLATED"
@@ -30,44 +30,59 @@ AGENT_SERVER_ENV = "CODEFACTORY_AGENT_SERVER"
 Factory's sandboxes); otherwise the one installed with this command (``python -m openhands.agent_server``)."""
 
 
-AGENT_USER_ENV = "CODEFACTORY_AGENT_USER"
-"""The unprivileged user tasks run as when ``codefactory`` itself runs as root (the machine image: ``openhands``)."""
+AGENT_USERS_ENV = "CODEFACTORY_AGENT_USERS"
+"""The unprivileged users tasks run as when ``codefactory`` itself runs as root, separated by commas: one per running
+task (the machine image: ``cf-agent-1`` to ``cf-agent-8``)."""
 WORK_DIR_ENV = "CODEFACTORY_WORK_DIR"
 """Where host-mode task folders go when they must be outside ``CODEFACTORY_HOME`` (a root-only folder)."""
 
 
-def agent_user() -> AgentUser | None:
-    """Who host-mode tasks run as: as this process's user normally; as ``CODEFACTORY_AGENT_USER`` when this process is
-    root. Never as root: an agent running as root could read the machine's key."""
-    name = os.environ.get(AGENT_USER_ENV)
+def agent_users() -> tuple[AgentUser, ...]:
+    """Who host-mode tasks run as: this process's user normally (none); ``CODEFACTORY_AGENT_USERS`` when this process
+    is root. Never root: an agent running as root could read the machine's key."""
+    names = [n.strip() for n in os.environ.get(AGENT_USERS_ENV, "").split(",") if n.strip()]
     if os.name != "posix" or os.geteuid() != 0:
-        if name:
-            raise ConfigError("agent_user_needs_root", f"{AGENT_USER_ENV} works only when codefactory runs as root.")
-        return None
-    if not name:
+        if names:
+            raise ConfigError("agent_user_needs_root", f"{AGENT_USERS_ENV} works only when codefactory runs as root.")
+        return ()
+    if not names:
         raise ConfigError(
             "agent_as_root",
-            f"codefactory runs as root: set {AGENT_USER_ENV} to the unprivileged user that runs tasks, or use Docker "
+            f"codefactory runs as root: set {AGENT_USERS_ENV} to unprivileged users that run tasks, or use Docker "
             "mode. Tasks never run as root.",
         )
     import pwd
 
-    try:
-        entry = pwd.getpwnam(name)
-    except KeyError:
-        raise ConfigError("agent_user_unknown", f"There is no user {name!r} on this machine.") from None
-    if entry.pw_uid == 0:
-        raise ConfigError("agent_as_root", "Tasks never run as root.")
-    return AgentUser(uid=entry.pw_uid, gid=entry.pw_gid, home=entry.pw_dir)
+    users: dict[int, AgentUser] = {}
+    for name in names:
+        try:
+            entry = pwd.getpwnam(name)
+        except KeyError:
+            raise ConfigError("agent_user_unknown", f"There is no user {name!r} on this machine.") from None
+        if entry.pw_uid == 0:
+            raise ConfigError("agent_as_root", "Tasks never run as root.")
+        users[entry.pw_uid] = AgentUser(uid=entry.pw_uid, gid=entry.pw_gid, name=name)
+    return tuple(users.values())
 
 
-def block_private_network(uid: int, targets: list[str]) -> None:
-    """In the machine image: the agent's user reaches the internet, not the user's computer or its network (D-45). The
-    rules are for that user only, in this container's network; setting them needs ``--cap-add NET_ADMIN``, which this
-    (root) process has and the agent does not. Refuses to go on without."""
+_private_network_blocked = False
+
+
+def block_private_network(targets: list[str]) -> None:
+    """In the machine image: tasks reach the internet, not the user's computer or its network (D-45). The rules are for
+    every user but root, in this container's network; setting them needs ``--cap-add NET_ADMIN``, which this (root)
+    process has and no task does. Refuses to go on without. Once per process, before the first task: a reconnect
+    never touches them."""
+    global _private_network_blocked
+    if _private_network_blocked:
+        return
     try:
         done = subprocess.run(  # noqa: S603 - fixed script, checked arguments
-            ["/bin/sh", *firewall_args(targets, uid=uid)], capture_output=True, text=True, timeout=60, check=False
+            ["/bin/sh", *firewall_args(targets, who=UNPRIVILEGED)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
         )
         ok, detail = done.returncode == 0, done.stderr.strip().splitlines()[-1:] or [""]
     except (OSError, subprocess.SubprocessError) as error:
@@ -79,6 +94,7 @@ def block_private_network(uid: int, targets: list[str]) -> None:
             "run (codefactory then blocks private addresses for the agent), or pass --allow-private-network to run "
             f"without that protection. ({detail[0][:200]})",
         )
+    _private_network_blocked = True
 
 
 def in_isolated_container() -> bool:
@@ -127,6 +143,7 @@ def build_runtime(
     runs_dir: Path,
     sandboxes_dir: Path,
     gateway_url: str,
+    slots: int = 1,
     native_logins: bool = False,
     allow_private_network: bool = False,
 ) -> MachineRuntime:
@@ -153,12 +170,14 @@ def build_runtime(
     if mode == "docker":
         sandboxes = DockerSandboxProvider(extra_hosts={"host.docker.internal": "host-gateway"})
     else:
-        user = agent_user()
-        if user is not None and not allow_private_network:
-            block_private_network(user.uid, [target] if target else [])
+        users = agent_users()
+        if users and slots > len(users):
+            raise ConfigError("too_many_slots", f"--slots {slots}: this image runs at most {len(users)} tasks at once.")
+        if users and not allow_private_network:
+            block_private_network([target] if target else [])
         server = os.environ.get(AGENT_SERVER_ENV)
         work = Path(os.environ[WORK_DIR_ENV]) if os.environ.get(WORK_DIR_ENV) else sandboxes_dir
-        sandboxes = ProcessSandboxProvider(work, command=[server] if server else None, run_as=user)
+        sandboxes = ProcessSandboxProvider(work, command=[server] if server else None, run_as=users)
     return MachineRuntime(mode=mode, settings=settings, sandboxes=sandboxes, engine=build_engine(settings))
 
 

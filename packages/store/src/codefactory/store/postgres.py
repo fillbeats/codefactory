@@ -33,7 +33,7 @@ from codefactory.contracts import (
 )
 from codefactory.contracts.machines import Machine
 from codefactory.core import Clock, SystemClock, get_logger, new_id
-from codefactory.store.base import RUNNING_STATUSES, Job, JobKind
+from codefactory.store.base import RUN_STATUSES, RUNNING_STATUSES, Job, JobKind
 from codefactory.store.common import (
     CANCEL_AT_ONCE,
     CANCELLED_BY_USER,
@@ -469,13 +469,12 @@ class PostgresTaskStore:
         async with self._engine.begin() as conn:
             await conn.execute(delete(jobs).where(jobs.c.id == job_id, jobs.c.worker_id == worker_id))
 
-    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0) -> None:
+    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0, counted: bool = True) -> None:
+        values = self._unclaimed(retry_in_s)
+        if not counted:
+            values["attempts"] = func.greatest(jobs.c.attempts - 1, 0)
         async with self._engine.begin() as conn:
-            await conn.execute(
-                update(jobs)
-                .where(jobs.c.id == job_id, jobs.c.worker_id == worker_id)
-                .values(self._unclaimed(retry_in_s))
-            )
+            await conn.execute(update(jobs).where(jobs.c.id == job_id, jobs.c.worker_id == worker_id).values(values))
 
     async def expired_jobs(self, *, limit: int = 50) -> list[Job]:
         now = self._clock.now()
@@ -696,26 +695,28 @@ class PostgresTaskStore:
             return _machine(revoked)
 
     async def release_machine_jobs(self, machine_id: str) -> list[str]:
+        running = [status.value for status in RUN_STATUSES]
+        held = and_(jobs.c.machine_id == machine_id, jobs.c.worker_id.is_not(None), jobs.c.kind == "run")
         async with self._engine.begin() as conn:
-            released = (
+            unfinished = select(tasks.c.id).where(tasks.c.id == jobs.c.task_id, tasks.c.status.in_(running))
+            released = list(
                 (
                     await conn.execute(
                         update(jobs)
-                        .where(jobs.c.machine_id == machine_id, jobs.c.worker_id.is_not(None), jobs.c.kind == "run")
+                        .where(held, exists(unfinished))
                         .values(self._unclaimed(0))
                         .returning(jobs.c.task_id)
                     )
-                )
-                .scalars()
-                .all()
+                ).scalars()
             )
+            await conn.execute(delete(jobs).where(held))  # what is left: the run was over, only its job was not gone
             if released:
                 await conn.execute(
                     update(tasks)
-                    .where(tasks.c.id.in_(list(released)), tasks.c.status.not_in([s.value for s in _TERMINAL]))
+                    .where(tasks.c.id.in_(released), tasks.c.status.in_(running))
                     .values(status=TaskStatus.queued.value, updated_at=self._clock.now())
                 )
-            return list(released)
+            return released
 
     async def watch_revocations(self, on_revoked: Callable[[str], None], stop: asyncio.Event) -> None:
         """LISTEN on a connection of its own, reconnecting after a failure, until ``stop``."""

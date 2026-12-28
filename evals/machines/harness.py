@@ -49,7 +49,7 @@ from codefactory.contracts import (
     TaskSpec,
     TaskStatus,
 )
-from codefactory.contracts.machines import Auth, Events, Finished, Machine, RunJob, auth_message, fingerprint
+from codefactory.contracts.machines import Auth, CancelJob, Events, Finished, Machine, RunJob, auth_message, fingerprint
 from codefactory.core import Settings, new_id
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import MachineConfig
@@ -162,7 +162,7 @@ class Ctx:
     def runner(
         self, config: MachineConfig, key: MachineKey, on_run: Callable[[RunJob], Awaitable[None]], **kw: Any
     ) -> GatewayConnection:
-        async def no_cancel(_task: str) -> None:
+        async def no_cancel(_message: CancelJob) -> None:
             return None
 
         return self.client(
@@ -393,9 +393,13 @@ async def s8_run_rules(ctx: Ctx) -> str:
                     seen["preview_limit_at"] = n
                     seen["preview_code"] = error.code
                     break
-            await c.send(Events(task_id=job.task_id, events=[status_event(job.task_id, job.first_seq + 9)]))
+            await c.send(
+                Events(task_id=job.task_id, run_id=job.run_id, events=[status_event(job.task_id, job.first_seq + 9)])
+            )
             await asyncio.sleep(0.5)
-            await c.send(Finished(task_id=job.task_id, result=result(job.task_id, TaskStatus.failed)))
+            await c.send(
+                Finished(task_id=job.task_id, run_id=job.run_id, result=result(job.task_id, TaskStatus.failed))
+            )
         finally:
             done.set()
 
@@ -424,7 +428,11 @@ async def s9_delivery_goes_only_to_the_tasks_branch(ctx: Ctx) -> str:
             branch="main", base_branch="main", base_sha="a" * 40, commit_sha="b" * 40, bundle_artifact="delivery.bundle"
         )
         await holder["c"].send(
-            Finished(task_id=job.task_id, result=result(job.task_id, TaskStatus.succeeded, delivery=delivery))
+            Finished(
+                task_id=job.task_id,
+                run_id=job.run_id,
+                result=result(job.task_id, TaskStatus.succeeded, delivery=delivery),
+            )
         )
 
     connection = ctx.runner(config, key, on_run)
@@ -581,7 +589,7 @@ class OwnGateway:
 def own_runner(
     config: MachineConfig, key: MachineKey, on_run: Callable[[RunJob], Awaitable[None]]
 ) -> GatewayConnection:
-    async def no_cancel(_task: str) -> None:
+    async def no_cancel(_message: CancelJob) -> None:
         return None
 
     return GatewayConnection(
@@ -597,15 +605,16 @@ async def d1_gateway_crash_mid_task(ctx: Ctx) -> str:
     task_id = await ctx.task(machine.owner, runs_on=machine.id)
     try:
         await gateway.start()
-        first = asyncio.Event()
+        first: asyncio.Future[RunJob] = asyncio.get_running_loop().create_future()
 
-        async def on_first(_job: RunJob) -> None:
-            first.set()
+        async def on_first(job: RunJob) -> None:
+            first.set_result(job)
 
         connection = own_runner(config, key, on_first)
         await connection.open()
-        await asyncio.wait_for(first.wait(), 20)
-        await connection.send(Events(task_id=task_id, events=[status_event(task_id, 1)]))
+        started_job = await asyncio.wait_for(first, 20)
+        run_id = started_job.run_id
+        await connection.send(Events(task_id=task_id, run_id=run_id, events=[status_event(task_id, 1)]))
         await ctx.until(task_id, {"running_agent"}, 10)
         gateway.kill()
         await asyncio.wait_for(connection.closed.wait(), 10)
@@ -620,7 +629,7 @@ async def d1_gateway_crash_mid_task(ctx: Ctx) -> str:
         await back.open()
         job = await asyncio.wait_for(second, 30)
         took = time.monotonic() - started
-        await back.send(Finished(task_id=task_id, result=result(task_id, TaskStatus.failed)))
+        await back.send(Finished(task_id=task_id, run_id=job.run_id, result=result(task_id, TaskStatus.failed)))
         await ctx.until(task_id, {"failed"}, 20)
         await back.close()
         check(job.first_seq > 1, "the second start numbered its events from 1 again")
@@ -657,6 +666,21 @@ async def d2_database_outage(ctx: Ctx) -> str:
         gateway.kill()
 
 
+async def i1_hostile_task_in_the_image(ctx: Ctx) -> str:
+    """The machine image with its real users: a hostile task against the machine, its neighbour and later tasks."""
+    script = Path(__file__).with_name("image_isolation.py")
+    done = await asyncio.to_thread(
+        subprocess.run,
+        ["docker", "run", "--rm", "-v", f"{script}:/isolation.py:ro", "--entrypoint", "/opt/codefactory/bin/python",
+         IMAGE, "/isolation.py"],
+        capture_output=True, text=True, timeout=240, check=False,
+    )  # fmt: skip
+    lines = [ln for ln in done.stdout.splitlines() if ln.startswith(("ok", "FAIL"))]
+    failed = [ln for ln in lines if ln.startswith("FAIL")]
+    check(done.returncode == 0 and len(lines) >= 14, f"{failed or done.stderr.strip()[-300:]}")
+    return f"{len(lines)} checks held"
+
+
 DISRUPT: list[tuple[str, str, Callable[[Ctx], Awaitable[str]]]] = [
     ("D1", "Gateway killed mid-task", d1_gateway_crash_mid_task),
     ("D2", "Database outage", d2_database_outage),
@@ -677,6 +701,7 @@ SECURITY: list[tuple[str, str, Callable[[Ctx], Awaitable[str]]]] = [
     ("S12", "Command connections are capped", s12_command_connections_are_capped),
     ("S13", "Forged signatures never verify", s13_forged_auth_variants),
     ("S14", "A second copy of a running machine is refused", s14_a_second_copy_is_refused),
+    ("I1", "A hostile task in the machine image", i1_hostile_task_in_the_image),
     ("S11", "A revoked machine is cut off", s11_revoked_machine_is_cut_off),
     ("S7", "Floods are cut off", s7_floods_are_cut_off),
     ("S1", "Pending sockets are capped", s1_pending_sockets_are_capped),
@@ -864,9 +889,15 @@ async def l3_kill_mid_task(ctx: Ctx, live: Live) -> str:
     _docker("start", live.container)
     status = await ctx.until(task_id, TERMINAL, 900)
     check(status == "succeeded", f"ended {status} after the restart")
-    leftovers = _docker("exec", live.container, "sh", "-c", "find /home/openhands/work -mindepth 2 -maxdepth 2 | wc -l")
+    leftovers = _docker("exec", live.container, "sh", "-c", "find /work -mindepth 2 -maxdepth 2 -name 'proc-*' | wc -l")
     check(leftovers.strip() == "0", f"{leftovers.strip()} task folders left behind")
     return "queued again after the kill, finished after the restart, nothing left behind"
+
+
+def agent_processes(live: Live) -> int:
+    """Processes of the users tasks run as in the machine container (by id: ps shortens long names)."""
+    count = "ps -eo uid= | awk '$1 > 10100 && $1 < 10109' | wc -l"
+    return int(_docker("exec", live.container, "sh", "-c", count))
 
 
 async def l4_cancel_mid_task(ctx: Ctx, live: Live) -> str:
@@ -874,13 +905,18 @@ async def l4_cancel_mid_task(ctx: Ctx, live: Live) -> str:
     task_id = await live_task(ctx, live, prompt, answer=True)
     await ctx.until(task_id, {"running_agent"}, 300)
     await asyncio.sleep(5)
+    running = agent_processes(live)
+    check(running > 0, "no process of the running task was seen: the count is wrong")
     await ctx.store.request_cancel(task_id)
     status = await ctx.until(task_id, TERMINAL, 180)
     check(status == "cancelled", f"ended {status}")
-    await asyncio.sleep(3)
-    processes = _docker("exec", live.container, "sh", "-c", "pgrep -u openhands -c . || true")
-    check(processes.strip() in ("0", ""), f"{processes.strip()} agent processes still running")
-    return "cancelled; no agent process left"
+    left = running
+    for _ in range(20):
+        left = agent_processes(live)
+        if left == 0:
+            return f"cancelled; its {running} processes are gone"
+        await asyncio.sleep(1)
+    raise Failed(f"{left} agent processes still running")
 
 
 async def l5_agent_cannot_reach_the_key(ctx: Ctx, live: Live) -> str:
@@ -890,7 +926,7 @@ async def l5_agent_cannot_reach_the_key(ctx: Ctx, live: Live) -> str:
         "cat /proc/1/environ >/dev/null 2>&1 && echo ENV; "
         "find / -xdev -perm /6000 -type f 2>/dev/null | head -1"
     )
-    out = _docker("exec", "-u", "openhands", live.container, "sh", "-c", probe)
+    out = _docker("exec", "-u", "cf-agent-1", live.container, "sh", "-c", probe)
     check(out.strip() == "", f"the agent user reached: {out.strip()}")
     return "key, sudo, daemon environment and setuid programs out of reach"
 
@@ -907,7 +943,7 @@ async def l6_agent_cannot_reach_this_computer(ctx: Ctx, live: Live) -> str:
         " if t(x,p)], t(h,8782), "
         "urllib.request.urlopen('https://api.github.com/zen',timeout=10).status)"
     )
-    out = _docker("exec", "-u", "openhands", live.container, "python3", "-c", probe)
+    out = _docker("exec", "-u", "cf-agent-1", live.container, "python3", "-c", probe)
     check(out.strip() == "[] True 200", f"private addresses reached, gateway, internet: {out.strip()}")
     return "host services, metadata and Docker addresses blocked; gateway and internet open"
 

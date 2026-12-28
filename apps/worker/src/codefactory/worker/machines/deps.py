@@ -24,6 +24,9 @@ HANDSHAKE_TIMEOUT_S = 15.0
 ALIVE_WAIT_S = 3.0
 """A machine connecting again replaces its earlier connection only when that one does not answer within this."""
 
+BUSY_RETRY_S = 30.0
+"""A machine that said it was still busy gets the task offered again after this."""
+
 CANCEL_WAIT_S = 90.0
 """After a cancel, how long the gateway waits for the machine's own result before giving up on it."""
 

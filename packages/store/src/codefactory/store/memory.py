@@ -25,7 +25,7 @@ from codefactory.contracts import (
 )
 from codefactory.contracts.machines import Machine
 from codefactory.core import Clock, SystemClock, new_id
-from codefactory.store.base import RUNNING_STATUSES, Job, JobKind
+from codefactory.store.base import RUN_STATUSES, RUNNING_STATUSES, Job, JobKind
 from codefactory.store.common import (
     CANCEL_AT_ONCE,
     CANCELLED_BY_USER,
@@ -288,11 +288,12 @@ class MemoryTaskStore:
             if job is not None and job.worker_id == worker_id:
                 del self._jobs[job_id]
 
-    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0) -> None:
+    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0, counted: bool = True) -> None:
         async with self._lock:
             job = self._jobs.get(job_id)
             if job is not None and job.worker_id == worker_id:
-                self._jobs[job_id] = self._unclaimed(job, retry_in_s)
+                attempts = job.attempts if counted else max(job.attempts - 1, 0)
+                self._jobs[job_id] = replace(self._unclaimed(job, retry_in_s), attempts=attempts)
 
     async def expired_jobs(self, *, limit: int = 50) -> list[Job]:
         async with self._lock:
@@ -446,12 +447,14 @@ class MemoryTaskStore:
             for job in list(self._jobs.values()):
                 if job.machine_id != machine_id or job.worker_id is None or job.kind != "run":
                     continue
-                self._jobs[job.id] = self._unclaimed(job, 0)
                 row = self._tasks.get(job.task_id)
-                if row is not None and not row.record.status.is_terminal:
-                    row.record = row.record.model_copy(
-                        update={"status": TaskStatus.queued, "updated_at": self._clock.now()}
-                    )
+                if row is None or row.record.status not in RUN_STATUSES:
+                    del self._jobs[job.id]  # the run was over; only its job was left
+                    continue
+                self._jobs[job.id] = self._unclaimed(job, 0)
+                row.record = row.record.model_copy(
+                    update={"status": TaskStatus.queued, "updated_at": self._clock.now()}
+                )
                 released.append(job.task_id)
             return released
 

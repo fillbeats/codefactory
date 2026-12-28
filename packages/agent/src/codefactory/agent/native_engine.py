@@ -19,10 +19,11 @@ WorkspaceFactory = Callable[[SandboxHandle, str], Awaitable[AgentWorkspace]]
 
 
 def login_home_root(sandbox: SandboxHandle) -> str:
-    """Where the CLI's login copy goes. A container: memory (``/dev/shm``). A machine's host sandbox (D-44): its own
-    0700 task folder, which ``destroy`` deletes (a Mac has no ``/dev/shm``; the copy is of the machine's own login)."""
+    """Where the CLI's login copy goes. A container: memory (``/dev/shm``). A machine's host sandbox (D-44): the
+    task's own 0700 ``home`` folder, which ``destroy`` deletes (a Mac has no ``/dev/shm``; the copy is of the machine's
+    own login)."""
     if sandbox.provider == "process":
-        return posixpath.dirname(sandbox.root.rstrip("/")) or HOME_ROOT
+        return f"{posixpath.dirname(sandbox.root.rstrip('/'))}/home"
     return HOME_ROOT
 
 

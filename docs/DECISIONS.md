@@ -891,6 +891,26 @@ wheels with `constraints.txt` (uv.lock's versions). The index is named first, so
 `openhands-*` package from PyPI (no dependency confusion). `deploy/build_machine_dist.sh` builds it; the worker image
 carries it.
 
+**Hardening (2026-12-29).** Two independent reviews, live attacks and failure injection (`evals/machines/`) changed:
+
+- *The machine image.* `codefactory` is root there, its key readable by root only. Each running task has a user of its
+  own (`cf-agent-1` to `-8`): home, temporary files and work are closed to other tasks; when it ends, every process of
+  its user is killed (detached and forking ones included) and its files in shared folders go, before the user is used
+  again. Root owns what tasks share and the folders around their work, so no task can swap one for a link while root
+  works there. No program has a setuid bit. The build fails when a task could write to anything shared.
+- *The user's computer does not trust the server with its files.* Task ids are plain, a run is a GitHub task of its own
+  id without hidden checks, the machine keeps to its own number of slots, and its CLI logins are used only with
+  `--share-cli-logins`. In host mode on a bare computer the agent is the user, which is what the question says.
+- *What a machine may do.* One model token and one GitHub token per run, events in sequence, bounded uploads, a
+  delivery only on the task's own branch. Every start has a run id: what an earlier run still says never counts for
+  the next one.
+- *Nothing hangs, nothing loops.* A machine that shows no start in 120 s, or does not stop a cancelled task in 90 s,
+  loses its connection (which makes it stop everything). A run ends 15 min after its time limit at the latest. A
+  machine that says it is busy gets the task again later. A task may be started 5 times; planned restarts do not
+  count. After a gateway crash a machine's task starts again when it is back.
+- *One runner per machine.* A second copy is refused while the first one answers; revoking cuts a machine off at once
+  (LISTEN/NOTIFY). Failed connects slow an address down, they never lock it out.
+
 Not done yet: several gateway replicas (one machine's connection must land on one process; one replica with
 `Recreate` for now), live links for apps a machine runs, creating tasks from the command line.
 

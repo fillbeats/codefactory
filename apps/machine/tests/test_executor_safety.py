@@ -14,6 +14,7 @@ from codefactory.contracts.machines import ArtifactPut, CancelJob, Events, RunJo
 from codefactory.machine.executor import refuse, remove_run_folder
 
 TASK = "01a2be15-0846-72f1-9734-b0f3bbe01729"
+RUN = "0123456789abcdef"
 PROFILE = AgentProfile(name="p", model=ModelRef(model="m"))
 
 
@@ -29,25 +30,31 @@ def spec(**over: Any) -> TaskSpec:
 @pytest.mark.parametrize("task_id", ["../..", "a/b", "..", "", "x" * 101, "a\\\\b", ".hidden"])
 def test_path_like_task_ids_never_parse(task_id: str) -> None:
     with pytest.raises(ValidationError):
-        CancelJob(task_id=task_id)
+        CancelJob(task_id=task_id, run_id=RUN)
     with pytest.raises(ValidationError):
-        Events(task_id=task_id, events=[])
+        Events(task_id=task_id, run_id=RUN, events=[])
     with pytest.raises(ValidationError):
         ArtifactPut(task_id=task_id, name="diff.patch", offset=0, data="")
 
 
 def test_a_run_job_must_be_a_github_task_of_its_own_id() -> None:
-    RunJob(task_id=TASK, first_seq=1, spec=spec(), profile=PROFILE)
+    RunJob(task_id=TASK, run_id=RUN, first_seq=1, spec=spec(), profile=PROFILE)
     with pytest.raises(ValidationError, match="GitHub"):
-        RunJob(task_id=TASK, first_seq=1, spec=spec(repo=LocalRepoSource(path="/Users/me/.ssh")), profile=PROFILE)
+        RunJob(
+            task_id=TASK,
+            run_id=RUN,
+            first_seq=1,
+            spec=spec(repo=LocalRepoSource(path="/Users/me/.ssh")),
+            profile=PROFILE,
+        )
     with pytest.raises(ValidationError, match="hidden"):
-        RunJob(task_id=TASK, first_seq=1, spec=spec(hidden_checks_dir="/Users/me"), profile=PROFILE)
+        RunJob(task_id=TASK, run_id=RUN, first_seq=1, spec=spec(hidden_checks_dir="/Users/me"), profile=PROFILE)
     with pytest.raises(ValidationError, match="another task"):
-        RunJob(task_id="other-task", first_seq=1, spec=spec(), profile=PROFILE)
+        RunJob(task_id="other-task", run_id=RUN, first_seq=1, spec=spec(), profile=PROFILE)
 
 
 def test_the_executor_refuses_the_same_even_if_a_message_skipped_validation() -> None:
-    ok = RunJob(task_id=TASK, first_seq=1, spec=spec(), profile=PROFILE)
+    ok = RunJob(task_id=TASK, run_id=RUN, first_seq=1, spec=spec(), profile=PROFILE)
     assert refuse(ok) is None
     local = ok.model_copy(update={"spec": spec(repo=LocalRepoSource(path="/etc"))})
     assert refuse(local) is not None
@@ -76,7 +83,7 @@ def test_a_cli_login_is_used_only_when_the_machine_shares_it() -> None:
     from codefactory.contracts import NativeAgent
 
     native = AgentProfile(name="codex", model=ModelRef(model="gpt"), engine="native", native=NativeAgent(cli="codex"))
-    job = RunJob(task_id=TASK, first_seq=1, spec=spec(), profile=native)
+    job = RunJob(task_id=TASK, run_id=RUN, first_seq=1, spec=spec(), profile=native)
     refused = refuse(job)
     assert refused is not None and refused.code == "cli_login_not_shared"
     assert refuse(job, share_cli_logins=True) is None
@@ -88,21 +95,21 @@ def test_tasks_never_run_as_root(monkeypatch: pytest.MonkeyPatch) -> None:
     from codefactory.core import ConfigError
     from codefactory.machine import runtime
 
-    monkeypatch.delenv(runtime.AGENT_USER_ENV, raising=False)
+    monkeypatch.delenv(runtime.AGENT_USERS_ENV, raising=False)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     with pytest.raises(ConfigError, match="never run as root"):
-        runtime.agent_user()
-    monkeypatch.setenv(runtime.AGENT_USER_ENV, "root")
+        runtime.agent_users()
+    monkeypatch.setenv(runtime.AGENT_USERS_ENV, "root")
     with pytest.raises(ConfigError, match="never run as root"):
-        runtime.agent_user()
-    monkeypatch.setenv(runtime.AGENT_USER_ENV, "no-such-user-here")
+        runtime.agent_users()
+    monkeypatch.setenv(runtime.AGENT_USERS_ENV, "no-such-user-here")
     with pytest.raises(ConfigError, match="no user"):
-        runtime.agent_user()
+        runtime.agent_users()
     monkeypatch.setattr(os, "geteuid", lambda: 501)
     with pytest.raises(ConfigError, match="only when codefactory runs as root"):
-        runtime.agent_user()
-    monkeypatch.delenv(runtime.AGENT_USER_ENV)
-    assert runtime.agent_user() is None  # a normal user: tasks run as that user
+        runtime.agent_users()
+    monkeypatch.delenv(runtime.AGENT_USERS_ENV)
+    assert runtime.agent_users() == ()  # a normal user: tasks run as that user
 
 
 async def test_the_machine_never_runs_more_than_its_slots_whatever_the_server_sends(tmp_path: Path) -> None:
@@ -135,14 +142,14 @@ async def test_the_machine_never_runs_more_than_its_slots_whatever_the_server_se
         engine=None,  # pyright: ignore[reportArgumentType]
         mode="host",
         runs_dir=tmp_path,
-        machine_name="m",
+        machine_id="m",
         slots=1,
     )
     executor.bind(Connection())  # pyright: ignore[reportArgumentType]
     executor._runner = lambda _c, _j: Hanging()  # type: ignore[method-assign]  # pyright: ignore[reportAttributeAccessIssue]
-    first = RunJob(task_id=TASK, first_seq=1, spec=spec(), profile=PROFILE)
+    first = RunJob(task_id=TASK, run_id=RUN, first_seq=1, spec=spec(), profile=PROFILE)
     other = "01a2be15-0000-72f1-9734-b0f3bbe01729"
-    second = RunJob(task_id=other, first_seq=1, spec=spec(id=other), profile=PROFILE)
+    second = RunJob(task_id=other, run_id=RUN, first_seq=1, spec=spec(id=other), profile=PROFILE)
     await executor.on_run(first)
     await asyncio.wait_for(started.wait(), 5)
     await executor.on_run(second)
@@ -165,11 +172,11 @@ async def test_a_task_sent_before_the_executor_exists_waits_for_it() -> None:
         async def on_run(self, job: RunJob) -> None:
             received.append(job.task_id)
 
-        async def on_cancel(self, task_id: str) -> None:
+        async def on_cancel(self, message: CancelJob) -> None:
             return None
 
     slot = ExecutorSlot()
-    job = RunJob(task_id=TASK, first_seq=1, spec=spec(), profile=PROFILE)
+    job = RunJob(task_id=TASK, run_id=RUN, first_seq=1, spec=spec(), profile=PROFILE)
     waiting = asyncio.create_task(slot.on_run(job))
     await asyncio.sleep(0.05)
     assert received == []
@@ -193,8 +200,11 @@ def test_the_agent_does_not_start_when_the_private_network_cannot_be_blocked(mon
 
     monkeypatch.setattr(subprocess, "run", run)
     returncode = 4
+    monkeypatch.setattr(runtime, "_private_network_blocked", False)
     with pytest.raises(ConfigError, match="--cap-add NET_ADMIN"):
-        runtime.block_private_network(10001, ["gw.internal:443"])
+        runtime.block_private_network(["gw.internal:443"])
     returncode = 0
-    runtime.block_private_network(10001, ["gw.internal:443"])
-    assert seen[-1][-2:] == ["10001", "gw.internal:443"]
+    runtime.block_private_network(["gw.internal:443"])
+    assert seen[-1][-2:] == ["1-4294967294", "gw.internal:443"]  # everyone but root
+    runtime.block_private_network(["gw.internal:443"])
+    assert len(seen) == 2  # once per process: a reconnect never touches the rules

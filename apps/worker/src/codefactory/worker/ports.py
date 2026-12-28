@@ -19,6 +19,15 @@ class TaskRun(Protocol):
     ) -> RunResult: ...
 
 
+class TaskNotStarted(Exception):
+    """The runner could not take the task just now, and nothing of it ran (a machine still busy stopping another):
+    it goes back to the queue for ``retry_in_s``, and the start does not count."""
+
+    def __init__(self, reason: str, *, retry_in_s: float) -> None:
+        super().__init__(reason)
+        self.retry_in_s = retry_in_s
+
+
 RunnerFactory = Callable[[Sequence[EventSink]], TaskRun]
 """Builds a runner that reports to the given sinks (one per job: the sinks carry the task's store writer)."""
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import socket
 import sys
 
 import uvicorn
@@ -16,10 +17,24 @@ import uvicorn
 from codefactory.contracts.machines import MAX_MESSAGE_BYTES
 from codefactory.core import CodeFactoryError, Settings, configure_logging, get_logger
 from codefactory.modelproxy.server import parse_bind
+from codefactory.worker.machines.app import Gateway
 from codefactory.worker.machines.composition import build_gateway
 from codefactory.worker.machines.deps import SHUTDOWN_WAIT_S
 
 log = get_logger("codefactory.worker.machines")
+
+
+class _Server(uvicorn.Server):
+    """Tells every machine it is a planned restart before uvicorn closes their connections: their tasks go back to
+    the queue without the start counting against them."""
+
+    def __init__(self, config: uvicorn.Config, gateway: Gateway) -> None:
+        super().__init__(config)
+        self._gateway = gateway
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        await self._gateway.hub.close_all()
+        await super().shutdown(sockets)
 
 
 async def _main() -> int:
@@ -43,7 +58,7 @@ async def _main() -> int:
             timeout_graceful_shutdown=int(SHUTDOWN_WAIT_S) + 15,
         )
         log.info("machine_gateway_listening", host=host, port=port, public_url=settings.machine_public_url)
-        await uvicorn.Server(config).serve()
+        await _Server(config, gateway).serve()
     return 0
 
 

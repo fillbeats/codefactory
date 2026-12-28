@@ -74,7 +74,7 @@ def ws_url(gateway_url: str) -> str:
 
 
 OnRun = Callable[[RunJob], Awaitable[None]]
-OnCancel = Callable[[str], Awaitable[None]]
+OnCancel = Callable[[CancelJob], Awaitable[None]]
 
 
 class GatewayConnection:
@@ -260,7 +260,7 @@ class GatewayConnection:
                         self._spawn(self._on_run(message))
                 elif isinstance(message, CancelJob):
                     if self._on_cancel is not None:
-                        self._spawn(self._on_cancel(message.task_id))
+                        self._spawn(self._on_cancel(message))
                 elif isinstance(message, Ping):
                     await self.send(Pong())
                 elif isinstance(message, Bye):

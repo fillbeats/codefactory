@@ -52,6 +52,9 @@ PUBLIC_KEY_PATTERN = r"^[A-Za-z0-9_-]{43}$"
 MACHINE_ID_PATTERN = r"^[A-Za-z0-9-]{1,64}$"
 TASK_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{0,99}$"
 """A task id as it travels between gateway and machine: it names folders on the machine, so nothing path-like."""
+RUN_ID_PATTERN = r"^[0-9a-f]{16}$"
+"""One start of a task. A task can start again on the same connection while its earlier run is still stopping: what
+the earlier one still reports must not count for the new one."""
 ARTIFACT_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9][A-Za-z0-9._-]{0,99}){0,2}$"
 """An artifact path a machine may name: up to three plain segments (``previews/home.png``). ``..`` is refused by
 ``artifact_name`` (the regex engine has no look-ahead)."""
@@ -163,6 +166,7 @@ class RunJob(_Msg):
 
     type: Literal["run"] = "run"
     task_id: str = Field(pattern=TASK_ID_PATTERN)
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
     first_seq: int = Field(ge=1, description="Number the task's next event must carry.")
     spec: TaskSpec
     profile: AgentProfile = Field(description="The task's agent profile, as the server resolved it.")
@@ -184,6 +188,7 @@ class RunJob(_Msg):
 class CancelJob(_Msg):
     type: Literal["cancel"] = "cancel"
     task_id: str = Field(pattern=TASK_ID_PATTERN)
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
 
 
 class Reply(_Msg):
@@ -249,12 +254,14 @@ class Auth(_Msg):
 class Events(_Msg):
     type: Literal["events"] = "events"
     task_id: str = Field(pattern=TASK_ID_PATTERN)
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
     events: list[TaskEvent] = Field(max_length=MAX_EVENTS_PER_MESSAGE)
 
 
 class Finished(_Msg):
     type: Literal["finished"] = "finished"
     task_id: str = Field(pattern=TASK_ID_PATTERN)
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
     result: RunResult
 
 

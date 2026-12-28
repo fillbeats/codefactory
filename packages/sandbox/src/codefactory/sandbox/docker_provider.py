@@ -37,7 +37,7 @@ from codefactory.sandbox.base import (
     SandboxInfo,
 )
 from codefactory.sandbox.connection import connect
-from codefactory.sandbox.firewall import firewall_args
+from codefactory.sandbox.firewall import firewall_args, own_addresses
 from codefactory.sandbox.network import LABEL_COMPONENT, SANDBOX_NETWORK, EgressManager, network_url, proxy_env
 
 log = get_logger(__name__)
@@ -326,7 +326,11 @@ class DockerSandboxProvider:
 
         # The allowlist network has no route out but its proxy; an open one is cut off from private addresses (D-45).
         blocked = spec.network.mode == "open" and spec.network.private == "blocked"
-        firewall = firewall_args(spec.network.private_allow) if blocked else None
+        firewall = (
+            firewall_args(spec.network.private_allow, block=[*spec.network.block, *own_addresses()])
+            if blocked
+            else None
+        )
 
         abandoned = threading.Event()
         work = asyncio.ensure_future(
@@ -409,20 +413,22 @@ class DockerSandboxProvider:
             if abandoned is not None and abandoned.is_set():
                 raise SandboxError("sandbox_create_cancelled", "Sandbox creation was cancelled.")
             if firewall is not None:
-                self._set_firewall(client, container.id or "", image, firewall)
+                self._set_firewall(client, container.id or "", image, firewall, name=f"{kwargs['name']}-net")
             return container.id or "", self._read_url(container)
         except BaseException:
             self._remove_sync(container.id or "")
             raise
 
     @staticmethod
-    def _set_firewall(client: docker.DockerClient, container_id: str, image: str, args: list[str]) -> None:
+    def _set_firewall(
+        client: docker.DockerClient, container_id: str, image: str, args: list[str], *, name: str
+    ) -> None:
         """Cut the sandbox off from private addresses (``firewall.py``), before anything runs in it. Fails closed."""
         detail = ""
-        helper: Any = None
         try:
             helper = client.containers.run(
                 image=image,
+                name=name,
                 entrypoint=["sh"],
                 command=args,
                 network_mode=f"container:{container_id}",
@@ -441,9 +447,9 @@ class DockerSandboxProvider:
         except (docker.errors.DockerException, OSError) as error:
             detail = type(error).__name__
         finally:
-            if helper is not None:
-                with contextlib.suppress(docker.errors.DockerException, OSError):
-                    helper.remove(force=True)
+            # By name: a helper Docker created but could not start never came back from run().
+            with contextlib.suppress(docker.errors.DockerException, OSError):
+                client.api.remove_container(name, force=True)
         log.error("sandbox_firewall_failed", sandbox_id=container_id[:12], detail=detail)
         raise SandboxError(
             "sandbox_firewall_failed",

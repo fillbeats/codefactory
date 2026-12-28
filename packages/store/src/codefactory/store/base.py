@@ -52,6 +52,9 @@ RUNNING_STATUSES: frozenset[TaskStatus] = frozenset(
 )
 """Statuses that count against ``per_user_running``."""
 
+RUN_STATUSES: frozenset[TaskStatus] = (RUNNING_STATUSES - {TaskStatus.pushing}) | {TaskStatus.queued}
+"""Statuses of a task whose ``run`` job has not ended."""
+
 
 MACHINE_MAX_ATTEMPTS = 5
 """Times a machine may start one task. More than a worker gets: a laptop that sleeps or loses its network puts its task
@@ -171,8 +174,9 @@ class TaskStore(Protocol):
         """The job is done (whatever the task's outcome). Removes it from the queue."""
         ...
 
-    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0) -> None:
-        """Give the job back, available again after ``retry_in_s`` (graceful shutdown, retryable errors)."""
+    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0, counted: bool = True) -> None:
+        """Give the job back, available again after ``retry_in_s`` (graceful shutdown, retryable errors).
+        ``counted`` False: this start does not count as an attempt (a planned restart, a machine that was busy)."""
         ...
 
     async def expired_jobs(self, *, limit: int = 50) -> list[Job]:
@@ -246,8 +250,9 @@ class TaskStore(Protocol):
 
     async def release_machine_jobs(self, machine_id: str) -> list[str]:
         """Give back the run jobs this machine still holds from a connection that is gone (the gateway crashed, so
-        nobody released them): claimable again now, their tasks ``queued``. Only the gateway calls it, when the
-        machine connects and has no other connection. Returns the task ids."""
+        nobody released them): claimable again now, their tasks ``queued``. A task whose run had already ended (it
+        waits for approval, is being pushed or is over) keeps its status; only its leftover job goes. Only the
+        gateway calls it, when the machine connects and has no other connection. Returns the tasks given back."""
         ...
 
     async def watch_revocations(self, on_revoked: Callable[[str], None], stop: asyncio.Event) -> None:

@@ -342,12 +342,13 @@ async def _up(
                 runs_dir=ensure_runs_dir(home.runs_dir),
                 sandboxes_dir=home.sandboxes_dir,
                 gateway_url=config.gateway_url,
+                slots=slots,
                 native_logins=share,
                 allow_private_network=private,
             )
             if not swept:
                 with contextlib.suppress(Exception):
-                    if await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_name)):
+                    if await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_id)):
                         say("Removed what an earlier run left behind.")
                 swept = True
             executor = MachineExecutor(
@@ -356,7 +357,7 @@ async def _up(
                 engine=runtime.engine,
                 mode=mode,
                 runs_dir=home.runs_dir,
-                machine_name=config.machine_name,
+                machine_id=config.machine_id,
                 share_cli_logins=share,
                 slots=slots,
             )
@@ -419,14 +420,14 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
         allow_private_network=private,
     )
     with contextlib.suppress(Exception):
-        await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_name))
+        await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_id))
     executor = MachineExecutor(
         settings=runtime.settings,
         sandboxes=runtime.sandboxes,
         engine=runtime.engine,
         mode=chosen,
         runs_dir=home.runs_dir,
-        machine_name=config.machine_name,
+        machine_id=config.machine_id,
         console=True,
         share_cli_logins=share,
         slots=1,

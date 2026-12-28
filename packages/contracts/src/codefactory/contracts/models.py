@@ -341,6 +341,9 @@ class NetworkPolicy(_Input):
     private_allow: list[str] = Field(
         default_factory=list, description="host:port pairs on private addresses it may reach (its model endpoint)."
     )
+    block: list[str] = Field(
+        default_factory=list, description="Further addresses or networks refused when private is blocked."
+    )
 
 
 class SandboxSpec(_Input):

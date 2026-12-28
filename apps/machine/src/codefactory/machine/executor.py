@@ -19,7 +19,7 @@ from pathlib import Path
 
 from codefactory.agent import AgentEngine
 from codefactory.contracts import PREVIEWS_ARTIFACT_DIR, ErrorInfo, RunMetrics, RunResult, TaskStatus
-from codefactory.contracts.machines import TASK_ID_PATTERN, Finished, MachineMode, RunJob
+from codefactory.contracts.machines import TASK_ID_PATTERN, CancelJob, Finished, MachineMode, RunJob
 from codefactory.core import Settings, get_logger, log_context
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.remote import (
@@ -50,6 +50,7 @@ CHECK_LOGS_DIR = "checks"
 
 @dataclass(slots=True)
 class _Running:
+    run_id: str
     cancel: asyncio.Event
     task: asyncio.Task[None]
 
@@ -65,7 +66,7 @@ class MachineExecutor:
         engine: AgentEngine,
         mode: MachineMode,
         runs_dir: Path,
-        machine_name: str,
+        machine_id: str,
         console: bool = False,
         keep_runs: bool = False,
         share_cli_logins: bool = False,
@@ -80,7 +81,7 @@ class MachineExecutor:
         self._mode = mode
         self._runs_dir = runs_dir
         self._artifacts = LocalArtifactStore(runs_dir)
-        self._owner = sandbox_owner(machine_name)
+        self._owner = sandbox_owner(machine_id)
         self._console = console
         self._keep_runs = keep_runs
         self._repo_sources = repo_sources
@@ -98,33 +99,25 @@ class MachineExecutor:
         return len(self._running)
 
     async def on_run(self, job: RunJob) -> None:
-        if job.task_id in self._running:
-            log.warning("task_already_running", task_id=job.task_id)
-            return
-        if len(self._running) >= self._slots:
-            # The gateway sends no more than the slots this machine announced; whatever it says, this computer
-            # never runs more at once.
+        if job.task_id in self._running or len(self._running) >= self._slots:
+            # Every slot taken (or an earlier run of this very task still stopping). Whatever the gateway says, this
+            # computer never runs more at once. Nothing of the task ran: the gateway offers it again later.
             log.warning("task_refused_busy", task_id=job.task_id, slots=self._slots)
-            connection = self._connection
-            if connection is not None:
-                busy = ErrorInfo(code="machine_busy", message="The machine was already running all the tasks it takes.")
+            busy = ErrorInfo(code="machine_busy", message="The machine is still busy with other work.")
+            result = failed_result(job.task_id, busy, self._artifacts.location(job.task_id))
+            if self._connection is not None:
                 with contextlib.suppress(ConnectError):
-                    await connection.send(
-                        Finished(
-                            task_id=job.task_id,
-                            result=failed_result(job.task_id, busy, self._artifacts.location(job.task_id)),
-                        )
-                    )
+                    await self._connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
             return
         cancel = asyncio.Event()
         task = asyncio.create_task(self._run(job, cancel), name=f"codefactory-task-{job.task_id}")
-        self._running[job.task_id] = _Running(cancel=cancel, task=task)
+        self._running[job.task_id] = _Running(run_id=job.run_id, cancel=cancel, task=task)
         task.add_done_callback(lambda _t: self._running.pop(job.task_id, None))
 
-    async def on_cancel(self, task_id: str) -> None:
-        running = self._running.get(task_id)
-        if running is not None:
-            log.info("task_cancel_requested", task_id=task_id)
+    async def on_cancel(self, message: CancelJob) -> None:
+        running = self._running.get(message.task_id)
+        if running is not None and running.run_id == message.run_id:
+            log.info("task_cancel_requested", task_id=message.task_id)
             running.cancel.set()
 
     async def stop_all(self) -> None:
@@ -173,7 +166,7 @@ class MachineExecutor:
                     await self._upload(connection, job.task_id, result)
                 except CallFailed as error:  # reported anyway: Code Factory drops a delivery whose bundle is missing
                     log.warning("task_upload_refused", code=error.code, reason=error.message)
-                await connection.send(Finished(task_id=job.task_id, result=result))
+                await connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
                 log.info("task_finished", status=result.status.value)
                 await self.finished.put(result)
             except (ConnectError, CallFailed) as error:
@@ -184,7 +177,7 @@ class MachineExecutor:
                     remove_run_folder(self._runs_dir, job.task_id)
 
     def _runner(self, connection: GatewayConnection, job: RunJob) -> TaskRunner:
-        sinks: list[EventSink] = [GatewaySink(connection), JsonlSink(self._artifacts)]
+        sinks: list[EventSink] = [GatewaySink(connection, job.run_id), JsonlSink(self._artifacts)]
         if self._console:
             sinks.append(ConsoleSink())
         return TaskRunner(
@@ -256,14 +249,15 @@ class ExecutorSlot:
         if self._executor is not None:
             await self._executor.on_run(job)
 
-    async def on_cancel(self, task_id: str) -> None:
+    async def on_cancel(self, message: CancelJob) -> None:
         if self._executor is not None:
-            await self._executor.on_cancel(task_id)
+            await self._executor.on_cancel(message)
 
 
-def sandbox_owner(machine_name: str) -> str:
-    """The owner label of this machine's sandboxes (``sweep_leftovers`` finds them by it)."""
-    return f"machine-{machine_name}"
+def sandbox_owner(machine_id: str) -> str:
+    """The owner label of this machine's sandboxes (``sweep_leftovers`` finds them by it). By id: two logins on one
+    computer often have the same name (the host's), and must not remove each other's running tasks."""
+    return f"machine-{machine_id}"
 
 
 def refuse(job: RunJob, *, share_cli_logins: bool = False) -> ErrorInfo | None:

@@ -64,8 +64,13 @@ class FakeHelper:
     def logs(self, tail: int = 0) -> bytes:
         return b"iptables: not found"
 
-    def remove(self, force: bool = False) -> None:
-        return None
+
+class FakeApi:
+    def __init__(self, containers: FakeContainers) -> None:
+        self.containers = containers
+
+    def remove_container(self, name: str, force: bool = False) -> None:
+        self.containers.helpers.discard(name)
 
 
 class FakeContainers:
@@ -75,6 +80,7 @@ class FakeContainers:
         self.run_error: Exception | None = None
         self.firewalls: list[dict[str, Any]] = []  # the helpers that set a sandbox's network rules
         self.firewall_error: Exception | None = None
+        self.helpers: set[str] = set()  # helper containers not removed yet
         self.firewall_exit = 0
         self.next_status = "running"
         self.next_logs = b""
@@ -82,6 +88,7 @@ class FakeContainers:
     def run(self, **kwargs: Any) -> Any:
         if str(kwargs.get("network_mode", "")).startswith("container:"):  # the firewall helper (D-45): runs and exits
             self.firewalls.append(kwargs)
+            self.helpers.add(str(kwargs["name"]))
             if self.firewall_error is not None:
                 raise self.firewall_error
             return FakeHelper(self.firewall_exit)
@@ -203,6 +210,7 @@ class FakeClient:
         self.volumes = FakeVolumes()
         self.networks = FakeNetworks()
         self.containers = FakeContainers(self)
+        self.api = FakeApi(self.containers)
         self.images = FakeImages()
         self.images.labels["codefactory-sandbox:local"] = {}  # the image the tests' specs use is "built"
         self.closed = False

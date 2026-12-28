@@ -1,14 +1,17 @@
 """``ProcessSandboxProvider``: a sandbox that is a folder and an agent-server process on this computer (D-44).
 
-A machine in host mode runs each task this way: no container, the agent's commands run as the machine's own user in
-``<base>/<sandbox id>/workspace`` (the repository in ``workspace/project``, the same layout as a container's
-``/workspace``). Inside the Code Factory machine image the container itself is the isolation; on a bare computer the
-user chose to let the agent work directly on it (``codefactory up --mode host`` asks first).
+A machine in host mode runs each task this way: no container, the agent's commands run in
+``<base>/<process>/<sandbox id>/workspace`` (the repository in ``workspace/project``, the same layout as a container's
+``/workspace``). On a bare computer that is as the user, who chose to let the agent work directly on it (``codefactory
+up --mode host`` asks first). In the Code Factory machine image ``codefactory`` is root and every running task has an
+unprivileged user of its own (``run_as``): its home, temporary files and work are closed to other tasks, root owns the
+folders around them (so no task can swap one for a link while root works there), and when the task ends every process
+of its user is killed, detached ones included, before the user is given to another task.
 
-What it still keeps: the agent-server listens on 127.0.0.1 only, on a port picked per sandbox, and accepts only the
+What it always keeps: the agent-server listens on 127.0.0.1 only, on a port picked per sandbox, and accepts only the
 sandbox's session key (it gets the key's hash, never the key). The process gets a small, fixed environment, not the
-machine's: nothing in the user's shell (tokens, cloud keys) is passed on unless named in ``pass_env``. Every
-sandbox is a process group of its own; ``destroy`` ends the whole group and deletes the folder.
+machine's: nothing in the user's shell (tokens, cloud keys) is passed on unless named in ``pass_env``. ``destroy``
+ends what the task started and deletes the folder.
 """
 
 from __future__ import annotations
@@ -21,6 +24,8 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
+import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -42,7 +47,9 @@ PROVIDER_NAME = "process"
 BIND_HOST = "127.0.0.1"
 STOP_GRACE_S = 5.0
 READY_POLL_S = 0.2
-LOG_NAME = "agent-server.log"
+LOG_TAIL_BYTES = 256 * 1024
+MARKER = "CF_SANDBOX_ROOT"
+"""In the environment of everything a task starts: its work folder."""
 
 PASS_ENV_DEFAULT: tuple[str, ...] = (
     "PATH",
@@ -87,13 +94,11 @@ def free_port(host: str = BIND_HOST) -> int:
 
 @dataclass(frozen=True, slots=True)
 class AgentUser:
-    """The unprivileged user host-mode sandboxes run as, when the machine's own process is privileged (the Code
-    Factory machine image runs ``codefactory`` as root so that the agent, as this user, can read neither the
-    machine's key nor that process's memory or environment)."""
+    """An unprivileged user for one running task, when the machine's own process is root (the machine image)."""
 
     uid: int
     gid: int
-    home: str
+    name: str
 
 
 @dataclass(slots=True)
@@ -103,6 +108,8 @@ class _Running:
     process: asyncio.subprocess.Process
     owner: str
     task_id: str
+    log: Path
+    user: AgentUser | None = None
     labels: dict[str, str] = field(default_factory=lambda: {})
 
 
@@ -119,16 +126,20 @@ class ProcessSandboxProvider:
         pass_env: Sequence[str] = PASS_ENV_DEFAULT,
         probe: Probe = http_status,
         environ: Mapping[str, str] | None = None,
-        run_as: AgentUser | None = None,
+        run_as: Sequence[AgentUser] = (),
     ) -> None:
         """``command``: how to start an agent-server (``--host``/``--port`` are added). Default: this Python's
-        ``-m openhands.agent_server``, which the ``codefactory`` package installs."""
+        ``-m openhands.agent_server``, which the ``codefactory`` package installs. ``run_as``: the users tasks run
+        as, one per running task; needs root. None: tasks run as this process's user."""
         self._base = base_dir
         self._command = list(command) if command else [sys.executable, "-m", "openhands.agent_server"]
         self._pass_env = tuple(pass_env)
         self._probe = probe
         self._environ = os.environ if environ is None else environ
-        self._run_as = run_as
+        self._users = tuple(run_as)
+        self._unusable: set[int] = set()  # users whose processes could not all be ended
+        self._taken: set[int] = set()  # users of tasks that are starting, running or being cleaned up
+        self._preparing = asyncio.Lock()
         # One folder per process: a process that died (killed, power cut) leaves its tasks' folders behind, and the
         # next one removes them (they can hold a task's staged login or secrets for its checks).
         self._instance = self._base / f"{os.getpid()}-{secrets.token_hex(4)}"
@@ -139,18 +150,32 @@ class ProcessSandboxProvider:
 
     async def create(self, spec: SandboxSpec, *, owner: str, task_id: str) -> SandboxHandle:
         sandbox_id = f"proc-{secrets.token_hex(6)}"
-        self._prepare()
+        user = self._take_user()
+        try:
+            return await self._start(spec, sandbox_id, user, owner=owner, task_id=task_id)
+        except BaseException:
+            if sandbox_id not in self._running:
+                self._give_back(user)
+            raise
+
+    async def _start(
+        self, spec: SandboxSpec, sandbox_id: str, user: AgentUser | None, *, owner: str, task_id: str
+    ) -> SandboxHandle:
+        async with self._preparing:
+            await asyncio.to_thread(self._prepare)
+        if user is not None and not await asyncio.to_thread(end_user, user):
+            self._unusable.add(user.uid)
+            raise SandboxError(
+                "sandbox_create_failed", "An earlier task's processes could not be ended.", retryable=True
+            )
         folder = self._instance / sandbox_id
+        log_path = self._instance / "logs" / f"{sandbox_id}.log"
+        await asyncio.to_thread(self._make_folders, folder, user)
         root = folder / "workspace"
-        (root / "project").mkdir(parents=True, mode=0o700)
-        os.chmod(folder, 0o700)
-        if self._run_as is not None:
-            for path in (folder, root, root / "project"):
-                os.chown(path, self._run_as.uid, self._run_as.gid)
         port = free_port()
         session_key = secrets.token_urlsafe(32)
-        env = self._env(spec, folder, session_key)
-        log_file = (folder / LOG_NAME).open("ab")
+        env = self._env(spec, folder, session_key, user)
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
             process = await asyncio.create_subprocess_exec(
                 *self._command,
@@ -161,16 +186,16 @@ class ProcessSandboxProvider:
                 cwd=folder,
                 env=env,
                 stdin=asyncio.subprocess.DEVNULL,
-                stdout=log_file,
+                stdout=fd,
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,  # its own process group: destroy ends everything it started
-                **self._identity(),
+                **_identity(user),
             )
         except OSError as error:
             shutil.rmtree(folder, ignore_errors=True)
             raise SandboxError("sandbox_create_failed", f"Could not start the agent-server: {error}") from error
         finally:
-            log_file.close()
+            os.close(fd)
         now = datetime.now(UTC)
         handle = SandboxHandle(
             id=sandbox_id,
@@ -181,7 +206,7 @@ class ProcessSandboxProvider:
             expires_at=now + timedelta(seconds=spec.ttl_seconds),
             root=str(root),
         )
-        self._running[sandbox_id] = _Running(handle, folder, process, owner, task_id, dict(spec.labels))
+        self._running[sandbox_id] = _Running(handle, folder, process, owner, task_id, log_path, user, dict(spec.labels))
         log.info("sandbox_created", sandbox_id=sandbox_id, provider=PROVIDER_NAME, port=port)
         return handle
 
@@ -201,11 +226,22 @@ class ProcessSandboxProvider:
         log.info("sandbox_ready", sandbox_id=handle.id)
 
     async def destroy(self, sandbox_id: str) -> None:
-        running = self._running.pop(sandbox_id, None)
+        running = self._running.get(sandbox_id)
         if running is None:
             return
-        await _stop_group(running.process)
-        await asyncio.to_thread(_remove_folder, self._instance, running.folder)
+        try:
+            await _stop_group(running.process)
+            if running.user is not None:
+                if not await asyncio.to_thread(end_user, running.user):
+                    self._unusable.add(running.user.uid)
+                await asyncio.to_thread(remove_user_files, running.user)
+            else:
+                await asyncio.to_thread(end_marked, str(running.folder))
+            await asyncio.to_thread(_remove_folder, self._instance, running.folder)
+            running.log.unlink(missing_ok=True)
+        finally:
+            self._running.pop(sandbox_id, None)
+            self._give_back(running.user)  # last: only now can another task have it
         log.info("sandbox_destroyed", sandbox_id=sandbox_id, provider=PROVIDER_NAME)
 
     async def list(self, *, owner: str | None = None) -> list[SandboxInfo]:
@@ -230,12 +266,11 @@ class ProcessSandboxProvider:
         running = self._running.get(sandbox_id)
         if running is None:
             return ""
-        path = running.folder / LOG_NAME
         try:
-            lines = (await asyncio.to_thread(path.read_text, "utf-8", "replace")).splitlines()
+            text = await asyncio.to_thread(read_tail, running.log)
         except OSError:
             return ""
-        return redact_text("\n".join(lines[-tail:]))
+        return redact_text("\n".join(text.splitlines()[-tail:]))
 
     async def live_url(self, sandbox_id: str) -> str | None:
         """None: a machine's app is not shared through Code Factory's live links (the user opens it on the machine)."""
@@ -248,20 +283,58 @@ class ProcessSandboxProvider:
 
     # ------------------------------------------------------------------------------------------------ helpers
 
+    def _take_user(self) -> AgentUser | None:
+        """A user no other task has, taken at once: two tasks starting together never get the same one."""
+        if not self._users:
+            return None
+        for user in self._users:
+            if user.uid not in self._taken and user.uid not in self._unusable:
+                self._taken.add(user.uid)
+                return user
+        raise SandboxError("sandbox_create_failed", "No free user to run another task as.", retryable=True)
+
+    def _give_back(self, user: AgentUser | None) -> None:
+        if user is not None:
+            self._taken.discard(user.uid)
+
     def _prepare(self) -> None:
         """Create this process's folder, after removing what processes that are gone left behind."""
         if self._swept:
             return
-        self._base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # With users of their own, tasks must pass through the folders around theirs, and only root may change them.
+        mode = 0o711 if self._users else 0o700
+        self._base.mkdir(parents=True, exist_ok=True, mode=mode)
+        os.chmod(self._base, mode)
         self.sweep_stale()
-        self._instance.mkdir(mode=0o700)
-        if self._run_as is not None:
-            os.chown(self._instance, self._run_as.uid, self._run_as.gid)
+        self._instance.mkdir(mode=mode)
+        os.chmod(self._instance, mode)  # whatever the umask
+        (self._instance / "logs").mkdir(mode=0o700)
         self._swept = True
 
+    def _make_folders(self, folder: Path, user: AgentUser | None) -> None:
+        """The task's folders. Its user owns what is inside (``workspace``, ``home``, ``tmp``), never the folder that
+        holds them, and none of its processes runs yet: nobody can put a link where root is about to write."""
+        folder.mkdir(mode=0o700)
+        for name in ("workspace", "workspace/project", "home", "tmp"):
+            (folder / name).mkdir(mode=0o700)
+        if user is None:
+            return
+        corepack = self._environ.get("COREPACK_HOME")
+        if corepack:
+            link_tools(Path(corepack), folder / "home" / ".corepack")
+        for path in sorted((folder / "home").rglob("*"), reverse=True):
+            os.chown(path, user.uid, user.gid, follow_symlinks=False)
+        for name in ("workspace/project", "workspace", "home", "tmp"):
+            os.chown(folder / name, user.uid, user.gid, follow_symlinks=False)
+        os.chmod(folder, 0o711)  # noqa: S103 - passable, not readable: its user goes through it to its own
+
     def sweep_stale(self) -> list[str]:
-        """Remove the folders of processes that are no longer running (and of an older layout). Returns their names."""
+        """End and remove what processes that are no longer running left (and an older layout). Returns their names."""
         removed: list[str] = []
+        for user in self._users:
+            if user.uid not in self._taken:
+                end_user(user)
+                remove_user_files(user)
         if not self._base.is_dir():
             return removed
         for child in self._base.iterdir():
@@ -272,32 +345,38 @@ class ProcessSandboxProvider:
                 match is not None and (int(match["pid"]) == os.getpid() or not _alive(int(match["pid"])))
             )
             if stale:
+                if not self._users:
+                    end_marked(str(child))  # an agent-server (or a dev server it started) that outlived its machine
                 _remove_folder(self._base, child)
                 removed.append(child.name)
         if removed:
             log.info("sandbox_folders_swept", count=len(removed))
         return removed
 
-    def _identity(self) -> dict[str, Any]:
-        if self._run_as is None:
-            return {}
-        return {"user": self._run_as.uid, "group": self._run_as.gid, "extra_groups": []}
-
-    def _env(self, spec: SandboxSpec, folder: Path, session_key: str) -> dict[str, str]:
+    def _env(self, spec: SandboxSpec, folder: Path, session_key: str, user: AgentUser | None) -> dict[str, str]:
         env = {name: self._environ[name] for name in self._pass_env if self._environ.get(name)}
-        if self._run_as is not None:
-            env |= {"HOME": self._run_as.home, "USER": "agent", "LOGNAME": "agent"}
+        if user is not None:
+            home = folder / "home"
+            env |= {
+                "HOME": str(home),
+                "USER": user.name,
+                "LOGNAME": user.name,
+                "TMPDIR": str(folder / "tmp"),
+            }
+            if "COREPACK_HOME" in env:
+                env["COREPACK_HOME"] = str(home / ".corepack")
         env |= DEFAULT_ENV
         env |= {k: v for k, v in spec.env.items() if not k.startswith(("SESSION_API_KEY", "OH_SESSION_API_KEY"))}
+        workspace = folder / "workspace"
         env |= {
             "OH_SESSION_API_KEY_HASHES_0": session_key_hash(session_key),
-            "OH_CONVERSATION_WORKTREE_ROOT": str(folder / "worktrees"),
+            "OH_CONVERSATION_WORKTREE_ROOT": str(workspace / ".worktrees"),
             "OPENHANDS_SUPPRESS_BANNER": "1",
             "PYTHONUNBUFFERED": "1",
-            "CF_SANDBOX_ROOT": str(folder / "workspace"),
+            MARKER: str(workspace),
             # cf-preview and cf-live (the Code Factory image's tools) keep their files under this task's root.
-            "CF_PREVIEWS_DIR": str(folder / "workspace" / ".cf-previews"),
-            "CF_LIVE_DIR": str(folder / "workspace" / ".cf-live"),
+            "CF_PREVIEWS_DIR": str(workspace / ".cf-previews"),
+            "CF_LIVE_DIR": str(workspace / ".cf-live"),
         }
         return env
 
@@ -322,6 +401,105 @@ async def _stop_group(process: asyncio.subprocess.Process) -> None:
         os.killpg(process.pid, signal.SIGKILL)
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(process.wait(), timeout=STOP_GRACE_S)
+
+
+def _identity(user: AgentUser | None) -> dict[str, Any]:
+    return {} if user is None else {"user": user.uid, "group": user.gid, "extra_groups": []}
+
+
+def read_tail(path: Path) -> str:
+    """The end of a log file, never more: a regular file only, no link, no pipe that would block."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return ""
+        f.seek(max(0, info.st_size - LOG_TAIL_BYTES))
+        return f.read(LOG_TAIL_BYTES).decode("utf-8", "replace")
+
+
+def link_tools(source: Path, target: Path) -> None:
+    """The package managers the image has (corepack's ``v1/<name>/<version>``), linked into a task's own folder: the
+    task can add the version its project asks for, and never change the shared ones."""
+    target.mkdir(mode=0o700)
+    for item in source.glob("*.json"):
+        shutil.copyfile(item, target / item.name)
+    for version in source.glob("v1/*/*"):
+        link = target / version.relative_to(source)
+        link.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        link.symlink_to(version)
+
+
+def end_user(user: AgentUser) -> bool:
+    """Kill every process of ``user``, whatever session or group it moved to. True when none is left."""
+    for _ in range(20):
+        # As the user, "kill everything I may signal": the kernel does it in one go, so a process that keeps forking
+        # does not get away.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["/bin/sh", "-c", "kill -9 -1"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=10, check=False, cwd="/", env={}, **_identity(user),
+            )  # fmt: skip
+        if not user_processes(user.uid):
+            return True
+        time.sleep(0.1)
+    log.error("agent_processes_left", user=user.name, count=len(user_processes(user.uid)))
+    return False
+
+
+def user_processes(uid: int, proc: Path = Path("/proc")) -> list[int]:
+    """The live processes of ``uid`` (zombies are gone in all but name)."""
+    found: list[int] = []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            status = (entry / "status").read_text()
+        except OSError:
+            continue
+        lines = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+        if str(uid) in lines.get("Uid", "").split() and not lines.get("State", "").strip().startswith("Z"):
+            found.append(int(entry.name))
+    return found
+
+
+def remove_user_files(user: AgentUser) -> None:
+    """What a task left in the folders everyone may write to. Its processes are gone by now."""
+    folders = [d for d in ("/tmp", "/var/tmp", "/dev/shm", "/run/lock") if os.path.isdir(d)]  # noqa: S108
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(  # noqa: S603
+            ["/usr/bin/find", *folders, "-xdev", "-mindepth", "1", "-user", str(user.uid), "-delete"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=60, check=False, cwd="/",
+        )  # fmt: skip
+
+
+def end_marked(folder: str) -> int:
+    """On a bare computer tasks run as the user, so what they left running is found by the environment they were
+    started with (``MARKER``). Ends the processes whose task folder is ``folder`` or inside it; returns how many."""
+    needle = f"{MARKER}={folder.rstrip('/')}/".encode()
+    pids: list[int] = []
+    proc = Path("/proc")
+    if (proc / "self" / "environ").exists():
+        for entry in proc.iterdir():
+            if entry.name.isdigit():
+                with contextlib.suppress(OSError):
+                    if needle in (entry / "environ").read_bytes():
+                        pids.append(int(entry.name))
+    else:  # macOS: ps shows the environment of the user's own processes
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            listed = subprocess.run(
+                ["/bin/ps", "-axEww", "-o", "pid=,command="], capture_output=True, timeout=20, check=False
+            ).stdout
+            pids = [int(ln.split(None, 1)[0]) for ln in listed.splitlines() if needle in ln]
+    ended = 0
+    for pid in pids:
+        if pid != os.getpid():
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+                ended += 1
+    return ended
 
 
 _INSTANCE = re.compile(r"(?P<pid>[0-9]{1,10})-[0-9a-f]{8}")

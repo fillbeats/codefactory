@@ -90,11 +90,12 @@ def sandbox_side_url(url: str) -> str:
 class GatewaySink:
     """An ``EventSink`` that sends each event to Code Factory, which stores it for the user to follow."""
 
-    def __init__(self, connection: GatewayConnection) -> None:
+    def __init__(self, connection: GatewayConnection, run_id: str) -> None:
         self._connection = connection
+        self._run_id = run_id
 
     async def emit(self, event: TaskEvent) -> None:
-        await self._connection.send(Events(task_id=event.task_id, events=[event]))
+        await self._connection.send(Events(task_id=event.task_id, run_id=self._run_id, events=[event]))
 
     async def raw(self, task_id: str, record: dict[str, Any]) -> None:
         return None  # raw agent records stay on this machine (runs/<task>/raw-events.jsonl)
