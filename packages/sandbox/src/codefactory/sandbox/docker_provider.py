@@ -23,7 +23,7 @@ from typing import Any, cast
 import docker
 import docker.errors
 from docker.models.containers import Container
-from docker.types import Ulimit
+from docker.types import LogConfig, Ulimit
 from pydantic import SecretStr
 
 from codefactory.contracts import SandboxHandle, SandboxSpec
@@ -34,6 +34,7 @@ from codefactory.sandbox.base import (
     LABEL_MANAGED,
     LABEL_OWNER,
     LABEL_TASK_ID,
+    DiskUse,
     SandboxInfo,
 )
 from codefactory.sandbox.connection import connect
@@ -62,6 +63,14 @@ LABEL_COMPONENT_CACHE = "package-cache"
 IMAGE_LABEL_PACKAGE_CACHE = "codefactory.package_cache"
 BIND_HOST = "127.0.0.1"
 NOFILE_LIMIT = 65536
+MIB = 1024 * 1024
+# What a sandbox prints is kept by Docker on the host's disk, without a limit unless one is set. Its processes run as
+# the agent-server's user and can write there (/proc/1/fd/1), so the last 20 MB are kept, whatever the daemon's default.
+LOG_LIMIT = {"max-size": "10m", "max-file": "2"}
+CACHE_MEASURE_S = 60
+CACHE_MAX_AGE = timedelta(days=30)
+"""A package cache is made anew after this long: caches of repositories nobody works on any more do not pile up, and
+nothing a task left in one stays for good."""
 READY_LOG_LINES = 50
 PROBE_TIMEOUT_S = 2.0
 PORT_POLL_S = 0.1
@@ -160,7 +169,12 @@ def build_run_kwargs(
         "mem_limit": memory,
         "memswap_limit": memory,  # equal to mem_limit: no swap
         "pids_limit": spec.pids_limit,
-        "ulimits": [Ulimit(name="nofile", soft=NOFILE_LIMIT, hard=NOFILE_LIMIT)],
+        # fsize: no single file over the disk limit, at once. The rest is measured (disk_used, D-46).
+        "ulimits": [
+            Ulimit(name="nofile", soft=NOFILE_LIMIT, hard=NOFILE_LIMIT),
+            Ulimit(name="fsize", soft=spec.disk_mb * MIB, hard=spec.disk_mb * MIB),
+        ],
+        "log_config": LogConfig(type="local", config=dict(LOG_LIMIT)),
         "security_opt": ["no-new-privileges"],
         "cap_drop": ["ALL"],
         # Port 0: Docker picks a free port, which is read back afterwards (no race with other processes).
@@ -582,6 +596,90 @@ class DockerSandboxProvider:
             return on_network.rsplit(":", 1)[0] + ":" + LIVE_PORT.split("/")[0] if on_network else None
 
         return await self._run(read, code="sandbox_inspect_failed", doing="find the sandbox's live port")
+
+    async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
+        def read() -> DiskUse | None:
+            client = self._docker()
+            found = cast(
+                list[dict[str, Any]],
+                client.api.containers(
+                    all=True, size=True, filters={"id": sandbox_id, "label": f"{LABEL_MANAGED}=true"}
+                ),
+            )
+            if not found:
+                return None
+            written = int(found[0].get("SizeRw") or 0)
+            volumes = [
+                str(mount["Name"])
+                for mount in found[0].get("Mounts") or []
+                if mount.get("Destination") == CACHE_MOUNT and mount.get("Name")
+            ]
+            if not with_cache or not volumes:
+                return DiskUse(written)
+            return DiskUse(written, self._cache_size(client, volumes[0], str(found[0].get("Image") or "")))
+
+        return await self._run(read, code="sandbox_disk_unknown", doing="measure the sandbox's disk use")
+
+    @staticmethod
+    def _cache_size(client: docker.DockerClient, volume: str, image: str) -> int:
+        """Bytes in a package cache, measured by a container of its own: what runs in the sandbox can hide its files
+        from a process there, or stop it."""
+        name = f"{volume}-du-{uuid.uuid4().hex[:6]}"
+        try:
+            helper = client.containers.run(
+                image=image,
+                name=name,
+                entrypoint=["du"],
+                command=["-sx", "--block-size=1", CACHE_MOUNT],
+                user="root",
+                network_mode="none",
+                read_only=True,
+                cap_drop=["ALL"],
+                cap_add=["DAC_READ_SEARCH"],  # reads every folder, whatever its owner allows
+                security_opt=["no-new-privileges"],
+                mem_limit="256m",
+                pids_limit=16,
+                volumes={volume: {"bind": CACHE_MOUNT, "mode": "ro"}},
+                labels={LABEL_MANAGED: "true", LABEL_COMPONENT: "disk"},
+                log_config=LogConfig(type="json-file", config={"max-size": "1m"}),  # read back below
+                detach=True,
+            )
+            # Files that go away while it measures make du's exit code 1; the total is still printed, last.
+            helper.wait(timeout=CACHE_MEASURE_S)
+            return int(helper.logs(stdout=True, stderr=False, tail=1).split()[0])
+        except (IndexError, ValueError) as error:
+            raise SandboxError("sandbox_disk_unknown", "The package cache could not be measured.") from error
+        finally:
+            with contextlib.suppress(docker.errors.DockerException, OSError):
+                client.api.remove_container(name, force=True)
+
+    async def drop_old_caches(self) -> list[str]:
+        """Those older than ``CACHE_MAX_AGE``. One in use stays until the next time."""
+
+        def drop() -> list[str]:
+            client = self._docker()
+            before = self._clock.now() - CACHE_MAX_AGE
+            dropped: list[str] = []
+            for volume in client.volumes.list(filters={"label": f"{LABEL_COMPONENT}={LABEL_COMPONENT_CACHE}"}):
+                created = _parse_time(str(volume.attrs.get("CreatedAt") or ""))
+                if created is not None and created < before and self._drop_cache(client, str(volume.name)):
+                    dropped.append(str(volume.name))
+            return dropped
+
+        return await self._run(drop, doing="remove old package caches")
+
+    async def drop_cache(self, volume: str) -> bool:
+        return await self._run(lambda: self._drop_cache(self._docker(), volume), doing="remove a package cache")
+
+    @staticmethod
+    def _drop_cache(client: docker.DockerClient, name: str) -> bool:
+        """Remove a package cache volume, unless it is in use or not one of ours."""
+        with contextlib.suppress(docker.errors.APIError):
+            volume = client.volumes.get(name)
+            if (volume.attrs.get("Labels") or {}).get(LABEL_COMPONENT) == LABEL_COMPONENT_CACHE:
+                volume.remove()
+                return True
+        return False
 
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
         def read() -> str:

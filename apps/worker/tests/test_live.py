@@ -8,6 +8,7 @@ from datetime import timedelta
 
 from codefactory.contracts import LIVE_TOKEN_PATTERN, LiveApp, LiveState, SandboxSpec, TaskStatus
 from codefactory.core.testing import FakeClock
+from codefactory.sandbox.base import DiskUse
 from codefactory.sandbox.testing import FakeSandboxProvider
 from codefactory.store import MemoryTaskStore
 from codefactory.worker.reaper import Reaper
@@ -138,3 +139,45 @@ async def test_a_live_app_stops_after_the_users_own_idle_time() -> None:
     record = await store.get_task("t-idle")
     assert record is not None and record.live is not None
     assert record.live.expires_at == NOW + timedelta(minutes=10)
+
+
+async def test_the_reaper_stops_a_live_app_that_filled_its_disk() -> None:
+    clock = FakeClock(NOW)
+    store = MemoryTaskStore(clock=clock)
+    sandboxes = FakeSandboxProvider(clock=clock)
+    for i in range(3):
+        box = await sandboxes.create(SandboxSpec(image="i"), owner="w1", task_id=f"t-{i}")
+        await store.create_task(github_spec(f"t-{i}"), owner="u1", title="t")
+        await store.set_live(
+            f"t-{i}",
+            LiveState(
+                token=box.id.replace("-", "").ljust(24, "0"),
+                app=app(box.id),
+                started_at=NOW,
+                expires_at=NOW + timedelta(hours=1),
+                ends_at=NOW + timedelta(hours=3),
+            ),
+        )
+        sandboxes.disk[box.id] = DiskUse(written=i * 9 * 1024**3, cache=3 * 1024**3)
+    report = await reaper(store, clock, sandboxes).sweep()  # 3, 12 and 21 GB; 20 is the limit
+    assert report.live_stopped == ["t-2"]
+    assert sandboxes.destroyed == ["fake-3"]
+
+
+async def test_the_reaper_looks_for_old_package_caches_once_an_hour() -> None:
+    clock = FakeClock(NOW)
+    asked: list[object] = []
+
+    class Sandboxes(FakeSandboxProvider):
+        async def drop_old_caches(self) -> list[str]:
+            asked.append(clock.now())
+            return ["cf-cache-0123456789abcdef"]
+
+    keeper = reaper(MemoryTaskStore(clock=clock), clock, Sandboxes(clock=clock))
+    for _ in range(3):
+        await keeper.sweep()
+        clock.advance(1799)
+    assert len(asked) == 1
+    clock.advance(10)
+    await keeper.sweep()
+    assert len(asked) == 2

@@ -354,6 +354,11 @@ class SandboxSpec(_Input):
     cpus: float = Field(default=2.0, gt=0, description="CPU limit in cores.")
     memory_mb: int = Field(default=4096, ge=256, description="Memory limit in MiB; swap is disabled.")
     pids_limit: int = Field(default=1024, ge=64, description="Maximum number of processes.")
+    disk_mb: int = Field(
+        default=20480,
+        ge=64,
+        description="Disk the sandbox may write, in MiB, with the package cache it uses. One over it is removed.",
+    )
     network: NetworkPolicy = Field(default_factory=NetworkPolicy, description="Outbound network rules.")
     env: dict[str, str] = Field(default_factory=dict, description="Environment variables. Non-secret values only.")
     labels: dict[str, str] = Field(default_factory=dict, description="Extra container labels.")

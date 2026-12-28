@@ -20,7 +20,12 @@ def pool_spec(settings: Settings) -> SandboxSpec:
         if settings.sandbox_network == "allowlist"
         else NetworkPolicy()
     )
-    return SandboxSpec(image=settings.sandbox_image, network=network, ttl_seconds=DEFAULT_POOL_TTL_S)
+    return SandboxSpec(
+        image=settings.sandbox_image,
+        network=network,
+        disk_mb=settings.sandbox_disk_mb,
+        ttl_seconds=DEFAULT_POOL_TTL_S,
+    )
 
 
 def sandbox_provider_from_settings(settings: Settings, *, extra_hosts: dict[str, str] | None = None) -> SandboxProvider:

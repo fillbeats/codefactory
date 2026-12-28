@@ -55,22 +55,39 @@ class FakeContainer:
 class FakeHelper:
     """A helper container that already exited."""
 
-    def __init__(self, code: int) -> None:
+    def __init__(self, code: int, printed: bytes = b"iptables: not found") -> None:
         self.code = code
+        self.printed = printed
 
     def wait(self, timeout: float | None = None) -> dict[str, int]:
         return {"StatusCode": self.code}
 
-    def logs(self, tail: int = 0) -> bytes:
-        return b"iptables: not found"
+    def logs(self, tail: int = 0, stdout: bool = True, stderr: bool = True) -> bytes:
+        return self.printed
 
 
 class FakeApi:
     def __init__(self, containers: FakeContainers) -> None:
-        self.containers = containers
+        self._made = containers
+        self.sizes: dict[str, int] = {}  # SizeRw by container id
+
+    def containers(self, all: bool = False, size: bool = False, filters: Any = None) -> list[dict[str, Any]]:
+        assert all and size and filters["label"] == "codefactory.managed=true"
+        found = self._made.by_id.get(filters["id"])
+        if found is None or found.removed:
+            return []
+        volumes = found.run_kwargs.get("volumes") or {}
+        return [
+            {
+                "Id": found.id,
+                "Image": found.run_kwargs.get("image"),
+                "SizeRw": self.sizes.get(found.id, 0),
+                "Mounts": [{"Type": "volume", "Name": n, "Destination": v["bind"]} for n, v in volumes.items()],
+            }
+        ]
 
     def remove_container(self, name: str, force: bool = False) -> None:
-        self.containers.helpers.discard(name)
+        self._made.helpers.discard(name)
 
 
 class FakeContainers:
@@ -82,6 +99,8 @@ class FakeContainers:
         self.firewall_error: Exception | None = None
         self.helpers: set[str] = set()  # helper containers not removed yet
         self.firewall_exit = 0
+        self.measured: list[dict[str, Any]] = []
+        self.du_prints = b"4096\t/opt/cf-cache\n"
         self.next_status = "running"
         self.next_logs = b""
 
@@ -92,6 +111,10 @@ class FakeContainers:
             if self.firewall_error is not None:
                 raise self.firewall_error
             return FakeHelper(self.firewall_exit)
+        if kwargs.get("entrypoint") == ["du"]:  # measures a package cache (D-46)
+            self.measured.append(kwargs)
+            self.helpers.add(str(kwargs["name"]))
+            return FakeHelper(0, self.du_prints)
         if self.run_error is not None:
             raise self.run_error
         name = kwargs.get("name")
@@ -188,7 +211,15 @@ class FakeImages:
 class FakeVolume:
     def __init__(self, name: str, labels: dict[str, str]) -> None:
         self.name = name
-        self.attrs = {"Labels": labels}
+        self.attrs: dict[str, Any] = {"Labels": labels, "CreatedAt": "2026-07-12T10:00:00Z"}
+        self.in_use = False
+        self.volumes: dict[str, FakeVolume] | None = None
+
+    def remove(self) -> None:
+        if self.in_use:
+            raise api_error(409, "volume is in use")
+        assert self.volumes is not None
+        del self.volumes[self.name]
 
 
 class FakeVolumes:
@@ -201,8 +232,12 @@ class FakeVolumes:
         return self.by_name[name]
 
     def create(self, name: str, labels: dict[str, str] | None = None) -> FakeVolume:
-        self.by_name.setdefault(name, FakeVolume(name, dict(labels or {})))
+        self.by_name.setdefault(name, FakeVolume(name, dict(labels or {}))).volumes = self.by_name
         return self.by_name[name]
+
+    def list(self, filters: dict[str, str] | None = None) -> list[FakeVolume]:
+        key, value = (filters or {})["label"].split("=", 1)
+        return [v for v in self.by_name.values() if v.attrs["Labels"].get(key) == value]
 
 
 class FakeClient:

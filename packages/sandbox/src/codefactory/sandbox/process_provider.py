@@ -17,6 +17,7 @@ ends what the task started and deletes the folder.
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextlib
 import os
 import re
@@ -38,7 +39,7 @@ from pydantic import SecretStr
 
 from codefactory.contracts import SandboxHandle, SandboxSpec
 from codefactory.core import SandboxError, get_logger, redact_text
-from codefactory.sandbox.base import SandboxInfo
+from codefactory.sandbox.base import DiskUse, SandboxInfo
 from codefactory.sandbox.docker_provider import DEFAULT_ENV, PROBE_TIMEOUT_S, Probe, http_status, session_key_hash
 
 log = get_logger(__name__)
@@ -275,6 +276,17 @@ class ProcessSandboxProvider:
     async def live_url(self, sandbox_id: str) -> str | None:
         """None: a machine's app is not shared through Code Factory's live links (the user opens it on the machine)."""
         return None
+
+    async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
+        """None: not measured. The disk is the user's own, or their machine container's."""
+        return None
+
+    async def drop_cache(self, volume: str) -> bool:
+        """False: there are no cache volumes here."""
+        return False
+
+    async def drop_old_caches(self) -> builtins.list[str]:
+        return []
 
     async def close(self) -> None:
         """Destroy every sandbox this provider still has (the machine is shutting down)."""

@@ -2,6 +2,8 @@
 
 Each sweep:
 - destroys sandboxes past their expiry (found by labels, so sandboxes of crashed workers are found too);
+- stops live apps that wrote more to disk than a sandbox may (a running task's are watched by its runner, D-46);
+- removes package caches made too long ago, once an hour;
 - retries or fails jobs whose worker died (lease ran out);
 - cancels tasks that waited for approval longer than ``approval_ttl`` and drops their bundles;
 - deletes delivery bundles of tasks that are finished (for example cancelled while waiting for approval).
@@ -12,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from codefactory.contracts import ErrorInfo, TaskEventKind, TaskStatus
@@ -22,6 +24,8 @@ from codefactory.worker.events import TaskEvents
 from codefactory.worker.ports import Deliverer, SandboxSweeper
 
 log = get_logger(__name__)
+
+CACHES_CHECK_EVERY = timedelta(hours=1)
 
 
 @dataclass(slots=True)
@@ -47,6 +51,7 @@ class Reaper:
         clock: Clock | None = None,
         artifacts_root: Path | None = None,
         bundle_name: str = "delivery.bundle",
+        disk_limit_mb: int = 20480,
     ) -> None:
         self._store = store
         self._sandboxes = sandboxes
@@ -56,6 +61,8 @@ class Reaper:
         self._clock = clock or SystemClock()
         self._artifacts_root = artifacts_root
         self._bundle_name = bundle_name
+        self._disk_limit = disk_limit_mb * 1024 * 1024
+        self._caches_checked: datetime | None = None
 
     async def run_forever(self, stop: asyncio.Event, *, interval_s: float = 60.0) -> None:
         while not stop.is_set():
@@ -75,6 +82,7 @@ class Reaper:
             self._orphaned_jobs,
             self._stale_approvals,
             self._finished_bundles,
+            self._old_caches,
         )
         for step in steps:
             try:
@@ -105,7 +113,10 @@ class Reaper:
         now = self._clock.now()
         for record in await self._store.list_live_tasks():
             live = record.live
-            if live is None or (live.active(now) and record.status is not TaskStatus.cancelled):
+            if live is None:
+                continue
+            wanted = live.active(now) and record.status is not TaskStatus.cancelled
+            if wanted and not await self._over_disk_limit(live.app.sandbox_id):
                 continue
             if self._sandboxes is not None:
                 try:
@@ -114,6 +125,30 @@ class Reaper:
                     log.warning("live_destroy_failed", sandbox_id=live.app.sandbox_id[:12], error=type(error).__name__)
             await self._store.set_live(record.id, live.model_copy(update={"stopped_at": now}))
             report.live_stopped.append(record.id)
+
+    async def _over_disk_limit(self, sandbox_id: str) -> bool:
+        if self._sandboxes is None:
+            return False
+        try:
+            used = await self._sandboxes.disk_used(sandbox_id)
+        except Exception as error:
+            log.warning("disk_use_unknown", sandbox_id=sandbox_id[:12], error=type(error).__name__)
+            return False
+        if used is None or used.total <= self._disk_limit:
+            return False
+        log.warning("live_disk_limit", sandbox_id=sandbox_id[:12], written_mb=used.total // (1024 * 1024))
+        return True
+
+    async def _old_caches(self, report: SweepReport) -> None:
+        now = self._clock.now()
+        if self._sandboxes is None or (
+            self._caches_checked is not None and now - self._caches_checked < CACHES_CHECK_EVERY
+        ):
+            return
+        self._caches_checked = now
+        dropped = await self._sandboxes.drop_old_caches()
+        if dropped:
+            log.info("package_caches_dropped", count=len(dropped))
 
     async def _sandboxes_past_expiry(self, report: SweepReport) -> None:
         if self._sandboxes is None:

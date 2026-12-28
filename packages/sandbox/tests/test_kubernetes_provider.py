@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,7 @@ from codefactory.core import SandboxError, Settings
 from codefactory.core.testing import FakeClock
 from codefactory.sandbox import LABEL_EXPIRES_AT, LABEL_MANAGED, LABEL_OWNER, LABEL_TASK_ID, SandboxProvider
 from codefactory.sandbox.docker_provider import session_key_hash
+from codefactory.sandbox.firewall import BLOCKED_V4
 from codefactory.sandbox.kubernetes import (
     ANNOTATION_LABELS,
     LABEL_SANDBOX,
@@ -165,8 +167,8 @@ async def test_pod_is_hardened() -> None:
         "seccompProfile": {"type": "RuntimeDefault"},
     }
     assert container["resources"] == {
-        "limits": {"cpu": "1500m", "memory": "2048Mi", "ephemeral-storage": "20Gi"},
-        "requests": {"cpu": "750m", "memory": "2048Mi", "ephemeral-storage": "20Gi"},
+        "limits": {"cpu": "1500m", "memory": "2048Mi", "ephemeral-storage": "20480Mi"},
+        "requests": {"cpu": "750m", "memory": "2048Mi", "ephemeral-storage": "20480Mi"},
     }
     assert container["ports"] == [{"name": "http", "containerPort": 8000, "protocol": "TCP"}]
     assert container["readinessProbe"]["httpGet"] == {"path": "/ready", "port": 8000}
@@ -278,6 +280,29 @@ async def test_open_network_policy_blocks_private_ranges_and_allows_only_workers
     assert pod is not None
     names = {item["name"] for item in pod["spec"]["containers"][0]["env"]}
     assert "HTTPS_PROXY" not in names
+
+
+async def test_open_network_policy_blocks_what_a_docker_sandbox_cannot_reach_and_the_operators_own() -> None:
+    provider, kube, _ = make()
+    network = {"mode": "open", "block": ["203.0.113.7", "198.51.100.0/24", "2001:db8::/32", "10.0.0.0/8"]}
+    await provider.create(spec(network=network), owner="alice", task_id="task-1")
+    policy = kube.requests_of("POST", "networkpolicies")[0].body
+    assert policy is not None
+    v4, v6 = (peer["ipBlock"]["except"] for peer in policy["spec"]["egress"][2]["to"])
+    assert v4 == [*BLOCKED_V4, "203.0.113.7/32", "198.51.100.0/24"]
+    assert "192.0.0.0/24" in v4 and "168.63.129.16/32" in v4, "Oracle's and Azure's metadata services"
+    assert "64:ff9b::/96" in v6 and "2001:db8::/32" in v6
+    assert not any(net.startswith("::ffff") for net in v6), "Kubernetes refuses IPv4 addresses written as IPv6"
+    for cidr, nets in (("0.0.0.0/0", v4), ("::/0", v6)):  # the API refuses an except outside its cidr
+        assert all(ipaddress.ip_network(n).version == ipaddress.ip_network(cidr).version for n in nets)
+
+
+async def test_a_block_that_is_no_address_stops_the_sandbox() -> None:
+    provider, kube, _ = make()
+    with pytest.raises(SandboxError) as caught:
+        await provider.create(spec(network={"mode": "open", "block": ["my-server"]}), owner="a", task_id="t")
+    assert caught.value.code == "sandbox_block_invalid"
+    assert kube.requests_of("POST", "pods") == []
 
 
 async def test_allowlist_policy_allows_only_dns_model_proxy_and_egress_proxy() -> None:

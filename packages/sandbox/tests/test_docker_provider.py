@@ -23,6 +23,7 @@ from codefactory.sandbox import (
     SANDBOX_NETWORK,
     DockerSandboxProvider,
 )
+from codefactory.sandbox.base import DiskUse
 from codefactory.sandbox.docker_provider import build_run_kwargs, info_from_attrs, session_key_hash
 
 from .fake_docker import FakeClient, FakeContainer, api_error
@@ -81,6 +82,9 @@ async def test_create_hardens_the_container_and_returns_a_handle() -> None:
     assert kwargs["ports"] == {"8000/tcp": ("127.0.0.1", 0), "9000/tcp": ("127.0.0.1", 0)}
     assert kwargs["ulimits"][0]["Name"] == "nofile"
     assert kwargs["ulimits"][0]["Soft"] == kwargs["ulimits"][0]["Hard"] == 65536
+    # No single file over the disk limit, and what it prints is kept by Docker only up to 20 MB (D-46).
+    assert kwargs["ulimits"][1] == {"Name": "fsize", "Soft": 20480 * 1024**2, "Hard": 20480 * 1024**2}
+    assert kwargs["log_config"] == {"Type": "local", "Config": {"max-size": "10m", "max-file": "2"}}
 
     assert handle.provider == "docker"
     assert handle.url == "http://127.0.0.1:49999"
@@ -495,3 +499,75 @@ async def test_an_image_without_the_cache_folder_gets_no_cache() -> None:
     assert "volumes" not in kwargs
     assert not any(k in kwargs["environment"] for k in ("npm_config_cache", "PIP_CACHE_DIR", "YARN_CACHE_FOLDER"))
     assert client.volumes.by_name == {}
+
+
+# ------------------------------------------------------------------------------------------------- disk use (D-46)
+
+CACHE = "cf-cache-0123456789abcdef"
+
+
+async def with_cache() -> tuple[DockerSandboxProvider, FakeClient, FakeClock, str]:
+    provider, client, clock = make()
+    client.images.labels["codefactory-sandbox:local"] = {"codefactory.package_cache": "1"}
+    handle = await provider.create(spec(cache_volume=CACHE), owner="w1", task_id="t1")
+    return provider, client, clock, handle.id
+
+
+async def test_disk_use_counts_the_sandboxs_own_files_and_its_package_cache() -> None:
+    provider, client, _, box = await with_cache()
+    client.api.sizes[box] = 1000
+    client.containers.du_prints = b"5000\t/opt/cf-cache\n"
+    assert await provider.disk_used(box) == DiskUse(1000, cache=5000)
+    assert await provider.disk_used(box, with_cache=False) == DiskUse(1000)
+    assert len(client.containers.measured) == 1, "the cache is measured only when asked for"
+    helper = client.containers.measured[0]
+    assert helper["volumes"] == {CACHE: {"bind": "/opt/cf-cache", "mode": "ro"}}
+    assert helper["network_mode"] == "none" and helper["read_only"] is True
+    assert helper["cap_drop"] == ["ALL"] and helper["cap_add"] == ["DAC_READ_SEARCH"]
+    assert client.containers.helpers == set(), "it is removed"
+
+
+async def test_disk_use_of_a_sandbox_without_a_cache_or_gone() -> None:
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="w1", task_id="t1")
+    client.api.sizes[handle.id] = 7
+    assert await provider.disk_used(handle.id) == DiskUse(7)
+    await provider.destroy(handle.id)
+    assert await provider.disk_used(handle.id) is None
+
+
+async def test_a_cache_that_cannot_be_measured_is_an_error_not_zero() -> None:
+    provider, client, _, box = await with_cache()
+    client.containers.du_prints = b""
+    with pytest.raises(SandboxError) as caught:
+        await provider.disk_used(box)
+    assert caught.value.code == "sandbox_disk_unknown"
+    assert client.containers.helpers == set()
+
+
+async def test_dropping_a_cache_spares_one_in_use_and_volumes_of_others() -> None:
+    provider, client, _, _ = await with_cache()
+    client.volumes.get(CACHE).in_use = True
+    assert await provider.drop_cache(CACHE) is False
+    client.volumes.get(CACHE).in_use = False
+    client.volumes.create("postgres-data", labels={"com.docker.compose.project": "shop"})
+    assert await provider.drop_cache("postgres-data") is False
+    assert await provider.drop_cache("no-such-volume") is False
+    assert await provider.drop_cache(CACHE) is True
+    assert list(client.volumes.by_name) == ["postgres-data"]
+
+
+async def test_old_caches_are_dropped_young_and_used_ones_stay() -> None:
+    provider, client, _ = make()
+    labels = {"codefactory.managed": "true", "codefactory.component": "package-cache"}
+    for name, created, used in (
+        ("cf-cache-old", "2026-11-01T10:00:00Z", False),
+        ("cf-cache-old-in-use", "2026-11-01T10:00:00Z", True),
+        ("cf-cache-young", "2026-12-01T10:00:00+05:30", False),
+        ("cf-cache-odd", "yesterday", False),
+    ):
+        volume = client.volumes.create(name, labels=labels)
+        volume.attrs["CreatedAt"], volume.in_use = created, used
+    client.volumes.create("other-old", labels={}).attrs["CreatedAt"] = "2020-01-01T00:00:00Z"
+    assert await provider.drop_old_caches() == ["cf-cache-old"]
+    assert sorted(client.volumes.by_name) == ["cf-cache-odd", "cf-cache-old-in-use", "cf-cache-young", "other-old"]

@@ -55,6 +55,13 @@ The worker's constraints follow from the Docker driver:
 - **The model proxy** (when `CF_MODEL_PROXY=true`) listens on the host's 8790. Sandboxes reach it at
   `CF_MODEL_PROXY_URL` (default `http://host.docker.internal:8790`). Linux needs the sandbox to get a
   `host.docker.internal:host-gateway` entry (`DockerSandboxProvider(extra_hosts=...)`).
+- **Give Docker's data its own disk** (`/var/lib/docker` on a separate volume). A sandbox may write
+  `CF_SANDBOX_DISK_MB` (20 GB, D-46), but that is measured every 15 seconds: until then a hostile command can use more.
+  On its own disk that hurts only other sandboxes, not Postgres, the artifacts or the host. Plan at least
+  `CF_WORKER_SLOTS` plus the live apps, times that limit.
+- **List the host's public addresses in `CF_SANDBOX_BLOCK`** (`["203.0.113.7"]`) when the host is behind NAT or the
+  worker cannot see them: a sandbox reaches a public address of its own host from inside, past your provider's
+  firewall. The addresses of your other servers can go there too.
 - **The allowlist mode** needs the egress proxy (`--profile allowlist`, built from `sandbox-image/egress-proxy/`) and
   the internal network `codefactory-sandboxes`. See WS-P's notes for the worker-side constraints.
 
@@ -113,7 +120,7 @@ all named `cf-<task>-<random>` in `CF_K8S_NAMESPACE`:
 2. a **Secret** with `SESSION_API_KEY`;
 3. the **Pod**: UID 10001, `runAsNonRoot`, `allowPrivilegeEscalation: false`, all capabilities dropped, seccomp
    `RuntimeDefault`, no service-account token, no service links, no volumes, CPU and memory limits from the task's
-   `SandboxSpec` (memory request = limit; CPU request = half the limit), 20 GiB ephemeral storage, optional
+   `SandboxSpec` (memory request = limit; CPU request = half the limit), `CF_SANDBOX_DISK_MB` (20 GiB) of ephemeral storage, optional
    `runtimeClassName`, and `activeDeadlineSeconds` = TTL + 10 minutes as a backstop for the reaper;
 4. a ClusterIP **Service**. The runner reaches the agent-server at `http://<name>.<namespace>.svc:8000`, so the worker
    must run inside the cluster.

@@ -114,5 +114,6 @@ async def build_worker(
             max_run_attempts=config.max_run_attempts,
             max_deliver_attempts=config.max_deliver_attempts,
             artifacts_root=settings.artifacts_dir,
+            disk_limit_mb=settings.sandbox_disk_mb,
         )
         yield WorkerRuntime(store=store, worker=worker, reaper=reaper)

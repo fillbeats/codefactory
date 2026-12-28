@@ -29,7 +29,9 @@ ROOT = Path(__file__).resolve().parents[3]
 FIXTURE = ROOT / "evals" / "fixtures" / "python-cli"
 
 
-async def run_basic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checks: list[str]) -> RunResult:
+async def run_basic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checks: list[str], *, disk_mb: int = 20480
+) -> RunResult:
     """The scripted task (adds HELLO.md) in a real sandbox, with ``checks``. No sandbox may be left."""
     repo = tmp_path / "repo"
     repo.parent.mkdir(parents=True, exist_ok=True)
@@ -40,7 +42,7 @@ async def run_basic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checks: lis
     try:
         monkeypatch.setenv("CF_MOCK_MODEL_URL", f"http://host.docker.internal:{port}")
         monkeypatch.setenv("CF_MOCK_MODEL_KEY", "mock-key")
-        settings = Settings(artifacts_dir=tmp_path / "runs", profiles_dir=ROOT / "profiles")
+        settings = Settings(artifacts_dir=tmp_path / "runs", profiles_dir=ROOT / "profiles", sandbox_disk_mb=disk_mb)
         runner = build_task_runner(
             settings, console=False, sandboxes=provider, repo_sources=repo_source_for, owner=owner
         )
@@ -100,3 +102,17 @@ async def test_a_check_that_kills_its_sandbox_ends_the_run_with_a_clear_result(
     assert [(c.passed, c.output_tail) for c in result.checks] == [
         (False, "The sandbox stopped answering while the command ran.")
     ]
+
+
+async def test_a_check_that_fills_the_disk_is_stopped_and_the_disk_is_free_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D-46. One file over the limit fails at once (exit code 0 of the first command says so); many smaller ones are
+    found by measuring."""
+    fill = "for n in 1 2 3; do fallocate -l 400M /tmp/fill$n; done; sleep 120"
+    started = time.monotonic()
+    result = await run_basic(tmp_path, monkeypatch, ["! fallocate -l 1100M /tmp/one", fill], disk_mb=1024)
+    assert time.monotonic() - started < 75, "stopped long before the check would have ended"
+    assert result.checks[0].passed
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "sandbox_disk_limit", result.error

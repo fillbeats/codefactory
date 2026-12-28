@@ -162,8 +162,8 @@ class Settings(BaseSettings):
     sandbox_private_network: Literal["blocked", "open"] = Field(
         default="blocked",
         description="Whether sandboxes may reach private addresses: this host, its network, a cloud's metadata service "
-        "(D-45). blocked: only the model endpoint and sandbox_private_allow. Docker sandboxes in open network mode; "
-        "Kubernetes uses NetworkPolicies.",
+        "(D-45). blocked: only the model endpoint and sandbox_private_allow. Docker sandboxes in open network mode; on "
+        "Kubernetes they are always blocked, by a NetworkPolicy.",
     )
     sandbox_private_allow: list[str] = Field(
         default_factory=lambda: [],
@@ -173,6 +173,12 @@ class Settings(BaseSettings):
         default_factory=lambda: [],
         description="Further addresses or networks sandboxes may not reach: public addresses of your own servers, for "
         "example. The Docker host's own addresses are blocked by themselves when the worker can see them.",
+    )
+    sandbox_disk_mb: int = Field(
+        default=20480,
+        ge=1024,
+        description="Disk one sandbox may write, in MiB, with its package cache (D-46). One over it is removed and its "
+        "task fails; without a limit one task could fill the disk every task, and Docker itself, needs.",
     )
     network_allowlist: list[str] = Field(
         default_factory=lambda: [

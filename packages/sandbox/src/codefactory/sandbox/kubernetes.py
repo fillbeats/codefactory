@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import builtins
 import contextlib
 import dataclasses
 import hashlib
+import ipaddress
 import json
 import re
 import secrets
@@ -50,9 +52,11 @@ from codefactory.sandbox.base import (
     LABEL_MANAGED,
     LABEL_OWNER,
     LABEL_TASK_ID,
+    DiskUse,
     SandboxInfo,
 )
 from codefactory.sandbox.docker_provider import DEFAULT_ENV, build_labels, session_key_hash
+from codefactory.sandbox.firewall import BLOCKED_V4, BLOCKED_V6, check_blocks
 from codefactory.sandbox.kubernetes_config import KubeConfig, load_kube_config
 
 log = get_logger(__name__)
@@ -81,14 +85,9 @@ PROBE_TIMEOUT_S = 2.0
 TTL_GRACE_S = 600
 """``activeDeadlineSeconds`` = TTL + this: the reaper normally acts first; Kubernetes kills the Pod if it does not."""
 
-DEFAULT_BLOCKED_CIDRS: tuple[str, ...] = (
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "100.64.0.0/10",
-    "169.254.0.0/16",  # link-local, incl. the cloud metadata endpoint
-)
-DEFAULT_BLOCKED_CIDRS_V6: tuple[str, ...] = ("fc00::/7", "fe80::/10")
+# The same networks a Docker sandbox cannot reach (D-45). NetworkPolicies take no IPv4 addresses written as IPv6.
+DEFAULT_BLOCKED_CIDRS: tuple[str, ...] = BLOCKED_V4
+DEFAULT_BLOCKED_CIDRS_V6: tuple[str, ...] = tuple(net for net in BLOCKED_V6 if not net.startswith("::ffff:"))
 
 IMAGE_PULL_FAILURES = frozenset({"ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull"})
 FATAL_WAITING = frozenset(
@@ -205,7 +204,6 @@ class KubernetesOptions:
     run_as_user: int = SANDBOX_UID
     cpu_request_ratio: float = 0.5
     """CPU request = limit × this (agents mostly wait on the model). Memory request always equals the limit."""
-    ephemeral_storage: str | None = "20Gi"
     image_pull_policy: Literal["Always", "IfNotPresent", "Never"] = "IfNotPresent"
     image_pull_secrets: tuple[str, ...] = ()
     node_selector: Mapping[str, str] = field(default_factory=dict[str, str])
@@ -265,11 +263,15 @@ def build_network_policy(
         proxy = options.egress_proxy
         egress.append({"to": [proxy.pods.peer()], "ports": [{"protocol": tcp, "port": proxy.port}]})
     else:
+        # The operator's own blocks (CF_SANDBOX_BLOCK) too: the public addresses of their other servers, say.
+        blocks = [ipaddress.ip_network(block) for block in check_blocks(policy.block)]
+        v4 = [*options.open_egress_except, *(str(b) for b in blocks if b.version == 4)]
+        v6 = [*options.open_egress_except_v6, *(str(b) for b in blocks if b.version == 6)]
         egress.append(
             {
                 "to": [
-                    {"ipBlock": {"cidr": "0.0.0.0/0", "except": list(options.open_egress_except)}},
-                    {"ipBlock": {"cidr": "::/0", "except": list(options.open_egress_except_v6)}},
+                    {"ipBlock": {"cidr": "0.0.0.0/0", "except": list(dict.fromkeys(v4))}},
+                    {"ipBlock": {"cidr": "::/0", "except": list(dict.fromkeys(v6))}},
                 ]
             }
         )
@@ -309,11 +311,9 @@ def build_pod(
     cpu_limit = max(1, round(spec.cpus * 1000))
     cpu_request = max(1, round(cpu_limit * options.cpu_request_ratio))
     memory = f"{spec.memory_mb}Mi"
-    limits: dict[str, str] = {"cpu": f"{cpu_limit}m", "memory": memory}
-    requests: dict[str, str] = {"cpu": f"{cpu_request}m", "memory": memory}
-    if options.ephemeral_storage:
-        limits["ephemeral-storage"] = options.ephemeral_storage
-        requests["ephemeral-storage"] = options.ephemeral_storage
+    disk = f"{spec.disk_mb}Mi"  # the kubelet evicts a pod over it
+    limits: dict[str, str] = {"cpu": f"{cpu_limit}m", "memory": memory, "ephemeral-storage": disk}
+    requests: dict[str, str] = {"cpu": f"{cpu_request}m", "memory": memory, "ephemeral-storage": disk}
 
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
@@ -781,6 +781,17 @@ class KubernetesSandboxProvider:
         """Not yet on Kubernetes: the sandbox's Service and NetworkPolicy expose only the agent-server's port. Live
         apps there need the live port added to both, and the live gateway admitted by the policy."""
         return None
+
+    async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
+        """None: the kubelet evicts a pod over its ephemeral-storage limit (``SandboxSpec.disk_mb``)."""
+        return None
+
+    async def drop_cache(self, volume: str) -> bool:
+        """False: sandboxes have no package cache on Kubernetes."""
+        return False
+
+    async def drop_old_caches(self) -> builtins.list[str]:
+        return []
 
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
         pod = await self._get_managed_pod(sandbox_id, doing="read the sandbox pod", code="sandbox_logs_failed")

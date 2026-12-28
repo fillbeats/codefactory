@@ -16,13 +16,15 @@ from codefactory.agent import ANSWER_WRAP_UP, CHANGE_WRAP_UP, AgentEvent, AgentW
 from codefactory.agent.testing import LocalAgentWorkspace, Script
 from codefactory.contracts import (
     ErrorInfo,
+    GitHubRepoSource,
     LimitOverrides,
     LocalRepoSource,
     TaskEventKind,
     TaskSpec,
     TaskStatus,
 )
-from codefactory.core import AgentError, Settings, new_id
+from codefactory.core import AgentError, SandboxError, Settings, new_id
+from codefactory.sandbox.base import DiskUse
 
 from .fakes import RecordingSink, make_rig
 
@@ -730,3 +732,55 @@ async def test_what_an_agent_may_report_has_a_limit_and_the_run_goes_on(
     seqs = [e.seq for e in rig.sink.events]
     assert seqs == list(range(1, len(seqs) + 1))
     assert 0 < len(rig.sink.raws) < 10
+
+
+# ------------------------------------------------------------------------------------------------- disk limit (D-46)
+
+GB = 1024**3
+
+
+async def test_a_sandbox_over_its_disk_limit_is_removed_and_the_task_says_why(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello, hang=True), disk_check_s=0.05)
+    rig.sandboxes.disk = [DiskUse(1 * GB), SandboxError("docker_error", "busy"), DiskUse(20 * GB), DiskUse(21 * GB)]
+    result = await asyncio.wait_for(rig.runner.run(spec(checks=["true"])), 10)
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "sandbox_disk_limit"
+    assert "more than 20 GB" in result.error.message
+    assert result.diff_stats is None and result.checks == [], "the sandbox is gone: nothing was read from it"
+    assert rig.sandboxes.alive == set()
+    assert "disk_limit" in [e.data.get("stage") for e in rig.sink.events]
+
+
+async def test_the_package_cache_counts_between_the_times_it_is_measured(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello, hang=True), disk_check_s=0.05)
+    rig.sandboxes.disk = [DiskUse(1 * GB, cache=15 * GB), DiskUse(6 * GB)]
+    result = await asyncio.wait_for(rig.runner.run(spec()), 10)
+    assert result.error is not None and result.error.code == "sandbox_disk_limit"
+
+
+async def test_a_check_over_the_disk_limit_fails_for_that_reason(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), disk_check_s=0.2)
+    rig.sandboxes.disk = [DiskUse(30 * GB)]
+    result = await asyncio.wait_for(rig.runner.run(spec(checks=["sleep 1; exit 1"])), 15)
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "sandbox_disk_limit"
+
+
+async def test_normal_disk_use_changes_nothing_and_the_watch_ends_with_the_run(tmp_path: Path) -> None:
+    before = asyncio.all_tasks()
+    rig = make_rig(tmp_path, Script(act=write_hello), disk_check_s=0.01)
+    rig.sandboxes.disk = [DiskUse(2 * GB, cache=1 * GB)]
+    result = await rig.runner.run(spec(checks=["sleep 0.2"]))
+    assert result.status is TaskStatus.succeeded
+    assert asyncio.all_tasks() == before
+    assert rig.sandboxes.dropped_caches == []
+
+
+async def test_a_package_cache_that_grew_too_big_is_dropped_after_the_run(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), disk_check_s=0.01)
+    rig.sandboxes.disk = [DiskUse(1 * GB, cache=11 * GB)]
+    repo = GitHubRepoSource(repository="acme/app", user_id="u1", connection_id="c1")
+    result = await rig.runner.run(spec(repo=repo, checks=["sleep 0.2"]))
+    assert result.status is TaskStatus.succeeded
+    assert rig.sandboxes.dropped_caches == [rig.sandboxes.specs[0].cache_volume]
+    assert rig.sandboxes.dropped_caches[0] is not None

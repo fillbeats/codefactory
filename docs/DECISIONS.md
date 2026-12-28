@@ -948,3 +948,44 @@ open the user's network by naming an address in it.
 **Allow-list mode follows the same rule** (2026-12-29). An entry means ports 80 and 443 of a public address; `host:port`
 allows that port, on a private address too. Before, listing the model proxy's host opened every service on it. The
 egress proxy connects to the address it checked, so a name cannot be pointed inside in between.
+
+**Kubernetes refuses the same networks** (2026-12-29): the NetworkPolicy now takes its list from the same place, with
+`CF_SANDBOX_BLOCK` added; before, it left out the metadata services of Oracle and Azure and ignored that setting.
+
+## D-46. What a sandbox can take from its host has a limit (2026-12-29)
+
+**What was found.** The worker trusted a sandbox to be small. Everything in it runs as the agent's user, so a hostile
+repository, or one careless command, decided how much the worker read and how much of the host's disk was left. Measured:
+200 MB of command output took 337 MB of the worker's memory; a sandbox saw, and could fill, the whole disk that every
+other sandbox and Docker itself (and, on one host, Postgres) live on; nothing capped the container's log either, which
+the agent's user can write to.
+
+**Decision.** Each has a limit far above what real tasks use (at most 250 records, 3 MB of them, 201 events), and past
+it the run goes on without the rest, or ends with a reason of its own:
+
+| What | Limit | Past it |
+|---|---|---|
+| Output of one command | the first 6 MB and the last 1 MB are kept | cut in the middle; the exit code is still the true one |
+| One answer of the agent-server | 64 MB, 300 s, not compressed | the command or file fails |
+| One file read from the sandbox | 100 MB | refused |
+| The list of changed files | one command's output | `change_too_large` |
+| Events of one run | 20,000, each 32 KB of data; 100 MB of raw records | not stored; the agent is stopped (`event_flood`) |
+| Disk, with the package cache | `CF_SANDBOX_DISK_MB`, 20 GB | the sandbox is removed, the task fails: `sandbox_disk_limit` |
+| The sandbox's own log | 20 MB | the oldest lines go |
+
+**How the disk limit works.** No single file can be over it (`ulimit`, at once). The rest is measured every 15 s while
+a task runs, and at every sweep of the reaper while its live app stays up: Docker reports what a container has written
+(about 40 ms). The package cache is a volume, which Docker does not count, so a helper container reads its size (0.2 to
+1 s, every minute): a process in the sandbox could be stopped or misled by what runs there. On Kubernetes the kubelet
+does this (`ephemeral-storage`). A quota in the filesystem would be exact, but Docker has one only on XFS with project
+quotas. So a task can be over the limit for up to 15 s: give Docker's data a disk of its own in production
+(`deploy/README.md`).
+
+**Package caches** are removed after a run that left one over half the limit, and 30 days after they were made. There
+is one per user and repository, and nothing removed them before.
+
+**Not limited:** a task running directly on a user's machine (`codefactory up` without Docker), where the agent is the
+user. Its events and answers have the same limits.
+
+Tests: unit tests of every limit; with a real sandbox, a check that prints 150 MB (exit code kept, no memory growth), one
+that kills everything in its sandbox, one that fills the disk, and a cache whose folders were closed to everyone.

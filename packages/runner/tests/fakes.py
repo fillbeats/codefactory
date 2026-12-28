@@ -22,6 +22,7 @@ from codefactory.runner import (
     RepoBaseline,
     TaskRunner,
 )
+from codefactory.sandbox.base import DiskUse
 
 
 @dataclass
@@ -33,6 +34,9 @@ class FakeSandboxProvider:
     fail_create: bool = False
     hang_ready: bool = False
     fail_destroy: bool = False
+    disk: list[DiskUse | Exception | None] = field(default_factory=lambda: [])
+    """What ``disk_used`` answers, one after the other; the last one again and again. Empty: nothing written."""
+    dropped_caches: list[str] = field(default_factory=lambda: [])
 
     @property
     def alive(self) -> set[str]:
@@ -68,6 +72,16 @@ class FakeSandboxProvider:
 
     async def live_url(self, sandbox_id: str) -> str | None:
         return "http://127.0.0.1:59000" if sandbox_id in self.alive else None
+
+    async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
+        answer = self.disk.pop(0) if len(self.disk) > 1 else (self.disk[0] if self.disk else DiskUse(0))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def drop_cache(self, volume: str) -> bool:
+        self.dropped_caches.append(volume)
+        return True
 
 
 class FakeRepoSource:
@@ -171,6 +185,7 @@ def make_rig(
     settings: Settings | None = None,
     keep_live: bool = False,
     base_branch: str | None = None,
+    disk_check_s: float = 60.0,
 ) -> Rig:
     profiles = tmp_path / "profiles"
     profiles.mkdir(exist_ok=True)
@@ -198,6 +213,7 @@ def make_rig(
         artifacts=artifacts,
         settings=settings or Settings(),
         keep_live=keep_live,
+        disk_check_s=disk_check_s,
     )
     return Rig(
         runner=runner,

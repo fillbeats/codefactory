@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import itertools
 import json
 import urllib.error
@@ -28,6 +29,7 @@ from codefactory.sandbox.base import (
     LABEL_MANAGED,
     LABEL_OWNER,
     LABEL_TASK_ID,
+    DiskUse,
     SandboxInfo,
 )
 
@@ -49,6 +51,9 @@ class FakeSandboxProvider:
     fail_ready: CodeFactoryError | None = None
     ready_delay_s: float = 0.0
     log_text: str = "fake agent-server log\n"
+    disk: dict[str, DiskUse] = field(default_factory=dict[str, DiskUse])
+    """What ``disk_used`` answers, by sandbox id."""
+    dropped_caches: list[str] = field(default_factory=list[str])
     version: str = "fake-docker"
     images: dict[str, dict[str, str]] = field(default_factory=dict)
     name: str = "fake"
@@ -126,6 +131,16 @@ class FakeSandboxProvider:
 
     async def live_url(self, sandbox_id: str) -> str | None:
         return f"http://127.0.0.1:59{len(sandbox_id) % 100:03d}" if sandbox_id in self.sandboxes else None
+
+    async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
+        return self.disk.get(sandbox_id) if sandbox_id in self.sandboxes else None
+
+    async def drop_cache(self, volume: str) -> bool:
+        self.dropped_caches.append(volume)
+        return True
+
+    async def drop_old_caches(self) -> builtins.list[str]:
+        return []
 
     async def docker_version(self) -> str:
         return self.version
