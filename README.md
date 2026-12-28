@@ -130,8 +130,8 @@ Each task runs in a sandbox container on the machine (`--mode docker`, the defau
 it in a folder of its own (`--mode host`, asks first). In Docker:
 
 ```bash
-docker run -it --rm -v codefactory:/home/openhands/.codefactory <machine image> login
-docker run -d --restart unless-stopped -v codefactory:/home/openhands/.codefactory <machine image> up
+docker run -it --rm -v codefactory:/var/lib/codefactory <machine image> login
+docker run -d --restart unless-stopped -v codefactory:/var/lib/codefactory <machine image> up
 ```
 
 In Superfill a task goes to a machine when the user says so (`machine: "laptop"`) or chose it under "Run tasks on" on

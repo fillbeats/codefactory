@@ -94,9 +94,9 @@ installer serves and the machine image:
 ```bash
 deploy/build_machine_dist.sh dist/machine
 docker build -f deploy/machine.Dockerfile --build-arg SANDBOX_IMAGE=codefactory-sandbox:local -t codefactory-machine:local .
-docker run -it --rm --add-host=host.docker.internal:host-gateway -v codefactory:/home/openhands/.codefactory \
+docker run -it --rm --add-host=host.docker.internal:host-gateway -v codefactory:/var/lib/codefactory \
   codefactory-machine:local login --server http://host.docker.internal:3000     # approve at localhost:3000/cli/activate
-docker run -d --add-host=host.docker.internal:host-gateway -v codefactory:/home/openhands/.codefactory \
+docker run -d --add-host=host.docker.internal:host-gateway -v codefactory:/var/lib/codefactory \
   codefactory-machine:local up
 ```
 

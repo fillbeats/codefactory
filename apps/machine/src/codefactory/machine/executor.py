@@ -10,14 +10,15 @@ running task is stopped and its sandbox removed; Code Factory puts the task back
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from codefactory.agent import AgentEngine
-from codefactory.contracts import PREVIEWS_ARTIFACT_DIR, RunResult
-from codefactory.contracts.machines import Finished, MachineMode, RunJob
+from codefactory.contracts import PREVIEWS_ARTIFACT_DIR, ErrorInfo, RunMetrics, RunResult, TaskStatus
+from codefactory.contracts.machines import TASK_ID_PATTERN, Finished, MachineMode, RunJob
 from codefactory.core import Settings, get_logger, log_context
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.remote import (
@@ -42,6 +43,7 @@ from codefactory.runner import (
 log = get_logger(__name__)
 
 DIFF_ARTIFACT = "diff.patch"
+TASK_ID = re.compile(TASK_ID_PATTERN)
 CHECK_LOGS_DIR = "checks"
 
 
@@ -65,6 +67,7 @@ class MachineExecutor:
         machine_name: str,
         console: bool = False,
         keep_runs: bool = False,
+        share_cli_logins: bool = False,
         repo_sources: Callable[[GatewayConnection, str], RepoSourceFactory] | None = None,
     ) -> None:
         """``repo_sources`` (tests): where a task's repository comes from, instead of a GitHub clone with a token
@@ -79,6 +82,7 @@ class MachineExecutor:
         self._console = console
         self._keep_runs = keep_runs
         self._repo_sources = repo_sources
+        self._share_cli_logins = share_cli_logins
         self._running: dict[str, _Running] = {}
         self._connection: GatewayConnection | None = None
         self.finished: asyncio.Queue[RunResult] = asyncio.Queue()
@@ -114,6 +118,8 @@ class MachineExecutor:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run(self, job: RunJob, cancel: asyncio.Event) -> None:
+        """Run the task and always report: a result Code Factory can store, whatever went wrong here (a crash, an
+        upload refused). Only a lost connection goes unreported; Code Factory then puts the task back in the queue."""
         connection = self._connection
         if connection is None:
             return
@@ -121,24 +127,37 @@ class MachineExecutor:
             log.info("task_started", profile=job.profile.name, mode=self._mode)
             watcher = asyncio.create_task(_cancel_when_closed(connection, cancel))
             try:
-                result = await self._runner(connection, job).run(
-                    job.spec, cancel=cancel, first_seq=job.first_seq, check_env=job.check_env
-                )
+                refusal = refuse(job, share_cli_logins=self._share_cli_logins)
+                if refusal is not None:
+                    result = failed_result(job.task_id, refusal, self._artifacts.location(job.task_id))
+                else:
+                    try:
+                        result = await self._runner(connection, job).run(
+                            job.spec, cancel=cancel, first_seq=job.first_seq, check_env=job.check_env
+                        )
+                    except Exception:
+                        log.exception("task_crashed_on_machine")
+                        result = failed_result(
+                            job.task_id,
+                            ErrorInfo(code="machine_error", message="The machine hit an error running the task."),
+                            self._artifacts.location(job.task_id),
+                        )
                 if connection.closed.is_set():
                     log.info("task_stopped_connection_lost")
                     return
-                await self._upload(connection, job.task_id, result)
+                try:
+                    await self._upload(connection, job.task_id, result)
+                except CallFailed as error:  # reported anyway: Code Factory drops a delivery whose bundle is missing
+                    log.warning("task_upload_refused", code=error.code, reason=error.message)
                 await connection.send(Finished(task_id=job.task_id, result=result))
                 log.info("task_finished", status=result.status.value)
                 await self.finished.put(result)
             except (ConnectError, CallFailed) as error:
                 log.warning("task_not_reported", reason=str(error))
-            except Exception:
-                log.exception("task_crashed_on_machine")
             finally:
                 watcher.cancel()
                 if not self._keep_runs:
-                    shutil.rmtree(self._runs_dir / job.task_id, ignore_errors=True)
+                    remove_run_folder(self._runs_dir, job.task_id)
 
     def _runner(self, connection: GatewayConnection, job: RunJob) -> TaskRunner:
         sinks: list[EventSink] = [GatewaySink(connection), JsonlSink(self._artifacts)]
@@ -183,9 +202,58 @@ async def _cancel_when_closed(connection: GatewayConnection, cancel: asyncio.Eve
     cancel.set()
 
 
+def refuse(job: RunJob, *, share_cli_logins: bool = False) -> ErrorInfo | None:
+    """What this machine never runs, whatever the server says (the message's own checks repeated here: they guard the
+    user's files). None: it may run."""
+    if not TASK_ID.fullmatch(job.task_id) or job.spec.id != job.task_id:
+        return ErrorInfo(code="machine_refused", message="The task's id is not valid.")
+    if job.spec.repo.kind != "github" or job.spec.hidden_checks_dir is not None:
+        return ErrorInfo(code="machine_refused", message="A machine runs GitHub repositories only.")
+    if job.profile.engine == "native" and not share_cli_logins:
+        return ErrorInfo(
+            code="cli_login_not_shared",
+            message="This task's agent signs in with the machine's own CLI login, which this machine does not share. "
+            "Start it with codefactory up --share-cli-logins, or pick another model.",
+        )
+    return None
+
+
+def failed_result(task_id: str, error: ErrorInfo, artifacts_path: str) -> RunResult:
+    return RunResult(
+        task_id=task_id,
+        status=TaskStatus.failed,
+        agent_finished=False,
+        summary=None,
+        diff_stats=None,
+        checks=[],
+        metrics=RunMetrics(
+            duration_s=0,
+            agent_duration_s=0,
+            iterations=None,
+            prompt_tokens=None,
+            completion_tokens=None,
+            cost_usd=None,
+            model="",
+        ),
+        error=error,
+        artifacts_path=artifacts_path,
+    )
+
+
+def remove_run_folder(runs_dir: Path, task_id: str) -> None:
+    """Delete one task's local artifacts: only a folder directly in ``runs_dir``, never through a link."""
+    if not TASK_ID.fullmatch(task_id):
+        return
+    folder = runs_dir / task_id
+    if folder.is_symlink() or folder.resolve().parent != runs_dir.resolve():
+        log.error("run_folder_not_removed", task_id=task_id)
+        return
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 def ensure_runs_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     return path
 
 
-__all__ = ["MachineExecutor", "ensure_runs_dir"]
+__all__ = ["MachineExecutor", "ensure_runs_dir", "failed_result", "refuse", "remove_run_folder"]

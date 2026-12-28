@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import secrets
 from collections.abc import AsyncGenerator
 
@@ -37,7 +38,7 @@ from codefactory.contracts.machines import (
 from codefactory.core import get_logger
 from codefactory.core.machine_keys import verify
 from codefactory.modelproxy.app import ModelProxyApp
-from codefactory.worker.machines.deps import AUTH_TIMEOUT_S, AuthLimiter, GatewayDeps
+from codefactory.worker.machines.deps import AUTH_TIMEOUT_S, MAX_CLIENT_CONNECTIONS, GatewayDeps, HandshakeGate
 from codefactory.worker.machines.installer import PackageIndex, install_script
 from codefactory.worker.machines.session import MachineSession
 
@@ -53,6 +54,10 @@ class MachineHub:
 
     def online(self, machine_id: str) -> bool:
         return machine_id in self._runners
+
+    def clients(self, machine_id: str) -> int:
+        """Command connections (not the runner) the machine has open."""
+        return sum(1 for s in self._all if s.machine.id == machine_id and s.role != "runner")
 
     async def attach(self, session: MachineSession) -> None:
         self._all.add(session)
@@ -78,10 +83,10 @@ class MachineHub:
 
 
 class Gateway:
-    def __init__(self, deps: GatewayDeps, *, model_app: ModelProxyApp, limiter: AuthLimiter | None = None) -> None:
+    def __init__(self, deps: GatewayDeps, *, model_app: ModelProxyApp, gate: HandshakeGate | None = None) -> None:
         self.deps = deps
         self.hub = MachineHub()
-        self.limiter = limiter or AuthLimiter()
+        self.gate = gate or HandshakeGate()
         self._model_app = model_app
         folder = deps.settings.machine_dist_dir
         self._dist = PackageIndex(folder) if folder is not None else None
@@ -115,15 +120,33 @@ class Gateway:
             # A browser page: the command line never sends Origin. Refused before the upgrade (HTTP 403).
             await ws.close(code=1008)
             return
-        if self.limiter.blocked(address):
-            await ws.close(code=1008)
-            log.warning("machine_connect_blocked", address=address)
+        if not self.gate.admit(address):
+            await ws.close(code=1013)  # try again later; refused before the upgrade (HTTP 403)
+            log.warning("machine_connect_refused", address=address, reason="too_many_pending")
             return
-        await ws.accept()
-        found = await self._authenticate(ws, address)
+        try:
+            delay = self.gate.delay(address)
+            if delay:
+                await asyncio.sleep(delay)
+            await ws.accept()
+            found = await self._authenticate(ws, address)
+        except Exception as error:  # the database briefly unreachable, the socket gone: end this one cleanly
+            log.warning("machine_handshake_failed", address=address, error=type(error).__name__)
+            with contextlib.suppress(Exception):
+                await ws.close(code=1011)
+            return
+        finally:
+            self.gate.release(address)
         if found is None:
             return
         machine, auth = found
+        if auth.role != "runner" and self.hub.clients(machine.id) >= MAX_CLIENT_CONNECTIONS:
+            with contextlib.suppress(Exception):
+                await ws.send_text(
+                    Bye(code="too_many_connections", message="Too many codefactory commands at once.").model_dump_json()
+                )
+                await ws.close(code=4429)
+            return
         session = MachineSession(ws=ws, deps=self.deps, machine=machine, auth=auth, on_close=self.hub.detach)
         await self.hub.attach(session)
         try:
@@ -172,7 +195,7 @@ class Gateway:
         return machine, auth
 
     async def _refuse(self, ws: WebSocket, address: str, message: str, *, reason: str) -> None:
-        self.limiter.failed(address)
+        self.gate.failed(address)
         log.warning("machine_auth_failed", reason=reason, address=address)
         with contextlib.suppress(Exception):
             await ws.send_text(Bye(code="auth_failed", message=message).model_dump_json())
@@ -218,9 +241,24 @@ class Gateway:
 
 
 def _client_address(ws: WebSocket, *, trust_forwarded: bool) -> str:
+    """Who is connecting, for the handshake limits. Behind a trusted proxy: the address it added, the rightmost one
+    (anything left of it was sent by the client and proves nothing). IPv6 counts per /64: one host has many."""
+    address = ws.client.host if ws.client else "unknown"
     if trust_forwarded:
-        forwarded = ws.headers.get("x-forwarded-for", "")
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first
-    return ws.client.host if ws.client else "unknown"
+        hops = [h.strip() for h in ws.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+        if hops:
+            address = hops[-1]
+    return address_key(address)
+
+
+def address_key(address: str) -> str:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address[:64]
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        if not ip.is_loopback:
+            return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)

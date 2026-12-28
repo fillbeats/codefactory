@@ -26,7 +26,7 @@ import typer
 
 from codefactory.contracts import TaskStatus
 from codefactory.contracts.machines import MAX_SLOTS, MachineMode, clean_label
-from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_logging
+from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_logging, printable
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import DEFAULT_SERVER, SERVER_ENV, MachineConfig, MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
@@ -62,11 +62,13 @@ def cli_version() -> str:
 
 
 def say(text: str = "") -> None:
-    typer.echo(text)
+    """Print, without control characters: task titles, summaries and events come from the agent and the repository
+    (a prompt-injected one could put terminal escape sequences there)."""
+    typer.echo(printable(text))
 
 
 def warn(text: str) -> None:
-    typer.echo(text, err=True)
+    typer.echo(printable(text), err=True)
 
 
 def _execute(work: Any) -> None:
@@ -107,7 +109,7 @@ def main_callback(
             say(ctx.get_help())
             raise typer.Exit(0)
         _logging()
-        _execute(_run_one(task_id, mode=None, gateway=None))
+        _execute(_run_one(task_id, mode=None, gateway=None, share=False))
 
 
 # ---------------------------------------------------------------------------------------------------------- login
@@ -240,10 +242,17 @@ def up(
     gateway: Annotated[
         str | None, typer.Option("--gateway", help="Testing: reach the gateway at this local address.", hidden=True)
     ] = None,
+    share_cli_logins: Annotated[
+        bool,
+        typer.Option(
+            "--share-cli-logins",
+            help="Let tasks whose agent is a CLI (Codex) use this computer's own login for it. Off: such tasks fail.",
+        ),
+    ] = False,
 ) -> None:
     """Run your Code Factory tasks on this computer until stopped (Ctrl-C)."""
     _logging()
-    _execute(_up(_mode(mode), slots=slots, yes=yes, gateway=gateway))
+    _execute(_up(_mode(mode), slots=slots, yes=yes, gateway=gateway, share=share_cli_logins))
 
 
 @app.command()
@@ -251,10 +260,13 @@ def run(
     task_id: Annotated[str, typer.Option("--id", help="The task to run (its id from Superfill or codefactory tasks).")],
     mode: Annotated[str | None, typer.Option("--mode", help="docker or host (see codefactory up).")] = None,
     gateway: Annotated[str | None, typer.Option("--gateway", hidden=True)] = None,
+    share_cli_logins: Annotated[
+        bool, typer.Option("--share-cli-logins", help="See codefactory up --share-cli-logins.")
+    ] = False,
 ) -> None:
     """Run one queued task on this computer now, and show its progress."""
     _logging()
-    _execute(_run_one(task_id, mode=_mode(mode), gateway=gateway))
+    _execute(_run_one(task_id, mode=_mode(mode), gateway=gateway, share=share_cli_logins))
 
 
 def _mode(value: str | None) -> MachineMode | None:
@@ -269,12 +281,14 @@ def _confirm_host(mode: MachineMode, yes: bool) -> None:
     if mode != "host" or in_isolated_container() or yes:
         return
     warn("Host mode: the coding agent will run commands directly on this computer, as you, in a folder of its own.")
-    warn("Use Docker mode to keep tasks in containers. Run tasks here anyway?")
+    warn("Whatever you can read, it can read: your files, your credentials, this computer's Code Factory key. A")
+    warn("repository's content can steer an agent. Use Docker mode (or the codefactory-machine image) to keep tasks")
+    warn("in containers. Run tasks directly on this computer anyway?")
     if not sys.stdin.isatty() or not typer.confirm("Continue", default=False):
         raise ConfigError("host_not_confirmed", "Not confirmed. Pass --yes to run in host mode without asking.")
 
 
-async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: str | None) -> int:
+async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: str | None, share: bool) -> int:
     home = MachineHome.default()
     config, key = home.load()
     mode = await pick_mode(requested)
@@ -312,6 +326,7 @@ async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: 
                 sandbox_image=welcome.sandbox_image,
                 runs_dir=ensure_runs_dir(home.runs_dir),
                 sandboxes_dir=home.sandboxes_dir,
+                native_logins=share,
             )
             executor = MachineExecutor(
                 settings=runtime.settings,
@@ -320,6 +335,7 @@ async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: 
                 mode=mode,
                 runs_dir=home.runs_dir,
                 machine_name=config.machine_name,
+                share_cli_logins=share,
             )
             executor.bind(connection)
             holder["executor"] = executor
@@ -349,7 +365,7 @@ async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: 
     return 0
 
 
-async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | None) -> int:
+async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | None, share: bool) -> int:
     home = MachineHome.default()
     config, key = home.load()
     chosen = await pick_mode(mode)
@@ -381,6 +397,7 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
         sandbox_image=welcome.sandbox_image,
         runs_dir=ensure_runs_dir(home.runs_dir),
         sandboxes_dir=home.sandboxes_dir,
+        native_logins=share,
     )
     executor = MachineExecutor(
         settings=runtime.settings,
@@ -390,6 +407,7 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
         runs_dir=home.runs_dir,
         machine_name=config.machine_name,
         console=True,
+        share_cli_logins=share,
     )
     executor.bind(connection)
     holder["executor"] = executor

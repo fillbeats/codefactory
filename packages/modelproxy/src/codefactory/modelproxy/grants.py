@@ -61,6 +61,26 @@ class GrantState:
     calls: int = 0
     revoked: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _in_flight: dict[int, float] = field(default_factory=lambda: {}, repr=False)
+    _tickets: int = 0
+
+    def enter(self, *, limit: int, max_age_s: float, now: float) -> int | None:
+        """Take one of ``limit`` slots for a call in flight; None when all are taken. A slot older than ``max_age_s``
+        (a call whose end was never seen) is freed, so a lost release never blocks the task for good. Bounds how far
+        parallel calls can run past the budget, which is checked before each call."""
+        with self._lock:
+            for ticket, started in list(self._in_flight.items()):
+                if now - started > max_age_s:
+                    del self._in_flight[ticket]
+            if len(self._in_flight) >= limit:
+                return None
+            self._tickets += 1
+            self._in_flight[self._tickets] = now
+            return self._tickets
+
+    def leave(self, ticket: int) -> None:
+        with self._lock:
+            self._in_flight.pop(ticket, None)
 
     @property
     def tags(self) -> list[str]:

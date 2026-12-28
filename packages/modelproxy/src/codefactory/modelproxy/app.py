@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any, cast
 
@@ -37,6 +38,11 @@ UPSTREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0
 BYTES_PER_TOKEN = 4  # the estimate used only when upstream reports no usage
 MAX_SSE_LINE = 1024 * 1024
 MAX_CLIENT_TAGS = 10
+MAX_CALLS_IN_FLIGHT = 3
+"""Calls one task's token may have in flight: an agent makes one at a time (sub-agents a few); more would let
+parallel calls run past the budget, which is checked before each call."""
+SLOT_MAX_AGE_S = 900.0
+"""A slot whose call end was never seen is freed after this (longer than any upstream read)."""
 _CLIENT_TAG = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 _RESERVED_TAG_PREFIXES = ("task-", "owner-")
 
@@ -129,9 +135,11 @@ class ModelProxyApp:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
+        max_in_flight: int = MAX_CALLS_IN_FLIGHT,
     ) -> None:
         self.grants = grants
         self.max_request_bytes = max_request_bytes
+        self.max_in_flight = max_in_flight
         self._transport = transport
         self._http: httpx.AsyncClient | None = None
         self.asgi = Starlette(
@@ -260,6 +268,21 @@ class ModelProxyApp:
             log.warning("model_proxy_denied", reason="budget_exceeded", task_id=state.task_id)
             return _error(402, "budget_exceeded", "This task has used its whole model budget.")
 
+        ticket = state.enter(limit=self.max_in_flight, max_age_s=SLOT_MAX_AGE_S, now=time.monotonic())
+        if ticket is None:
+            log.warning("model_proxy_denied", reason="too_many_in_flight", task_id=state.task_id)
+            return _error(429, "too_many_requests", "Too many model calls at once for this task.")
+        try:
+            response = await self._forward(state, request, body, ticket)
+        except BaseException:
+            state.leave(ticket)
+            raise
+        if not isinstance(response, StreamingResponse):
+            state.leave(ticket)
+        return response
+
+    async def _forward(self, state: GrantState, request: Request, body: dict[str, Any], ticket: int) -> Response:
+        """Send the call upstream. A streamed answer frees its slot when the stream ends (``_relay``)."""
         stream = body.get("stream") is True
         if stream:
             options = body.get("stream_options")
@@ -294,10 +317,14 @@ class ModelProxyApp:
             return Response(data, status_code=upstream.status_code, media_type=media_type)
 
         return StreamingResponse(
-            self._relay(state, upstream, sent=len(content)), status_code=upstream.status_code, media_type=media_type
+            self._relay(state, upstream, sent=len(content), ticket=ticket),
+            status_code=upstream.status_code,
+            media_type=media_type,
         )
 
-    async def _relay(self, state: GrantState, upstream: httpx.Response, *, sent: int) -> AsyncIterator[bytes]:
+    async def _relay(
+        self, state: GrantState, upstream: httpx.Response, *, sent: int, ticket: int | None = None
+    ) -> AsyncIterator[bytes]:
         scanner = _SseUsage()
         try:
             async for chunk in upstream.aiter_bytes():
@@ -307,5 +334,7 @@ class ModelProxyApp:
                 scanner.feed(chunk)
                 yield chunk
         finally:
+            if ticket is not None:
+                state.leave(ticket)
             await upstream.aclose()
             self._charge(state, scanner.usage, sent=sent, received=scanner.bytes_seen)

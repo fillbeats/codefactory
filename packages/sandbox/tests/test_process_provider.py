@@ -106,3 +106,15 @@ async def test_live_url_is_none_and_close_destroys_all(tmp_path: Path) -> None:
     assert await sandboxes.live_url(one.id) is None
     await sandboxes.close()
     assert not Path(one.root).parent.exists() and not Path(two.root).parent.exists()
+
+
+def test_a_separate_agent_user_gets_its_identity_and_home(tmp_path: Path) -> None:
+    from codefactory.sandbox.process_provider import AgentUser
+
+    sandboxes = ProcessSandboxProvider(
+        tmp_path, run_as=AgentUser(uid=10001, gid=10001, home="/home/agent"), environ={"HOME": "/root", "PATH": "/bin"}
+    )
+    assert sandboxes._identity() == {"user": 10001, "group": 10001, "extra_groups": []}  # pyright: ignore[reportPrivateUsage]
+    env = sandboxes._env(spec(), tmp_path / "t", "key")  # pyright: ignore[reportPrivateUsage]
+    assert env["HOME"] == "/home/agent"  # never the privileged process's home (its key lives there)
+    assert ProcessSandboxProvider(tmp_path)._identity() == {}  # pyright: ignore[reportPrivateUsage]

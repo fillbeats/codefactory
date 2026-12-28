@@ -16,16 +16,19 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import json
 import os
 import secrets
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 from codefactory.contracts import (
+    PREVIEWS_MAX,
     AgentProfile,
     ErrorInfo,
     RunMetrics,
@@ -55,14 +58,23 @@ from codefactory.contracts.machines import (
     TasksList,
 )
 from codefactory.core import CodeFactoryError, get_logger, log_context, redact_record
+from codefactory.repo import GitToken
+from codefactory.repo.delivery import default_branch
 from codefactory.runner import EventSink
 from codefactory.worker.machines.deps import (
     CANCEL_WAIT_S,
     MAX_BAD_MESSAGES,
+    MAX_EVENT_DATA_BYTES,
+    MAX_EVENTS_PER_TASK,
     MAX_PENDING_CALLS,
+    MAX_QUEUED_CALLS,
+    MAX_UPLOAD_BYTES_PER_TASK,
+    MAX_UPLOADS_AT_ONCE,
     MESSAGE_RATE,
     READABLE,
+    RUN_GRACE_S,
     SHUTDOWN_WAIT_S,
+    TOKEN_REUSE_MARGIN_S,
     UPLOADABLE,
     GatewayDeps,
     RateLimit,
@@ -73,7 +85,7 @@ from codefactory.worker.worker import Worker, WorkerConfig
 log = get_logger(__name__)
 
 _MACHINE_MESSAGE: TypeAdapter[MachineMessage] = TypeAdapter(MachineMessage)
-ByeCode = Literal["revoked", "replaced", "shutdown", "protocol_error", "auth_failed"]
+ByeCode = Literal["revoked", "replaced", "shutdown", "protocol_error", "auth_failed", "too_many_connections"]
 
 
 class CallError(Exception):
@@ -122,6 +134,11 @@ class _Job:
     next_seq: int
     finished: asyncio.Future[RunResult]
     granted: bool = False
+    grant_used: bool = False
+    events: int = 0
+    uploaded: int = 0
+    previews: int = 0
+    git_token: GitToken | None = None
 
 
 @dataclass(slots=True)
@@ -271,6 +288,13 @@ class MachineSession:
                 await self._events(message)
             elif isinstance(message, Finished):
                 self._finished(message)
+            elif len(self._tasks) >= MAX_QUEUED_CALLS:
+                with contextlib.suppress(Exception):
+                    await self.send(
+                        Reply(
+                            id=message.id, ok=False, error=ErrorInfo(code="busy", message="Too many requests at once.")
+                        )
+                    )
             else:
                 self._spawn(self._call(message))
 
@@ -297,11 +321,20 @@ class MachineSession:
             await self._bad_message("events for a task it is not running")
             return
         for event in message.events:
-            if event.task_id != message.task_id or event.seq < job.next_seq:
+            if event.task_id != message.task_id or event.seq != job.next_seq:
+                # Gapless, as the runner numbers them: a jump would push later server events past the column's range.
                 await self._bad_message("event out of order or for another task")
                 return
             job.next_seq = event.seq + 1
-            clean = TaskEvent.model_validate(event.model_dump() | {"data": redact_record(dict(event.data))})
+            job.events += 1
+            if job.events > MAX_EVENTS_PER_TASK:
+                if job.events == MAX_EVENTS_PER_TASK + 1:
+                    log.warning("machine_events_capped", task_id=message.task_id, limit=MAX_EVENTS_PER_TASK)
+                return
+            data = redact_record(dict(event.data))
+            if len(json.dumps(data, default=str)) > MAX_EVENT_DATA_BYTES:
+                data = {"truncated": True}
+            clean = TaskEvent.model_validate(event.model_dump() | {"data": data})
             for sink in job.sinks:
                 try:
                     await sink.emit(clean)
@@ -354,18 +387,27 @@ class MachineSession:
         repo = job.record.spec.repo
         if repo.kind != "github":
             raise CallError("not_github", "The task's repository is not on GitHub.")
-        # Read access only: the clone happens on the machine, the push after approval happens here.
-        token = await self.deps.broker.repo_token(
-            user_id=repo.user_id, connection_id=repo.connection_id, repository=repo.repository, access="pull"
-        )
+        # Read access only: the clone happens on the machine, the push after approval happens here. One token per
+        # run, handed out again while it lasts: the broker and GitHub's rate limits are shared by every user.
+        token = job.git_token
+        now = self.deps.clock.now()
+        if token is None or (token.expires_at - now).total_seconds() < TOKEN_REUSE_MARGIN_S:
+            token = await self.deps.broker.repo_token(
+                user_id=repo.user_id, connection_id=repo.connection_id, repository=repo.repository, access="pull"
+            )
+            job.git_token = token
         return {"token": token.token.get_secret_value(), "expires_at": token.expires_at.isoformat()}
 
     async def _model_grant(self, params: Mapping[str, Any]) -> dict[str, Any]:
         job = self._job(params)
         if job.profile.engine != "beats":
             raise CallError("no_grant", "This task's agent uses its own login.")
+        if job.granted or job.grant_used:
+            # Once per run: a new grant would start a new budget (and the run's own token already exists).
+            raise CallError("already_granted", "This run already has its model token.")
         limits = job.profile.limits.with_overrides(job.record.spec.limits)
         job.granted = True
+        job.grant_used = True
         grant = self.deps.grants.grant(
             task_id=job.record.id, owner=job.record.owner, model=job.profile.model, budget_usd=limits.max_budget_usd
         )
@@ -383,6 +425,14 @@ class MachineSession:
         job = self._job({"task_id": put.task_id})
         if not UPLOADABLE.fullmatch(put.name):
             raise CallError("artifact_refused", f"{put.name} is not something Code Factory keeps.")
+        if put.offset == 0 and put.name.startswith("checks/"):
+            number = int(put.name.removeprefix("checks/").removesuffix(".log"))
+            if not 1 <= number <= len(job.record.spec.checks):
+                raise CallError("artifact_refused", "The task has no such check.")
+        if put.offset == 0 and put.name.startswith("previews/"):
+            if job.previews >= PREVIEWS_MAX:
+                raise CallError("artifact_refused", f"At most {PREVIEWS_MAX} screenshots a task.")
+            job.previews += 1
         try:
             chunk = base64.b64decode(put.data, validate=True)
         except (binascii.Error, ValueError):
@@ -392,21 +442,28 @@ class MachineSession:
         if put.offset == 0:
             if upload is not None:
                 _unlink(upload.path)
+                self._uploads.pop(key, None)
+            if sum(1 for k in self._uploads if k[0] == job.record.id) >= MAX_UPLOADS_AT_ONCE:
+                raise CallError("too_many_uploads", "Finish an upload before starting another.")
             self.deps.uploads_dir.mkdir(parents=True, exist_ok=True)
             upload = _Upload(path=str(self.deps.uploads_dir / f"{secrets.token_hex(12)}.part"))
             self._uploads[key] = upload
         if upload is None or put.offset != upload.size:
             raise CallError("bad_offset", "The chunk does not continue the upload.")
-        if len(chunk) > ARTIFACT_CHUNK_BYTES or upload.size + len(chunk) > MAX_ARTIFACT_BYTES:
+        if (
+            len(chunk) > ARTIFACT_CHUNK_BYTES
+            or upload.size + len(chunk) > MAX_ARTIFACT_BYTES
+            or job.uploaded + len(chunk) > MAX_UPLOAD_BYTES_PER_TASK
+        ):
             _unlink(upload.path)
             self._uploads.pop(key, None)
             raise CallError("too_large", "The artifact is too large.")
         await asyncio.to_thread(_append, upload.path, chunk)
         upload.size += len(chunk)
+        job.uploaded += len(chunk)
         if put.final:
-            data = await asyncio.to_thread(_read_and_remove, upload.path)
             self._uploads.pop(key, None)
-            await self.deps.artifacts.write_bytes(job.record.id, put.name, data)
+            await self.deps.artifacts.move_in(job.record.id, put.name, Path(upload.path))
         return {"size": upload.size}
 
     async def _artifact_get(self, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -482,7 +539,14 @@ class MachineSession:
 
     # ------------------------------------------------------------------------------------------------ jobs
 
-    def start_job(self, record: TaskRecord, profile: AgentProfile, sinks: Sequence[EventSink], first_seq: int) -> _Job:
+    async def start_job(
+        self, record: TaskRecord, profile: AgentProfile, sinks: Sequence[EventSink], first_seq: int
+    ) -> _Job:
+        # An earlier attempt's screenshots and check logs go: a task's uploads stay within one attempt's quota
+        # however often it is run again.
+        for folder in ("previews", "checks"):
+            with contextlib.suppress(OSError, ValueError):
+                await self.deps.artifacts.clear(record.id, folder)
         job = _Job(
             record=record,
             profile=profile,
@@ -542,6 +606,20 @@ def task_summary(record: TaskRecord) -> dict[str, Any]:
     }
 
 
+def capped_profile(profile: AgentProfile, spec: TaskSpec, settings: Any) -> AgentProfile:
+    """The profile with this server's step limits applied, as Code Factory's own runner applies them: a machine's
+    settings are not the server's."""
+    if profile.engine == "native":
+        cap = (
+            settings.native_answer_max_iterations if spec.expect == "answer" else settings.native_change_max_iterations
+        )
+    else:
+        cap = settings.answer_max_iterations if spec.expect == "answer" else settings.change_max_iterations
+    if profile.limits.max_iterations <= cap:
+        return profile
+    return profile.model_copy(update={"limits": profile.limits.model_copy(update={"max_iterations": cap})})
+
+
 class RemoteRunner:
     """A ``TaskRun`` whose work happens on the machine at the other end of ``session``."""
 
@@ -564,15 +642,27 @@ class RemoteRunner:
             profile = deps.profiles.get(spec.profile)
         except CodeFactoryError as error:
             return empty_result(spec.id, TaskStatus.failed, error.to_info(), artifacts_path)
-        job = session.start_job(record, profile, self._sinks, first_seq)
+        profile = capped_profile(profile, spec, deps.settings)
+        deadline = profile.limits.with_overrides(spec.limits).max_wall_seconds + RUN_GRACE_S
+        job = await session.start_job(record, profile, self._sinks, first_seq)
         try:
             await session.send(
                 RunJob(task_id=spec.id, first_seq=first_seq, spec=spec, profile=profile, check_env=dict(check_env))
             )
-            if await _first(job.finished, cancel, session.closed) == 1 and not session.closed.is_set():
+            first = await _first(job.finished, cancel, session.closed, wait_s=deadline)
+            if first in (1, None) and not session.closed.is_set():
+                # Cancelled here, or the machine went quiet past the task's time: ask it to stop and report.
                 with contextlib.suppress(Exception):
                     await session.send(CancelJob(task_id=spec.id))
                 await _first(job.finished, session.closed, wait_s=CANCEL_WAIT_S)
+            if first is None and not job.finished.done():
+                log.warning("machine_run_unresponsive", task_id=spec.id, after_s=deadline)
+                return empty_result(
+                    spec.id,
+                    TaskStatus.timed_out,
+                    ErrorInfo(code="machine_unresponsive", message="The machine did not finish the task in time."),
+                    artifacts_path,
+                )
             if job.finished.done():
                 return await self._accept(spec.id, job.finished.result(), artifacts_path)
             if session.revoked:
@@ -600,16 +690,44 @@ class RemoteRunner:
                 task_id, TaskStatus.failed, ErrorInfo(code="machine_bad_result", message="The machine's result was "
                 "not valid."), artifacts_path,
             )  # fmt: skip
+        record = await self._session.deps.store.get_task(task_id)
+        spec = record.spec if record is not None else None
         delivery = result.delivery
-        if delivery is not None:
-            if delivery.bundle_artifact != "delivery.bundle" or delivery.pushed:
+        if delivery is not None and spec is not None:
+            # The branch a push after approval goes to is the task's, never one the machine names (its default
+            # branch, say): Code Factory decides where an approved change lands.
+            expected = spec.delivery.branch or default_branch(spec.prompt, spec.id)
+            repo = spec.repo
+            base = repo.base_branch if repo.kind == "github" and repo.work_branch is None else None
+            if delivery.updates_existing and (repo.kind != "github" or repo.work_branch != delivery.branch):
+                # Only a task continuing on a branch adds to it; anything else opens its own.
+                delivery = delivery.model_copy(update={"updates_existing": False})
+            if (
+                delivery.bundle_artifact != "delivery.bundle"
+                or delivery.pushed
+                or delivery.branch != expected
+                or (base is not None and delivery.base_branch != base)
+            ):
+                log.warning("machine_delivery_refused", task_id=task_id, branch=delivery.branch, expected=expected)
                 delivery = None
             else:
                 try:
                     await self._session.deps.artifacts.read_bytes(task_id, delivery.bundle_artifact)
                 except (FileNotFoundError, KeyError, OSError):
                     delivery = None
-        return result.model_copy(update={"live": None, "artifacts_path": artifacts_path, "delivery": delivery})
+        elif delivery is not None:
+            delivery = None
+        previews = [name for name in result.previews if await self._has(task_id, f"previews/{name}")]
+        return result.model_copy(
+            update={"live": None, "artifacts_path": artifacts_path, "delivery": delivery, "previews": previews}
+        )
+
+    async def _has(self, task_id: str, name: str) -> bool:
+        try:
+            await self._session.deps.artifacts.read_bytes(task_id, name)
+        except (FileNotFoundError, KeyError, OSError, ValueError):
+            return False
+        return True
 
 
 async def _first(*waits: asyncio.Future[Any] | asyncio.Event, wait_s: float | None = None) -> int | None:
@@ -648,14 +766,6 @@ def _append(path: str, chunk: bytes) -> None:
         os.write(fd, chunk)
     finally:
         os.close(fd)
-
-
-def _read_and_remove(path: str) -> bytes:
-    try:
-        with open(path, "rb") as f:
-            return f.read()
-    finally:
-        _unlink(path)
 
 
 def _unlink(path: str) -> None:

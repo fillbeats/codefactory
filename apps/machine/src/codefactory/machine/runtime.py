@@ -14,7 +14,7 @@ from codefactory.runner import SandboxProvider
 from codefactory.runner.composition import build_engine
 from codefactory.sandbox import DockerSandboxProvider
 from codefactory.sandbox.connection import connect
-from codefactory.sandbox.process_provider import ProcessSandboxProvider
+from codefactory.sandbox.process_provider import AgentUser, ProcessSandboxProvider
 
 ISOLATED_ENV = "CODEFACTORY_ISOLATED"
 """Set to 1 by the Code Factory machine image: this process already runs in a container of its own, so host mode
@@ -24,6 +24,37 @@ runs tasks inside that container, not on the user's computer."""
 AGENT_SERVER_ENV = "CODEFACTORY_AGENT_SERVER"
 """The agent-server a host-mode machine starts per task. The machine image names its own (the same build as Code
 Factory's sandboxes); otherwise the one installed with this command (``python -m openhands.agent_server``)."""
+
+
+AGENT_USER_ENV = "CODEFACTORY_AGENT_USER"
+"""The unprivileged user tasks run as when ``codefactory`` itself runs as root (the machine image: ``openhands``)."""
+WORK_DIR_ENV = "CODEFACTORY_WORK_DIR"
+"""Where host-mode task folders go when they must be outside ``CODEFACTORY_HOME`` (a root-only folder)."""
+
+
+def agent_user() -> AgentUser | None:
+    """Who host-mode tasks run as: as this process's user normally; as ``CODEFACTORY_AGENT_USER`` when this process is
+    root. Never as root: an agent running as root could read the machine's key."""
+    name = os.environ.get(AGENT_USER_ENV)
+    if os.name != "posix" or os.geteuid() != 0:
+        if name:
+            raise ConfigError("agent_user_needs_root", f"{AGENT_USER_ENV} works only when codefactory runs as root.")
+        return None
+    if not name:
+        raise ConfigError(
+            "agent_as_root",
+            f"codefactory runs as root: set {AGENT_USER_ENV} to the unprivileged user that runs tasks, or use Docker "
+            "mode. Tasks never run as root.",
+        )
+    import pwd
+
+    try:
+        entry = pwd.getpwnam(name)
+    except KeyError:
+        raise ConfigError("agent_user_unknown", f"There is no user {name!r} on this machine.") from None
+    if entry.pw_uid == 0:
+        raise ConfigError("agent_as_root", "Tasks never run as root.")
+    return AgentUser(uid=entry.pw_uid, gid=entry.pw_gid, home=entry.pw_dir)
 
 
 def in_isolated_container() -> bool:
@@ -65,14 +96,16 @@ class MachineRuntime:
     engine: AgentEngine
 
 
-def build_runtime(*, mode: MachineMode, sandbox_image: str, runs_dir: Path, sandboxes_dir: Path) -> MachineRuntime:
-    """The runner's settings for this machine: its own CLI logins (they are the user's own), no live links (the user
-    opens their app on the machine), the open network (the machine's own)."""
+def build_runtime(
+    *, mode: MachineMode, sandbox_image: str, runs_dir: Path, sandboxes_dir: Path, native_logins: bool = False
+) -> MachineRuntime:
+    """The runner's settings for this machine: its own CLI logins only when the user shares them (--share-cli-logins),
+    no live links (the user opens their app on the machine), the open network (the machine's own)."""
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue] - pydantic-settings' constructor option
         sandbox_image=sandbox_image,
         artifacts_dir=runs_dir,
-        native_logins=True,
+        native_logins=native_logins,
         model_proxy=False,
         live_enabled=False,
         sandbox_network="open",
@@ -85,5 +118,6 @@ def build_runtime(*, mode: MachineMode, sandbox_image: str, runs_dir: Path, sand
         sandboxes = DockerSandboxProvider(extra_hosts={"host.docker.internal": "host-gateway"})
     else:
         server = os.environ.get(AGENT_SERVER_ENV)
-        sandboxes = ProcessSandboxProvider(sandboxes_dir, command=[server] if server else None)
+        work = Path(os.environ[WORK_DIR_ENV]) if os.environ.get(WORK_DIR_ENV) else sandboxes_dir
+        sandboxes = ProcessSandboxProvider(work, command=[server] if server else None, run_as=agent_user())
     return MachineRuntime(mode=mode, settings=settings, sandboxes=sandboxes, engine=build_engine(settings))

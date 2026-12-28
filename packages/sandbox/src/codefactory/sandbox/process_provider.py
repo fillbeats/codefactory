@@ -26,6 +26,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from pydantic import SecretStr
 
@@ -83,6 +84,17 @@ def free_port(host: str = BIND_HOST) -> int:
         return int(sock.getsockname()[1])
 
 
+@dataclass(frozen=True, slots=True)
+class AgentUser:
+    """The unprivileged user host-mode sandboxes run as, when the machine's own process is privileged (the Code
+    Factory machine image runs ``codefactory`` as root so that the agent, as this user, can read neither the
+    machine's key nor that process's memory or environment)."""
+
+    uid: int
+    gid: int
+    home: str
+
+
 @dataclass(slots=True)
 class _Running:
     handle: SandboxHandle
@@ -106,6 +118,7 @@ class ProcessSandboxProvider:
         pass_env: Sequence[str] = PASS_ENV_DEFAULT,
         probe: Probe = http_status,
         environ: Mapping[str, str] | None = None,
+        run_as: AgentUser | None = None,
     ) -> None:
         """``command``: how to start an agent-server (``--host``/``--port`` are added). Default: this Python's
         ``-m openhands.agent_server``, which the ``codefactory`` package installs."""
@@ -114,6 +127,7 @@ class ProcessSandboxProvider:
         self._pass_env = tuple(pass_env)
         self._probe = probe
         self._environ = os.environ if environ is None else environ
+        self._run_as = run_as
         self._running: dict[str, _Running] = {}
 
     # ------------------------------------------------------------------------------------------------ protocol
@@ -125,6 +139,9 @@ class ProcessSandboxProvider:
         root = folder / "workspace"
         (root / "project").mkdir(parents=True, mode=0o700)
         os.chmod(folder, 0o700)
+        if self._run_as is not None:
+            for path in (folder, root, root / "project"):
+                os.chown(path, self._run_as.uid, self._run_as.gid)
         port = free_port()
         session_key = secrets.token_urlsafe(32)
         env = self._env(spec, folder, session_key)
@@ -142,6 +159,7 @@ class ProcessSandboxProvider:
                 stdout=log_file,
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,  # its own process group: destroy ends everything it started
+                **self._identity(),
             )
         except OSError as error:
             shutil.rmtree(folder, ignore_errors=True)
@@ -225,8 +243,15 @@ class ProcessSandboxProvider:
 
     # ------------------------------------------------------------------------------------------------ helpers
 
+    def _identity(self) -> dict[str, Any]:
+        if self._run_as is None:
+            return {}
+        return {"user": self._run_as.uid, "group": self._run_as.gid, "extra_groups": []}
+
     def _env(self, spec: SandboxSpec, folder: Path, session_key: str) -> dict[str, str]:
         env = {name: self._environ[name] for name in self._pass_env if self._environ.get(name)}
+        if self._run_as is not None:
+            env |= {"HOME": self._run_as.home, "USER": "agent", "LOGNAME": "agent"}
         env |= DEFAULT_ENV
         env |= {k: v for k, v in spec.env.items() if not k.startswith(("SESSION_API_KEY", "OH_SESSION_API_KEY"))}
         env |= {
@@ -273,4 +298,4 @@ def _remove_folder(base: Path, folder: Path) -> None:
     shutil.rmtree(folder, ignore_errors=True)
 
 
-__all__ = ["PROBE_TIMEOUT_S", "PROVIDER_NAME", "ProcessSandboxProvider", "free_port"]
+__all__ = ["PROBE_TIMEOUT_S", "PROVIDER_NAME", "AgentUser", "ProcessSandboxProvider", "free_port"]

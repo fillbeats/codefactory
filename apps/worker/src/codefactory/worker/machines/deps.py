@@ -11,11 +11,11 @@ from pathlib import Path
 from codefactory.core import Clock, Settings
 from codefactory.modelproxy.grants import ModelGrants
 from codefactory.repo.base import GitTokenProvider
-from codefactory.runner import ArtifactStore, ProfileStore
+from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import TaskStore
 from codefactory.store.vault import Vault
 
-AUTH_TIMEOUT_S = 10.0
+AUTH_TIMEOUT_S = 5.0
 """A connection that has not proved its key this long after the challenge is closed."""
 
 CANCEL_WAIT_S = 90.0
@@ -25,6 +25,19 @@ SHUTDOWN_WAIT_S = 30.0
 """After the connection dropped, how long a task waits for its worker to stop (which puts it back in the queue)."""
 
 MAX_PENDING_CALLS = 16
+"""Requests one connection may have answered at once; more wait, up to ``MAX_QUEUED_CALLS``, then are refused."""
+MAX_QUEUED_CALLS = 64
+MAX_EVENTS_PER_TASK = 20_000
+MAX_EVENT_DATA_BYTES = 32 * 1024
+"""An event's data larger than this (as JSON) is stored as ``{"truncated": true}``."""
+MAX_UPLOAD_BYTES_PER_TASK = 160 * 1024 * 1024
+MAX_UPLOADS_AT_ONCE = 4
+MAX_CLIENT_CONNECTIONS = 4
+"""Command connections (codefactory tasks, logs…) one machine may hold open at once, besides its runner."""
+TOKEN_REUSE_MARGIN_S = 300.0
+"""A task's GitHub token is handed out again until this close to its expiry (one token per run, not per call)."""
+RUN_GRACE_S = 900.0
+"""A machine's run may take the task's time limit plus this (sandbox, clone, checks, upload) before it is given up."""
 MAX_BAD_MESSAGES = 5
 MESSAGE_RATE = (2000, 10.0)
 """At most this many messages per this many seconds from one machine (events come in batches)."""
@@ -43,7 +56,7 @@ class GatewayDeps:
     settings: Settings
     store: TaskStore
     profiles: ProfileStore
-    artifacts: ArtifactStore
+    artifacts: LocalArtifactStore
     uploads_dir: Path
     """Where chunked uploads collect until complete (on the same volume as the artifacts)."""
     broker: GitTokenProvider
@@ -55,30 +68,66 @@ class GatewayDeps:
 
 
 @dataclass(slots=True)
-class AuthLimiter:
-    """Failed connects per client address: too many in the window and the address is refused for a while. Keeps a
-    stolen machine id from being used to guess at the gateway, and bounds the work a flood costs."""
+class HandshakeGate:
+    """Admission of connections that have not proved a key yet.
 
-    max_failures: int = 10
+    Never a lockout: machines behind one proxy or one office network share an address, and blocking the address
+    would let anyone who fails on purpose lock all of them out. Instead, unauthenticated sockets are capped (per
+    address and in all), and an address that failed often is slowed down: one handshake at a time, each after a
+    delay. A machine with its key still gets in from there."""
+
+    max_pending: int = 256
+    max_pending_per_address: int = 16
+    max_failures: int = 20
     window_s: float = 300.0
+    penalty_delay_s: float = 1.0
+    _pending: dict[str, int] = field(default_factory=lambda: {})
+    _total: int = 0
     _failures: dict[str, deque[float]] = field(default_factory=lambda: {})
 
-    def blocked(self, address: str, *, now: float | None = None) -> bool:
-        seen = self._recent(address, time.monotonic() if now is None else now)
+    def admit(self, address: str, *, now: float | None = None) -> bool:
+        """Take a handshake slot for ``address``, or False when there is none (refuse the connection)."""
+        limit = 1 if self.penalized(address, now=now) else self.max_pending_per_address
+        if self._total >= self.max_pending or self._pending.get(address, 0) >= limit:
+            return False
+        self._pending[address] = self._pending.get(address, 0) + 1
+        self._total += 1
+        return True
+
+    def release(self, address: str) -> None:
+        count = self._pending.get(address, 0)
+        if count <= 0:
+            return
+        self._total -= 1
+        if count == 1:
+            del self._pending[address]
+        else:
+            self._pending[address] = count - 1
+
+    def delay(self, address: str, *, now: float | None = None) -> float:
+        return self.penalty_delay_s if self.penalized(address, now=now) else 0.0
+
+    def penalized(self, address: str, *, now: float | None = None) -> bool:
+        seen = self._failures.get(address)
+        if seen is None:
+            return False
+        self._trim(address, seen, time.monotonic() if now is None else now)
         return len(seen) >= self.max_failures
 
     def failed(self, address: str, *, now: float | None = None) -> None:
         moment = time.monotonic() if now is None else now
-        self._recent(address, moment).append(moment)
-        if len(self._failures) > 10_000:  # never grows without bound
+        seen = self._failures.setdefault(address, deque(maxlen=self.max_failures))
+        seen.append(moment)
+        self._trim(address, seen, moment)
+        if len(self._failures) > 10_000:  # never grows without bound: forget the address that failed longest ago
             oldest = min(self._failures, key=lambda a: self._failures[a][-1] if self._failures[a] else 0.0)
             del self._failures[oldest]
 
-    def _recent(self, address: str, now: float) -> deque[float]:
-        seen = self._failures.setdefault(address, deque())
+    def _trim(self, address: str, seen: deque[float], now: float) -> None:
         while seen and now - seen[0] > self.window_s:
             seen.popleft()
-        return seen
+        if not seen:
+            self._failures.pop(address, None)
 
 
 @dataclass(slots=True)

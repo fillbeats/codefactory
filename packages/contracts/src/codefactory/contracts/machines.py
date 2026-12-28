@@ -18,7 +18,7 @@ import hashlib
 import re
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from codefactory.contracts.models import AgentProfile, ErrorInfo, RunResult, TaskEvent, TaskSpec
 
@@ -50,6 +50,8 @@ PUBLIC_KEY_PATTERN = r"^[A-Za-z0-9_-]{43}$"
 """An Ed25519 public key: its 32 raw bytes in base64url without padding."""
 
 MACHINE_ID_PATTERN = r"^[A-Za-z0-9-]{1,64}$"
+TASK_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{0,99}$"
+"""A task id as it travels between gateway and machine: it names folders on the machine, so nothing path-like."""
 ARTIFACT_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9][A-Za-z0-9._-]{0,99}){0,2}$"
 """An artifact path a machine may name: up to three plain segments (``previews/home.png``). ``..`` is refused by
 ``artifact_name`` (the regex engine has no look-ahead)."""
@@ -160,16 +162,28 @@ class RunJob(_Msg):
     """Run one task. Everything the machine needs comes with it: it never reads profiles or secrets of its own."""
 
     type: Literal["run"] = "run"
-    task_id: str
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
     first_seq: int = Field(ge=1, description="Number the task's next event must carry.")
     spec: TaskSpec
     profile: AgentProfile = Field(description="The task's agent profile, as the server resolved it.")
     check_env: dict[str, str] = Field(default_factory=dict, description="Workspace secrets for the checks.")
 
+    @model_validator(mode="after")
+    def _only_what_a_machine_runs(self) -> RunJob:
+        """A machine runs GitHub tasks only, cloned there with a token for that repository. A local path or a hidden
+        checks folder would name files on the user's computer for the agent to read and send back."""
+        if self.spec.id != self.task_id:
+            raise ValueError("the spec belongs to another task")
+        if self.spec.repo.kind != "github":
+            raise ValueError("a machine runs GitHub repositories only")
+        if self.spec.hidden_checks_dir is not None:
+            raise ValueError("hidden checks are not sent to machines")
+        return self
+
 
 class CancelJob(_Msg):
     type: Literal["cancel"] = "cancel"
-    task_id: str
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
 
 
 class Reply(_Msg):
@@ -184,7 +198,7 @@ class Bye(_Msg):
     """Sent right before the gateway closes the connection on purpose."""
 
     type: Literal["bye"] = "bye"
-    code: Literal["revoked", "replaced", "shutdown", "protocol_error", "auth_failed"]
+    code: Literal["revoked", "replaced", "shutdown", "protocol_error", "auth_failed", "too_many_connections"]
     message: str = Field(max_length=300)
 
 
@@ -207,7 +221,9 @@ class Auth(_Msg):
     mode: MachineMode | None = None
     slots: int | None = Field(default=None, ge=1, le=MAX_SLOTS)
     only_task: str | None = Field(
-        default=None, max_length=100, description="runner: take only this task (codefactory run --id), then stop."
+        default=None,
+        pattern=TASK_ID_PATTERN,
+        description="runner: take only this task (codefactory run --id), then stop.",
     )
 
     @field_validator("platform")
@@ -218,13 +234,13 @@ class Auth(_Msg):
 
 class Events(_Msg):
     type: Literal["events"] = "events"
-    task_id: str
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
     events: list[TaskEvent] = Field(max_length=MAX_EVENTS_PER_MESSAGE)
 
 
 class Finished(_Msg):
     type: Literal["finished"] = "finished"
-    task_id: str
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
     result: RunResult
 
 
@@ -257,11 +273,11 @@ MachineMessage = Annotated[Auth | Events | Finished | Call, Field(discriminator=
 
 
 class TaskParams(_Msg):
-    task_id: str = Field(min_length=1, max_length=100)
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
 
 
 class ArtifactPut(_Msg):
-    task_id: str = Field(min_length=1, max_length=100)
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
     name: Annotated[str, AfterValidator(artifact_name)] = Field(pattern=ARTIFACT_NAME_PATTERN)
     offset: int = Field(ge=0, le=MAX_ARTIFACT_BYTES)
     data: str = Field(max_length=(ARTIFACT_CHUNK_BYTES * 4) // 3 + 8, description="base64 of this chunk.")
@@ -269,7 +285,7 @@ class ArtifactPut(_Msg):
 
 
 class ArtifactGet(_Msg):
-    task_id: str = Field(min_length=1, max_length=100)
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
     name: Annotated[str, AfterValidator(artifact_name)] = Field(pattern=ARTIFACT_NAME_PATTERN)
     offset: int = Field(default=0, ge=0, le=MAX_ARTIFACT_BYTES)
 
@@ -280,5 +296,5 @@ class TasksList(_Msg):
 
 
 class TaskGet(_Msg):
-    task_id: str = Field(min_length=1, max_length=100)
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
     after_seq: int = Field(default=0, ge=0)

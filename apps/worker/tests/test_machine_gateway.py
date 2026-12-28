@@ -32,7 +32,7 @@ from codefactory.modelproxy.upstream import Upstream
 from codefactory.repo import GitToken
 from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import MemoryTaskStore
-from codefactory.worker.machines import Gateway, GatewayDeps
+from codefactory.worker.machines import Gateway, GatewayDeps, HandshakeGate
 
 from .fakes import delivery_for, github_spec, run_result
 
@@ -253,14 +253,39 @@ async def test_a_wrong_key_an_unknown_or_a_revoked_machine_is_refused(env: Env) 
     assert machine.id != machine2.id
 
 
-async def test_too_many_failures_block_the_address(env: Env) -> None:
+async def test_failures_slow_an_address_down_but_never_lock_its_machines_out(env: Env) -> None:
+    """Machines behind one proxy share an address: someone failing on purpose must not lock them out."""
     config, _key, _ = await env.machine()
-    for _ in range(env.gateway.limiter.max_failures):
+    env.gateway.gate.penalty_delay_s = 0.2
+    for _ in range(env.gateway.gate.max_failures):
         with pytest.raises(ConnectError):
             await client(config, MachineKey.generate()).open()
-    _, good_key, good = await env.machine(name="good")
-    with pytest.raises(ConnectError):
-        await client(config.model_copy(update={"machine_id": good.id}), good_key).open()
+    assert env.gateway.gate.penalized("127.0.0.1")
+    good_config, good_key, _ = await env.machine(name="good")
+    async with client(good_config, good_key) as connection:  # slowed down, still let in
+        assert (await connection.call("whoami"))["machine"]["name"] == "good"
+
+
+def test_the_handshake_gate_caps_pending_sockets_and_penalizes_one_at_a_time() -> None:
+    gate = HandshakeGate(max_pending=3, max_pending_per_address=2, max_failures=2, window_s=10)
+    assert gate.admit("a", now=0) and gate.admit("a", now=0)
+    assert not gate.admit("a", now=0)  # per address
+    assert gate.admit("b", now=0)
+    assert not gate.admit("c", now=0)  # in all
+    gate.release("a")
+    gate.release("a")
+    gate.release("b")
+    gate.release("b")  # releasing more than taken changes nothing
+    assert gate.admit("c", now=0)
+    gate.release("c")
+    gate.failed("a", now=1)
+    gate.failed("a", now=2)
+    assert gate.penalized("a", now=3) and gate.delay("a", now=3) > 0
+    assert gate.admit("a", now=3) and not gate.admit("a", now=3)  # one at a time while penalized
+    gate.release("a")
+    assert not gate.penalized("a", now=20)  # the window passed
+    assert gate.admit("a", now=20) and gate.admit("a", now=20)
+    assert not gate.penalized("never-failed") and "never-failed" not in gate._failures  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_a_browser_page_cannot_open_the_socket(env: Env) -> None:
@@ -360,6 +385,25 @@ async def test_a_result_whose_bundle_never_arrived_delivers_nothing(env: Env) ->
         await eventually(lambda: _is(env, task_id, TaskStatus.failed))
     record = await env.store.get_task(task_id)
     assert record is not None and record.error is not None and record.error.code == "delivery_missing"
+
+
+async def test_a_result_naming_another_branch_is_never_pushed(env: Env) -> None:
+    """An approval pushes to the task's branch; a machine cannot turn it into a push to main."""
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    holder: dict[str, GatewayConnection] = {}
+
+    async def on_run(job: RunJob) -> None:
+        await upload(holder["c"], job.task_id, "delivery.bundle", b"bundle")
+        result = run_result(job.task_id, TaskStatus.succeeded, delivery=_delivery(job.task_id, branch="main"))
+        await holder["c"].send(Finished(task_id=job.task_id, result=result))
+
+    connection = runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+    record = await env.store.get_task(task_id)
+    assert record is not None and record.delivery is None
 
 
 async def test_a_machine_gets_nothing_for_a_task_it_is_not_running(env: Env) -> None:
@@ -510,8 +554,11 @@ async def test_the_installer_and_its_package_index(env: Env) -> None:
 # ------------------------------------------------------------------------------------------------------------ helpers
 
 
-def _delivery(task_id: str) -> Any:
-    return delivery_for(task_id)
+def _delivery(task_id: str, *, branch: str | None = None) -> Any:
+    """The delivery the task's own runner would make: on the branch Code Factory chose for it."""
+    from codefactory.repo.delivery import default_branch
+
+    return delivery_for(task_id).model_copy(update={"branch": branch or default_branch("Add dark mode", task_id)})
 
 
 async def _is(env: Env, task_id: str, status: TaskStatus) -> bool:
@@ -587,3 +634,57 @@ async def test_the_codefactory_command_runs_a_task_through_to_approval(env: Env,
     assert "preparing_repo" in statuses and "running_agent" in statuses
     assert env.broker.calls and env.broker.calls[0]["access"] == "pull"
     assert not (runs / task_id).exists()  # nothing of the task stays on the machine
+
+
+def test_address_keys_group_ipv6_hosts_and_keep_ipv4() -> None:
+    from codefactory.worker.machines.app import address_key
+
+    assert address_key("203.0.113.7") == "203.0.113.7"
+    assert address_key("2001:db8::1") == address_key("2001:db8::ffff") == "2001:db8::/64"
+    assert address_key("::ffff:203.0.113.7") == "203.0.113.7"
+    assert address_key("::1") == "::1"
+    assert address_key("not-an-ip") == "not-an-ip"
+
+
+async def test_a_machine_gets_a_few_command_connections_at_once(env: Env) -> None:
+    config, key, _ = await env.machine()
+    open_ones = [client(config, key) for _ in range(4)]
+    for connection in open_ones:
+        await connection.open()
+    with pytest.raises(ConnectError, match="Too many"):
+        await client(config, key).open()
+    for connection in open_ones:
+        await connection.close()
+    await asyncio.sleep(0.3)
+    async with client(config, key) as again:
+        await again.call("whoami")
+
+
+async def test_a_run_gets_one_model_token_and_one_github_token(env: Env) -> None:
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    seen: dict[str, Any] = {}
+    holder: dict[str, GatewayConnection] = {}
+
+    async def on_run(job: RunJob) -> None:
+        c = holder["c"]
+        first = await c.call("github_token", {"task_id": job.task_id})
+        second = await c.call("github_token", {"task_id": job.task_id})
+        seen["same_token"] = first["token"] == second["token"]
+        await c.call("model_grant", {"task_id": job.task_id})
+        try:
+            await c.call("model_grant", {"task_id": job.task_id})
+        except CallFailed as error:
+            seen["second_grant"] = error.code
+        await c.send(
+            Events(task_id=job.task_id, events=[event(job.task_id, job.first_seq + 5, TaskStatus.running_agent)])
+        )
+        await c.send(Finished(task_id=job.task_id, result=run_result(job.task_id, TaskStatus.failed)))
+
+    connection = runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+    assert seen == {"same_token": True, "second_grant": "already_granted"}
+    assert len(env.broker.calls) == 1
+    assert await env.store.list_events(task_id) == []  # an event out of sequence is refused, not stored
