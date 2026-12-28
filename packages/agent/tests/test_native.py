@@ -209,6 +209,16 @@ async def test_the_step_limit_stops_codex(tmp_path: Path) -> None:
     assert list(rig.shm.iterdir()) == []
 
 
+async def test_events_without_end_stop_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The event file is in the sandbox: a command of the agent can write to it for ever."""
+    monkeypatch.setattr("codefactory.agent.native.MAX_EVENTS_PER_RUN", 5)
+    rig = Rig(tmp_path, "loop", max_iterations=100_000)
+    outcome, events = await rig.run()
+    assert outcome.kind is OutcomeKind.max_iterations
+    assert len(events) <= 10
+    assert list(rig.shm.iterdir()) == []
+
+
 async def test_cancel_stops_codex_and_removes_the_login(tmp_path: Path) -> None:
     rig = Rig(tmp_path, "hang")
     await rig.session.start(prompt="Wait")

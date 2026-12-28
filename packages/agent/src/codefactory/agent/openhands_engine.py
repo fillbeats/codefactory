@@ -48,6 +48,7 @@ from codefactory.core import (
     redact_record,
     redact_text,
 )
+from codefactory.core.event_limits import MAX_EVENTS_PER_RUN
 
 log = get_logger(__name__)
 
@@ -111,6 +112,10 @@ NO_FINISH = (
     "Your last reply had no tool call, so nothing ran and the task is not finished. If the change is complete and "
     "verified, call the finish tool with your summary. If not, continue working on it, one step at a time."
 )
+
+# The agent-server is in the sandbox, where the agent can take its place and send events without end. A run that reports
+# this many is ended (its sandbox is then destroyed).
+MAX_SDK_EVENTS = MAX_EVENTS_PER_RUN
 
 # Model errors the SDK reports (its LLM exception class names), as codes and messages a user can act on.
 _MODEL_ERRORS: dict[str, tuple[str, str]] = {
@@ -293,6 +298,7 @@ class OpenHandsSession:
         self._cancel_requested = False
         self._closed = False
         self._ended = False  # the end-of-events marker was queued
+        self._received = 0  # events from the agent-server, of any kind
 
     # ------------------------------------------------------------------------------------------- lifecycle
 
@@ -505,6 +511,14 @@ class OpenHandsSession:
 
     def _on_sdk_event(self, event: object) -> None:
         """SDK callback, on the SDK's thread. Must never raise."""
+        self._received += 1
+        if self._received > MAX_SDK_EVENTS:
+            if self._received == MAX_SDK_EVENTS + 1:
+                log.warning("agent_event_flood", limit=MAX_SDK_EVENTS)
+                loop = self._loop
+                if loop is not None and not loop.is_closed():
+                    loop.call_soon_threadsafe(self._resolve, _RunEnd(failed=True, error_code="EventFlood"))
+            return
         try:
             raw: dict[str, Any] = {"_class": type(event).__name__, **event.model_dump(mode="json")}  # type: ignore[attr-defined]
         except Exception:
@@ -591,6 +605,12 @@ class OpenHandsSession:
             return OutcomeKind.error, ErrorInfo(
                 code="runaway_actions",
                 message="The model kept asking for far too many commands at once and was stopped. The work so far is "
+                "saved.",
+            )
+        if end.error_code == "EventFlood":
+            return OutcomeKind.error, ErrorInfo(
+                code="event_flood",
+                message="The sandbox reported far more steps than any task takes and was stopped. The work so far is "
                 "saved.",
             )
         if end.error_code == "UnverifiedFinish":

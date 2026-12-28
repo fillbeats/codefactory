@@ -777,6 +777,35 @@ async def test_a_run_gets_one_model_token_and_one_github_token(env: Env) -> None
     assert await env.store.list_events(task_id) == []  # an event out of sequence is refused, not stored
 
 
+async def test_events_past_the_limit_are_not_stored_and_the_task_still_ends(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import codefactory.worker.machines.session as session_module
+
+    monkeypatch.setattr(session_module, "MAX_EVENTS_PER_RUN", 3)
+    monkeypatch.setattr(session_module, "RUNNER_EVENTS", 2)
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    holder: dict[str, GatewayConnection] = {}
+
+    async def on_run(job: RunJob) -> None:
+        seq = job.first_seq
+        for batch in (4, 4, 4):  # the limit falls into the second batch; the third must still be in order
+            events = [event(job.task_id, seq + n, TaskStatus.running_agent) for n in range(batch)]
+            await holder["c"].send(Events(task_id=job.task_id, run_id=job.run_id, events=events))
+            seq += batch
+        await holder["c"].send(
+            Finished(task_id=job.task_id, run_id=job.run_id, result=run_result(job.task_id, TaskStatus.failed))
+        )
+
+    connection = runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+        assert not connection.closed.is_set(), "events past the limit are dropped, not held against the machine"
+    assert len(await env.store.list_events(task_id)) == 5
+
+
 async def test_a_machine_that_never_starts_its_task_is_dropped_and_the_task_requeued(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:

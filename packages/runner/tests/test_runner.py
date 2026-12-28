@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import codefactory.runner.runner as runner_mod
 from codefactory.agent import ANSWER_WRAP_UP, CHANGE_WRAP_UP, AgentEvent, AgentWorkspace, OutcomeKind
 from codefactory.agent.testing import LocalAgentWorkspace, Script
 from codefactory.contracts import (
@@ -709,3 +710,23 @@ async def test_no_app_recorded_means_no_screenshots_are_taken(tmp_path: Path, mo
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
     result = await rig.runner.run(spec())
     assert result.previews == [] and not calls.exists()
+
+
+async def test_what_an_agent_may_report_has_a_limit_and_the_run_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner_mod, "MAX_EVENTS_PER_RUN", 10)
+    monkeypatch.setattr(runner_mod, "MAX_RAW_BYTES_PER_RUN", 300)
+    steps = [ev(TaskEventKind.command, f"step {n}") for n in range(50)]
+    rig = make_rig(tmp_path, Script(events=steps, act=write_hello, summary="Added HELLO.md"))
+    result = await rig.runner.run(spec(checks=["true"]))
+
+    assert result.status is TaskStatus.succeeded
+    commands = [e.summary for e in rig.sink.events if e.kind is TaskEventKind.command]
+    assert commands == [f"step {n}" for n in range(10)]
+    notes = [e for e in rig.sink.events if "not recorded" in e.summary]
+    assert len(notes) == 1, "said once"
+    assert statuses(rig.sink)[-1] == "succeeded", "Code Factory's own events are always kept"
+    seqs = [e.seq for e in rig.sink.events]
+    assert seqs == list(range(1, len(seqs) + 1))
+    assert 0 < len(rig.sink.raws) < 10

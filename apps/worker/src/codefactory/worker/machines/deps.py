@@ -36,9 +36,8 @@ SHUTDOWN_WAIT_S = 30.0
 MAX_PENDING_CALLS = 16
 """Requests one connection may have answered at once; more wait, up to ``MAX_QUEUED_CALLS``, then are refused."""
 MAX_QUEUED_CALLS = 64
-MAX_EVENTS_PER_TASK = 20_000
-MAX_EVENT_DATA_BYTES = 32 * 1024
-"""An event's data larger than this (as JSON) is stored as ``{"truncated": true}``."""
+RUNNER_EVENTS = 1_000
+"""Events the runner on a machine adds to its agent's (status, checks, result), on top of what an agent may report."""
 MAX_UPLOAD_BYTES_PER_TASK = 160 * 1024 * 1024
 MAX_UPLOADS_AT_ONCE = 4
 MAX_CLIENT_CONNECTIONS = 4

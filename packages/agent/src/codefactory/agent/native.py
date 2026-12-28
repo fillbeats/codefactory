@@ -37,6 +37,7 @@ from codefactory.agent.mapping import OUTPUT_TAIL_CHARS, Mapped
 from codefactory.agent.types import AgentEvent, AgentOutcome, AgentWorkspace, OutcomeKind
 from codefactory.contracts import ErrorInfo, Limits, TaskEventKind
 from codefactory.core import AgentError, ConfigError, get_logger, redact_text
+from codefactory.core.event_limits import MAX_EVENTS_PER_RUN
 
 log = get_logger(__name__)
 
@@ -299,6 +300,7 @@ class _Run:
     failure: str | None = None
     last_message: str | None = None
     iterations: int = 0
+    events: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     exit_code: int | None = None
@@ -496,8 +498,12 @@ class NativeCodexSession:
         if not isinstance(event, dict):
             return
         event = cast(dict[str, Any], event)
-        kind = str(event.get("type") or "")
+        kind = str(event.get("type") or "")[:80]
         run = self._run
+        run.events += 1
+        if run.events > MAX_EVENTS_PER_RUN:  # the event file is in the sandbox: anything there can write to it
+            run.over_limit = True
+            return
         run.seen.add(kind)
         if kind in ("thread.started", "turn.started") and not run.login_removed:
             await self._remove_login_file()

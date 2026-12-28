@@ -16,7 +16,6 @@ import asyncio
 import base64
 import binascii
 import contextlib
-import json
 import os
 import secrets
 from collections import deque
@@ -61,6 +60,7 @@ from codefactory.contracts.machines import (
     TasksList,
 )
 from codefactory.core import CodeFactoryError, get_logger, log_context, redact_record
+from codefactory.core.event_limits import MAX_EVENTS_PER_RUN, fit_event_data
 from codefactory.repo import GitToken
 from codefactory.repo.delivery import default_branch
 from codefactory.runner import EventSink
@@ -68,8 +68,6 @@ from codefactory.worker.machines.deps import (
     BUSY_RETRY_S,
     CANCEL_WAIT_S,
     MAX_BAD_MESSAGES,
-    MAX_EVENT_DATA_BYTES,
-    MAX_EVENTS_PER_TASK,
     MAX_PENDING_CALLS,
     MAX_QUEUED_CALLS,
     MAX_UPLOAD_BYTES_PER_TASK,
@@ -77,6 +75,7 @@ from codefactory.worker.machines.deps import (
     MESSAGE_RATE,
     READABLE,
     RUN_GRACE_S,
+    RUNNER_EVENTS,
     SHUTDOWN_WAIT_S,
     START_TIMEOUT_S,
     TOKEN_REUSE_MARGIN_S,
@@ -360,13 +359,12 @@ class MachineSession:
             job.next_seq = event.seq + 1
             job.events += 1
             job.started.set()
-            if job.events > MAX_EVENTS_PER_TASK:
-                if job.events == MAX_EVENTS_PER_TASK + 1:
-                    log.warning("machine_events_capped", task_id=message.task_id, limit=MAX_EVENTS_PER_TASK)
-                return
-            data = redact_record(dict(event.data))
-            if len(json.dumps(data, default=str)) > MAX_EVENT_DATA_BYTES:
-                data = {"truncated": True}
+            limit = MAX_EVENTS_PER_RUN + RUNNER_EVENTS  # the machine's runner has the same limit for its agent
+            if job.events > limit:
+                if job.events == limit + 1:
+                    log.warning("machine_events_capped", task_id=message.task_id, limit=limit)
+                continue
+            data = fit_event_data(redact_record(dict(event.data)))
             clean = TaskEvent.model_validate(event.model_dump() | {"data": data})
             for sink in job.sinks:
                 try:

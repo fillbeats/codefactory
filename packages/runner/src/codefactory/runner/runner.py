@@ -28,6 +28,7 @@ from codefactory.agent import (
     ANSWER_WRAP_UP,
     CHANGE_WRAP_UP,
     AgentEngine,
+    AgentEvent,
     AgentOutcome,
     AgentSession,
     AgentWorkspace,
@@ -70,6 +71,7 @@ from codefactory.core import (
     redact_patch,
     redact_record,
 )
+from codefactory.core.event_limits import MAX_EVENTS_PER_RUN, MAX_RAW_BYTES_PER_RUN, fit_event_data, json_size
 from codefactory.repo import (
     RepoBaseline,
     bundle_change,
@@ -193,6 +195,8 @@ class _Emitter:
         self._clock = clock
         self._seq = first_seq - 1
         self._lock = asyncio.Lock()
+        self._from_agent = 0
+        self._raw_bytes = 0
 
     async def emit(
         self, kind: TaskEventKind, summary: str, data: Mapping[str, Any] | None = None, at: datetime | None = None
@@ -205,7 +209,7 @@ class _Emitter:
                 at=at or self._clock.now(),
                 kind=kind,
                 summary=summary,
-                data=redact_record(dict(data or {})),
+                data=fit_event_data(redact_record(dict(data or {}))),
             )
             for sink in self._sinks:
                 try:
@@ -213,7 +217,27 @@ class _Emitter:
                 except Exception as e:
                     log.warning("sink_emit_failed", sink=type(sink).__name__, error=type(e).__name__)
 
+    async def step(self, ev: AgentEvent) -> None:
+        """One step the agent's sandbox reported: kept up to the limits of a run. Code Factory's own events (the
+        status, the checks, the result) go through ``emit`` and are always kept."""
+        if ev.raw is not None:
+            await self.raw(ev.raw)
+        if ev.kind is None:
+            return
+        self._from_agent += 1
+        if self._from_agent <= MAX_EVENTS_PER_RUN:
+            await self.emit(ev.kind, ev.summary, ev.data, at=ev.at)
+        elif self._from_agent == MAX_EVENTS_PER_RUN + 1:
+            log.warning("agent_events_capped", task_id=self.task_id, limit=MAX_EVENTS_PER_RUN)
+            await self.emit(TaskEventKind.other, "Too many steps to show: the rest is not recorded.")
+
     async def raw(self, record: dict[str, Any]) -> None:
+        if self._raw_bytes > MAX_RAW_BYTES_PER_RUN:
+            return
+        self._raw_bytes += json_size(record)
+        if self._raw_bytes > MAX_RAW_BYTES_PER_RUN:
+            log.warning("raw_events_capped", task_id=self.task_id, limit=MAX_RAW_BYTES_PER_RUN)
+            return
         for sink in self._sinks:
             try:
                 await sink.raw(self.task_id, record)
@@ -764,10 +788,7 @@ class TaskRunner:
     async def _pump(self, session: AgentSession, emitter: _Emitter) -> None:
         try:
             async for ev in session.events():
-                if ev.raw is not None:
-                    await emitter.raw(ev.raw)
-                if ev.kind is not None:
-                    await emitter.emit(ev.kind, ev.summary, ev.data, at=ev.at)
+                await emitter.step(ev)
         except Exception as e:
             log.warning("event_pump_failed", error=type(e).__name__)
 
