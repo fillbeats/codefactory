@@ -105,7 +105,7 @@ async def test_allowlist_sandbox_reaches_only_allowed_hosts_through_the_proxy(
         image=IMAGE,
         cpus=1,
         memory_mb=1024,
-        network=NetworkPolicy(mode="allowlist", allow=[allowed]),
+        network=NetworkPolicy(mode="allowlist", allow=[f"{allowed}:8080"]),
         labels={"codefactory.test": run_id},
     )
     handle = None

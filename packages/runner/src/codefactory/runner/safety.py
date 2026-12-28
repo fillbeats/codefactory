@@ -28,11 +28,11 @@ def sandbox_network_policy(settings: Settings, profile: AgentProfile | None = No
     if profile is not None and profile.native is not None:
         allow += [h for h in NATIVE_CLI_HOSTS[profile.native.cli] if h not in allow]
     elif settings.model_proxy:
-        host = urlsplit(settings.model_proxy_url).hostname
-        if host and host not in allow:
-            allow.append(host)
-    git_host = urlsplit(settings.github_git_url).hostname
-    if git_host and git_host != "github.com" and git_host not in allow:  # github.com: as the operator's list says
+        proxy = host_port(settings.model_proxy_url)  # that port only: the host serves more than the model proxy
+        if proxy and proxy not in allow:
+            allow.append(proxy)
+    git_host = host_port(settings.github_git_url)
+    if git_host and git_host not in (*allow, "github.com:443"):  # github.com: as the operator's list says
         allow.append(git_host)
     return NetworkPolicy(mode="allowlist", allow=allow)
 

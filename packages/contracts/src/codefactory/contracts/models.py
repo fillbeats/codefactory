@@ -331,7 +331,8 @@ class NetworkPolicy(_Input):
     )
     allow: list[str] = Field(
         default_factory=list,
-        description='Host names (exact, or "*.example.com" for subdomains) reachable in allowlist mode.',
+        description='Host names (exact, or "*.example.com" for subdomains) reachable in allowlist mode: ports 80 and '
+        "443 on public addresses; ``host:port`` for another port or a private address.",
     )
     private: Literal["blocked", "open"] = Field(
         default="blocked",

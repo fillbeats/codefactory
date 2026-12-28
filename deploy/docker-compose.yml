@@ -143,9 +143,10 @@ services:
     image: codefactory-egress-proxy:local
     build:
       context: ../sandbox-image/egress-proxy
-    env_file:
-      - path: .env
-        required: false
+    # Only what it needs: sandboxes talk to this container, so it holds none of the deployment's secrets.
+    environment:
+      ALLOW_HOSTS: ${ALLOW_HOSTS:-}
+      PORT: "3128"
     networks:
       - default
       - sandboxes

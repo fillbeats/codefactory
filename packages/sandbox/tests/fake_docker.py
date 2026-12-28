@@ -109,7 +109,7 @@ class FakeContainers:
             host_port=None if internal else "49999",
         )
         if kwargs.get("environment", {}).get("ALLOW_HOSTS") is not None:
-            container.log_bytes = b"egress proxy on :3128"
+            container.log_bytes = b"egress proxy v2 on :3128"
         if kwargs.get("network"):
             container.networks[str(kwargs["network"])] = f"10.0.0.{len(self.by_id) + 2}"
         self.by_id[cid] = container

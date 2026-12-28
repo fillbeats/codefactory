@@ -40,11 +40,40 @@ HOST_CASES: list[tuple[str, list[str], bool]] = [
     ("[::1]", ["::1"], True),
     ("", ["*.github.com"], False),
 ]
+# (host, port, allow-list, allowed?): one service of a host does not open the others
+PORT_CASES: list[tuple[str, int, list[str], bool]] = [
+    ("pypi.org", 443, ["pypi.org"], True),
+    ("pypi.org", 80, ["pypi.org"], True),
+    ("pypi.org", 22, ["pypi.org"], False),
+    ("host.docker.internal", 8790, ["host.docker.internal:8790"], True),
+    ("host.docker.internal", 8780, ["host.docker.internal:8790"], False),
+    ("host.docker.internal", 443, ["host.docker.internal:8790"], False),
+    ("a.example.com", 8443, ["*.example.com:8443"], True),
+    ("a.example.com", 443, ["*.example.com:8443"], False),
+    ("10.0.0.5", 5000, ["10.0.0.5:5000"], True),
+    ("10.0.0.5", 5001, ["10.0.0.5:5000"], False),
+    ("::1", 9000, ["[::1]:9000"], True),
+    ("a.com", 8080, ["a.com", "a.com:8080"], True),
+]
 
 
 @pytest.mark.parametrize(("host", "allow", "expected"), HOST_CASES)
 def test_host_allowed(host: str, allow: list[str], expected: bool) -> None:
     assert host_allowed(host, allow) is expected
+
+
+@pytest.mark.parametrize(("host", "port", "allow", "expected"), PORT_CASES)
+def test_host_allowed_on_a_port(host: str, port: int, allow: list[str], expected: bool) -> None:
+    assert host_allowed(host, allow, port) is expected
+
+
+def test_validate_allowlist_keeps_ports() -> None:
+    assert validate_allowlist(["PyPI.org:443", "[::1]:80", "::1", "*.a.com:8443"]) == (
+        "*.a.com:8443",
+        "::1",
+        "[::1]:80",
+        "pypi.org:443",
+    )
 
 
 def test_validate_allowlist() -> None:
@@ -53,7 +82,18 @@ def test_validate_allowlist() -> None:
         "10.1.2.3",
         "pypi.org",
     )
-    for bad in ["http://github.com", "git hub.com", "*", "a.*.com", "github.com/path", "x:80"]:
+    for bad in [
+        "http://github.com",
+        "git hub.com",
+        "*",
+        "a.*.com",
+        "github.com/path",
+        "x:0",
+        "x:99999",
+        "x:y",
+        "[::1",
+        "[::1]80",
+    ]:
         with pytest.raises(SandboxError) as info:
             validate_allowlist([bad])
         assert info.value.code == "network_allowlist_invalid"
@@ -195,6 +235,17 @@ def test_missing_egress_image_is_reported() -> None:
         EgressManager().ensure(cast(docker.DockerClient, client), ["pypi.org"])
     assert info.value.code == "image_not_found"
     assert "egress-proxy/build.sh" in info.value.message
+
+
+def test_an_egress_image_from_before_ports_is_reported_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    """It would read "host:8790" as a name nothing has: every model call refused, with no reason to see."""
+    client, docker_client = fake()
+    monkeypatch.setattr("codefactory.sandbox.network.READY_MARKER", b"egress proxy v3 on")
+    monkeypatch.setattr("codefactory.sandbox.network.OLD_MARKER", b"egress proxy v2 on")
+    with pytest.raises(SandboxError) as info:
+        EgressManager().ensure(docker_client, ["pypi.org"])
+    assert info.value.code == "egress_proxy_old" and "egress-proxy/build.sh" in info.value.message
+    assert all(c.removed for c in client.containers.by_id.values())
 
 
 def test_invalid_allowlist_creates_nothing() -> None:

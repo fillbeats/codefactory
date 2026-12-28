@@ -204,7 +204,7 @@ def test_network_policy_allowlist_adds_the_model_proxy_host() -> None:
     )
     policy = sandbox_network_policy(settings)
     assert policy.mode == "allowlist"
-    assert policy.allow == ["github.com", "*.github.com", "host.docker.internal"]
+    assert policy.allow == ["github.com", "*.github.com", "host.docker.internal:8790"], "its port, not all of the host"
     without_proxy = sandbox_network_policy(settings.model_copy(update={"model_proxy": False}))
     assert without_proxy.allow == ["github.com", "*.github.com"]
 
@@ -216,7 +216,7 @@ def test_a_git_server_of_your_own_is_reachable_and_github_needs_no_exception() -
     odd_port = own.model_copy(update={"github_git_url": "https://10.0.0.5:8443/scm"})
     assert "10.0.0.5:8443" in sandbox_network_policy(odd_port).private_allow
     listed = own.model_copy(update={"sandbox_network": "allowlist", "network_allowlist": ["pypi.org"]})
-    assert sandbox_network_policy(listed).allow == ["pypi.org", "git.corp.internal"]
+    assert sandbox_network_policy(listed).allow == ["pypi.org", "git.corp.internal:443"]
 
     github = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
     assert not any("github.com" in target for target in sandbox_network_policy(github).private_allow)
@@ -271,7 +271,7 @@ def test_allowlist_mode_lets_a_native_cli_reach_its_service() -> None:
     settings = Settings(_env_file=None, sandbox_network="allowlist", model_proxy=True)  # type: ignore[call-arg]
     beats = sandbox_network_policy(settings, ProfileStoreLike.beats())
     native = sandbox_network_policy(settings, ProfileStoreLike.native())
-    assert "chatgpt.com" not in beats.allow and "host.docker.internal" in beats.allow
+    assert "chatgpt.com" not in beats.allow and "host.docker.internal:8790" in beats.allow
     assert {"chatgpt.com", "auth.openai.com"} <= set(native.allow)
     assert sandbox_network_policy(Settings(_env_file=None), ProfileStoreLike.native()).mode == "open"  # type: ignore[call-arg]
 

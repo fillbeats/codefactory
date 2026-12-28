@@ -183,7 +183,8 @@ class Settings(BaseSettings):
             "pypi.org",
             "files.pythonhosted.org",
         ],
-        description="Hosts sandboxes may reach in allowlist mode (plus the model proxy).",
+        description="Hosts sandboxes may reach in allowlist mode (plus the model proxy): a name for ports 80 and 443 "
+        "on public addresses, host:port for another port or a private address.",
     )
     native_logins: bool = Field(
         default=False,
