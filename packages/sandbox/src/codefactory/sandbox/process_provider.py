@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -128,14 +129,18 @@ class ProcessSandboxProvider:
         self._probe = probe
         self._environ = os.environ if environ is None else environ
         self._run_as = run_as
+        # One folder per process: a process that died (killed, power cut) leaves its tasks' folders behind, and the
+        # next one removes them (they can hold a task's staged login or secrets for its checks).
+        self._instance = self._base / f"{os.getpid()}-{secrets.token_hex(4)}"
+        self._swept = False
         self._running: dict[str, _Running] = {}
 
     # ------------------------------------------------------------------------------------------------ protocol
 
     async def create(self, spec: SandboxSpec, *, owner: str, task_id: str) -> SandboxHandle:
         sandbox_id = f"proc-{secrets.token_hex(6)}"
-        self._base.mkdir(parents=True, exist_ok=True, mode=0o700)
-        folder = self._base / sandbox_id
+        self._prepare()
+        folder = self._instance / sandbox_id
         root = folder / "workspace"
         (root / "project").mkdir(parents=True, mode=0o700)
         os.chmod(folder, 0o700)
@@ -200,7 +205,7 @@ class ProcessSandboxProvider:
         if running is None:
             return
         await _stop_group(running.process)
-        await asyncio.to_thread(_remove_folder, self._base, running.folder)
+        await asyncio.to_thread(_remove_folder, self._instance, running.folder)
         log.info("sandbox_destroyed", sandbox_id=sandbox_id, provider=PROVIDER_NAME)
 
     async def list(self, *, owner: str | None = None) -> list[SandboxInfo]:
@@ -242,6 +247,36 @@ class ProcessSandboxProvider:
             await self.destroy(sandbox_id)
 
     # ------------------------------------------------------------------------------------------------ helpers
+
+    def _prepare(self) -> None:
+        """Create this process's folder, after removing what processes that are gone left behind."""
+        if self._swept:
+            return
+        self._base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.sweep_stale()
+        self._instance.mkdir(mode=0o700)
+        if self._run_as is not None:
+            os.chown(self._instance, self._run_as.uid, self._run_as.gid)
+        self._swept = True
+
+    def sweep_stale(self) -> list[str]:
+        """Remove the folders of processes that are no longer running (and of an older layout). Returns their names."""
+        removed: list[str] = []
+        if not self._base.is_dir():
+            return removed
+        for child in self._base.iterdir():
+            if child == self._instance or child.is_symlink() or not child.is_dir():
+                continue
+            match = _INSTANCE.fullmatch(child.name)
+            stale = child.name.startswith("proc-") or (
+                match is not None and (int(match["pid"]) == os.getpid() or not _alive(int(match["pid"])))
+            )
+            if stale:
+                _remove_folder(self._base, child)
+                removed.append(child.name)
+        if removed:
+            log.info("sandbox_folders_swept", count=len(removed))
+        return removed
 
     def _identity(self) -> dict[str, Any]:
         if self._run_as is None:
@@ -287,6 +322,19 @@ async def _stop_group(process: asyncio.subprocess.Process) -> None:
         os.killpg(process.pid, signal.SIGKILL)
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(process.wait(), timeout=STOP_GRACE_S)
+
+
+_INSTANCE = re.compile(r"(?P<pid>[0-9]{1,10})-[0-9a-f]{8}")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # someone else's process: alive
+    return True
 
 
 def _remove_folder(base: Path, folder: Path) -> None:

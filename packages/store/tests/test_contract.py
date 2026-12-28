@@ -739,3 +739,21 @@ async def test_claim_can_be_limited_to_one_task(store: TaskStore) -> None:
     )
     rest = await store.claim_job(worker_id="m", lease_s=30, per_user_running=5, machine_id=machine.id)
     assert rest is not None and rest.task_id == first
+
+
+async def test_a_revocation_reaches_a_watcher_at_once(store: TaskStore) -> None:
+    import asyncio
+
+    machine = await store.create_machine(a_machine())
+    seen: list[str] = []
+    stop = asyncio.Event()
+    watching = asyncio.create_task(store.watch_revocations(seen.append, stop))
+    await asyncio.sleep(0.3)  # listening
+    await store.revoke_machine(machine.id, owner="user-a")
+    for _ in range(40):
+        if seen:
+            break
+        await asyncio.sleep(0.05)
+    stop.set()
+    await asyncio.wait_for(watching, timeout=10)
+    assert seen == [machine.id]

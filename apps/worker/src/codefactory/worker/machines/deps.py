@@ -36,6 +36,8 @@ MAX_CLIENT_CONNECTIONS = 4
 """Command connections (codefactory tasks, logs…) one machine may hold open at once, besides its runner."""
 TOKEN_REUSE_MARGIN_S = 300.0
 """A task's GitHub token is handed out again until this close to its expiry (one token per run, not per call)."""
+START_TIMEOUT_S = 120.0
+"""A machine given a task reports its first step (or its result) within this, or its connection is ended."""
 RUN_GRACE_S = 900.0
 """A machine's run may take the task's time limit plus this (sandbox, clone, checks, upload) before it is given up."""
 MAX_BAD_MESSAGES = 5

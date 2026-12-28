@@ -118,3 +118,26 @@ def test_a_separate_agent_user_gets_its_identity_and_home(tmp_path: Path) -> Non
     env = sandboxes._env(spec(), tmp_path / "t", "key")  # pyright: ignore[reportPrivateUsage]
     assert env["HOME"] == "/home/agent"  # never the privileged process's home (its key lives there)
     assert ProcessSandboxProvider(tmp_path)._identity() == {}  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_folders_of_a_process_that_died_are_removed_on_the_next_start(tmp_path: Path) -> None:
+    base = tmp_path / "sandboxes"
+    dead = base / "999999-deadbeef" / "proc-aaaaaaaaaaaa" / "workspace"
+    dead.mkdir(parents=True)
+    (dead / "secret.env").write_text("TOKEN=x")
+    legacy = base / "proc-bbbbbbbbbbbb"
+    legacy.mkdir(parents=True)
+    import os
+
+    living = base / f"{os.getppid()}-cafef00d"  # our parent is alive: another codefactory's folder stays
+    living.mkdir(parents=True)
+    unrelated = base / "notes"
+    unrelated.mkdir()
+    sandboxes = provider(tmp_path)
+    handle = await sandboxes.create(spec(), owner="u", task_id="t")
+    try:
+        assert not (base / "999999-deadbeef").exists() and not legacy.exists()
+        assert living.exists() and unrelated.exists()
+        assert Path(handle.root).parent.parent.name.startswith(f"{os.getpid()}-")
+    finally:
+        await sandboxes.destroy(handle.id)

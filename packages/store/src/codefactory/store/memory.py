@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -84,6 +84,7 @@ class MemoryTaskStore:
         self._secrets: dict[tuple[str, str], dict[str, bytes]] = {}
         self._user_settings: dict[str, tuple[dict[str, Any], datetime]] = {}
         self._machines: dict[str, Machine] = {}
+        self._revocation_watchers: list[Callable[[str], None]] = []
 
     # ------------------------------------------------------------------------------------------------ tasks
 
@@ -422,6 +423,8 @@ class MemoryTaskStore:
             now = self._clock.now()
             machine = machine.model_copy(update={"revoked_at": now})
             self._machines[machine_id] = machine
+            for watcher in list(self._revocation_watchers):
+                watcher(machine_id)
             for job in [j for j in self._jobs.values() if j.machine_id == machine_id and j.worker_id is None]:
                 del self._jobs[job.id]
                 row = self._tasks.get(job.task_id)
@@ -435,6 +438,13 @@ class MemoryTaskStore:
                         }
                     )
             return machine
+
+    async def watch_revocations(self, on_revoked: Callable[[str], None], stop: asyncio.Event) -> None:
+        self._revocation_watchers.append(on_revoked)
+        try:
+            await stop.wait()
+        finally:
+            self._revocation_watchers.remove(on_revoked)
 
     async def close(self) -> None:
         return None

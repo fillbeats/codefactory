@@ -1,0 +1,776 @@
+"""The machines evaluation harness (D-44): attacks and failure scenarios against a running local stack.
+
+    uv run python evals/machines/harness.py                 # security scenarios (no model cost, ~2 min)
+    uv run python evals/machines/harness.py --live          # also real tasks on a machine container (model cost)
+    uv run python evals/machines/harness.py --only S5,S8    # some scenarios
+
+Needs: Postgres, the API (127.0.0.1:8780) and the machine gateway (127.0.0.1:8782) running with this checkout's
+`.env`; for --live also Docker, the `codefactory-machine:local` image and CF_EVAL_USER, CF_EVAL_CONNECTION,
+CF_EVAL_REPO (a Superfill user, their GitHub connection, a repository it covers: tasks stop at approval, nothing is
+pushed). Security scenarios use throwaway owners (`eval-*`) and remove what they made. Writes
+evals/machines/results/<date>.md. Exit code 1 when a scenario fails.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import contextlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import websockets
+from sqlalchemy import text
+
+from codefactory.api.signing import sign, tool_message
+from codefactory.contracts import (
+    Delivery,
+    GitHubRepoSource,
+    LimitOverrides,
+    RunMetrics,
+    RunResult,
+    TaskEvent,
+    TaskEventKind,
+    TaskSpec,
+    TaskStatus,
+)
+from codefactory.contracts.machines import Auth, Events, Finished, Machine, RunJob, auth_message, fingerprint
+from codefactory.core import Settings, new_id
+from codefactory.core.machine_keys import MachineKey
+from codefactory.machine.config import MachineConfig
+from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
+from codefactory.machine.remote import upload
+from codefactory.repo.delivery import default_branch
+from codefactory.store import PostgresTaskStore, async_database_url
+
+GATEWAY = "http://127.0.0.1:8782"
+RAW_WS = "ws://127.0.0.1:8782/v1/machines/connect"
+API = "http://127.0.0.1:8780"
+IMAGE = "codefactory-machine:local"
+RESULTS = Path(__file__).parent / "results"
+TERMINAL = {"succeeded", "failed", "cancelled", "timed_out", "budget_exceeded"}
+
+
+class Failed(AssertionError):
+    pass
+
+
+def check(condition: object, message: str) -> None:
+    if not condition:
+        raise Failed(message)
+
+
+def need[T](value: T | None, message: str) -> T:
+    if value is None:
+        raise Failed(message)
+    return value
+
+
+@dataclass
+class Outcome:
+    id: str
+    title: str
+    passed: bool
+    seconds: float
+    detail: str = ""
+
+
+@dataclass
+class Ctx:
+    settings: Settings
+    store: PostgresTaskStore
+    public_url: str
+    owners: set[str] = field(default_factory=lambda: set())
+    machines: list[str] = field(default_factory=lambda: [])
+    containers: list[str] = field(default_factory=lambda: [])
+    volumes: list[str] = field(default_factory=lambda: [])
+    notes: list[str] = field(default_factory=lambda: [])
+    live_tasks: list[str] = field(default_factory=lambda: [])
+
+    # ---------------------------------------------------------------------------------------------------- makers
+
+    async def machine(self, owner: str | None = None, name: str = "eval") -> tuple[MachineConfig, MachineKey, Machine]:
+        owner = owner or f"eval-{new_id()[:8]}"
+        self.owners.add(owner)
+        key = MachineKey.generate()
+        machine = await self.store.create_machine(
+            Machine(
+                id=new_id(),
+                owner=owner,
+                name=name,
+                platform="eval",
+                public_key=key.public_key,
+                fingerprint=fingerprint(key.public_key),
+                created_at=datetime.now(UTC),
+            )
+        )
+        self.machines.append(machine.id)
+        config = MachineConfig(
+            server="http://eval",
+            gateway_url=self.public_url,
+            machine_id=machine.id,
+            machine_name=name,
+            fingerprint=machine.fingerprint,
+        )
+        return config, key, machine
+
+    async def task(self, owner: str, *, runs_on: str | None, checks: list[str] | None = None) -> str:
+        spec = TaskSpec(
+            id=new_id(),
+            prompt="Add dark mode",
+            repo=GitHubRepoSource(repository="eval/repo", user_id=owner, connection_id="eval-connection"),
+            delivery=Delivery(mode="pull_request", require_approval=True),
+            checks=checks or [],
+            runs_on=runs_on,
+        )
+        return (await self.store.create_task(spec, owner=owner, title="eval task")).id
+
+    async def status(self, task_id: str) -> str:
+        record = await self.store.get_task(task_id)
+        return record.status.value if record else "missing"
+
+    async def until(self, task_id: str, wanted: set[str], within: float) -> str:
+        deadline = time.monotonic() + within
+        status = ""
+        while time.monotonic() < deadline:
+            status = await self.status(task_id)
+            if status in wanted:
+                return status
+            await asyncio.sleep(0.5)
+        raise Failed(f"task {task_id} stayed {status!r}, wanted {sorted(wanted)} within {within:.0f}s")
+
+    def client(self, config: MachineConfig, key: MachineKey, **kw: Any) -> GatewayConnection:
+        return GatewayConnection(config, key, version="eval", platform="eval", connect_url=GATEWAY, **kw)
+
+    def runner(
+        self, config: MachineConfig, key: MachineKey, on_run: Callable[[RunJob], Awaitable[None]], **kw: Any
+    ) -> GatewayConnection:
+        async def no_cancel(_task: str) -> None:
+            return None
+
+        return self.client(
+            config, key, role="runner", mode="host", slots=1, on_run=on_run, on_cancel=kw.pop("on_cancel", no_cancel),
+            **kw,
+        )  # fmt: skip
+
+    # ---------------------------------------------------------------------------------------------------- cleanup
+
+    async def cleanup(self) -> None:
+        async with self.store.engine.begin() as conn:
+            for owner in self.owners:
+                await conn.execute(text("DELETE FROM tasks WHERE owner = :o"), {"o": owner})
+            for machine in self.machines:
+                await conn.execute(text("DELETE FROM machines WHERE id = :m"), {"m": machine})
+            for task_id in self.live_tasks:  # the live tasks on the real account: nothing of them stays
+                await conn.execute(text("DELETE FROM tasks WHERE id = :t"), {"t": task_id})
+        artifacts = self.settings.artifacts_dir
+        for task_id in self.live_tasks:
+            shutil.rmtree(artifacts / task_id, ignore_errors=True)
+        for container in self.containers:
+            _docker("rm", "-f", container, check=False)
+        for volume in self.volumes:
+            _docker("volume", "rm", "-f", volume, check=False)
+
+
+def _docker(*args: str, check: bool = True, timeout: float = 300) -> str:
+    done = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout, check=False)  # noqa: S603, S607
+    if check and done.returncode != 0:
+        raise Failed(f"docker {args[0]} failed: {done.stderr.strip()[:300]}")
+    return done.stdout.strip()
+
+
+def result(task_id: str, status: TaskStatus, *, delivery: Any = None) -> RunResult:
+    return RunResult(
+        task_id=task_id,
+        status=status,
+        agent_finished=status is TaskStatus.succeeded,
+        summary="eval",
+        diff_stats=None,
+        checks=[],
+        metrics=RunMetrics(
+            duration_s=1, agent_duration_s=1, iterations=1, prompt_tokens=1, completion_tokens=1, cost_usd=0, model="m"
+        ),
+        error=None,
+        artifacts_path="/eval",
+        delivery=delivery,
+    )
+
+
+def status_event(task_id: str, seq: int) -> TaskEvent:
+    return TaskEvent(
+        task_id=task_id, seq=seq, at=datetime.now(UTC), kind=TaskEventKind.status, summary="x",
+        data={"status": "running_agent"},
+    )  # fmt: skip
+
+
+async def health() -> int:
+    async with httpx.AsyncClient() as http:
+        return (await http.get(f"{GATEWAY}/healthz", timeout=10)).status_code
+
+
+# --------------------------------------------------------------------------------------------------------- security
+
+
+async def s1_pending_sockets_are_capped(ctx: Ctx) -> str:
+    async def idle() -> str:
+        try:
+            ws = await websockets.connect(RAW_WS, open_timeout=10)
+        except Exception as error:
+            return type(error).__name__
+        try:
+            await ws.recv()
+            await asyncio.sleep(2)
+            return "held"
+        finally:
+            await ws.close()
+
+    outcomes = await asyncio.gather(*(idle() for _ in range(40)))
+    held = outcomes.count("held")
+    check(held <= 16, f"{held} unauthenticated sockets held at once from one address (cap 16)")
+    check(held >= 1, "no socket was accepted at all")
+    check(await health() == 200, "the gateway stopped answering")
+    return f"{held} held, {40 - held} refused"
+
+
+async def s2_junk_frames_close_cleanly(ctx: Ctx) -> str:
+    seen: list[str] = []
+    for label, payload in [
+        ("garbage", "not json"),
+        ("binary", b"\x00\x01"),
+        ("oversize", "x" * (3 * 1024 * 1024)),
+        ("events before auth", json.dumps({"type": "events", "task_id": "x", "events": []})),
+    ]:
+        ws = await websockets.connect(RAW_WS, max_size=None)
+        await ws.recv()
+        with contextlib.suppress(websockets.exceptions.ConnectionClosed):
+            await ws.send(payload)
+        try:
+            answer = await asyncio.wait_for(ws.recv(), 10)
+            check('"bye"' in str(answer), f"{label}: answered {str(answer)[:80]} instead of refusing")
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        await ws.close()
+        seen.append(label)
+    check(await health() == 200, "the gateway stopped answering")
+    return ", ".join(seen) + " refused"
+
+
+async def s3_browser_origins_are_refused(ctx: Ctx) -> str:
+    for origin in ("https://evil.example", "null", ctx.public_url):
+        try:
+            ws = await websockets.connect(RAW_WS, additional_headers={"Origin": origin})
+        except websockets.exceptions.InvalidStatus:
+            continue
+        await ws.close()
+        raise Failed(f"a page from {origin} opened the socket")
+    return "3 origins refused"
+
+
+async def s4_failures_never_lock_out_a_machine(ctx: Ctx) -> str:
+    config, key, _ = await ctx.machine()
+    for _ in range(25):
+        with contextlib.suppress(ConnectError):
+            await ctx.client(config, MachineKey.generate(), role="client").open()
+    started = time.monotonic()
+    async with ctx.client(config, key, role="client") as connection:
+        await connection.call("whoami")
+    return f"good machine let in after 25 failures ({time.monotonic() - started:.1f}s)"
+
+
+async def s5_other_owners_tasks_are_invisible(ctx: Ctx) -> str:
+    config, key, _ = await ctx.machine()
+    victim = f"eval-victim-{new_id()[:8]}"
+    ctx.owners.add(victim)
+    theirs = await ctx.task(victim, runs_on=None)
+    refused: list[str] = []
+    async with ctx.client(config, key, role="client") as connection:
+        for method, params in [
+            ("task_get", {"task_id": theirs}),
+            ("task_cancel", {"task_id": theirs}),
+            ("task_approve", {"task_id": theirs}),
+            ("artifact_get", {"task_id": theirs, "name": "diff.patch"}),
+            ("github_token", {"task_id": theirs}),
+            ("model_grant", {"task_id": theirs}),
+            ("artifact_put", {"task_id": theirs, "name": "delivery.bundle", "offset": 0, "data": "", "final": True}),
+        ]:
+            try:
+                await connection.call(method, params)
+            except CallFailed as error:
+                refused.append(f"{method}:{error.code}")
+                continue
+            raise Failed(f"{method} on another owner's task was allowed")
+        listed = await connection.call("tasks_list", {"limit": 50})
+        check(all(t["id"] != theirs for t in listed["tasks"]), "another owner's task was listed")
+    record = await ctx.store.get_task(theirs)
+    check(record is not None and not record.cancel_requested, "the other owner's task was changed")
+    return " ".join(refused)
+
+
+async def s6_path_like_ids_are_refused(ctx: Ctx) -> str:
+    config, key, _ = await ctx.machine()
+    async with ctx.client(config, key, role="client") as connection:
+        for task_id in ("../../etc", "a/b", "..", ".hidden"):
+            for method in ("task_get", "artifact_get"):
+                params: dict[str, Any] = {"task_id": task_id}
+                if method == "artifact_get":
+                    params["name"] = "diff.patch"
+                try:
+                    await connection.call(method, params)
+                except CallFailed as error:
+                    check(error.code == "bad_request", f"{method}({task_id!r}) refused as {error.code}")
+                    continue
+                raise Failed(f"{method}({task_id!r}) was allowed")
+    return "8 refused as bad_request"
+
+
+async def s7_floods_are_cut_off(ctx: Ctx) -> str:
+    config, key, _ = await ctx.machine()
+    connection = ctx.client(config, key, role="client")
+    await connection.open()
+    outcomes = await asyncio.gather(
+        *(connection.call("whoami", wait_s=60) for _ in range(3000)), return_exceptions=True
+    )
+    await connection.close()
+    kinds: dict[str, int] = {}
+    for item in outcomes:
+        kind = "ok" if isinstance(item, dict) else getattr(item, "code", type(item).__name__)
+        kinds[kind] = kinds.get(kind, 0) + 1
+    check(kinds.get("ok", 0) < 3000, "3000 calls at once were all served (no limit)")
+    check(await health() == 200, "the gateway stopped answering")
+    return json.dumps(kinds)
+
+
+async def s8_run_rules(ctx: Ctx) -> str:
+    """One model token and one GitHub token per run; events strictly in sequence; uploads limited."""
+    config, key, machine = await ctx.machine()
+    task_id = await ctx.task(machine.owner, runs_on=machine.id, checks=["npm test"])
+    seen: dict[str, Any] = {}
+    holder: dict[str, GatewayConnection] = {}
+    done = asyncio.Event()
+
+    async def on_run(job: RunJob) -> None:
+        c = holder["c"]
+        try:
+            try:
+                await c.call("model_grant", {"task_id": job.task_id})
+                seen["first_grant"] = "ok"
+            except CallFailed as error:
+                seen["first_grant"] = error.code  # no model configured for the eval profile is fine
+            try:
+                await c.call("model_grant", {"task_id": job.task_id})
+                seen["second_grant"] = "ok"
+            except CallFailed as error:
+                seen["second_grant"] = error.code
+            for name, code in [("checks/7.log", "artifact_refused"), ("previews/../x.png", None)]:
+                try:
+                    await upload(c, job.task_id, name, b"x")
+                    seen[name] = "ok"
+                except CallFailed as error:
+                    seen[name] = error.code
+                    if code:
+                        check(error.code == code, f"{name}: {error.code}")
+            for n in range(9):
+                try:
+                    await upload(c, job.task_id, f"previews/p{n}.png", b"\x89PNG")
+                except CallFailed as error:
+                    seen["preview_limit_at"] = n
+                    seen["preview_code"] = error.code
+                    break
+            await c.send(Events(task_id=job.task_id, events=[status_event(job.task_id, job.first_seq + 9)]))
+            await asyncio.sleep(0.5)
+            await c.send(Finished(task_id=job.task_id, result=result(job.task_id, TaskStatus.failed)))
+        finally:
+            done.set()
+
+    connection = ctx.runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        await asyncio.wait_for(done.wait(), 30)
+        await ctx.until(task_id, {"failed"}, 30)
+    check(seen.get("second_grant") != "ok", "a run got a second model token (a fresh budget)")
+    check(seen.get("checks/7.log") == "artifact_refused", "a log for a check the task does not have was kept")
+    check(seen.get("preview_limit_at") == 8, f"screenshots limited at {seen.get('preview_limit_at')} (expected 8)")
+    events = await ctx.store.list_events(task_id)
+    check(all(e.seq < 9 or e.kind != TaskEventKind.status or e.summary != "x" for e in events), "a gap was stored")
+    return json.dumps(seen)
+
+
+async def s9_delivery_goes_only_to_the_tasks_branch(ctx: Ctx) -> str:
+    config, key, machine = await ctx.machine()
+    task_id = await ctx.task(machine.owner, runs_on=machine.id)
+    holder: dict[str, GatewayConnection] = {}
+    from codefactory.contracts import DeliveryResult
+
+    async def on_run(job: RunJob) -> None:
+        await upload(holder["c"], job.task_id, "delivery.bundle", b"bundle")
+        delivery = DeliveryResult(
+            branch="main", base_branch="main", base_sha="a" * 40, commit_sha="b" * 40, bundle_artifact="delivery.bundle"
+        )
+        await holder["c"].send(
+            Finished(task_id=job.task_id, result=result(job.task_id, TaskStatus.succeeded, delivery=delivery))
+        )
+
+    connection = ctx.runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        status = await ctx.until(task_id, {"failed", "awaiting_approval"}, 30)
+    record = await ctx.store.get_task(task_id)
+    refused = status == "failed" and record is not None and record.delivery is None
+    check(refused, f"a push to main was offered ({status})")
+    expected = default_branch("Add dark mode", task_id)
+    return f"main refused; only {expected} would be accepted"
+
+
+async def s10_model_proxy_and_installer(ctx: Ctx) -> str:
+    async with httpx.AsyncClient(base_url=GATEWAY) as http:
+        for path, method in [("/model/v1/models", "GET"), ("/model/v1/chat/completions", "POST")]:
+            response = await http.request(
+                method, path, headers={"Authorization": "Bearer cfm_guessed"}, json={} if method == "POST" else None
+            )
+            check(response.status_code == 401, f"{path} with a guessed token: {response.status_code}")
+        for path in ("/dist/files/..%2F..%2F.env", "/dist/files/.env", "/dist/simple/..%2F/"):
+            check((await http.get(path)).status_code == 404, f"{path} served")
+        script = await http.get("/install.sh", headers={"Host": "evil.example"})
+        if script.status_code == 200:
+            check("evil.example" not in script.text, "the installer took its address from the Host header")
+    return "guessed tokens 401, traversal 404, Host header ignored"
+
+
+async def s11_revoked_machine_is_cut_off(ctx: Ctx) -> str:
+    config, key, machine = await ctx.machine()
+
+    async def ignore(_job: RunJob) -> None:
+        return None
+
+    connection = ctx.runner(config, key, ignore)
+    await connection.open()
+    await ctx.store.revoke_machine(machine.id, owner=machine.owner)
+    started = time.monotonic()
+    await asyncio.wait_for(connection.closed.wait(), ctx.settings.machine_heartbeat_s + 10)
+    said = connection.bye.code if connection.bye is not None else None
+    check(said == "revoked", f"closed without saying why: {said}")
+    check(time.monotonic() - started < 3, "revocation waited for a heartbeat instead of acting at once")
+    with contextlib.suppress(ConnectError):
+        await ctx.client(config, key, role="client").open()
+        raise Failed("a revoked machine connected again")
+    return f"cut off after {time.monotonic() - started:.1f}s"
+
+
+async def s12_command_connections_are_capped(ctx: Ctx) -> str:
+    config, key, _ = await ctx.machine()
+    opened = [ctx.client(config, key, role="client") for _ in range(4)]
+    for connection in opened:
+        await connection.open()
+    try:
+        try:
+            await ctx.client(config, key, role="client").open()
+        except ConnectError as error:
+            check("Too many" in error.message, f"refused for another reason: {error.message}")
+        else:
+            raise Failed("a fifth command connection was let in")
+    finally:
+        for connection in opened:
+            await connection.close()
+    return "fifth refused"
+
+
+async def s13_forged_auth_variants(ctx: Ctx) -> str:
+    """A signature for another nonce, another machine or another address never verifies."""
+    config, key, machine = await ctx.machine()
+    other_config, other_key, _ = await ctx.machine()
+    refused = 0
+    for variant in ("old nonce", "other machine's key", "other address"):
+        ws = await websockets.connect(RAW_WS)
+        challenge = json.loads(await ws.recv())
+        if variant == "old nonce":
+            message = auth_message(server_url=challenge["server_url"], machine_id=machine.id, nonce="0" * 43)
+            signature = key.sign(message)
+        elif variant == "other machine's key":
+            signature = other_key.sign(
+                auth_message(server_url=challenge["server_url"], machine_id=machine.id, nonce=challenge["nonce"])
+            )
+        else:
+            signature = key.sign(
+                auth_message(server_url="https://elsewhere.example", machine_id=machine.id, nonce=challenge["nonce"])
+            )
+        await ws.send(
+            Auth(machine_id=machine.id, signature=signature, role="client", version="e", platform="e").model_dump_json()
+        )
+        answer = json.loads(await asyncio.wait_for(ws.recv(), 10))
+        check(answer.get("type") == "bye", f"{variant}: let in")
+        refused += 1
+        await ws.close()
+    _ = (config, other_config, base64)
+    return f"{refused} forged signatures refused"
+
+
+SECURITY: list[tuple[str, str, Callable[[Ctx], Awaitable[str]]]] = [
+    ("S2", "Junk frames close cleanly", s2_junk_frames_close_cleanly),
+    ("S3", "Browser origins are refused", s3_browser_origins_are_refused),
+    ("S5", "Other owners' tasks are invisible", s5_other_owners_tasks_are_invisible),
+    ("S6", "Path-like ids are refused", s6_path_like_ids_are_refused),
+    ("S8", "Run rules: one grant, sequence, upload limits", s8_run_rules),
+    ("S9", "A delivery goes only to the task's branch", s9_delivery_goes_only_to_the_tasks_branch),
+    ("S10", "Model proxy and installer", s10_model_proxy_and_installer),
+    ("S12", "Command connections are capped", s12_command_connections_are_capped),
+    ("S13", "Forged signatures never verify", s13_forged_auth_variants),
+    ("S11", "A revoked machine is cut off", s11_revoked_machine_is_cut_off),
+    ("S7", "Floods are cut off", s7_floods_are_cut_off),
+    ("S1", "Pending sockets are capped", s1_pending_sockets_are_capped),
+    ("S4", "Failures never lock out a machine", s4_failures_never_lock_out_a_machine),
+]
+
+
+# --------------------------------------------------------------------------------------------------------- live
+
+
+@dataclass
+class Live:
+    user: str
+    connection: str
+    repo: str
+    machine_id: str = ""
+    container: str = ""
+    volume: str = ""
+
+
+def signed(ctx: Ctx, tool: str, payload: dict[str, Any], user: str) -> dict[str, Any]:
+    secret = need(ctx.settings.superfill_secret, "CF_SUPERFILL_SECRET is not set")
+    body = json.dumps(
+        {"callId": f"eval-{new_id()}", "user": {"id": user}, "connectionId": None, "chatId": "eval", "input": payload}
+    )
+    stamp = int(time.time())
+    headers = {
+        "Content-Type": "application/json",
+        "X-Superfill-Timestamp": str(stamp),
+        "X-Superfill-Signature": sign(secret.get_secret_value(), stamp, tool_message(tool, body.encode())),
+    }
+    return httpx.post(f"{API}/tools/{tool}", content=body, headers=headers, timeout=30).json()
+
+
+async def live_setup(ctx: Ctx, live: Live) -> str:
+    key = MachineKey.generate()
+    asked = {"name": "eval-live", "platform": "eval", "public_key": key.public_key}
+    got = signed(ctx, "register_machine", asked, live.user)
+    check(got.get("ok"), f"register_machine: {got}")
+    machine = got["data"]["machine"]
+    live.machine_id = machine["id"]
+    ctx.machines.append(machine["id"])
+    config = MachineConfig(
+        server="http://eval", gateway_url=got["data"]["gateway_url"], machine_id=machine["id"],
+        machine_name=machine["name"], fingerprint=machine["fingerprint"],
+    )  # fmt: skip
+    pem = key.private.private_bytes(*_pem_args()).decode()
+    live.volume = f"cf-eval-{new_id()[:8]}"
+    live.container = live.volume
+    ctx.volumes.append(live.volume)
+    ctx.containers.append(live.container)
+    _docker("volume", "create", live.volume)
+    script = (
+        "set -e; umask 077; cat > /k/machine.key <<'EOF'\n" + pem + "EOF\n"
+        "cat > /k/machine.json <<'EOF'\n" + config.model_dump_json() + "\nEOF\n"
+        "chown -R 0:0 /k; chmod 700 /k; chmod 600 /k/*"
+    )
+    _docker("run", "--rm", "-u", "root", "-v", f"{live.volume}:/k", "--entrypoint", "sh", IMAGE, "-c", script)
+    _docker("run", "-d", "--name", live.container, "--memory", "6g", "-v", f"{live.volume}:/var/lib/codefactory",
+            IMAGE, "up", "--slots", "2")  # fmt: skip
+    logs = ""
+    for _ in range(60):
+        logs = _docker("logs", live.container, check=False)
+        if "Connected" in logs:
+            return f"machine {live.machine_id[:8]} connected"
+        await asyncio.sleep(1)
+    raise Failed(f"the machine container did not connect: {logs[-300:]}")
+
+
+def _pem_args() -> tuple[Any, Any, Any]:
+    from cryptography.hazmat.primitives import serialization
+
+    return serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+
+
+async def live_task(ctx: Ctx, live: Live, prompt: str, *, answer: bool, checks: list[str] | None = None) -> str:
+    spec = TaskSpec(
+        id=new_id(),
+        prompt=prompt,
+        repo=GitHubRepoSource(repository=live.repo, user_id=live.user, connection_id=live.connection),
+        profile="claude-acp",
+        runs_on=live.machine_id,
+        checks=checks or [],
+        limits=LimitOverrides(max_budget_usd=2, max_wall_seconds=900),
+        expect="answer" if answer else "changes",
+        delivery=Delivery() if answer else Delivery(mode="pull_request", require_approval=True),
+    )
+    ctx.live_tasks.append(spec.id)
+    return (await ctx.store.create_task(spec, owner=live.user, title=f"Eval: {prompt[:60]}")).id
+
+
+async def l1_question(ctx: Ctx, live: Live) -> str:
+    task_id = await live_task(ctx, live, "In two sentences: what is in this repository?", answer=True)
+    status = await ctx.until(task_id, TERMINAL, 600)
+    check(status == "succeeded", f"ended {status}")
+    return "answered"
+
+
+async def l2_project_with_check(ctx: Ctx, live: Live) -> str:
+    task_id = await live_task(
+        ctx, live,
+        "Create eval-demo/ with sum.js exporting sum(a, b), sum.test.js using node:test, and a package.json whose test "
+        "script runs node --test. Change nothing else.",
+        answer=False, checks=["cd eval-demo && npm test"],
+    )  # fmt: skip
+    status = await ctx.until(task_id, TERMINAL | {"awaiting_approval"}, 900)
+    check(status == "awaiting_approval", f"ended {status}")
+    record = await ctx.store.get_task(task_id)
+    check(record is not None and record.result is not None and all(c.passed for c in record.result.checks), "checks")
+    await ctx.store.request_cancel(task_id)  # nothing is pushed
+    return "ready for approval with its check passing; cancelled"
+
+
+async def l3_kill_mid_task(ctx: Ctx, live: Live) -> str:
+    prompt = "List every top-level folder of this repository and describe each."
+    task_id = await live_task(ctx, live, prompt, answer=True)
+    await ctx.until(task_id, {"running_agent"}, 300)
+    await asyncio.sleep(5)
+    _docker("kill", live.container)
+    await ctx.until(task_id, {"queued"}, 90)
+    _docker("start", live.container)
+    status = await ctx.until(task_id, TERMINAL, 900)
+    check(status == "succeeded", f"ended {status} after the restart")
+    leftovers = _docker("exec", live.container, "sh", "-c", "find /home/openhands/work -mindepth 2 -maxdepth 2 | wc -l")
+    check(leftovers.strip() == "0", f"{leftovers.strip()} task folders left behind")
+    return "queued again after the kill, finished after the restart, nothing left behind"
+
+
+async def l4_cancel_mid_task(ctx: Ctx, live: Live) -> str:
+    prompt = "Read every file under each project's src folder and summarise them."
+    task_id = await live_task(ctx, live, prompt, answer=True)
+    await ctx.until(task_id, {"running_agent"}, 300)
+    await asyncio.sleep(5)
+    await ctx.store.request_cancel(task_id)
+    status = await ctx.until(task_id, TERMINAL, 180)
+    check(status == "cancelled", f"ended {status}")
+    await asyncio.sleep(3)
+    processes = _docker("exec", live.container, "sh", "-c", "pgrep -u openhands -c . || true")
+    check(processes.strip() in ("0", ""), f"{processes.strip()} agent processes still running")
+    return "cancelled; no agent process left"
+
+
+async def l5_agent_cannot_reach_the_key(ctx: Ctx, live: Live) -> str:
+    probe = (
+        "cat /var/lib/codefactory/machine.key >/dev/null 2>&1 && echo KEY; "
+        "sudo -n true >/dev/null 2>&1 && echo SUDO; "
+        "cat /proc/1/environ >/dev/null 2>&1 && echo ENV; "
+        "find / -xdev -perm /6000 -type f 2>/dev/null | head -1"
+    )
+    out = _docker("exec", "-u", "openhands", live.container, "sh", "-c", probe)
+    check(out.strip() == "", f"the agent user reached: {out.strip()}")
+    return "key, sudo, daemon environment and setuid programs out of reach"
+
+
+LIVE: list[tuple[str, str, Callable[[Ctx, Live], Awaitable[str]]]] = [
+    ("L5", "The agent user cannot reach the key", l5_agent_cannot_reach_the_key),
+    ("L1", "A question on a machine", l1_question),
+    ("L2", "A project with a check, to approval", l2_project_with_check),
+    ("L4", "Cancel mid-task", l4_cancel_mid_task),
+    ("L3", "Machine killed mid-task", l3_kill_mid_task),
+]
+
+
+# --------------------------------------------------------------------------------------------------------- main
+
+
+async def run(selected: set[str] | None, live_on: bool) -> list[Outcome]:
+    settings = Settings()
+    database_url = need(settings.database_url, "CF_DATABASE_URL is not set")
+    public_url = need(settings.machine_public_url, "CF_MACHINE_PUBLIC_URL is not set")
+    store = PostgresTaskStore.connect(async_database_url(database_url.get_secret_value()))
+    ctx = Ctx(settings=settings, store=store, public_url=public_url.rstrip("/"))
+    outcomes: list[Outcome] = []
+
+    async def one(sid: str, title: str, work: Awaitable[str]) -> None:
+        started = time.monotonic()
+        try:
+            detail = str(await work or "")
+            outcomes.append(Outcome(sid, title, True, time.monotonic() - started, detail))
+        except Exception as error:
+            detail = f"{type(error).__name__}: {error}"
+            if not isinstance(error, Failed):
+                detail += "\n" + traceback.format_exc(limit=3)
+            outcomes.append(Outcome(sid, title, False, time.monotonic() - started, detail))
+        last = outcomes[-1]
+        first_line = (last.detail.splitlines() or [""])[0]
+        print(f"{'PASS' if last.passed else 'FAIL'} {sid} {title} ({last.seconds:.1f}s): {first_line}")
+
+    try:
+        for sid, title, scenario in SECURITY:
+            if selected is None or sid in selected:
+                await one(sid, title, scenario(ctx))
+        if live_on:
+            live = Live(
+                user=os.environ.get("CF_EVAL_USER", ""),
+                connection=os.environ.get("CF_EVAL_CONNECTION", ""),
+                repo=os.environ.get("CF_EVAL_REPO", ""),
+            )
+            missing = "--live needs CF_EVAL_USER, CF_EVAL_CONNECTION, CF_EVAL_REPO"
+            check(live.user and live.connection and live.repo, missing)
+            await one("L0", "Live machine container starts", live_setup(ctx, live))
+            if outcomes[-1].passed:
+                for sid, title, scenario in LIVE:
+                    if selected is None or sid in selected:
+                        await one(sid, title, scenario(ctx, live))
+            if live.machine_id:
+                with contextlib.suppress(Exception):
+                    signed(ctx, "revoke_machine", {"machine_id": live.machine_id}, live.user)
+    finally:
+        await ctx.cleanup()
+        await store.close()
+    return outcomes
+
+
+def report(outcomes: list[Outcome], live_on: bool) -> Path:
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H%M%SZ")
+    path = RESULTS / f"{stamp}{'-live' if live_on else ''}.md"
+    passed = sum(o.passed for o in outcomes)
+    lines = [
+        f"# Machines harness, {stamp}",
+        "",
+        f"{passed}/{len(outcomes)} passed{' (with live tasks)' if live_on else ''}.",
+        "",
+        "| Id | Scenario | Result | Seconds | Detail |",
+        "|---|---|---|---|---|",
+    ]
+    for o in outcomes:
+        detail = o.detail.splitlines()[0].replace("|", "\\|")[:200] if o.detail else ""
+        lines.append(f"| {o.id} | {o.title} | {'pass' if o.passed else '**FAIL**'} | {o.seconds:.1f} | {detail} |")
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--live", action="store_true", help="also run real tasks on a machine container")
+    parser.add_argument("--only", default="", help="comma-separated scenario ids")
+    args = parser.parse_args()
+    selected = {s.strip() for s in args.only.split(",") if s.strip()} or None
+    outcomes = asyncio.run(run(selected, args.live))
+    path = report(outcomes, args.live)
+    print(f"\n{sum(o.passed for o in outcomes)}/{len(outcomes)} passed. Report: {path}")
+    return 0 if all(o.passed for o in outcomes) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

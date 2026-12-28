@@ -30,7 +30,7 @@ from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import DEFAULT_SERVER, SERVER_ENV, MachineConfig, MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
-from codefactory.machine.executor import MachineExecutor, ensure_runs_dir
+from codefactory.machine.executor import ExecutorSlot, MachineExecutor, ensure_runs_dir, sandbox_owner
 from codefactory.machine.login import (
     DeviceLogin,
     LoginError,
@@ -38,7 +38,7 @@ from codefactory.machine.login import (
     default_machine_name,
     machine_platform,
 )
-from codefactory.machine.runtime import build_runtime, in_isolated_container, pick_mode
+from codefactory.machine.runtime import build_runtime, in_isolated_container, pick_mode, sweep_leftovers
 
 EXIT_FAILED = 1
 EXIT_CONFIG = 2
@@ -296,17 +296,12 @@ async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: 
     say(f"codefactory {cli_version()} · {config.machine_name} · {mode} mode · {slots} task(s) at a time")
     stop = asyncio.Event()
     _on_signals(stop)
-    holder: dict[str, MachineExecutor] = {}
-
-    async def on_run(job: Any) -> None:
-        await holder["executor"].on_run(job)
-
-    async def on_cancel(task_id: str) -> None:
-        await holder["executor"].on_cancel(task_id)
-
+    slot = ExecutorSlot()
     delay = 1.0
+    swept = False
     while not stop.is_set():
         executor: MachineExecutor | None = None
+        slot.clear()
         try:
             connection = GatewayConnection(
                 config,
@@ -317,8 +312,8 @@ async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: 
                 mode=mode,
                 slots=slots,
                 connect_url=gateway,
-                on_run=on_run,
-                on_cancel=on_cancel,
+                on_run=slot.on_run,
+                on_cancel=slot.on_cancel,
             )
             welcome = await connection.open()
             runtime = build_runtime(
@@ -328,6 +323,11 @@ async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: 
                 sandboxes_dir=home.sandboxes_dir,
                 native_logins=share,
             )
+            if not swept:
+                with contextlib.suppress(Exception):
+                    if await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_name)):
+                        say("Removed what an earlier run left behind.")
+                swept = True
             executor = MachineExecutor(
                 settings=runtime.settings,
                 sandboxes=runtime.sandboxes,
@@ -336,9 +336,10 @@ async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: 
                 runs_dir=home.runs_dir,
                 machine_name=config.machine_name,
                 share_cli_logins=share,
+                slots=slots,
             )
             executor.bind(connection)
-            holder["executor"] = executor
+            slot.set(executor)
             say(f"Connected to Code Factory. Waiting for tasks ({_now()}).")
             delay = 1.0
             await _first(connection.closed, stop)
@@ -370,13 +371,7 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
     config, key = home.load()
     chosen = await pick_mode(mode)
     _confirm_host(chosen, yes=False)
-    holder: dict[str, MachineExecutor] = {}
-
-    async def on_run(job: Any) -> None:
-        await holder["executor"].on_run(job)
-
-    async def on_cancel(task: str) -> None:
-        await holder["executor"].on_cancel(task)
+    slot = ExecutorSlot()
 
     connection = GatewayConnection(
         config,
@@ -388,8 +383,8 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
         slots=1,
         only_task=task_id,
         connect_url=gateway,
-        on_run=on_run,
-        on_cancel=on_cancel,
+        on_run=slot.on_run,
+        on_cancel=slot.on_cancel,
     )
     welcome = await connection.open()
     runtime = build_runtime(
@@ -399,6 +394,8 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
         sandboxes_dir=home.sandboxes_dir,
         native_logins=share,
     )
+    with contextlib.suppress(Exception):
+        await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_name))
     executor = MachineExecutor(
         settings=runtime.settings,
         sandboxes=runtime.sandboxes,
@@ -408,9 +405,10 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
         machine_name=config.machine_name,
         console=True,
         share_cli_logins=share,
+        slots=1,
     )
     executor.bind(connection)
-    holder["executor"] = executor
+    slot.set(executor)
     stop = asyncio.Event()
     _on_signals(stop)
     try:

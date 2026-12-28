@@ -121,3 +121,18 @@ def build_runtime(
         work = Path(os.environ[WORK_DIR_ENV]) if os.environ.get(WORK_DIR_ENV) else sandboxes_dir
         sandboxes = ProcessSandboxProvider(work, command=[server] if server else None, run_as=agent_user())
     return MachineRuntime(mode=mode, settings=settings, sandboxes=sandboxes, engine=build_engine(settings))
+
+
+async def sweep_leftovers(runtime: MachineRuntime, *, owner: str) -> int:
+    """Remove what an earlier run of this machine left when it stopped abruptly: its sandbox containers (Docker
+    mode) or its task folders (host mode). Returns how many."""
+    sandboxes = runtime.sandboxes
+    if isinstance(sandboxes, ProcessSandboxProvider):
+        return len(await asyncio.to_thread(sandboxes.sweep_stale))
+    if isinstance(sandboxes, DockerSandboxProvider):
+        removed = 0
+        for info in await sandboxes.list(owner=owner):
+            await sandboxes.destroy(info.id)
+            removed += 1
+        return removed
+    return 0

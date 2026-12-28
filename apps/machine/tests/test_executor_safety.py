@@ -103,3 +103,76 @@ def test_tasks_never_run_as_root(monkeypatch: pytest.MonkeyPatch) -> None:
         runtime.agent_user()
     monkeypatch.delenv(runtime.AGENT_USER_ENV)
     assert runtime.agent_user() is None  # a normal user: tasks run as that user
+
+
+async def test_the_machine_never_runs_more_than_its_slots_whatever_the_server_sends(tmp_path: Path) -> None:
+    import asyncio
+
+    from codefactory.contracts.machines import Finished
+    from codefactory.core import Settings
+    from codefactory.machine.executor import MachineExecutor
+
+    sent: list[Finished] = []
+    started = asyncio.Event()
+
+    class Connection:
+        closed = asyncio.Event()
+
+        async def send(self, message: Any) -> None:
+            sent.append(message)
+
+        async def wait_closed(self) -> None:
+            await asyncio.Event().wait()
+
+    class Hanging:
+        async def run(self, *_a: Any, **_k: Any) -> Any:
+            started.set()
+            await asyncio.Event().wait()
+
+    executor = MachineExecutor(
+        settings=Settings(_env_file=None),  # pyright: ignore[reportCallIssue]
+        sandboxes=None,  # pyright: ignore[reportArgumentType]
+        engine=None,  # pyright: ignore[reportArgumentType]
+        mode="host",
+        runs_dir=tmp_path,
+        machine_name="m",
+        slots=1,
+    )
+    executor.bind(Connection())  # pyright: ignore[reportArgumentType]
+    executor._runner = lambda _c, _j: Hanging()  # type: ignore[method-assign]  # pyright: ignore[reportAttributeAccessIssue]
+    first = RunJob(task_id=TASK, first_seq=1, spec=spec(), profile=PROFILE)
+    other = "01a2be15-0000-72f1-9734-b0f3bbe01729"
+    second = RunJob(task_id=other, first_seq=1, spec=spec(id=other), profile=PROFILE)
+    await executor.on_run(first)
+    await asyncio.wait_for(started.wait(), 5)
+    await executor.on_run(second)
+    assert executor.busy == 1
+    assert [(m.task_id, m.result.error.code if m.result.error else None) for m in sent] == [(other, "machine_busy")]
+    for running in list(executor._running.values()):  # pyright: ignore[reportPrivateUsage]
+        running.task.cancel()
+    await asyncio.sleep(0)
+
+
+async def test_a_task_sent_before_the_executor_exists_waits_for_it() -> None:
+    """The gateway may send a task the moment the machine connects (found by the harness: it was lost)."""
+    import asyncio
+
+    from codefactory.machine.executor import ExecutorSlot
+
+    received: list[str] = []
+
+    class Executor:
+        async def on_run(self, job: RunJob) -> None:
+            received.append(job.task_id)
+
+        async def on_cancel(self, task_id: str) -> None:
+            return None
+
+    slot = ExecutorSlot()
+    job = RunJob(task_id=TASK, first_seq=1, spec=spec(), profile=PROFILE)
+    waiting = asyncio.create_task(slot.on_run(job))
+    await asyncio.sleep(0.05)
+    assert received == []
+    slot.set(Executor())  # pyright: ignore[reportArgumentType]
+    await asyncio.wait_for(waiting, 5)
+    assert received == [TASK]

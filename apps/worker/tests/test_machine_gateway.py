@@ -488,9 +488,11 @@ async def test_revoking_a_machine_cuts_it_off_and_fails_its_task(env: Env) -> No
     connection = runner(config, key, on_run)
     await connection.open()
     await asyncio.wait_for(started.wait(), timeout=20)
+    revoked_at = asyncio.get_running_loop().time()
     await env.store.revoke_machine(machine.id, owner="u1")
     await asyncio.wait_for(connection.closed.wait(), timeout=15)
     assert connection.bye is not None and connection.bye.code == "revoked"
+    assert asyncio.get_running_loop().time() - revoked_at < 0.9  # at once, not at the next heartbeat (1 s here)
     await eventually(lambda: _is(env, task_id, TaskStatus.failed), within=45)
     record = await env.store.get_task(task_id)
     assert record is not None and record.error is not None and record.error.code == "machine_revoked"
@@ -688,3 +690,26 @@ async def test_a_run_gets_one_model_token_and_one_github_token(env: Env) -> None
     assert seen == {"same_token": True, "second_grant": "already_granted"}
     assert len(env.broker.calls) == 1
     assert await env.store.list_events(task_id) == []  # an event out of sequence is refused, not stored
+
+
+async def test_a_machine_that_never_starts_its_task_is_dropped_and_the_task_requeued(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A machine that lost a task (a crash between receiving and starting it) must not hold it forever."""
+    import codefactory.worker.machines.session as session_module
+
+    monkeypatch.setattr(session_module, "START_TIMEOUT_S", 1.0)
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    got = asyncio.Event()
+
+    async def swallow(_job: RunJob) -> None:
+        got.set()  # and never reports anything
+
+    connection = runner(config, key, swallow)
+    await connection.open()
+    await asyncio.wait_for(got.wait(), timeout=20)
+    await asyncio.wait_for(connection.closed.wait(), timeout=15)
+    assert connection.bye is not None and connection.bye.code == "protocol_error"
+    await eventually(lambda: _is(env, task_id, TaskStatus.queued), within=45)
+    await connection.close()

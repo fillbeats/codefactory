@@ -10,6 +10,7 @@ running task is stopped and its sandbox removed; Code Factory puts the task back
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import shutil
 from collections.abc import Callable
@@ -68,6 +69,7 @@ class MachineExecutor:
         console: bool = False,
         keep_runs: bool = False,
         share_cli_logins: bool = False,
+        slots: int = 1,
         repo_sources: Callable[[GatewayConnection, str], RepoSourceFactory] | None = None,
     ) -> None:
         """``repo_sources`` (tests): where a task's repository comes from, instead of a GitHub clone with a token
@@ -78,11 +80,12 @@ class MachineExecutor:
         self._mode = mode
         self._runs_dir = runs_dir
         self._artifacts = LocalArtifactStore(runs_dir)
-        self._owner = f"machine-{machine_name}"
+        self._owner = sandbox_owner(machine_name)
         self._console = console
         self._keep_runs = keep_runs
         self._repo_sources = repo_sources
         self._share_cli_logins = share_cli_logins
+        self._slots = max(1, slots)
         self._running: dict[str, _Running] = {}
         self._connection: GatewayConnection | None = None
         self.finished: asyncio.Queue[RunResult] = asyncio.Queue()
@@ -97,6 +100,21 @@ class MachineExecutor:
     async def on_run(self, job: RunJob) -> None:
         if job.task_id in self._running:
             log.warning("task_already_running", task_id=job.task_id)
+            return
+        if len(self._running) >= self._slots:
+            # The gateway sends no more than the slots this machine announced; whatever it says, this computer
+            # never runs more at once.
+            log.warning("task_refused_busy", task_id=job.task_id, slots=self._slots)
+            connection = self._connection
+            if connection is not None:
+                busy = ErrorInfo(code="machine_busy", message="The machine was already running all the tasks it takes.")
+                with contextlib.suppress(ConnectError):
+                    await connection.send(
+                        Finished(
+                            task_id=job.task_id,
+                            result=failed_result(job.task_id, busy, self._artifacts.location(job.task_id)),
+                        )
+                    )
             return
         cancel = asyncio.Event()
         task = asyncio.create_task(self._run(job, cancel), name=f"codefactory-task-{job.task_id}")
@@ -202,6 +220,45 @@ async def _cancel_when_closed(connection: GatewayConnection, cancel: asyncio.Eve
     cancel.set()
 
 
+EXECUTOR_READY_S = 120.0
+
+
+class ExecutorSlot:
+    """Where the connection hands tasks to the executor. The gateway may send a task the moment the machine is
+    connected, before the executor exists (it is built from the welcome message): the task waits for it here instead
+    of being lost. One that waits too long is dropped; the gateway sees no start and puts it back in the queue."""
+
+    def __init__(self) -> None:
+        self._executor: MachineExecutor | None = None
+        self._ready = asyncio.Event()
+
+    def set(self, executor: MachineExecutor) -> None:
+        self._executor = executor
+        self._ready.set()
+
+    def clear(self) -> None:
+        self._executor = None
+        self._ready.clear()
+
+    async def on_run(self, job: RunJob) -> None:
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout=EXECUTOR_READY_S)
+        except TimeoutError:
+            log.warning("task_dropped_not_ready", task_id=job.task_id)
+            return
+        if self._executor is not None:
+            await self._executor.on_run(job)
+
+    async def on_cancel(self, task_id: str) -> None:
+        if self._executor is not None:
+            await self._executor.on_cancel(task_id)
+
+
+def sandbox_owner(machine_name: str) -> str:
+    """The owner label of this machine's sandboxes (``sweep_leftovers`` finds them by it)."""
+    return f"machine-{machine_name}"
+
+
 def refuse(job: RunJob, *, share_cli_logins: bool = False) -> ErrorInfo | None:
     """What this machine never runs, whatever the server says (the message's own checks repeated here: they guard the
     user's files). None: it may run."""
@@ -256,4 +313,4 @@ def ensure_runs_dir(path: Path) -> Path:
     return path
 
 
-__all__ = ["MachineExecutor", "ensure_runs_dir", "failed_result", "refuse", "remove_run_folder"]
+__all__ = ["ExecutorSlot", "MachineExecutor", "ensure_runs_dir", "failed_result", "refuse", "remove_run_folder"]

@@ -68,6 +68,9 @@ class MachineHub:
         if old is not None:
             await old.close("replaced", "This machine connected again from somewhere else.")
 
+    def sessions_of(self, machine_id: str) -> list[MachineSession]:
+        return [s for s in self._all if s.machine.id == machine_id]
+
     def detach(self, session: MachineSession) -> None:
         self._all.discard(session)
         if self._runners.get(session.machine.id) is session:
@@ -87,6 +90,7 @@ class Gateway:
         self.deps = deps
         self.hub = MachineHub()
         self.gate = gate or HandshakeGate()
+        self._closing: set[asyncio.Task[None]] = set()
         self._model_app = model_app
         folder = deps.settings.machine_dist_dir
         self._dist = PackageIndex(folder) if folder is not None else None
@@ -106,11 +110,26 @@ class Gateway:
 
     @contextlib.asynccontextmanager
     async def _lifespan(self, _app: Starlette) -> AsyncGenerator[None]:
+        stop = asyncio.Event()
+        watcher = asyncio.create_task(self.deps.store.watch_revocations(self._revoked, stop))
         try:
             yield
         finally:
+            stop.set()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(watcher, timeout=10)
             await self.hub.close_all()
             await self._model_app.aclose()
+
+    def _revoked(self, machine_id: str) -> None:
+        """A machine was revoked (by any process): its connections end now, not at their next heartbeat."""
+        for session in self.hub.sessions_of(machine_id):
+            log.info("machine_revoked_now", machine_id=machine_id)
+            task = asyncio.get_running_loop().create_task(
+                session.close("revoked", "This machine was removed. Run codefactory login to add it again.")
+            )
+            self._closing.add(task)
+            task.add_done_callback(self._closing.discard)
 
     # ------------------------------------------------------------------------------------------------ websocket
 

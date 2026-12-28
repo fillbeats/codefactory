@@ -74,6 +74,7 @@ from codefactory.worker.machines.deps import (
     READABLE,
     RUN_GRACE_S,
     SHUTDOWN_WAIT_S,
+    START_TIMEOUT_S,
     TOKEN_REUSE_MARGIN_S,
     UPLOADABLE,
     GatewayDeps,
@@ -133,6 +134,7 @@ class _Job:
     sinks: Sequence[EventSink]
     next_seq: int
     finished: asyncio.Future[RunResult]
+    started: asyncio.Event = field(default_factory=asyncio.Event)
     granted: bool = False
     grant_used: bool = False
     events: int = 0
@@ -327,6 +329,7 @@ class MachineSession:
                 return
             job.next_seq = event.seq + 1
             job.events += 1
+            job.started.set()
             if job.events > MAX_EVENTS_PER_TASK:
                 if job.events == MAX_EVENTS_PER_TASK + 1:
                     log.warning("machine_events_capped", task_id=message.task_id, limit=MAX_EVENTS_PER_TASK)
@@ -346,6 +349,7 @@ class MachineSession:
         if job is None or job.finished.done():
             log.warning("machine_finished_unknown_task", task_id=message.task_id)
             return
+        job.started.set()
         job.finished.set_result(message.result)
 
     # ------------------------------------------------------------------------------------------------ calls
@@ -649,6 +653,11 @@ class RemoteRunner:
             await session.send(
                 RunJob(task_id=spec.id, first_seq=first_seq, spec=spec, profile=profile, check_env=dict(check_env))
             )
+            if await _first(job.started, cancel, session.closed, wait_s=START_TIMEOUT_S) is None:
+                # Given a task, a machine reports its first step within seconds. Silence means it lost it (or never
+                # took it): end the connection, the task goes back to the queue and starts again on reconnect.
+                log.warning("machine_did_not_start", task_id=spec.id)
+                await session.close("protocol_error", "The machine did not start a task it was given.")
             first = await _first(job.finished, cancel, session.closed, wait_s=deadline)
             if first in (1, None) and not session.closed.is_set():
                 # Cancelled here, or the machine went quiet past the task's time: ask it to stop and report.

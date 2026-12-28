@@ -20,7 +20,8 @@ Rules every implementation keeps:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol
@@ -234,6 +235,11 @@ class TaskStore(Protocol):
     async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
         """Revoke the owner's machine (None when it is not theirs). Its tasks no worker holds yet fail at once (their
         jobs are dropped); the gateway ends the ones it is running. Revoking twice changes nothing."""
+        ...
+
+    async def watch_revocations(self, on_revoked: Callable[[str], None], stop: asyncio.Event) -> None:
+        """Call ``on_revoked(machine_id)`` as soon as any process revokes a machine, until ``stop`` is set (the machine
+        gateway cuts it off at once instead of at its next heartbeat). Best effort: never raises."""
         ...
 
     # ------------------------------------------------------------------------------------------------ lifecycle

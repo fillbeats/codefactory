@@ -9,7 +9,9 @@ Run the migrations first: ``uv run python -m codefactory.store.migrate``.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import asyncio
+import contextlib
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Any, cast
 
@@ -30,7 +32,7 @@ from codefactory.contracts import (
     TaskStatus,
 )
 from codefactory.contracts.machines import Machine
-from codefactory.core import Clock, SystemClock, new_id
+from codefactory.core import Clock, SystemClock, get_logger, new_id
 from codefactory.store.base import RUNNING_STATUSES, Job, JobKind
 from codefactory.store.common import (
     CANCEL_AT_ONCE,
@@ -43,9 +45,11 @@ from codefactory.store.common import (
 )
 from codefactory.store.schema import jobs, machines, task_events, tasks, user_settings, workspace_secrets
 
+log = get_logger(__name__)
 _RUNNING = [status.value for status in RUNNING_STATUSES]
 _TERMINAL = [status for status in TaskStatus if status.is_terminal]
 _CLAIM_CANDIDATES = 10
+REVOKED_CHANNEL = "codefactory_machine_revoked"
 """How many candidates one ``claim_job`` call tries before giving up (each one lost to a fairness race)."""
 
 
@@ -686,7 +690,34 @@ class PostgresTaskStore:
                         finished_at=func.coalesce(tasks.c.finished_at, now),
                     )
                 )
+            # Delivered when this transaction commits, to every process listening (the machine gateway).
+            await conn.execute(text("SELECT pg_notify(:channel, :id)"), {"channel": REVOKED_CHANNEL, "id": machine_id})
             return _machine(revoked)
+
+    async def watch_revocations(self, on_revoked: Callable[[str], None], stop: asyncio.Event) -> None:
+        """LISTEN on a connection of its own, reconnecting after a failure, until ``stop``."""
+
+        def deliver(_connection: object, _pid: int, _channel: str, payload: str) -> None:
+            on_revoked(payload)
+
+        while not stop.is_set():
+            try:
+                async with self._engine.connect() as conn:
+                    raw = (await conn.get_raw_connection()).driver_connection
+                    if raw is None:
+                        return
+                    await raw.add_listener(REVOKED_CHANNEL, deliver)
+                    try:
+                        while not stop.is_set() and not raw.is_closed():
+                            with contextlib.suppress(TimeoutError):
+                                await asyncio.wait_for(stop.wait(), timeout=5)
+                    finally:
+                        with contextlib.suppress(Exception):
+                            await raw.remove_listener(REVOKED_CHANNEL, deliver)
+            except Exception as error:  # the database went away: listen again shortly
+                log.warning("revocation_watch_failed", error=type(error).__name__)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=5)
 
     async def close(self) -> None:
         await self._engine.dispose()
