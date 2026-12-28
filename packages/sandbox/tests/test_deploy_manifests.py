@@ -14,7 +14,13 @@ from pydantic import SecretStr
 from codefactory.contracts import SandboxSpec
 from codefactory.core import Settings
 from codefactory.core.testing import FakeClock
-from codefactory.sandbox.kubernetes import DEPLOYED_EGRESS_PROXY, KubernetesOptions, KubernetesSandboxProvider
+from codefactory.sandbox.kubernetes import (
+    DEPLOYED_EGRESS_PROXY,
+    DEPLOYED_LIVE_GATEWAY,
+    LIVE_PORT,
+    KubernetesOptions,
+    KubernetesSandboxProvider,
+)
 from codefactory.sandbox.kubernetes_config import KubeConfig
 
 from .fake_kube import FakeKube
@@ -233,3 +239,76 @@ def test_the_allowlist_setting_finds_the_deployed_egress_proxy() -> None:
     settings = Settings(sandbox_provider="kubernetes", sandbox_network="allowlist")
     assert KubernetesSandboxProvider.from_settings(settings).options.egress_proxy == DEPLOYED_EGRESS_PROXY
     assert KubernetesSandboxProvider.from_settings(Settings()).options.egress_proxy is None
+
+
+def test_the_live_gateway_is_deployed_and_can_reach_little_else() -> None:
+    """Live apps were on by default and nothing in deploy/ served their links. It stands on the internet in front of
+    code an agent wrote: of the secrets it gets the database address only."""
+    objects = all_k8s()
+    deployment = objects[("Deployment", "codefactory-live-gateway")]
+    labels = deployment["spec"]["template"]["metadata"]["labels"]
+    assert DEPLOYED_LIVE_GATEWAY.namespace == deployment["metadata"]["namespace"]
+    assert DEPLOYED_LIVE_GATEWAY.labels.items() <= labels.items()
+    (container,) = deployment["spec"]["template"]["spec"]["containers"]
+    assert "envFrom" not in container
+    secrets = [
+        e["valueFrom"]["secretKeyRef"]["key"] for e in container["env"] if "secretKeyRef" in e.get("valueFrom", {})
+    ]
+    assert secrets == ["CF_DATABASE_URL"]
+    policy = objects[("NetworkPolicy", "codefactory-live-gateway")]["spec"]
+    assert policy["podSelector"]["matchLabels"].items() <= labels.items()
+    assert [port["port"] for rule in policy["egress"] for port in rule["ports"]] == [53, 53, LIVE_PORT, 5432]
+    assert "live-gateway.yaml" in documents(K8S / "kustomization.yaml")[0]["resources"]
+
+    config = objects[("ConfigMap", "codefactory-config")]["data"]
+    settings = Settings(superfill_url=config["CF_SUPERFILL_URL"], live_url_template=config["CF_LIVE_URL_TEMPLATE"])
+    assert settings.live_off_reason() is None and not settings.live_shares_a_site()
+    options = KubernetesSandboxProvider.from_settings(settings).options
+    assert options.live_gateway == DEPLOYED_LIVE_GATEWAY and options.live_max_s == settings.live_max_s
+    host = config["CF_LIVE_URL_TEMPLATE"].replace("{token}", "*").removeprefix("https://").rstrip("/")
+    assert objects[("Ingress", "codefactory-live-gateway")]["spec"]["rules"][0]["host"] == host
+
+
+def test_compose_gives_the_live_gateway_no_other_secret(compose: dict[str, Any]) -> None:
+    service = compose["services"]["live-gateway"]
+    assert service["profiles"] == ["live"] and "env_file" not in service and "volumes" not in service
+    assert set(service["environment"]) == {"CF_DATABASE_URL", "CF_LIVE_URL_TEMPLATE", "CF_LIVE_IDLE_S", "CF_LOG_FORMAT"}
+    assert service["command"][3:5] == ["--host", "127.0.0.1"], "TLS in front, never the port itself"
+    assert "--package codefactory-live" in (DEPLOY / "api.Dockerfile").read_text()
+
+
+# What each process reads. The machine gateway and the API face the internet, the worker runs what agents wrote.
+NEEDS = {
+    "codefactory-api": {"CF_DATABASE_URL", "CF_SUPERFILL_SECRET"},
+    "codefactory-migrate": {"CF_DATABASE_URL"},
+    "codefactory-live-gateway": {"CF_DATABASE_URL"},
+    "codefactory-worker": {"CF_DATABASE_URL", "CF_INTERNAL_SERVICE_TOKEN", "CF_VIZHI_API_KEY", "CF_VAULT_KEY"},
+}
+NEEDS["codefactory-machine-gateway"] = NEEDS["codefactory-worker"]
+
+
+def test_each_process_gets_only_the_secrets_it_reads() -> None:
+    """Every process once got all of them, so a hole in the one on the internet also gave away the key that signs
+    users' identities."""
+    objects = all_k8s()
+    names = set(objects[("Secret", "codefactory-secrets")]["stringData"])
+    for name, needed in NEEDS.items():
+        doc = objects.get(("Deployment", name)) or objects[("Job", name)]
+        (container,) = doc["spec"]["template"]["spec"]["containers"]
+        env = {item["name"]: item for item in container.get("env", [])}
+        everything = any("secretRef" in source for source in container.get("envFrom", []))
+        blank = {n for n, item in env.items() if item.get("value") == ""}
+        given = {n for n, item in env.items() if "secretKeyRef" in item.get("valueFrom", {})}
+        assert (names - blank if everything else given) == needed, name
+
+
+def test_compose_keeps_them_apart_too(compose: dict[str, Any]) -> None:
+    secret = {"CF_SUPERFILL_SECRET", "CF_INTERNAL_SERVICE_TOKEN", "CF_VIZHI_API_KEY", "CF_VAULT_KEY", "GITHUB_TOKEN"}
+    for name, needed in (
+        ("api", {"CF_SUPERFILL_SECRET"}),
+        ("worker", NEEDS["codefactory-worker"]),
+        ("machine-gateway", NEEDS["codefactory-worker"]),
+    ):
+        blank = {key for key, value in compose["services"][name]["environment"].items() if value == ""}
+        assert blank == secret - needed, name
+    assert "env_file" not in compose["services"]["migrate"]

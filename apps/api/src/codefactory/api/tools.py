@@ -329,6 +329,8 @@ async def run_app(ctx: ToolContext, request: ToolRequest, payload: BaseModel) ->
     leaves the app running with cf-live; the worker keeps its sandbox and the card shows the link."""
     if not isinstance(payload, RunAppInput):
         raise TypeError("run_app needs RunAppInput")
+    if ctx.settings is not None and (off := ctx.settings.live_off_reason()) is not None:
+        return ToolFailure(code="live_apps_off", message=off)
     if not request.connection_id:
         return ToolFailure(code="github_not_connected", message="Connect GitHub in Superfill first, then ask again.")
     told = f"\nThe user says: {printable(payload.instructions).strip()}\n" if payload.instructions else ""

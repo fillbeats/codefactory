@@ -62,6 +62,11 @@ services:
     environment:
       CF_DATABASE_URL: *database-url
       CF_LOG_FORMAT: json
+      # Not for this process: these open GitHub, the models and the users' vault.
+      CF_INTERNAL_SERVICE_TOKEN: ""
+      CF_VIZHI_API_KEY: ""
+      CF_VAULT_KEY: ""
+      GITHUB_TOKEN: ""
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
     depends_on:
@@ -87,6 +92,9 @@ services:
         required: false
     environment:
       CF_DATABASE_URL: postgresql+asyncpg://codefactory:${POSTGRES_PASSWORD:-local-dev-only-change-me}@127.0.0.1:${POSTGRES_PORT:-5432}/codefactory
+      # Not for this process: whoever has it can act as any user (the API checks requests with it).
+      CF_SUPERFILL_SECRET: ""
+      GITHUB_TOKEN: ""
       CF_SANDBOX_PROVIDER: docker
       CF_SANDBOX_IMAGE: ${CF_SANDBOX_IMAGE:-codefactory-sandbox:local}
       CF_SANDBOX_NETWORK: ${CF_SANDBOX_NETWORK:-open}
@@ -121,6 +129,9 @@ services:
         required: false
     environment:
       CF_DATABASE_URL: *database-url
+      # Not for this process: whoever has it can act as any user (the API checks requests with it).
+      CF_SUPERFILL_SECRET: ""
+      GITHUB_TOKEN: ""
       CF_MACHINE_BIND: 0.0.0.0:8782
       CF_ARTIFACTS_DIR: /data/runs
       CF_LOG_FORMAT: json
@@ -132,6 +143,27 @@ services:
       migrate:
         condition: service_completed_successfully
     stop_grace_period: 1m
+    restart: unless-stopped
+    <<: *hardening
+
+  # The live gateway (D-36, D-47): links to web apps agents built, still running in their sandboxes. Off until
+  # CF_LIVE_URL_TEMPLATE names a wildcard domain (--profile live). It faces the internet in front of code an agent
+  # wrote, so of the settings it gets only these. Sandboxes are on the host's 127.0.0.1, hence its network; put TLS for
+  # the wildcard domain in front of 127.0.0.1:8781 (deploy/README.md).
+  live-gateway:
+    profiles: [live]
+    image: codefactory-api:local
+    command: ["python", "-m", "codefactory.live", "--host", "127.0.0.1", "--port", "8781"]
+    environment:
+      CF_DATABASE_URL: postgresql+asyncpg://codefactory:${POSTGRES_PASSWORD:-local-dev-only-change-me}@127.0.0.1:${POSTGRES_PORT:-5432}/codefactory
+      CF_LIVE_URL_TEMPLATE: ${CF_LIVE_URL_TEMPLATE:-http://{token}.live.localhost:8781/}
+      CF_LIVE_IDLE_S: ${CF_LIVE_IDLE_S:-1800}
+      CF_LOG_FORMAT: json
+    network_mode: host
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    mem_limit: 1g
     restart: unless-stopped
     <<: *hardening
 

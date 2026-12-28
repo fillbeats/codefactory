@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
-# Code Factory API image: FastAPI on uvicorn (D-14). Installs only codefactory-api and its dependencies (contracts,
-# core, store): no OpenHands, no Docker SDK, no git. Also runs the database migrations (deploy/k8s/migrations-job.yaml).
+# Code Factory API image: FastAPI on uvicorn (D-14). Installs only codefactory-api, the live gateway and their
+# dependencies (contracts, core, store): no OpenHands, no Docker SDK, no git. Also runs the database migrations
+# (deploy/k8s/migrations-job.yaml) and the live gateway (python -m codefactory.live; deploy/k8s/live-gateway.yaml).
 #
 # Build from the repository root:
 #   docker build -f deploy/api.Dockerfile -t codefactory-api:local .
@@ -23,7 +24,7 @@ ENV UV_COMPILE_BYTECODE=1 \
 # --no-editable installs the workspace packages into the venv, so the runtime stage needs only /app/.venv.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=.,target=/src,rw \
-    cd /src && uv sync --frozen --no-dev --no-editable --package codefactory-api
+    cd /src && uv sync --frozen --no-dev --no-editable --package codefactory-api --package codefactory-live
 
 # -------------------------------------------------------------------------------------------------------------- runtime
 FROM ${PYTHON_IMAGE}

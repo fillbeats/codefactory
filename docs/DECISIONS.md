@@ -991,3 +991,56 @@ user. Its events and answers have the same limits.
 
 Tests: unit tests of every limit; with a real sandbox, a check that prints 150 MB (exit code kept, no memory growth), one
 that kills everything in its sandbox, one that fills the disk, and a cache whose folders were closed to everyone.
+
+## D-47. Live links: a share per app, a site of their own, and a deployment that serves them (2026-12-29)
+
+**What was found.** The live gateway (D-36) stands on the internet in front of code an agent wrote, and trusted it:
+all apps shared 100 connections, so one that never answered stopped every other user's link; a visitor who left did not
+end what they had opened; a WebSocket message from an app was held whole whatever its size; UTF-8 in a cookie or a file
+name broke every request. And nothing in `deploy/` served the links: a deployment gave its users addresses on their own
+computers (`*.live.localhost`).
+
+**Decision.**
+- **A share per app** of the gateway: 100 requests at once, 400 more waiting for their turn (a page of a dev server asks
+  for hundreds of modules), then a 503 page; 100 WebSockets; 16 MB per WebSocket message. What a visitor opened ends
+  when the visitor leaves.
+- **A site of its own.** Live apps belong on a registrable domain that is not Superfill's. Browsers treat pages below one
+  domain as one site: an app could set cookies for Superfill and send requests with the user's session. The worker warns
+  (`live.shares_a_site`), comparing the last two labels.
+- **No address, no live apps.** With the default link template and a Superfill that is not on this computer, the worker
+  keeps no sandbox and `run_app` says what to set (`live_apps_off`).
+- **Deployed with the least it needs:** `deploy/k8s/live-gateway.yaml` and the Compose profile `live` get the database
+  address and no other secret; on Kubernetes a NetworkPolicy lets it reach the database and the sandboxes' port 9000,
+  and each sandbox's own policy admits only it there (live apps did not work on Kubernetes before).
+
+**The same for the other processes:** each gets only the secrets it reads. All of them used to get all: the key that
+signs users' identities (`CF_SUPERFILL_SECRET`) is now only in the API, and the API holds none of the keys that open
+GitHub, the models and the vault. A test compares the manifests with that list.
+
+Tests: hostile apps in front of the real gateway over real sockets (`apps/live/tests/test_hostile_apps.py`); the
+manifests; the settings.
+
+## D-48. The agent attacks what it builds (2026-12-29)
+
+**What was found.** Three new projects were built from an order and an empty repository, then attacked by hidden tests
+(testfactory N1 to N3: a notes service with accounts, a WebSocket chat, a file drop). The chat worked, had tests, and
+one request from anybody ended it: `GET //` made `new URL(req.url, …)` throw. A second hole (a connection reset while it
+is refused) was in it, and also in our own reference solution. The agent's instructions did not contain the word
+security, and gave it no way to find out.
+
+**Decision.** `cf-attack` in the sandbox image, and a paragraph in the task prompt.
+- `cf-attack <port> --request '…' --login '…' --ws … --say '…' -- <command>` starts the app and sends it what an
+  attacker would: addresses that are no address, odd headers, every field of each request missing, of the wrong type or
+  far too long, bodies of 300 MB, slow clients, resets, broken WebSocket frames, endless guessing. It asks after each
+  attack whether the app still answers, starts it again when not, and names the attack, the cause and the line. About
+  500 attacks in 2 to 35 s. **PROBLEM** (exit code 1): it stops, leaks a file or a stack trace, answers 500, keeps
+  whatever it is sent. **LOOK AT**: open to any website, no limit on guesses, for the agent to judge.
+- The prompt says what a service on the internet needs, and to run it before finishing.
+- It knows nothing about what the app is for. Who may see what stays the business of the app's own tests, which the
+  prompt also asks for.
+
+It attacks only `127.0.0.1`. It is not run by Code Factory itself: it needs a working example of each request, which the
+agent has and the runner does not.
+
+Tests: a small server with one switch per hole must be found out for each, and be clean without
+(`packages/sandbox/tests/test_attack_tool.py`).

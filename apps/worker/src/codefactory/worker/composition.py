@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from urllib.parse import urlsplit
 
-from codefactory.core import ConfigError, Settings
+from codefactory.core import ConfigError, Settings, get_logger
 from codefactory.modelproxy import ModelProxy
 from codefactory.repo import SuperfillBroker
 from codefactory.repo.github_api import GitHubApi
@@ -25,6 +25,8 @@ from codefactory.worker.delivery import GitHubDeliverer
 from codefactory.worker.ports import TaskRun
 from codefactory.worker.reaper import Reaper
 from codefactory.worker.worker import Worker, WorkerConfig
+
+_log = get_logger("codefactory.worker.composition")
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +83,16 @@ async def build_worker(
         repo_sources = default_repo_sources(settings)
         engine = build_engine(settings)  # the same engines as `cf run`: beats, or a native CLI (D-42)
 
+        no_live = settings.live_off_reason()
+        if no_live is not None:
+            _log.warning("live.off", reason=no_live)
+        elif settings.live_shares_a_site():
+            _log.warning(
+                "live.shares_a_site",
+                note="Live apps are code agents wrote, and they are served below Superfill's own domain: give them a "
+                "domain of their own (CF_LIVE_URL_TEMPLATE), so that no app can act on a user's Superfill session.",
+            )
+
         def runner_factory(sinks: Sequence[EventSink]) -> TaskRun:
             return TaskRunner(
                 sandboxes=sandboxes,
@@ -92,7 +104,7 @@ async def build_worker(
                 settings=settings,
                 owner=worker_id,
                 model_access=proxy,
-                keep_live=settings.live_enabled,
+                keep_live=no_live is None,
             )
 
         deliverer = GitHubDeliverer(

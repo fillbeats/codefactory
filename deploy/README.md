@@ -42,7 +42,8 @@ docker compose -f deploy/docker-compose.yml config   # check the file without st
 ```
 
 Services: `postgres` (port 5432 on 127.0.0.1), `migrate` (runs once, then exits), `api` (127.0.0.1:8080), `worker`,
-and `egress-proxy` (only with `--profile allowlist`).
+`machine-gateway` (127.0.0.1:8782), `live-gateway` (127.0.0.1:8781, only with `--profile live`) and `egress-proxy` (only
+with `--profile allowlist`).
 
 The worker's constraints follow from the Docker driver:
 
@@ -62,6 +63,12 @@ The worker's constraints follow from the Docker driver:
 - **List the host's public addresses in `CF_SANDBOX_BLOCK`** (`["203.0.113.7"]`) when the host is behind NAT or the
   worker cannot see them: a sandbox reaches a public address of its own host from inside, past your provider's
   firewall. The addresses of your other servers can go there too.
+- **Live apps** (links to the web apps agents built, still running) need a wildcard domain **of their own**, for example
+  `*.codefactory-apps.example`: set `CF_LIVE_URL_TEMPLATE=https://{token}.codefactory-apps.example/`, point the DNS
+  record at the host, put TLS in front of 127.0.0.1:8781 (Caddy with the DNS challenge, or a Cloudflare Tunnel) and start
+  with `--profile live`. Not a domain below Superfill's: the apps are code agents wrote, and browsers let pages below one
+  domain set each other's cookies and send each other's sessions along (the worker logs `live.shares_a_site`). Without a
+  domain the worker shares no apps (`live.off`), since the default links lead to the visitor's own computer.
 - **The allowlist mode** needs the egress proxy (`--profile allowlist`, built from `sandbox-image/egress-proxy/`) and
   the internal network `codefactory-sandboxes`. See WS-P's notes for the worker-side constraints.
 
@@ -81,6 +88,8 @@ The manifests in `k8s/`:
 | `migrations-job.yaml` | Alembic migrations, one Job per release (**not** in kustomize; Jobs are immutable) |
 | `autoscaling/keda-scaledobject.yaml` | KEDA ScaledObject for the worker, on the job queue |
 | `autoscaling/hpa.yaml` | The same with a plain HPA on an external metric (needs a metrics adapter) |
+| `live-gateway.yaml` | The links to live apps: 2 replicas, and a NetworkPolicy that lets it reach only the database and the sandboxes' live port |
+| `optional/live-gateway-ingress.yaml` | An example TLS ingress for it, on a wildcard domain of its own |
 | `optional/egress-proxy.yaml` | The egress proxy for `CF_SANDBOX_NETWORK=allowlist` |
 
 ### Steps
@@ -114,14 +123,15 @@ On every release: build and push, delete and re-apply the migrations Job, then `
 `KubernetesSandboxProvider` (`packages/sandbox/src/codefactory/sandbox/kubernetes.py`) makes four objects per task,
 all named `cf-<task>-<random>` in `CF_K8S_NAMESPACE`:
 
-1. a **NetworkPolicy**: ingress only from worker Pods on 8000. Egress to DNS and the worker's model proxy (8790), plus
+1. a **NetworkPolicy**: ingress only from worker Pods on 8000 and from the live gateway on 9000. Egress to DNS and the worker's model proxy (8790), plus
    either the internet without private and link-local ranges (`open`; this also blocks the cloud metadata endpoint and
    other in-cluster services) or only the egress proxy (`allowlist`);
 2. a **Secret** with `SESSION_API_KEY`;
 3. the **Pod**: UID 10001, `runAsNonRoot`, `allowPrivilegeEscalation: false`, all capabilities dropped, seccomp
    `RuntimeDefault`, no service-account token, no service links, no volumes, CPU and memory limits from the task's
    `SandboxSpec` (memory request = limit; CPU request = half the limit), `CF_SANDBOX_DISK_MB` (20 GiB) of ephemeral storage, optional
-   `runtimeClassName`, and `activeDeadlineSeconds` = TTL + 10 minutes as a backstop for the reaper;
+   `runtimeClassName`, and `activeDeadlineSeconds` = TTL + 10 minutes (+ `CF_LIVE_MAX_S` for a live app) as a backstop
+   for the reaper;
 4. a ClusterIP **Service**. The runner reaches the agent-server at `http://<name>.<namespace>.svc:8000`, so the worker
    must run inside the cluster.
 

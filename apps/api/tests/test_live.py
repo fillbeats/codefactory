@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from codefactory.api.tools import ToolContext, run_app
 from codefactory.contracts import LiveApp, LiveState, TaskStatus
+from codefactory.contracts.tools import RunAppInput, ToolFailure, ToolRequest
+from codefactory.core import Settings
 from codefactory.core.testing import FakeClock
 from codefactory.store import MemoryTaskStore
 
@@ -114,6 +117,21 @@ async def test_a_finished_run_app_shows_the_link_with_the_agents_notes(
     got = await superfill.ok("get_task", {"task_id": task_id})
     assert got["card"]["kind"] == "task" and got["card"]["live"]["url"] == f"http://{TOKEN}.live.localhost:8781/"
     assert got["card"]["detail"].startswith("UcsCrm is running")
+
+
+async def test_run_app_says_when_live_apps_have_no_address(store: MemoryTaskStore, clock: FakeClock) -> None:
+    ctx = ToolContext(
+        store=store,
+        git_url="https://github.com",
+        clock=clock,
+        settings=Settings(superfill_url="https://superfill.acme.com"),
+    )
+    request = ToolRequest.model_validate(
+        {"callId": "c", "user": {"id": "u"}, "connectionId": "x", "chatId": "chat", "input": RUN}
+    )
+    got = await run_app(ctx, request, RunAppInput(**RUN))
+    assert isinstance(got, ToolFailure) and got.code == "live_apps_off" and "CF_LIVE_URL_TEMPLATE" in got.message
+    assert await store.list_tasks(owner="u") == [], "no task runs for a link that could not be opened"
 
 
 async def test_run_app_needs_a_github_connection(superfill: Superfill) -> None:

@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import Field, SecretStr, field_validator
@@ -223,6 +224,24 @@ class Settings(BaseSettings):
     def _upper_level(cls, value: object) -> object:
         return value.upper() if isinstance(value, str) else value
 
+    def live_off_reason(self) -> str | None:
+        """Why no app may be shared (D-36, D-47), or None when live apps work here. A deployment whose links would lead
+        to ``localhost`` gives users links into their own computer: better none."""
+        if not self.live_enabled:
+            return "Live apps are turned off (CF_LIVE_ENABLED)."
+        if _is_local(_host(self.live_url_template)) and not _is_local(_host(self.superfill_url or "")):
+            return (
+                "Live apps have no address here: set CF_LIVE_URL_TEMPLATE to https://{token}.<a domain of their own>/."
+            )
+        return None
+
+    def live_shares_a_site(self) -> bool:
+        """Whether live apps are served below Superfill's own domain (``x.live.acme.com`` and ``superfill.acme.com``).
+        Browsers treat such pages as one site: code an agent wrote could then set cookies for Superfill and send
+        requests that carry the user's session. Judged by the last two labels, which is right for most domains."""
+        ours, theirs = _host(self.superfill_url or ""), _host(self.live_url_template)
+        return not _is_local(ours) and ours.split(".")[-2:] == theirs.split(".")[-2:]
+
     def require_vizhi(self) -> tuple[str, SecretStr]:
         """Return the Vizhi base URL and key, or raise ``ConfigError`` naming what is missing."""
         missing = [
@@ -236,6 +255,14 @@ class Settings(BaseSettings):
                 f"Set {' and '.join(missing)} in the environment or in .env (see README, Setup).",
             )
         return self.vizhi_base_url, self.vizhi_api_key
+
+
+def _host(url: str) -> str:
+    return (urlsplit(url.replace("{token}", "token")).hostname or "").lower()
+
+
+def _is_local(host: str) -> bool:
+    return host in ("", "localhost", "::1", "host.docker.internal") or host.endswith(".localhost") or host[:4] == "127."
 
 
 def lookup_env(name: str, *, env_file: Path | None = DEFAULT_ENV_FILE) -> str | None:

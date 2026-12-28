@@ -38,8 +38,12 @@ spec:
           envFrom:
             - configMapRef:
                 name: codefactory-config
-            - secretRef:
-                name: codefactory-secrets
+          env:
+            - name: CF_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: codefactory-secrets
+                  key: CF_DATABASE_URL
           resources:
             requests:
               cpu: 100m

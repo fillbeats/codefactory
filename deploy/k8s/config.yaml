@@ -23,6 +23,9 @@ data:
   CF_WORKER_SLOTS: "4"
   CF_PER_USER_RUNNING: "1"
   CF_WARM_POOL_SIZE: "0"
+  # Live apps: links to what agents built, running (live-gateway.yaml). A wildcard domain of their own, not one below
+  # Superfill's (optional/live-gateway-ingress.yaml). CF_LIVE_ENABLED: "false" turns them off.
+  CF_LIVE_URL_TEMPLATE: https://{token}.codefactory-apps.example/
   # Machines (D-44): users' own computers run their tasks. The gateway's public address (TLS, see
   # optional/machine-gateway-ingress.yaml) and the image users run it from in Docker.
   CF_MACHINE_PUBLIC_URL: https://machines.codefactory.example.com

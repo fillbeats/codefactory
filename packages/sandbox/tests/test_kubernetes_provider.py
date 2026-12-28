@@ -618,3 +618,24 @@ async def test_from_settings() -> None:
     assert provider.options.runtime_class == "kata"
     assert provider.options.egress_proxy == PROXY
     assert provider.options.cpu_request_ratio == 1.0
+
+
+async def test_a_live_app_is_reached_by_the_live_gateway_only() -> None:
+    gateway = PeerSelector("codefactory", {"app.kubernetes.io/name": "codefactory-live-gateway"})
+    provider, kube, _ = make(KubernetesOptions(live_gateway=gateway, live_max_s=3600))
+    handle = await provider.create(spec(), owner="alice", task_id="task-1")
+    policy = kube.requests_of("POST", "networkpolicies")[0].body
+    assert policy is not None
+    worker, live = policy["spec"]["ingress"]
+    assert worker["ports"] == [{"protocol": "TCP", "port": 8000}]
+    assert live == {"from": [gateway.peer()], "ports": [{"protocol": "TCP", "port": 9000}]}
+    service = kube.requests_of("POST", "services")[0].body
+    assert service is not None and [p["port"] for p in service["spec"]["ports"]] == [8000, 9000]
+    assert await provider.live_url(handle.id) == f"http://{handle.id}.codefactory-sandboxes.svc:9000"
+    pod = kube.get("pods", handle.id)
+    assert pod is not None and pod["spec"]["activeDeadlineSeconds"] == spec().ttl_seconds + 600 + 3600
+    assert await provider.live_url("cf-gone-abc123") is None
+
+    without, kube, _ = make()
+    handle = await without.create(spec(), owner="alice", task_id="task-1")
+    assert await without.live_url(handle.id) is None

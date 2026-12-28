@@ -64,6 +64,7 @@ log = get_logger(__name__)
 PROVIDER_NAME = "kubernetes"
 CONTAINER_NAME = "agent-server"
 AGENT_SERVER_PORT = 8000
+LIVE_PORT = 9000  # cf-live's forwarder: the web app the agent shares, reached by the live gateway
 # The Secret holds only the session key's SHA-256 (the agent-server's OH_SESSION_API_KEY_HASHES_0): neither the pod's
 # environment nor the agent-server's memory holds the key itself (harness eval F2).
 SESSION_KEY_NAME = "OH_SESSION_API_KEY_HASHES_0"
@@ -185,6 +186,7 @@ class EgressProxy:
     port: int = 3128
 
 
+DEPLOYED_LIVE_GATEWAY = PeerSelector("codefactory", {"app.kubernetes.io/name": "codefactory-live-gateway"})
 DEPLOYED_EGRESS_PROXY = EgressProxy(
     url="http://codefactory-egress-proxy.codefactory.svc:3128",
     pods=PeerSelector("codefactory", {"app.kubernetes.io/name": "codefactory-egress-proxy"}),
@@ -205,6 +207,10 @@ class KubernetesOptions:
     """Port of the model proxy on worker pods; sandboxes may reach it in both modes. None: no such rule."""
     dns: PeerSelector = field(default_factory=lambda: PeerSelector("kube-system", {"k8s-app": "kube-dns"}))
     egress_proxy: EgressProxy | None = None
+    live_gateway: PeerSelector | None = None
+    """Pods allowed to call a sandbox's live port (deploy/k8s/live-gateway.yaml). None: apps are not shared."""
+    live_max_s: int = 0
+    """How long a live app may outlive its task: a Pod's deadline cannot be moved later, so it includes this."""
     open_egress_except: tuple[str, ...] = DEFAULT_BLOCKED_CIDRS
     open_egress_except_v6: tuple[str, ...] = DEFAULT_BLOCKED_CIDRS_V6
     run_as_user: int = SANDBOX_UID
@@ -252,8 +258,9 @@ def proxy_env(policy: NetworkPolicy, options: KubernetesOptions) -> dict[str, st
 def build_network_policy(
     name: str, namespace: str, labels: Mapping[str, str], policy: NetworkPolicy, options: KubernetesOptions
 ) -> dict[str, Any]:
-    """Ingress only from workers on 8000. Egress: DNS and the model proxy always; then the internet minus private
-    ranges (``open``) or only the egress proxy (``allowlist``). Needs a CNI that enforces NetworkPolicy."""
+    """Ingress only from workers on 8000, and from the live gateway on the live port. Egress: DNS and the model proxy
+    always; then the internet minus private ranges (``open``) or only the egress proxy (``allowlist``). Needs a CNI
+    that enforces NetworkPolicy."""
     tcp = "TCP"
     egress: list[dict[str, Any]] = [
         {"to": [options.dns.peer()], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": tcp, "port": 53}]}
@@ -281,6 +288,9 @@ def build_network_policy(
                 ]
             }
         )
+    ingress = [{"from": [options.workers.peer()], "ports": [{"protocol": tcp, "port": AGENT_SERVER_PORT}]}]
+    if options.live_gateway is not None:
+        ingress.append({"from": [options.live_gateway.peer()], "ports": [{"protocol": tcp, "port": LIVE_PORT}]})
     return {
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -288,9 +298,7 @@ def build_network_policy(
         "spec": {
             "podSelector": {"matchLabels": {LABEL_SANDBOX: name}},
             "policyTypes": ["Ingress", "Egress"],
-            "ingress": [
-                {"from": [options.workers.peer()], "ports": [{"protocol": tcp, "port": AGENT_SERVER_PORT}]},
-            ],
+            "ingress": ingress,
             "egress": egress,
         },
     }
@@ -329,7 +337,7 @@ def build_pod(
         "hostPID": False,
         "hostIPC": False,
         "terminationGracePeriodSeconds": 10,
-        "activeDeadlineSeconds": spec.ttl_seconds + TTL_GRACE_S,
+        "activeDeadlineSeconds": spec.ttl_seconds + TTL_GRACE_S + (options.live_max_s if options.live_gateway else 0),
         "securityContext": {
             "runAsNonRoot": True,
             "runAsUser": options.run_as_user,
@@ -342,7 +350,9 @@ def build_pod(
                 "name": CONTAINER_NAME,
                 "image": spec.image,
                 "imagePullPolicy": options.image_pull_policy,
-                "ports": [{"name": "http", "containerPort": AGENT_SERVER_PORT, "protocol": "TCP"}],
+                "ports": [
+                    {"name": name, "containerPort": port, "protocol": "TCP"} for name, port in _ports(options).items()
+                ],
                 "env": env,
                 "resources": {"limits": limits, "requests": requests},
                 "securityContext": {
@@ -382,7 +392,13 @@ def build_pod(
     }
 
 
-def build_service(name: str, namespace: str, labels: Mapping[str, str], owner: Mapping[str, Any]) -> dict[str, Any]:
+def _ports(options: KubernetesOptions) -> dict[str, int]:
+    return {"http": AGENT_SERVER_PORT, **({"live": LIVE_PORT} if options.live_gateway is not None else {})}
+
+
+def build_service(
+    name: str, namespace: str, labels: Mapping[str, str], owner: Mapping[str, Any], options: KubernetesOptions
+) -> dict[str, Any]:
     return {
         "apiVersion": "v1",
         "kind": "Service",
@@ -390,7 +406,10 @@ def build_service(name: str, namespace: str, labels: Mapping[str, str], owner: M
         "spec": {
             "type": "ClusterIP",
             "selector": {LABEL_SANDBOX: name},
-            "ports": [{"name": "http", "port": AGENT_SERVER_PORT, "targetPort": AGENT_SERVER_PORT, "protocol": "TCP"}],
+            "ports": [
+                {"name": name, "port": port, "targetPort": port, "protocol": "TCP"}
+                for name, port in _ports(options).items()
+            ],
         },
     }
 
@@ -512,11 +531,14 @@ class KubernetesSandboxProvider:
     @classmethod
     def from_settings(cls, settings: Settings, **changes: Any) -> KubernetesSandboxProvider:
         """Namespace and runtime class from ``CF_K8S_NAMESPACE`` / ``CF_K8S_RUNTIME_CLASS``; the egress proxy of
-        ``deploy/k8s/optional/`` with ``CF_SANDBOX_NETWORK=allowlist``; other options by name."""
+        ``deploy/k8s/optional/`` with ``CF_SANDBOX_NETWORK=allowlist``; the live gateway where live apps have an
+        address; other options by name."""
         options = KubernetesOptions(
             namespace=settings.k8s_namespace,
             runtime_class=settings.k8s_runtime_class,
             egress_proxy=DEPLOYED_EGRESS_PROXY if settings.sandbox_network == "allowlist" else None,
+            live_gateway=DEPLOYED_LIVE_GATEWAY if settings.live_off_reason() is None else None,
+            live_max_s=settings.live_max_s,
         )
         option_names = set(KubernetesOptions.__dataclass_fields__)
         option_changes = {key: value for key, value in changes.items() if key in option_names}
@@ -671,7 +693,7 @@ class KubernetesSandboxProvider:
         if not uid:
             raise SandboxError(code, "Kubernetes created the sandbox pod but returned no uid.")
         owner = owner_reference(name, uid)
-        service = build_service(name, self._ns, labels, owner)
+        service = build_service(name, self._ns, labels, owner, self.options)
         await self._send("POST", self._path("services"), body=service, code=code, doing="create the sandbox service")
         patch = {"metadata": {"ownerReferences": [owner]}}
         for kind in ("secrets", "networkpolicies"):
@@ -789,9 +811,14 @@ class KubernetesSandboxProvider:
         )
 
     async def live_url(self, sandbox_id: str) -> str | None:
-        """Not yet on Kubernetes: the sandbox's Service and NetworkPolicy expose only the agent-server's port. Live
-        apps there need the live port added to both, and the live gateway admitted by the policy."""
-        return None
+        """The live port on the sandbox's Service, which its NetworkPolicy opens to the live gateway only; None when
+        apps are not shared here (``KubernetesOptions.live_gateway``) or the sandbox is gone."""
+        if self.options.live_gateway is None:
+            return None
+        pod = await self._get_managed_pod(sandbox_id, doing="read the sandbox pod", code="sandbox_inspect_failed")
+        if pod is None:
+            return None
+        return self.options.service_url.format(name=sandbox_id, namespace=self._ns, port=LIVE_PORT)
 
     async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
         """None: the kubelet evicts a pod over its ephemeral-storage limit (``SandboxSpec.disk_mb``)."""
