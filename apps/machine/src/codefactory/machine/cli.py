@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import random
 import signal
 import sys
@@ -43,6 +44,7 @@ from codefactory.machine.runtime import build_runtime, in_isolated_container, pi
 EXIT_FAILED = 1
 EXIT_CONFIG = 2
 EXIT_INTERRUPTED = 130
+DEBUG_ENV = "CODEFACTORY_DEBUG"
 RECONNECT_MAX_S = 60.0
 
 app = typer.Typer(
@@ -87,6 +89,14 @@ def _execute(work: Any) -> None:
     except ConnectError as error:
         warn(error.message)
         code = EXIT_CONFIG if error.permanent else EXIT_FAILED
+    except typer.Exit:
+        raise
+    except Exception as error:  # never a traceback for the user; with CODEFACTORY_DEBUG=1 for whoever looks into it
+        if os.environ.get(DEBUG_ENV):
+            raise
+        warn(f"codefactory hit an error it did not expect: {type(error).__name__}: {str(error)[:300]}")
+        warn(f"Run it again with {DEBUG_ENV}=1 to see where.")
+        code = EXIT_FAILED
     raise typer.Exit(code)
 
 
@@ -129,8 +139,6 @@ def login(
     ] = False,
 ) -> None:
     """Connect this computer to your Code Factory account (approve it in the browser)."""
-    import os
-
     _logging()
     chosen = server or os.environ.get(SERVER_ENV) or DEFAULT_SERVER
     _execute(_login(chosen, name, open_browser=not no_browser and not in_isolated_container()))
@@ -145,8 +153,9 @@ async def _login(server: str, name: str | None, *, open_browser: bool) -> int:
                 await connection.call("revoke_self")
             say(f"The earlier login of this computer ({config.machine_name}) was removed.")
         home.forget()
-    key = MachineKey.generate()
     device = DeviceLogin(server)
+    home.check_writable()
+    key = MachineKey.generate()
     label = clean_label(name or default_machine_name())[:64] or "my-computer"
     code = await device.start(
         key=key, name=label, platform_label=machine_platform(in_container=in_isolated_container())
@@ -187,15 +196,14 @@ async def _logout() -> int:
     if not home.logged_in():
         say("This computer is not logged in.")
         return 0
-    config, key = home.load()
     try:
+        config, key = home.load()
         async with _client(config, key) as connection:
             await connection.call("revoke_self")
         say(f'Removed "{config.machine_name}" from your account.')
-    except (ConnectError, CallFailed) as error:
-        warn(
-            f"Could not reach Code Factory ({getattr(error, 'message', error)}); remove the machine on the plugin page."
-        )
+    except (ConnectError, CallFailed, ConfigError) as error:
+        warn(error.message)
+        warn("The machine is still on your account: remove it on the Code Factory plugin page.")
     home.forget()
     say("Deleted this computer's key.")
     return 0
@@ -548,8 +556,6 @@ async def _simple(method: str, task_id: str, done: str) -> int:
 
 
 def _client(config: MachineConfig, key: MachineKey) -> GatewayConnection:
-    import os
-
     return GatewayConnection(
         config,
         key,

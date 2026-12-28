@@ -24,6 +24,7 @@ from codefactory.contracts.machines import MACHINE_NAME_MAX, clean_label, finger
 from codefactory.core import ConfigError
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import LOOPBACK_HOSTS, MachineConfig
+from codefactory.machine.reasons import plain_reason
 
 CLIENT_ID = "codefactory-cli"
 GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
@@ -112,12 +113,19 @@ class DeviceLogin:
             try:
                 response = await client.post("/api/cli/device", json=body)
             except httpx.HTTPError as error:
-                raise LoginError("unreachable", f"Could not reach {self.server}: {type(error).__name__}.") from None
+                why = plain_reason(error)
+                raise LoginError("unreachable", f"Could not reach {self.server}: {why}.") from None
         data = _json(response)
         if response.status_code == 429:
             raise LoginError("rate_limited", "Too many login attempts from this network. Wait a few minutes.")
         if response.status_code != 200:
-            raise LoginError("refused", str(data.get("message") or data.get("error") or f"HTTP {response.status_code}"))
+            said = data.get("message") or data.get("error_description") or data.get("error")
+            raise LoginError(
+                "refused",
+                str(said)
+                if said
+                else f"{self.server} does not answer like Superfill (HTTP {response.status_code}). Check --server.",
+            )
         try:
             code = DeviceCode(
                 device_code=str(data["device_code"]),

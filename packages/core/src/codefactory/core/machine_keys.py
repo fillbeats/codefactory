@@ -13,7 +13,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
@@ -79,9 +79,13 @@ class MachineKey:
                 "machine_key_exposed",
                 f"{path} can be read by other users of this computer. Run chmod 600 on it, or codefactory login again.",
             )
-        key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+        damaged = f"{path} is not a Code Factory machine key (damaged?): run codefactory login again."
+        try:
+            key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+        except (ValueError, TypeError, UnsupportedAlgorithm, OSError):
+            raise ConfigError("machine_key_invalid", damaged) from None
         if not isinstance(key, Ed25519PrivateKey):
-            raise ConfigError("machine_key_invalid", f"{path} is not a Code Factory machine key.")
+            raise ConfigError("machine_key_invalid", damaged)
         return cls(key)
 
 

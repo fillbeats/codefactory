@@ -40,6 +40,7 @@ from codefactory.core import get_logger
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import LOOPBACK_HOSTS, MachineConfig
 from codefactory.machine.login import check_server_url
+from codefactory.machine.reasons import plain_reason
 
 log = get_logger(__name__)
 
@@ -139,7 +140,8 @@ class GatewayConnection:
                 compression=None,
             )
         except (OSError, TimeoutError, websockets.exceptions.WebSocketException) as error:
-            raise ConnectError(f"Could not reach Code Factory at {self._url}: {type(error).__name__}.") from None
+            where = self._url.replace("ws", "http", 1).removesuffix(CONNECT_PATH)
+            raise ConnectError(f"Could not reach Code Factory at {where}: {plain_reason(error)}.") from None
         try:
             welcome = await asyncio.wait_for(self._handshake(), timeout=HANDSHAKE_TIMEOUT_S)
         except TimeoutError:

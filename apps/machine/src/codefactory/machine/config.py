@@ -63,6 +63,20 @@ class MachineHome:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.root, 0o700)
 
+    def check_writable(self) -> None:
+        """Before a login is asked for: an approval whose key cannot be saved would leave a machine nobody can use."""
+        try:
+            self.ensure()
+            probe = self.root / ".write-check"
+            probe.write_text("")
+            probe.unlink()
+        except OSError as error:
+            raise ConfigError(
+                "machine_home_not_writable",
+                f"Cannot write to {self.root} ({error.strerror or type(error).__name__}). Fix that, or choose another "
+                f"folder with {HOME_ENV}.",
+            ) from None
+
     def logged_in(self) -> bool:
         return self.config_path.is_file() and self.key_path.is_file()
 
