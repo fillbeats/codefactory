@@ -42,6 +42,14 @@ without swap, 1024 processes, port published on `127.0.0.1` only) and waits for 
 Measured on an Apple Silicon Mac (Docker Desktop, arm64): image 5.8 GB (the base is 5.7 GB), agent-server ready in
 about 5 s, idle at about 420 MB of memory and 35 processes.
 
+## Tools for the agent
+
+| Command | What |
+|---|---|
+| `cf-preview <url>` | Screenshots (desktop and mobile) and what is wrong with the page (D-24) |
+| `cf-live <port> -- <command>` | Keeps the app running for the user, at a link (D-36) |
+| `cf-attack <port> --request '…' -- <command>` | Sends the server it built what an attacker would, and says what breaks (D-48) |
+
 ## Rules
 
 - **Bump the SDK and the image together (D-3).** `VERSION` holds the one beats commit and agent-server version.

@@ -163,7 +163,7 @@ _TOOLS_DENIED = re.compile(
     r"|\bno\b[^.\n]{0,30}\btools?\b[^.\n]{0,20}\b(?:available|exposed)"
     # "this session does not expose the repository terminal or the cf-live / cf-preview tools" (a run_app task)
     r"|\b(?:does|do|did)\s*(?:not|n.?t)\s+(?:expose|provide|have|give|offer|include)\b[^.\n]{0,80}"
-    r"\b(?:tools?|terminal|shell|commands?|cf-live|cf-preview)\b"
+    r"\b(?:tools?|terminal|shell|commands?|cf-live|cf-preview|cf-attack)\b"
     r"|\b(?:in|from)\s+a\s+(?:session|environment)\s+where\b[^.\n]{0,60}\b(?:tools?|terminal|shell)\b"
     r"|\bno\s+(?:access\s+to\s+(?:a|the)\s+)?(?:terminal|shell)(?:\s+access)?\b",
     re.IGNORECASE,

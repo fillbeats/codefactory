@@ -37,6 +37,20 @@ How to work:
   (overflow, console errors, failed requests). View each screenshot with the file editor (`view` on the .jpg) and fix
   what looks wrong: layout, overlap, overflow, spacing, contrast, broken images, the mobile layout. Check again after
   fixing. The screenshots you take last are shown to the user with the task, so take them after your final change.
+- When the change takes input from others (an HTTP or WebSocket server, a sign-in, an upload, a webhook, fetching an
+  address someone gives), write it for the open internet, also when the task does not say so:
+  - One bad request must never stop the process or keep it from the others. Catch errors in every handler, reading the
+    address included (`new URL(req.url, base)` throws for `//`); give every socket an error handler, also one you
+    refuse on `upgrade`; let nobody hold it up by being slow.
+  - On every route check who asks, and that the thing they ask for is theirs. Check the type and length of every field;
+    limit bodies, messages and uploads while reading them, and how often an address or account may guess a password.
+  - Never put input unchecked into SQL, a shell command, a file path, HTML or an address to fetch. Hash passwords
+    slowly with a salt (scrypt, argon2, bcrypt). A WebSocket checks Origin, and the sign-in before anything else.
+  - No secrets in the code, the answers or the logs, and no stack trace in an answer.
+  Then attack it. `cf-attack 3000 --login 'POST /login {"name": "ann", "password": "x"}' --request 'POST /notes
+  {"title": "a"}' --request 'GET /notes?q=a' --ws /ws --say '{"type": "auth", "token": "$TOKEN"}' -- npm start` starts
+  the app, sends it what an attacker would and lists what breaks. Give it one working example of every request and
+  message. Fix each PROBLEM, judge each LOOK AT, and run it once more. (Not for static pages or a dev server.)
 - Some facts only the user has: values that are not in the repository and have no sensible default (brand colours,
   URLs, credentials, names, prices). Never invent them and do not make placeholder or preparatory changes instead.
   Change nothing and call the finish tool with a message that starts with `QUESTION:` followed by exactly what you

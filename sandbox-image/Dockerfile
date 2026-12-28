@@ -78,6 +78,12 @@ RUN printf '#!/bin/sh\nexec node /usr/local/lib/codefactory-live/cf-live.mjs "$@
     && chmod 0755 /usr/local/bin/cf-live
 EXPOSE 9000
 
+# cf-attack: before it finishes, the agent sends the server it built what an attacker would (D-48).
+COPY attack/cf-attack.mjs /usr/local/lib/codefactory-attack/cf-attack.mjs
+RUN printf '#!/bin/sh\nexec node /usr/local/lib/codefactory-attack/cf-attack.mjs "$@"\n' > /usr/local/bin/cf-attack \
+    && chmod 0755 /usr/local/bin/cf-attack \
+    && cf-attack --help >/dev/null
+
 # The Codex CLI, for native profiles (engine: native, D-42): Codex is then the agent, with its own tools. It is never
 # signed in here: a task copies the login in for its run and removes it again (codefactory.agent.native).
 RUN npm install -g --no-audit --no-fund --loglevel=error "@openai/codex@${CODEX_VERSION}" \
