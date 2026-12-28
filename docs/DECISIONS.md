@@ -671,7 +671,9 @@ settings need no Superfill change.
 - **Applied to new tasks.** `create_task`, `explain_code` and `run_app` get the user's profile and limits
   (`LimitOverrides` budget and time). In `create_task` the user's approval, delivery and checks replace the built-in
   defaults; Superfill sends every default, so a value counts as the model's own choice only when it differs from the
-  default (`require_approval: false`, `deliver: branch`, non-empty checks), and then it wins. `resume_task` takes the
+  default (`require_approval: false`, `deliver: branch`, non-empty checks), and then it wins. (Since D-45 that is no
+  longer enough to skip the approval: when the model asks for `require_approval: false`, Superfill always shows the
+  user a confirmation card first, because text the model read may have asked for it.) `resume_task` takes the
   user's current profile, budget and time: raising the budget is how a task that ran out of budget gets enough to
   finish, and switching the model is how it goes on with another one. (It first kept the original profile; a user who
   switched from Claude to Codex saw the resume still run on Claude. The saved work is a patch any model can continue.) The worker records a live app already expired when the user turned live apps off,

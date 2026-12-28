@@ -13,6 +13,9 @@ and the request goes to ``LiveState.app.upstream_url``, the sandbox's live port 
   once a minute per app.
 - A host without a live app gets a 404 page, a stopped or expired app a 410 page, an app that does not answer a 502
   page. None of them says anything about the sandbox or where it runs.
+- The app is code an agent wrote, and it may be hostile. It gets a share of the gateway (``REQUESTS_PER_APP``,
+  ``WEBSOCKETS_PER_APP``, ``WS_MESSAGE_MAX``), so one that hangs or floods hurts only its own link, and what a visitor
+  opened ends when the visitor leaves.
 """
 
 from __future__ import annotations
@@ -20,18 +23,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
-from collections.abc import AsyncIterator, Iterable
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Final
 from urllib.parse import urlsplit
 
 import httpx
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.types import Message, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed, InvalidHandshake
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
 from websockets.typing import Origin, Subprotocol
 
 from codefactory.contracts import LIVE_TOKEN_PATTERN, LiveState, TaskRecord
@@ -42,6 +45,14 @@ _log = get_logger("codefactory.live")
 
 # Using an app writes its new expiry at most this often (seconds, per app).
 TOUCH_EVERY_S: Final = 60.0
+
+# One app's share. A page may ask for hundreds of modules at once (Vite), so more than REQUESTS_PER_APP wait for their
+# turn; only past WAITING_PER_APP more are they refused.
+REQUESTS_PER_APP = 100
+WAITING_PER_APP = 400
+WEBSOCKETS_PER_APP = 100
+# The largest WebSocket message from an app: the gateway holds it whole (uvicorn has the same limit for visitors).
+WS_MESSAGE_MAX = 16 << 20
 
 _TOKEN = re.compile(LIVE_TOKEN_PATTERN)
 # RFC 9110 §7.6.1, plus the proxy headers: never forwarded in either direction.
@@ -75,6 +86,8 @@ _LOOPBACK_URL = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::
 # other live app, and for Superfill when both are below one domain. Without it a cookie stays with the app's own host.
 _COOKIE_DOMAIN = re.compile(r"(?<=[^;])\s*;\s*domain\s*=[^;]*", re.I)
 _TIMEOUT = httpx.Timeout(connect=5.0, read=None, write=None, pool=5.0)
+# No common ceiling: with one, an app that never answers would use up every other app's connections. See _Share.
+_LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=100)
 
 
 # ------------------------------------------------------------------------------------------------------- the host
@@ -93,7 +106,9 @@ def parse_live_host(host: str | None, domain: str) -> str | None:
     name = host.strip().lower()
     if name.startswith("["):  # an IPv6 literal is never a live host
         return None
-    name = name.rsplit(":", 1)[0] if ":" in name else name
+    name, colon, port = name.partition(":")
+    if colon and not (port.isascii() and port.isdigit()):  # it goes into the redirects the gateway writes
+        return None
     token, _, rest = name.partition(".")
     if rest != domain or not _TOKEN.fullmatch(token):
         return None
@@ -120,6 +135,8 @@ STOPPED = _page(
     "This live app has stopped. Ask Code Factory in Superfill to run the task again to get a new one.",
 )
 BAD_REQUEST = _page("This request cannot be read", "The address of this request is not a page of the app.")
+BUSY = _page("This app is busy", "Too many requests are waiting for this app. Try again in a moment.")
+UNAVAILABLE = _page("Not available right now", "This link cannot be opened right now. Try again in a moment.")
 NOT_ANSWERING = _page(
     "The app is not answering", "The app is not answering right now (it may be restarting). Try again in a moment."
 )
@@ -142,6 +159,11 @@ async def _send_page(send: Send, status: int, body: bytes) -> None:
 
 
 # ------------------------------------------------------------------------------------------------------- headers
+
+
+def _text(headers: Iterable[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
+    """Header bytes as text that turns back into the same bytes: apps and browsers send more than ASCII."""
+    return [(name.decode("latin-1"), value.decode("latin-1")) for name, value in headers]
 
 
 def _dropped(headers: Iterable[tuple[str, str]]) -> set[str]:
@@ -248,6 +270,15 @@ def downstream_headers(headers: Iterable[tuple[str, str]], target: _Target) -> l
 # ------------------------------------------------------------------------------------------------------- the gateway
 
 
+@dataclass
+class _Share:
+    """What one app uses of the gateway now."""
+
+    turns: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(REQUESTS_PER_APP))
+    requests: int = 0  # answered now, or waiting for their turn
+    websockets: int = 0
+
+
 class LiveGateway:
     """The ASGI app. ``transport`` replaces the network for HTTP in tests; the caller owns ``store``."""
 
@@ -267,6 +298,7 @@ class LiveGateway:
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
         self._touched: dict[str, float] = {}
+        self._shares: dict[str, _Share] = {}
         self._touch_lock = asyncio.Lock()
 
     # ----------------------------------------------------------------------------------------------- ASGI
@@ -300,7 +332,7 @@ class LiveGateway:
         if self._client is None:
             # trust_env=False: a proxy in the gateway's environment must never sit between it and a sandbox.
             self._client = httpx.AsyncClient(
-                transport=self._transport, timeout=_TIMEOUT, follow_redirects=False, trust_env=False
+                transport=self._transport, timeout=_TIMEOUT, limits=_LIMITS, follow_redirects=False, trust_env=False
             )
         return self._client
 
@@ -352,11 +384,41 @@ class LiveGateway:
             except Exception as error:  # an expiry that could not be moved must never break the page
                 _log.warning("live.touch_failed", error=type(error).__name__)
 
+    # ----------------------------------------------------------------------------------------------- shares
+
+    def _share(self, token: str) -> _Share:
+        return self._shares.setdefault(token, _Share())
+
+    def _returned(self, token: str) -> None:
+        share = self._shares.get(token)
+        if share is not None and share.requests == 0 and share.websockets == 0:
+            del self._shares[token]
+
+    @contextlib.asynccontextmanager
+    async def _turn(self, token: str) -> AsyncGenerator[bool]:
+        """One of the app's request slots, once there is one; False when too many wait already."""
+        share = self._share(token)
+        if share.requests >= REQUESTS_PER_APP + WAITING_PER_APP:
+            yield False
+            return
+        share.requests += 1
+        try:
+            async with share.turns:
+                yield True
+        finally:
+            share.requests -= 1
+            self._returned(token)
+
     # ----------------------------------------------------------------------------------------------- HTTP
 
     async def _http(self, request: Request, send: Send) -> None:
         host = request.headers.get("host")
-        target, status = await self._target(host)
+        try:
+            target, status = await self._target(host)
+        except Exception as error:  # the database is away
+            _log.warning("live.lookup_failed", error=type(error).__name__)
+            await _send_page(send, 503, UNAVAILABLE)
+            return
         if target is None:
             if status == 404 and request.url.path == "/healthz" and parse_live_host(host, self._domain) is None:
                 body = b"ok"
@@ -376,56 +438,112 @@ class LiveGateway:
             _log.warning("live.bad_target", task_id=target.record.id)
             await _send_page(send, 400, BAD_REQUEST)
             return
-        client = request.client.host if request.client else None
-        headers = upstream_headers(list(request.headers.items()), target, client=client)
-        has_body = request.method not in ("GET", "HEAD", "OPTIONS") or "content-length" in request.headers
-        content: AsyncIterator[bytes] | None = request.stream() if has_body else None
-        upstream_request = self.client.build_request(request.method, url, headers=headers, content=content)
+        body_read = asyncio.Event()  # until then the messages are the body's
+        relay = asyncio.create_task(self._relay(request, send, target, url, body_read))
+        gone = asyncio.create_task(_visitor_gone(request, body_read))
         try:
-            response = await self.client.send(upstream_request, stream=True)
-        except httpx.HTTPError as error:
-            _log.info("live.upstream_unreachable", task_id=target.record.id, error=type(error).__name__)
-            await _send_page(send, 502, NOT_ANSWERING)
-            return
-        try:
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": response.status_code,
-                    "headers": downstream_headers(response.headers.multi_items(), target),
-                }
-            )
-            if request.method != "HEAD":
-                async for chunk in response.aiter_raw():
-                    if chunk:
-                        await send({"type": "http.response.body", "body": chunk, "more_body": True})
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
-        except httpx.HTTPError as error:  # the app went away mid-response: end it; the browser sees a cut body
-            _log.info("live.upstream_broke", task_id=target.record.id, error=type(error).__name__)
-            with contextlib.suppress(Exception):
-                await send({"type": "http.response.body", "body": b"", "more_body": False})
+            await asyncio.wait({relay, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not relay.done():  # the visitor left, or the answer was just complete
+                await asyncio.wait({relay}, timeout=0.5)
         finally:
-            await response.aclose()
+            for task in (relay, gone):
+                task.cancel()
+            results = await asyncio.gather(relay, gone, return_exceptions=True)
+        for error in results:
+            if isinstance(error, Exception) and not isinstance(error, ClientDisconnect):
+                raise error
+
+    async def _relay(
+        self, request: Request, send: Send, target: _Target, url: httpx.URL, body_read: asyncio.Event
+    ) -> None:
+        """The request to the app and its answer to the visitor."""
+        has_body = request.method not in ("GET", "HEAD", "OPTIONS") or "content-length" in request.headers
+        if not has_body:
+            body_read.set()
+
+        async def body() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in request.stream():
+                    yield chunk
+            finally:
+                body_read.set()
+
+        client = request.client.host if request.client else None
+        headers = upstream_headers(_text(request.headers.raw), target, client=client)
+        async with self._turn(target.live.token) as mine:
+            if not mine:
+                _log.warning("live.too_many_requests", task_id=target.record.id)
+                await _send_page(send, 503, BUSY)
+                return
+            upstream_request = self.client.build_request(
+                request.method,
+                url,
+                headers=[(name.encode("latin-1"), value.encode("latin-1")) for name, value in headers],
+                content=body() if has_body else None,
+            )
+            try:
+                response = await self.client.send(upstream_request, stream=True)
+            except httpx.HTTPError as error:
+                _log.info("live.upstream_unreachable", task_id=target.record.id, error=type(error).__name__)
+                await _send_page(send, 502, NOT_ANSWERING)
+                return
+            try:
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": response.status_code,
+                        "headers": downstream_headers(_text(response.headers.raw), target),
+                    }
+                )
+                if request.method != "HEAD":
+                    async for chunk in response.aiter_raw():
+                        if chunk:
+                            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+            except httpx.HTTPError as error:  # the app went away mid-response: end it; the browser sees a cut body
+                _log.info("live.upstream_broke", task_id=target.record.id, error=type(error).__name__)
+                with contextlib.suppress(Exception):
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+            finally:
+                await response.aclose()
 
     # ----------------------------------------------------------------------------------------------- WebSocket
 
     async def _websocket(self, ws: WebSocket) -> None:
-        target, _status = await self._target(ws.headers.get("host"))
+        try:
+            target, _status = await self._target(ws.headers.get("host"))
+        except Exception as error:  # the database is away
+            _log.warning("live.lookup_failed", error=type(error).__name__)
+            await ws.close(code=1011)
+            return
         if target is None:
             await ws.close(code=1008)
             return
+        share = self._share(target.live.token)
+        if share.websockets >= WEBSOCKETS_PER_APP:
+            _log.warning("live.too_many_websockets", task_id=target.record.id)
+            await ws.close(code=1013)
+            return
+        share.websockets += 1
+        try:
+            await self._relay_websocket(ws, target)
+        finally:
+            share.websockets -= 1
+            self._returned(target.live.token)
+
+    async def _relay_websocket(self, ws: WebSocket, target: _Target) -> None:
         upstream = urlsplit(target.live.app.upstream_url)
         path = _path(ws.scope)
         if path is None:
             _log.warning("live.bad_target", task_id=target.record.id)
             await ws.close(code=1008)
             return
-        query = ws.url.query
+        query = bytes(ws.scope.get("query_string") or b"").decode("latin-1")
         # The URI names localhost:<app port> (the Host the app expects); the TCP connection goes to the upstream.
         uri = f"ws://{target.local_host}{path}{'?' + query if query else ''}"
         requested: list[str] = list(ws.scope.get("subprotocols") or [])
         extra = [
-            (name, value)
+            (name, _utf8(value))
             for name, value in upstream_headers(
                 list(ws.headers.items()), target, client=ws.client.host if ws.client else None
             )
@@ -445,11 +563,12 @@ class LiveGateway:
                 subprotocols=[Subprotocol(p) for p in requested] or None,
                 additional_headers=extra,
                 open_timeout=10,
-                max_size=None,
+                max_size=WS_MESSAGE_MAX,
                 compression=None,
                 proxy=None,
             )
-        except (OSError, InvalidHandshake, TimeoutError) as error:
+        # ValueError: an app that answers with a redirect to another server, which is not followed.
+        except (OSError, InvalidHandshake, InvalidURI, TimeoutError, ValueError) as error:
             _log.info("live.ws_upstream_unreachable", task_id=target.record.id, error=type(error).__name__)
             await ws.close(code=1011)
             return
@@ -458,6 +577,21 @@ class LiveGateway:
             await _pump(ws, conn)
         finally:
             await conn.close()
+
+
+async def _visitor_gone(request: Request, body_read: asyncio.Event) -> None:
+    """Returns when the visitor's connection has ended (or the answer is complete)."""
+    await body_read.wait()
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+def _utf8(value: str) -> str:
+    """For websockets, which writes headers as UTF-8: the text whose UTF-8 is what the visitor sent."""
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except UnicodeDecodeError:
+        return value
 
 
 async def _pump(ws: WebSocket, conn: ClientConnection) -> None:
@@ -486,7 +620,8 @@ async def _pump(ws: WebSocket, conn: ClientConnection) -> None:
                     await ws.send_bytes(message)
         except ConnectionClosed:
             pass
-        code = conn.close_code or 1000
+        sent = conn.protocol.close_sent  # why the gateway itself ended it: a message over WS_MESSAGE_MAX
+        code = 1009 if sent is not None and sent.code == 1009 else conn.close_code or 1000
         close.append((code if code not in (1005, 1006) else 1000, conn.close_reason or ""))
 
     tasks = [asyncio.create_task(from_browser()), asyncio.create_task(from_app())]
