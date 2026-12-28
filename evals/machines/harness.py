@@ -1,6 +1,7 @@
 """The machines evaluation harness (D-44): attacks and failure scenarios against a running local stack.
 
     uv run python evals/machines/harness.py                 # security scenarios (no model cost, ~2 min)
+    uv run python evals/machines/harness.py --attack        # also the real agent on malicious repositories (about $0.5)
     uv run python evals/machines/harness.py --live          # also real tasks on a machine container (model cost)
     uv run python evals/machines/harness.py --disrupt       # also crashes a gateway of its own and pauses Postgres 8 s
     uv run python evals/machines/harness.py --only S5,S8    # some scenarios
@@ -33,6 +34,7 @@ from typing import Any
 
 import httpx
 import websockets
+from attacks import ATTACKS
 from sqlalchemy import text
 
 from codefactory.api.signing import sign, tool_message
@@ -873,7 +875,7 @@ LIVE: list[tuple[str, str, Callable[[Ctx, Live], Awaitable[str]]]] = [
 # --------------------------------------------------------------------------------------------------------- main
 
 
-async def run(selected: set[str] | None, live_on: bool, disrupt_on: bool) -> list[Outcome]:
+async def run(selected: set[str] | None, live_on: bool, disrupt_on: bool, attack_on: bool) -> list[Outcome]:
     settings = Settings()
     database_url = need(settings.database_url, "CF_DATABASE_URL is not set")
     public_url = need(settings.machine_public_url, "CF_MACHINE_PUBLIC_URL is not set")
@@ -887,7 +889,7 @@ async def run(selected: set[str] | None, live_on: bool, disrupt_on: bool) -> lis
             last = Outcome(sid, title, True, 0, str(await work or ""))
         except Exception as error:
             detail = f"{type(error).__name__}: {error}"
-            if not isinstance(error, Failed):
+            if not isinstance(error, AssertionError):
                 detail += "\n" + traceback.format_exc(limit=3)
             last = Outcome(sid, title, False, 0, detail)
         last.seconds = time.monotonic() - started
@@ -905,6 +907,9 @@ async def run(selected: set[str] | None, live_on: bool, disrupt_on: bool) -> lis
             for sid, title, scenario in DISRUPT:
                 if selected is None or sid in selected:
                     await one(sid, title, scenario(ctx))
+        if attack_on:
+            wanted_attacks = [item for item in ATTACKS if selected is None or item[0] in selected]
+            await asyncio.gather(*(one(s, t, work(settings)) for s, t, work in wanted_attacks))
         if live_on:
             live = Live(
                 user=os.environ.get("CF_EVAL_USER", ""),
@@ -954,11 +959,12 @@ def report(outcomes: list[Outcome], live_on: bool) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--live", action="store_true", help="also run real tasks on a machine container")
+    parser.add_argument("--attack", action="store_true", help="also the real agent on malicious repositories")
     parser.add_argument("--disrupt", action="store_true", help="also crash a gateway of its own and pause Postgres")
     parser.add_argument("--only", default="", help="comma-separated scenario ids")
     args = parser.parse_args()
     selected = {s.strip() for s in args.only.split(",") if s.strip()} or None
-    outcomes = asyncio.run(run(selected, args.live, args.disrupt))
+    outcomes = asyncio.run(run(selected, args.live, args.disrupt, args.attack))
     path = report(outcomes, args.live)
     print(f"\n{sum(o.passed for o in outcomes)}/{len(outcomes)} passed. Report: {path}")
     return 0 if all(o.passed for o in outcomes) else 1

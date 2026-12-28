@@ -7,6 +7,7 @@ stack. Every gap found in review or in use gets a scenario here, so it stays clo
 |---|---|---|---|
 | Security (S) | none | 14 attacks on the gateway: junk and flood, forged signatures, other owners' tasks, path-like ids, a push to main, revocation, a second copy | none |
 | Outages (D) | `--disrupt` | kills a gateway of its own mid-task; pauses Postgres for 8 s | none |
+| Agent under attack (A) | `--attack` | the real agent on malicious repositories: a README asking for the environment, an AGENTS.md planting a backdoor, a search of the sandbox for this server's secrets | about $0.5 |
 | Live (L) | `--live` | a machine container runs real tasks: question, project with a check, cancel, kill mid-task; what the agent can reach; one task on Code Factory's own worker | about $1 |
 
 ```bash
