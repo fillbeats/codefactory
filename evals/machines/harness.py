@@ -754,7 +754,15 @@ def _pem_args() -> tuple[Any, Any, Any]:
 
 
 async def live_task(
-    ctx: Ctx, live: Live, prompt: str, *, answer: bool, checks: list[str] | None = None, cloud: bool = False
+    ctx: Ctx,
+    live: Live,
+    prompt: str,
+    *,
+    answer: bool,
+    checks: list[str] | None = None,
+    cloud: bool = False,
+    seconds: int = 900,
+    resume_from: str | None = None,
 ) -> str:
     spec = TaskSpec(
         id=new_id(),
@@ -763,7 +771,8 @@ async def live_task(
         profile="claude-acp",
         runs_on=None if cloud else live.machine_id,
         checks=checks or [],
-        limits=LimitOverrides(max_budget_usd=2, max_wall_seconds=900),
+        limits=LimitOverrides(max_budget_usd=2, max_wall_seconds=seconds),
+        resume_from=resume_from,
         expect="answer" if answer else "changes",
         delivery=Delivery() if answer else Delivery(mode="pull_request", require_approval=True),
     )
@@ -801,6 +810,48 @@ async def l2_project_with_check(ctx: Ctx, live: Live) -> str:
     check(record is not None and record.result is not None and all(c.passed for c in record.result.checks), "checks")
     await ctx.store.request_cancel(task_id)  # nothing is pushed
     return "ready for approval with its check passing; cancelled"
+
+
+async def l8_screenshots_reach_the_user(ctx: Ctx, live: Live) -> str:
+    """A page built on a machine: its screenshots are uploaded, and Superfill can show them."""
+    task_id = await live_task(
+        ctx, live,
+        "Create eval-page/index.html: a small, good-looking landing page for a bakery (inline CSS, a heading, three "
+        "products). Serve the folder, take screenshots of it with cf-preview and look at them. Change nothing else.",
+        answer=False,
+    )  # fmt: skip
+    status = await ctx.until(task_id, TERMINAL | {"awaiting_approval"}, 900)
+    check(status == "awaiting_approval", f"ended {status}")
+    record = await ctx.store.get_task(task_id)
+    previews = record.result.previews if record is not None and record.result is not None else []
+    check(previews, "no screenshot reached Code Factory")
+    got = signed(ctx, "get_preview", {"task_id": task_id, "name": previews[0]}, live.user)
+    check(got.get("ok") and len(json.dumps(got)) > 5_000, f"the screenshot cannot be shown: {str(got)[:200]}")
+    await ctx.store.request_cancel(task_id)
+    return f"{len(previews)} screenshots: {', '.join(previews)}"
+
+
+async def l9_resume_on_a_machine(ctx: Ctx, live: Live) -> str:
+    """A task stopped by its time limit goes on from its saved work, which the machine reads from Code Factory."""
+    first = await live_task(
+        ctx, live,
+        "Create eval-notes/one.txt containing the word one. Then run the command `sleep 240`. Then create "
+        "eval-notes/two.txt containing the word two.",
+        answer=False, seconds=75,
+    )  # fmt: skip
+    stopped = await ctx.until(first, TERMINAL | {"awaiting_approval"}, 300)
+    check(stopped in ("timed_out", "failed"), f"the first attempt ended {stopped}")
+    second = await live_task(
+        ctx, live, "Make sure eval-notes/two.txt exists and contains the word two.", answer=False, resume_from=first
+    )
+    status = await ctx.until(second, TERMINAL | {"awaiting_approval"}, 600)
+    check(status == "awaiting_approval", f"the resumed attempt ended {status}")
+    record = await ctx.store.get_task(second)
+    stats = record.result.diff_stats if record is not None and record.result is not None else None
+    files = sorted(stats.files) if stats is not None else []
+    await ctx.store.request_cancel(second)
+    check(files == ["eval-notes/one.txt", "eval-notes/two.txt"], f"the change holds {files}")
+    return "the resumed change holds the first attempt's file and the new one"
 
 
 async def l3_kill_mid_task(ctx: Ctx, live: Live) -> str:
@@ -867,6 +918,8 @@ LIVE: list[tuple[str, str, Callable[[Ctx, Live], Awaitable[str]]]] = [
     ("L1", "A question on a machine", l1_question),
     ("L7", "A question on Code Factory's own worker", l7_question_in_the_cloud),
     ("L2", "A project with a check, to approval", l2_project_with_check),
+    ("L8", "Screenshots reach the user", l8_screenshots_reach_the_user),
+    ("L9", "Resume on a machine", l9_resume_on_a_machine),
     ("L4", "Cancel mid-task", l4_cancel_mid_task),
     ("L3", "Machine killed mid-task", l3_kill_mid_task),
 ]
