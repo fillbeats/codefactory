@@ -17,7 +17,7 @@ from datetime import timedelta
 
 from codefactory.contracts import ErrorInfo, LiveApp, LiveState, RunResult, TaskEventKind, TaskRecord, TaskStatus
 from codefactory.core import Clock, CodeFactoryError, SystemClock, get_logger, log_context, user_settings
-from codefactory.store import Job, TaskStore
+from codefactory.store import MACHINE_MAX_ATTEMPTS, Job, TaskStore
 from codefactory.store.vault import Vault
 from codefactory.worker.events import StoreEventSink, TaskEvents
 from codefactory.worker.ports import Deliverer, RunnerFactory
@@ -189,6 +189,19 @@ class Worker:
             return
         events = TaskEvents(self._store, record.id, self._clock)
         if record.status.is_terminal:
+            await self._complete(job)
+            return
+        if job.machine_id is not None and job.attempts > MACHINE_MAX_ATTEMPTS:
+            # Each of the earlier starts ended with the machine gone (it slept, lost its network, or this very task
+            # took it down): stop here instead of running, and paying for, the task again and again.
+            await self._fail(
+                record.id,
+                ErrorInfo(
+                    code="machine_lost_repeatedly",
+                    message=f"The machine went away {MACHINE_MAX_ATTEMPTS} times while running this task. Check that "
+                    "it has enough memory and stays online, then run the task again (or in the cloud).",
+                ),
+            )
             await self._complete(job)
             return
         if record.cancel_requested:

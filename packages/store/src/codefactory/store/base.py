@@ -53,6 +53,11 @@ RUNNING_STATUSES: frozenset[TaskStatus] = frozenset(
 """Statuses that count against ``per_user_running``."""
 
 
+MACHINE_MAX_ATTEMPTS = 5
+"""Times a machine may start one task. More than a worker gets: a laptop that sleeps or loses its network puts its task
+back each time. Not without end: a task that takes the machine down would run (and pay for its model) forever."""
+
+
 @dataclass(frozen=True, slots=True)
 class Job:
     """One unit of work for a worker."""
@@ -64,6 +69,8 @@ class Job:
     attempts: int
     """How many times it has been claimed, this claim included."""
     lease_until: datetime
+    machine_id: str | None = None
+    """The user's machine it runs on (D-44); None: Code Factory's own workers."""
 
 
 class TaskStore(Protocol):
@@ -235,6 +242,12 @@ class TaskStore(Protocol):
     async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
         """Revoke the owner's machine (None when it is not theirs). Its tasks no worker holds yet fail at once (their
         jobs are dropped); the gateway ends the ones it is running. Revoking twice changes nothing."""
+        ...
+
+    async def release_machine_jobs(self, machine_id: str) -> list[str]:
+        """Give back the run jobs this machine still holds from a connection that is gone (the gateway crashed, so
+        nobody released them): claimable again now, their tasks ``queued``. Only the gateway calls it, when the
+        machine connects and has no other connection. Returns the task ids."""
         ...
 
     async def watch_revocations(self, on_revoked: Callable[[str], None], stop: asyncio.Event) -> None:

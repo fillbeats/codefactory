@@ -68,6 +68,7 @@ class _JobRow:
             kind=self.kind,
             attempts=self.attempts,
             lease_until=self.lease_until,
+            machine_id=self.machine_id,
         )
 
 
@@ -438,6 +439,21 @@ class MemoryTaskStore:
                         }
                     )
             return machine
+
+    async def release_machine_jobs(self, machine_id: str) -> list[str]:
+        async with self._lock:
+            released: list[str] = []
+            for job in list(self._jobs.values()):
+                if job.machine_id != machine_id or job.worker_id is None or job.kind != "run":
+                    continue
+                self._jobs[job.id] = self._unclaimed(job, 0)
+                row = self._tasks.get(job.task_id)
+                if row is not None and not row.record.status.is_terminal:
+                    row.record = row.record.model_copy(
+                        update={"status": TaskStatus.queued, "updated_at": self._clock.now()}
+                    )
+                released.append(job.task_id)
+            return released
 
     async def watch_revocations(self, on_revoked: Callable[[str], None], stop: asyncio.Event) -> None:
         self._revocation_watchers.append(on_revoked)

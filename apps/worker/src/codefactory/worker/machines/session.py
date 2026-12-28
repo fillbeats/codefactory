@@ -51,6 +51,8 @@ from codefactory.contracts.machines import (
     Finished,
     Machine,
     MachineMessage,
+    Ping,
+    Pong,
     Reply,
     RunJob,
     TaskGet,
@@ -86,7 +88,9 @@ from codefactory.worker.worker import Worker, WorkerConfig
 log = get_logger(__name__)
 
 _MACHINE_MESSAGE: TypeAdapter[MachineMessage] = TypeAdapter(MachineMessage)
-ByeCode = Literal["revoked", "replaced", "shutdown", "protocol_error", "auth_failed", "too_many_connections"]
+ByeCode = Literal[
+    "revoked", "replaced", "shutdown", "protocol_error", "auth_failed", "too_many_connections", "already_connected"
+]
 
 
 class CallError(Exception):
@@ -159,6 +163,7 @@ class MachineSession:
     connection_id: str = field(default_factory=lambda: secrets.token_hex(4))
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     revoked: bool = False
+    _pong: asyncio.Event = field(default_factory=asyncio.Event)
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _jobs: dict[str, _Job] = field(default_factory=lambda: {})
     _uploads: dict[tuple[str, str], _Upload] = field(default_factory=lambda: {})
@@ -204,6 +209,19 @@ class MachineSession:
                 self._drop_uploads()
                 self.on_close(self)
                 log.info("machine_disconnected", revoked=self.revoked)
+
+    async def alive(self, *, within_s: float) -> bool:
+        """Whether the machine at the other end still answers."""
+        if self.closed.is_set():
+            return False
+        self._pong.clear()
+        try:
+            async with asyncio.timeout(within_s):
+                await self.send(Ping())
+                await _first(self._pong, self.closed)
+        except Exception:  # no answer in time, or the socket is broken
+            return False
+        return self._pong.is_set() and not self.closed.is_set()
 
     async def close(self, code: ByeCode, message: str) -> None:
         """Say why, then end the connection."""
@@ -290,6 +308,8 @@ class MachineSession:
                 await self._events(message)
             elif isinstance(message, Finished):
                 self._finished(message)
+            elif isinstance(message, Pong):
+                self._pong.set()
             elif len(self._tasks) >= MAX_QUEUED_CALLS:
                 with contextlib.suppress(Exception):
                     await self.send(

@@ -38,7 +38,14 @@ from codefactory.contracts.machines import (
 from codefactory.core import get_logger
 from codefactory.core.machine_keys import verify
 from codefactory.modelproxy.app import ModelProxyApp
-from codefactory.worker.machines.deps import AUTH_TIMEOUT_S, MAX_CLIENT_CONNECTIONS, GatewayDeps, HandshakeGate
+from codefactory.worker.machines.deps import (
+    ALIVE_WAIT_S,
+    AUTH_TIMEOUT_S,
+    HANDSHAKE_TIMEOUT_S,
+    MAX_CLIENT_CONNECTIONS,
+    GatewayDeps,
+    HandshakeGate,
+)
 from codefactory.worker.machines.installer import PackageIndex, install_script
 from codefactory.worker.machines.session import MachineSession
 
@@ -46,11 +53,12 @@ log = get_logger(__name__)
 
 
 class MachineHub:
-    """The runner connections that are open, one per machine: a machine connecting again replaces the old one."""
+    """The runner connections that are open, one per machine."""
 
     def __init__(self) -> None:
         self._runners: dict[str, MachineSession] = {}
         self._all: set[MachineSession] = set()
+        self._locks: dict[str, asyncio.Lock] = {}  # one per machine ever seen; never removed (a waiter may hold it)
 
     def online(self, machine_id: str) -> bool:
         return machine_id in self._runners
@@ -59,14 +67,29 @@ class MachineHub:
         """Command connections (not the runner) the machine has open."""
         return sum(1 for s in self._all if s.machine.id == machine_id and s.role != "runner")
 
-    async def attach(self, session: MachineSession) -> None:
-        self._all.add(session)
+    async def attach(self, session: MachineSession) -> bool:
+        """Add the connection. False when it is a second runner of a machine whose first one still answers: two
+        copies of a machine would otherwise throw each other out forever, putting their tasks back each time (and a
+        stolen key could push the real machine out). A connection that is dead is replaced."""
         if session.role != "runner":
-            return
-        old = self._runners.get(session.machine.id)
-        self._runners[session.machine.id] = session
+            self._all.add(session)
+            return True
+        machine_id = session.machine.id
+        async with self._locks.setdefault(machine_id, asyncio.Lock()):
+            old = self._runners.get(machine_id)
+            if old is not None and await old.alive(within_s=ALIVE_WAIT_S):
+                return False
+            self._all.add(session)
+            self._runners[machine_id] = session
+            if old is None:
+                # No other connection of this machine: a job it still holds is from a gateway that crashed. Start it
+                # again now instead of after its lease ran out.
+                with contextlib.suppress(Exception):
+                    for task_id in await session.deps.store.release_machine_jobs(machine_id):
+                        log.warning("machine_job_recovered", machine_id=machine_id, task_id=task_id)
         if old is not None:
             await old.close("replaced", "This machine connected again from somewhere else.")
+        return True
 
     def sessions_of(self, machine_id: str) -> list[MachineSession]:
         return [s for s in self._all if s.machine.id == machine_id]
@@ -147,8 +170,9 @@ class Gateway:
             delay = self.gate.delay(address)
             if delay:
                 await asyncio.sleep(delay)
-            await ws.accept()
-            found = await self._authenticate(ws, address)
+            async with asyncio.timeout(HANDSHAKE_TIMEOUT_S):
+                await ws.accept()
+                found = await self._authenticate(ws, address)
         except Exception as error:  # the database briefly unreachable, the socket gone: end this one cleanly
             log.warning("machine_handshake_failed", address=address, error=type(error).__name__)
             with contextlib.suppress(Exception):
@@ -167,7 +191,14 @@ class Gateway:
                 await ws.close(code=4429)
             return
         session = MachineSession(ws=ws, deps=self.deps, machine=machine, auth=auth, on_close=self.hub.detach)
-        await self.hub.attach(session)
+        if not await self.hub.attach(session):
+            log.warning("machine_already_connected", machine_id=machine.id, address=address)
+            await session.close(
+                "already_connected",
+                "This machine is already running codefactory somewhere else. Stop that one first; if it is not yours, "
+                "remove the machine on the plugin page and log in again.",
+            )
+            return
         try:
             await self.deps.store.touch_machine(
                 machine.id, platform=auth.platform, mode=auth.mode, version=auth.version, slots=auth.slots

@@ -18,6 +18,12 @@ from codefactory.store.vault import Vault
 AUTH_TIMEOUT_S = 5.0
 """A connection that has not proved its key this long after the challenge is closed."""
 
+HANDSHAKE_TIMEOUT_S = 15.0
+"""The whole handshake, the database lookup included: a hanging database never keeps handshake slots taken."""
+
+ALIVE_WAIT_S = 3.0
+"""A machine connecting again replaces its earlier connection only when that one does not answer within this."""
+
 CANCEL_WAIT_S = 90.0
 """After a cancel, how long the gateway waits for the machine's own result before giving up on it."""
 

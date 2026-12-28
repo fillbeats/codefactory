@@ -757,3 +757,20 @@ async def test_a_revocation_reaches_a_watcher_at_once(store: TaskStore) -> None:
     stop.set()
     await asyncio.wait_for(watching, timeout=10)
     assert seen == [machine.id]
+
+
+async def test_a_machines_orphaned_jobs_are_given_back(store: TaskStore) -> None:
+    mine = await store.create_machine(a_machine(key_byte=1))
+    other = await store.create_machine(a_machine(key_byte=2))
+    task_id = await create(store, machine_spec(mine.id))
+    others = await create(store, machine_spec(other.id))
+    await store.claim_job(worker_id="gone", lease_s=600, per_user_running=5, machine_id=mine.id)
+    await store.claim_job(worker_id="alive", lease_s=600, per_user_running=5, machine_id=other.id)
+    await store.update_task(task_id, status=TaskStatus.running_agent)
+    assert await store.release_machine_jobs(mine.id) == [task_id]
+    record = await store.get_task(task_id)
+    assert record is not None and record.status is TaskStatus.queued
+    again = await store.claim_job(worker_id="new", lease_s=60, per_user_running=5, machine_id=mine.id)
+    assert again is not None and (again.task_id, again.attempts) == (task_id, 2)
+    assert await store.claim_job(worker_id="x", lease_s=60, per_user_running=5, machine_id=other.id) is None
+    assert (await store.get_task(others)) is not None

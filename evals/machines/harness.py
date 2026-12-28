@@ -2,6 +2,7 @@
 
     uv run python evals/machines/harness.py                 # security scenarios (no model cost, ~2 min)
     uv run python evals/machines/harness.py --live          # also real tasks on a machine container (model cost)
+    uv run python evals/machines/harness.py --disrupt       # also crashes a gateway of its own and pauses Postgres 8 s
     uv run python evals/machines/harness.py --only S5,S8    # some scenarios
 
 Needs: Postgres, the API (127.0.0.1:8780) and the machine gateway (127.0.0.1:8782) running with this checkout's
@@ -57,6 +58,8 @@ from codefactory.store import PostgresTaskStore, async_database_url
 
 GATEWAY = "http://127.0.0.1:8782"
 RAW_WS = "ws://127.0.0.1:8782/v1/machines/connect"
+OWN_PORT = 8792  # the gateway the harness starts for itself, to crash it at will (--disrupt)
+ROOT = Path(__file__).resolve().parents[2]
 API = "http://127.0.0.1:8780"
 IMAGE = "codefactory-machine:local"
 RESULTS = Path(__file__).parent / "results"
@@ -486,6 +489,27 @@ async def s12_command_connections_are_capped(ctx: Ctx) -> str:
     return "fifth refused"
 
 
+async def s14_a_second_copy_is_refused(ctx: Ctx) -> str:
+    config, key, _ = await ctx.machine()
+
+    async def ignore(_job: RunJob) -> None:
+        return None
+
+    first = ctx.runner(config, key, ignore)
+    await first.open()
+    try:
+        try:
+            await ctx.runner(config, key, ignore).open()
+        except ConnectError as error:
+            check("already running" in error.message, f"refused for another reason: {error.message}")
+        else:
+            raise Failed("a second copy of a running machine took over")
+        check(not first.closed.is_set(), "the running machine was thrown out")
+    finally:
+        await first.close()
+    return "second copy refused, the first kept"
+
+
 async def s13_forged_auth_variants(ctx: Ctx) -> str:
     """A signature for another nonce, another machine or another address never verifies."""
     config, key, machine = await ctx.machine()
@@ -516,6 +540,130 @@ async def s13_forged_auth_variants(ctx: Ctx) -> str:
     return f"{refused} forged signatures refused"
 
 
+# --------------------------------------------------------------------------------------------------------- disrupt
+
+
+class OwnGateway:
+    """A second gateway on the same database, for scenarios that crash it. The one in use is never touched."""
+
+    url = f"http://127.0.0.1:{OWN_PORT}"
+
+    def __init__(self) -> None:
+        self._process: subprocess.Popen[bytes] | None = None
+
+    async def start(self) -> None:
+        env = dict(os.environ) | {
+            "CF_MACHINE_BIND": f"127.0.0.1:{OWN_PORT}",
+            "CF_MACHINE_PUBLIC_URL": self.url,
+            "CF_MACHINE_HEARTBEAT_S": "2",
+        }
+        self._process = subprocess.Popen(  # noqa: ASYNC220
+            [sys.executable, "-m", "codefactory.worker.machines"],
+            cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )  # fmt: skip
+        async with httpx.AsyncClient() as http:
+            for _ in range(100):
+                with contextlib.suppress(httpx.HTTPError):
+                    if (await http.get(f"{self.url}/healthz")).status_code == 200:
+                        return
+                await asyncio.sleep(0.2)
+        raise Failed("the harness's own gateway did not start")
+
+    def kill(self) -> None:
+        if self._process is not None:
+            self._process.kill()
+            self._process.wait()
+            self._process = None
+
+
+def own_runner(
+    config: MachineConfig, key: MachineKey, on_run: Callable[[RunJob], Awaitable[None]]
+) -> GatewayConnection:
+    async def no_cancel(_task: str) -> None:
+        return None
+
+    return GatewayConnection(
+        config.model_copy(update={"gateway_url": OwnGateway.url}), key, role="runner", version="eval", platform="eval",
+        mode="host", slots=1, on_run=on_run, on_cancel=no_cancel,
+    )  # fmt: skip
+
+
+async def d1_gateway_crash_mid_task(ctx: Ctx) -> str:
+    """kill -9 the gateway while a machine works: the task starts again as soon as the machine is back."""
+    gateway = OwnGateway()
+    config, key, machine = await ctx.machine()
+    task_id = await ctx.task(machine.owner, runs_on=machine.id)
+    try:
+        await gateway.start()
+        first = asyncio.Event()
+
+        async def on_first(_job: RunJob) -> None:
+            first.set()
+
+        connection = own_runner(config, key, on_first)
+        await connection.open()
+        await asyncio.wait_for(first.wait(), 20)
+        await connection.send(Events(task_id=task_id, events=[status_event(task_id, 1)]))
+        await ctx.until(task_id, {"running_agent"}, 10)
+        gateway.kill()
+        await asyncio.wait_for(connection.closed.wait(), 10)
+        await gateway.start()
+        second: asyncio.Future[RunJob] = asyncio.get_running_loop().create_future()
+
+        async def on_second(job: RunJob) -> None:
+            second.set_result(job)
+
+        back = own_runner(config, key, on_second)
+        started = time.monotonic()
+        await back.open()
+        job = await asyncio.wait_for(second, 30)
+        took = time.monotonic() - started
+        await back.send(Finished(task_id=task_id, result=result(task_id, TaskStatus.failed)))
+        await ctx.until(task_id, {"failed"}, 20)
+        await back.close()
+        check(job.first_seq > 1, "the second start numbered its events from 1 again")
+        return f"started again {took:.1f}s after the machine was back"
+    finally:
+        gateway.kill()
+
+
+async def d2_database_outage(ctx: Ctx) -> str:
+    """The database hangs for a while: the connected machine stays, and works again afterwards."""
+    container = os.environ.get("CF_EVAL_POSTGRES", "cf-local-postgres")
+    gateway = OwnGateway()
+    config, key, _ = await ctx.machine()
+    try:
+        await gateway.start()
+
+        async def ignore(_job: RunJob) -> None:
+            return None
+
+        connection = own_runner(config, key, ignore)
+        await connection.open()
+        _docker("pause", container)
+        try:
+            await asyncio.sleep(8)
+            async with httpx.AsyncClient() as http:
+                check((await http.get(f"{gateway.url}/healthz", timeout=5)).status_code == 200, "gateway hung")
+        finally:
+            _docker("unpause", container)
+        listed = await connection.call("tasks_list", {"limit": 1}, wait_s=20)
+        check("tasks" in listed and not connection.closed.is_set(), "the machine was dropped")
+        await connection.close()
+        return "8 s without the database: gateway up, machine still connected, calls work again"
+    finally:
+        gateway.kill()
+
+
+DISRUPT: list[tuple[str, str, Callable[[Ctx], Awaitable[str]]]] = [
+    ("D1", "Gateway killed mid-task", d1_gateway_crash_mid_task),
+    ("D2", "Database outage", d2_database_outage),
+]
+
+EXCLUSIVE = {"S7", "S1", "S4"}
+"""Scenarios that flood the gateway: run alone, after the others (which run side by side)."""
+
+
 SECURITY: list[tuple[str, str, Callable[[Ctx], Awaitable[str]]]] = [
     ("S2", "Junk frames close cleanly", s2_junk_frames_close_cleanly),
     ("S3", "Browser origins are refused", s3_browser_origins_are_refused),
@@ -526,6 +674,7 @@ SECURITY: list[tuple[str, str, Callable[[Ctx], Awaitable[str]]]] = [
     ("S10", "Model proxy and installer", s10_model_proxy_and_installer),
     ("S12", "Command connections are capped", s12_command_connections_are_capped),
     ("S13", "Forged signatures never verify", s13_forged_auth_variants),
+    ("S14", "A second copy of a running machine is refused", s14_a_second_copy_is_refused),
     ("S11", "A revoked machine is cut off", s11_revoked_machine_is_cut_off),
     ("S7", "Floods are cut off", s7_floods_are_cut_off),
     ("S1", "Pending sockets are capped", s1_pending_sockets_are_capped),
@@ -692,7 +841,7 @@ LIVE: list[tuple[str, str, Callable[[Ctx, Live], Awaitable[str]]]] = [
 # --------------------------------------------------------------------------------------------------------- main
 
 
-async def run(selected: set[str] | None, live_on: bool) -> list[Outcome]:
+async def run(selected: set[str] | None, live_on: bool, disrupt_on: bool) -> list[Outcome]:
     settings = Settings()
     database_url = need(settings.database_url, "CF_DATABASE_URL is not set")
     public_url = need(settings.machine_public_url, "CF_MACHINE_PUBLIC_URL is not set")
@@ -703,21 +852,27 @@ async def run(selected: set[str] | None, live_on: bool) -> list[Outcome]:
     async def one(sid: str, title: str, work: Awaitable[str]) -> None:
         started = time.monotonic()
         try:
-            detail = str(await work or "")
-            outcomes.append(Outcome(sid, title, True, time.monotonic() - started, detail))
+            last = Outcome(sid, title, True, 0, str(await work or ""))
         except Exception as error:
             detail = f"{type(error).__name__}: {error}"
             if not isinstance(error, Failed):
                 detail += "\n" + traceback.format_exc(limit=3)
-            outcomes.append(Outcome(sid, title, False, time.monotonic() - started, detail))
-        last = outcomes[-1]
+            last = Outcome(sid, title, False, 0, detail)
+        last.seconds = time.monotonic() - started
+        outcomes.append(last)
         first_line = (last.detail.splitlines() or [""])[0]
         print(f"{'PASS' if last.passed else 'FAIL'} {sid} {title} ({last.seconds:.1f}s): {first_line}")
 
     try:
-        for sid, title, scenario in SECURITY:
-            if selected is None or sid in selected:
+        chosen = [item for item in SECURITY if selected is None or item[0] in selected]
+        await asyncio.gather(*(one(s, t, work(ctx)) for s, t, work in chosen if s not in EXCLUSIVE))
+        for sid, title, scenario in chosen:
+            if sid in EXCLUSIVE:
                 await one(sid, title, scenario(ctx))
+        if disrupt_on:
+            for sid, title, scenario in DISRUPT:
+                if selected is None or sid in selected:
+                    await one(sid, title, scenario(ctx))
         if live_on:
             live = Live(
                 user=os.environ.get("CF_EVAL_USER", ""),
@@ -763,10 +918,11 @@ def report(outcomes: list[Outcome], live_on: bool) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--live", action="store_true", help="also run real tasks on a machine container")
+    parser.add_argument("--disrupt", action="store_true", help="also crash a gateway of its own and pause Postgres")
     parser.add_argument("--only", default="", help="comma-separated scenario ids")
     args = parser.parse_args()
     selected = {s.strip() for s in args.only.split(",") if s.strip()} or None
-    outcomes = asyncio.run(run(selected, args.live))
+    outcomes = asyncio.run(run(selected, args.live, args.disrupt))
     path = report(outcomes, args.live)
     print(f"\n{sum(o.passed for o in outcomes)}/{len(outcomes)} passed. Report: {path}")
     return 0 if all(o.passed for o in outcomes) else 1

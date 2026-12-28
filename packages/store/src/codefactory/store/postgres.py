@@ -96,6 +96,7 @@ def _job(row: RowMapping) -> Job:
         kind=row["kind"],
         attempts=row["attempts"],
         lease_until=row["lease_until"],
+        machine_id=row["machine_id"],
     )
 
 
@@ -693,6 +694,28 @@ class PostgresTaskStore:
             # Delivered when this transaction commits, to every process listening (the machine gateway).
             await conn.execute(text("SELECT pg_notify(:channel, :id)"), {"channel": REVOKED_CHANNEL, "id": machine_id})
             return _machine(revoked)
+
+    async def release_machine_jobs(self, machine_id: str) -> list[str]:
+        async with self._engine.begin() as conn:
+            released = (
+                (
+                    await conn.execute(
+                        update(jobs)
+                        .where(jobs.c.machine_id == machine_id, jobs.c.worker_id.is_not(None), jobs.c.kind == "run")
+                        .values(self._unclaimed(0))
+                        .returning(jobs.c.task_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if released:
+                await conn.execute(
+                    update(tasks)
+                    .where(tasks.c.id.in_(list(released)), tasks.c.status.not_in([s.value for s in _TERMINAL]))
+                    .values(status=TaskStatus.queued.value, updated_at=self._clock.now())
+                )
+            return list(released)
 
     async def watch_revocations(self, on_revoked: Callable[[str], None], stop: asyncio.Event) -> None:
         """LISTEN on a connection of its own, reconnecting after a failure, until ``stop``."""

@@ -198,11 +198,25 @@ class Bye(_Msg):
     """Sent right before the gateway closes the connection on purpose."""
 
     type: Literal["bye"] = "bye"
-    code: Literal["revoked", "replaced", "shutdown", "protocol_error", "auth_failed", "too_many_connections"]
+    code: Literal[
+        "revoked",
+        "replaced",
+        "shutdown",
+        "protocol_error",
+        "auth_failed",
+        "too_many_connections",
+        "already_connected",
+    ]
     message: str = Field(max_length=300)
 
 
-ServerMessage = Annotated[Challenge | Welcome | RunJob | CancelJob | Reply | Bye, Field(discriminator="type")]
+class Ping(_Msg):
+    """Is the machine still there? Asked when the same machine connects again; it answers with ``Pong``."""
+
+    type: Literal["ping"] = "ping"
+
+
+ServerMessage = Annotated[Challenge | Welcome | RunJob | CancelJob | Reply | Ping | Bye, Field(discriminator="type")]
 
 
 # Machine → gateway ------------------------------------------------------------------------------------------------
@@ -266,7 +280,11 @@ class Call(_Msg):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
-MachineMessage = Annotated[Auth | Events | Finished | Call, Field(discriminator="type")]
+class Pong(_Msg):
+    type: Literal["pong"] = "pong"
+
+
+MachineMessage = Annotated[Auth | Events | Finished | Call | Pong, Field(discriminator="type")]
 
 
 # Call parameters --------------------------------------------------------------------------------------------------

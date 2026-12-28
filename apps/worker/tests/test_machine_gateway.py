@@ -301,7 +301,8 @@ async def test_a_gateway_at_another_address_is_not_signed_in_to(env: Env) -> Non
         await client(elsewhere, key).open()
 
 
-async def test_a_new_connection_of_the_same_machine_replaces_the_old(env: Env) -> None:
+async def test_a_second_copy_of_a_running_machine_is_refused(env: Env) -> None:
+    """Two containers with one login would otherwise throw each other out forever, requeueing their tasks."""
     config, key, _ = await env.machine()
 
     async def ignore(_job: RunJob) -> None:
@@ -309,12 +310,37 @@ async def test_a_new_connection_of_the_same_machine_replaces_the_old(env: Env) -
 
     first = runner(config, key, ignore)
     await first.open()
+    with pytest.raises(ConnectError, match="already running") as refused:
+        await runner(config, key, ignore).open()
+    assert refused.value.permanent
+    assert not first.closed.is_set()
+    await first.close()
+    await asyncio.sleep(0.3)
+    again = runner(config, key, ignore)
+    await again.open()
+    await again.close()
+
+
+async def test_a_connection_that_no_longer_answers_is_replaced(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    import codefactory.worker.machines.app as app_module
+
+    monkeypatch.setattr(app_module, "ALIVE_WAIT_S", 0.3)
+    config, key, _ = await env.machine()
+
+    async def ignore(_job: RunJob) -> None:
+        return None
+
+    first = runner(config, key, ignore)
+    await first.open()
+    reader = first._reader  # pyright: ignore[reportPrivateUsage]
+    assert reader is not None
+    reader.cancel()  # the socket is open, but nobody answers any more (a frozen or cut-off machine)
+    await asyncio.sleep(0.1)
     second = runner(config, key, ignore)
     await second.open()
-    await asyncio.wait_for(first.closed.wait(), timeout=10)
-    assert first.bye is not None and first.bye.code == "replaced"
     assert not second.closed.is_set()
     await second.close()
+    await first.close()
 
 
 # ------------------------------------------------------------------------------------------------------------ running
@@ -713,3 +739,36 @@ async def test_a_machine_that_never_starts_its_task_is_dropped_and_the_task_requ
     assert connection.bye is not None and connection.bye.code == "protocol_error"
     await eventually(lambda: _is(env, task_id, TaskStatus.queued), within=45)
     await connection.close()
+
+
+async def test_a_task_that_keeps_taking_its_machine_down_stops_after_a_few_starts(env: Env) -> None:
+    """Each start pays for the model: a task whose machine disappears every time must not run forever."""
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    starts = 0
+    while await status_of(env, task_id) is not TaskStatus.failed:
+        started = asyncio.Event()
+
+        async def on_run(_job: RunJob, started: asyncio.Event = started) -> None:
+            started.set()
+
+        connection = runner(config, key, on_run)
+        await connection.open()
+        waiting = asyncio.create_task(started.wait())
+        failed = asyncio.create_task(eventually(lambda: _is(env, task_id, TaskStatus.failed), within=20))
+        await asyncio.wait({waiting, failed}, return_when=asyncio.FIRST_COMPLETED)
+        if waiting.done():
+            starts += 1
+            await env.store.update_task(task_id, status=TaskStatus.running_agent)
+        waiting.cancel()
+        failed.cancel()
+        await connection.close()
+        await eventually(lambda: _any(env, task_id, {TaskStatus.queued, TaskStatus.failed}), within=20)
+        assert starts <= 6
+    record = await env.store.get_task(task_id)
+    assert record is not None and record.error is not None and record.error.code == "machine_lost_repeatedly"
+    assert starts == 5
+
+
+async def _any(env: Env, task_id: str, statuses: set[TaskStatus]) -> bool:
+    return await status_of(env, task_id) in statuses

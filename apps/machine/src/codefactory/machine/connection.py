@@ -28,6 +28,8 @@ from codefactory.contracts.machines import (
     CancelJob,
     Challenge,
     MachineMode,
+    Ping,
+    Pong,
     Reply,
     RunJob,
     ServerMessage,
@@ -259,6 +261,8 @@ class GatewayConnection:
                 elif isinstance(message, CancelJob):
                     if self._on_cancel is not None:
                         self._spawn(self._on_cancel(message.task_id))
+                elif isinstance(message, Ping):
+                    await self.send(Pong())
                 elif isinstance(message, Bye):
                     self.bye = message
                     log.info("gateway_bye", code=message.code, message=message.message)

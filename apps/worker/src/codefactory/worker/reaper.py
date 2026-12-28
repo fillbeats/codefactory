@@ -17,7 +17,7 @@ from pathlib import Path
 
 from codefactory.contracts import ErrorInfo, TaskEventKind, TaskStatus
 from codefactory.core import Clock, SystemClock, get_logger
-from codefactory.store import TaskStore
+from codefactory.store import MACHINE_MAX_ATTEMPTS, TaskStore
 from codefactory.worker.events import TaskEvents
 from codefactory.worker.ports import Deliverer, SandboxSweeper
 
@@ -134,7 +134,8 @@ class Reaper:
             if record is None or record.status.is_terminal:
                 await self._store.drop_job(job.id)
                 continue
-            if job.attempts < self._max[job.kind]:
+            limit = MACHINE_MAX_ATTEMPTS if job.kind == "run" and job.machine_id is not None else self._max[job.kind]
+            if job.attempts < limit:
                 if job.kind == "run":
                     await self._store.update_task(job.task_id, status=TaskStatus.queued, clear_error=True)
                 await self._store.requeue_job(job.id, retry_in_s=10)

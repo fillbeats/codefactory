@@ -132,8 +132,14 @@ class MachineExecutor:
         for running in list(self._running.values()):
             running.cancel.set()
         tasks = [r.task for r in self._running.values()]
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        if not tasks:
+            return
+        _, stuck = await asyncio.wait(tasks, timeout=STOP_WAIT_S)
+        if stuck:  # a clean-up that hangs must not keep the machine from reconnecting or stopping
+            log.error("tasks_did_not_stop", count=len(stuck), after_s=STOP_WAIT_S)
+            for task in stuck:
+                task.cancel()
+            await asyncio.wait(stuck, timeout=30)
 
     async def _run(self, job: RunJob, cancel: asyncio.Event) -> None:
         """Run the task and always report: a result Code Factory can store, whatever went wrong here (a crash, an
@@ -221,6 +227,7 @@ async def _cancel_when_closed(connection: GatewayConnection, cancel: asyncio.Eve
 
 
 EXECUTOR_READY_S = 120.0
+STOP_WAIT_S = 120.0
 
 
 class ExecutorSlot:
