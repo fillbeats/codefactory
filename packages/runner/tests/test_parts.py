@@ -133,6 +133,23 @@ async def test_diff_counts_new_changed_deleted_and_binary_files(tmp_path: Path) 
     assert not diff.truncated
 
 
+async def test_the_diff_is_of_a_tree_and_names_every_file_as_git_does(tmp_path: Path) -> None:
+    ws, base = await _repo(tmp_path)
+    root = ws.local_path(ws.workdir)
+    names = ["with space.txt", "line\u2028separator.txt", "ünï.txt", 'quo"te.txt']
+    for name in names:
+        (root / name).write_text("x\n")
+    (root / ".cf-hidden").mkdir()
+    (root / ".cf-hidden" / "answer.txt").write_text("x\n")
+    diff = await collect_diff(ws, base)
+    listed = await ws.execute(f"git -c core.quotepath=off diff --no-renames --name-only {base} {diff.tree}")
+    assert sorted(diff.stats.files) == sorted(n for n in listed.stdout.split("\n") if n)
+    assert len(diff.stats.files) == len(names), "hidden checks are not part of a change"
+    await ws.execute("echo later > later.txt && git add -A")
+    same = await ws.execute(f"git diff --name-only {base} {diff.tree}")
+    assert "later.txt" not in same.stdout
+
+
 async def test_saved_work_with_a_binary_file_can_be_restored(tmp_path: Path) -> None:
     """Review finding: without --binary the patch only said "Binary files differ", so resuming dropped all the
     earlier attempt's work as soon as it held one image."""

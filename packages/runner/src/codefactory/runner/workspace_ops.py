@@ -27,21 +27,29 @@ class CollectedDiff:
     stats: DiffStats
     patch: str
     truncated: bool
+    tree: str
+    """The git tree the diff was taken of. Committing exactly this tree is what makes the diff the user reviews and
+    the commit the same thing: the index can still change (a process the agent left running), a tree cannot."""
 
 
 async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
     """Everything the agent changed since the baseline commit, including new files (brief §4.6 step 4)."""
     if not _SHA.match(baseline_sha):
         raise RepoError("bad_baseline", "The repository baseline is not a commit id.")
-    staged = await ws.execute(f"{_GIT} add -A", timeout_s=120)
-    if staged.exit_code != 0:
+    staged = await ws.execute(
+        # .cf-hidden/ (hidden checks) as it is in the base, normally absent: never part of a change.
+        f"{_GIT} add -A && {_GIT} reset -q {baseline_sha} -- {HIDDEN_CHECKS_DIRNAME} && {_GIT} write-tree",
+        timeout_s=120,
+    )
+    tree = staged.stdout.strip().splitlines()[-1].strip() if staged.stdout.strip() else ""
+    if staged.exit_code != 0 or not _SHA.match(tree):
         raise RepoError("diff_failed", "Could not stage the agent's changes for the diff.")
-    numstat = await ws.execute(f"{_GIT} diff --cached --no-renames --numstat {baseline_sha}", timeout_s=120)
+    numstat = await ws.execute(f"{_GIT} diff --no-renames --numstat {baseline_sha} {tree}", timeout_s=120)
     if numstat.exit_code != 0:
         raise RepoError("diff_failed", "Could not compute the diff.")
     insertions = deletions = 0
     files: list[str] = []
-    for line in numstat.stdout.splitlines():
+    for line in numstat.stdout.split("\n"):  # not splitlines: a name may hold a character it splits at
         parts = line.split("\t", 2)
         if len(parts) != 3:
             continue
@@ -51,12 +59,12 @@ async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
         deletions += int(removed) if removed.isdigit() else 0
     # --binary: the bytes of binary files too, so the saved work can be applied again on resume (a plain diff only
     # says "Binary files differ", and then the whole patch is refused).
-    patch_r = await ws.execute(f"{_GIT} diff --cached --no-renames --binary {baseline_sha}", timeout_s=300)
+    patch_r = await ws.execute(f"{_GIT} diff --no-renames --binary {baseline_sha} {tree}", timeout_s=300)
     if patch_r.exit_code != 0:
         raise RepoError("diff_failed", "Could not produce the patch.")
     patch, truncated = _cap(patch_r.stdout, DIFF_MAX_BYTES)
     stats = DiffStats(files_changed=len(files), insertions=insertions, deletions=deletions, files=files)
-    return CollectedDiff(stats=stats, patch=patch, truncated=truncated)
+    return CollectedDiff(stats=stats, patch=patch, tree=tree, truncated=truncated)
 
 
 # Build and tool output that is never part of a change, even in a repository whose .gitignore forgets it (review

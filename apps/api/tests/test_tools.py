@@ -308,7 +308,8 @@ async def test_awaiting_approval_card_says_what_is_ready(superfill: Superfill, s
     await store.update_task(task_id, status=TaskStatus.awaiting_approval, result=result(task_id, files=3))
     response = await superfill.ok("get_task", {"task_id": task_id})
     assert response["card"]["detail"] == (
-        "Ready: 3 files changed, checks passed. Approving pushes the new branch and opens a pull request. "
+        "Ready: 3 files changed, checks passed. Files: a.ts, a.ts, a.ts. "
+        "Approving pushes the new branch and opens a pull request. "
         "Say 'approve' to push."
     )
     assert "approve_task" in response["summary"]
@@ -316,9 +317,27 @@ async def test_awaiting_approval_card_says_what_is_ready(superfill: Superfill, s
     await store.update_task(task_id, result=result(task_id, files=1, checks_pass=False))
     response = await superfill.ok("get_task", {"task_id": task_id})
     assert response["card"]["detail"] == (
-        "Ready: 1 file changed, some checks failed. Approving pushes the new branch and opens a pull request. "
+        "Ready: 1 file changed, some checks failed. Files: a.ts. "
+        "Approving pushes the new branch and opens a pull request. "
         "Say 'approve' to push."
     )
+
+
+async def test_the_card_puts_files_that_run_on_push_first_and_says_so(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    """ "5 files changed, checks passed" hid a new workflow that runs with the repository's secrets."""
+    task_id = await created(superfill)
+    names = [*(f"src/{n}.ts" for n in range(5)), ".github/workflows/deploy\u202e.yml\n"]
+    done = result(task_id)
+    stats = DiffStats(files_changed=6, insertions=1, deletions=0, files=names)
+    done = done.model_copy(update={"diff_stats": stats})
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval, result=done)
+    response = await superfill.ok("get_task", {"task_id": task_id})
+    detail = response["card"]["detail"]
+    assert "Files: .github/workflows/deploy.yml, src/0.ts, src/1.ts, src/2.ts and 2 more." in detail
+    assert "runs on GitHub with the repository's secrets" in detail and "\u202e" not in detail
+    assert "tell the user" in response["summary"]
 
 
 async def test_succeeded_card_links_the_pull_request(superfill: Superfill, store: MemoryTaskStore) -> None:

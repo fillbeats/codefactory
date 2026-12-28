@@ -425,9 +425,9 @@ class TaskRunner:
                 and question_for_user(state.outcome) is None
             )
             if finished and spec.delivery.mode != "none" and diff.stats.files_changed > 0:
-                # The index holds exactly the agent's change now; the checks run after this and must not add to it.
+                # Exactly the tree the diff was taken of; the checks run after this and must not add to it.
                 await emitter.emit(TaskEventKind.status, "Committing the change", {"stage": "committing"})
-                state.commit = await self._commit(spec, baseline, ws)
+                state.commit = await self._commit(spec, baseline, ws, diff.tree)
 
             if finished:
                 await emitter.status(TaskStatus.checking, f"Running {len(spec.checks)} check(s)")
@@ -633,7 +633,7 @@ class TaskRunner:
         )
         return app
 
-    async def _commit(self, spec: TaskSpec, baseline: RepoBaseline, ws: AgentWorkspace) -> DeliveryResult:
+    async def _commit(self, spec: TaskSpec, baseline: RepoBaseline, ws: AgentWorkspace, tree: str) -> DeliveryResult:
         delivery = spec.delivery
         base_branch = baseline.branch or getattr(spec.repo, "base_branch", None)
         if not base_branch:
@@ -655,6 +655,7 @@ class TaskRunner:
             message=delivery.commit_message or default_commit_message(spec.prompt, spec.id),
             base_sha=baseline.baseline_sha,
             merge_parent=merge_parent,
+            tree=tree,
         )
         return DeliveryResult(
             branch=branch,

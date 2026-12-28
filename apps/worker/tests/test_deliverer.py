@@ -28,7 +28,7 @@ from codefactory.repo.delivery import PushOutcome
 from codefactory.repo.github_api import GitHubApi
 from codefactory.runner import LocalArtifactStore
 from codefactory.worker import delivery as delivery_module
-from codefactory.worker.delivery import GitHubDeliverer
+from codefactory.worker.delivery import GitHubDeliverer, quoted
 
 from .fakes import NOW, run_result
 
@@ -197,3 +197,14 @@ async def test_a_renamed_new_branch_opens_its_pull_request_from_the_new_name(
     assert created[0]["head"] == "codefactory/fix-login-01a2b3c4-2" and created[0]["base"] == "main"
     assert result.branch == "codefactory/fix-login-01a2b3c4-2"
     assert any("was taken by other work" in e for e in events)
+
+
+def test_the_agents_words_in_a_pull_request_are_a_quote_that_does_nothing() -> None:
+    """The summary comes from a model that read the repository: it must not notify people or close issues."""
+    text = "Done, @octocat and @acme/team.\n\n# Heading\nFixes #12, closes acme/web#3. See a@b.com, `@app.route`, #7."
+    lines = quoted(text)
+    body = "\n".join(lines)
+    assert all(line.startswith("> ") for line in lines)
+    assert "@octocat" not in body and "@acme" not in body and "octocat" in body
+    assert "Fixes #12" not in body and "closes acme/web#3" not in body and "#7" in body
+    assert "a@b.com" in body and "`@app.route`" in body

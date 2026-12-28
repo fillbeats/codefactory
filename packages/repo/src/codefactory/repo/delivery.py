@@ -25,7 +25,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -103,8 +103,13 @@ async def commit_change(
     message: str,
     base_sha: str | None = None,
     merge_parent: str | None = None,
+    tree: str | None = None,
 ) -> str:
-    """Commit the already-staged index on a new ``branch`` and return the commit id.
+    """Commit the already-staged index (or ``tree``) on a new ``branch`` and return the commit id.
+
+    With ``tree`` (what ``collect_diff`` took the diff of) the commit holds that tree and nothing else, whatever
+    happened to the index since: a process the agent left running could otherwise add to the change after the user's
+    diff was made.
 
     The index must hold the change (the runner's ``collect_diff`` ran ``git add -A``). With ``base_sha`` the branch
     starts from that commit whatever the agent did to ``HEAD`` (a soft reset keeps the index), so the result is
@@ -118,6 +123,8 @@ async def commit_change(
         raise RepoError("commit_failed", "The commit message is empty.")
     if merge_parent is not None and base_sha is None:
         raise RepoError("commit_failed", "A merge commit needs the commit it starts from.")
+    if tree is not None and base_sha is None:
+        raise RepoError("commit_failed", "A tree needs the commit it starts from.")
     steps: list[str] = []
     if base_sha is not None:
         steps.append(
@@ -130,11 +137,11 @@ async def commit_change(
         # .cf-hidden/ as it is in the base (normally absent): hidden checks never enter the commit.
         f"{GIT} reset -q HEAD -- {q(HIDDEN_CHECKS_DIRNAME)}",
     ]
-    if merge_parent is not None and base_sha is not None:
+    if base_sha is not None and (merge_parent is not None or tree is not None):
+        parents = " ".join(f"-p {check_sha(p)}" for p in (base_sha, merge_parent) if p is not None)
         steps += [
-            f"cf_tree=$({GIT} write-tree)",
-            f'cf_commit=$({_AUTHOR_ENV} {GIT} commit-tree --no-gpg-sign "$cf_tree" -p {check_sha(base_sha)} '
-            f"-p {check_sha(merge_parent)} -m {q(message)})",
+            f"cf_tree={check_sha(tree)}" if tree is not None else f"cf_tree=$({GIT} write-tree)",
+            f'cf_commit=$({_AUTHOR_ENV} {GIT} commit-tree --no-gpg-sign "$cf_tree" {parents} -m {q(message)})',
             f'{GIT} reset -q --soft "$cf_commit"',
         ]
     else:
@@ -229,6 +236,7 @@ async def push_bundle(
     timeout_s: float = HOST_GIT_TIMEOUT_S,
     expected_sha: str | None = None,
     updates_existing: bool = False,
+    expected_files: Sequence[str] | None = None,
 ) -> PushOutcome:
     """Push ``branch`` from ``bundle`` to ``<git_url>/<repository>.git`` without a sandbox (D-15, D-18).
 
@@ -236,8 +244,9 @@ async def push_bundle(
     descendant of ``base_sha``, then push it on top of what the remote has (see the module docstring): a fast-forward,
     a replay onto the branch's new tip when ``updates_existing`` (the task continued on that branch), or the next free
     name for a new branch whose name was taken. Never forces. A retried push of the same change succeeds without
-    sending anything. ``token`` may be None only for remotes that need no authentication (tests, local mirrors). The
-    temporary repository is always removed.
+    sending anything. ``expected_files``: the changed files the user was shown; the commit's own are worked out here,
+    outside the sandbox, and must be the same (``change_modified``). ``token`` may be None only for remotes that need
+    no authentication (tests, local mirrors). The temporary repository is always removed.
     """
     check_repository(repository)
     check_sha(base_sha)
@@ -247,7 +256,16 @@ async def push_bundle(
     if expected_sha is not None:
         check_sha(expected_sha)
     return await asyncio.to_thread(
-        _push, bundle, remote, base_sha, branch, secret, timeout_s, expected_sha, updates_existing
+        _push,
+        bundle,
+        remote,
+        base_sha,
+        branch,
+        secret,
+        timeout_s,
+        expected_sha,
+        updates_existing,
+        None if expected_files is None else frozenset(expected_files),
     )
 
 
@@ -335,6 +353,7 @@ def _push(
     timeout_s: float,
     expected_sha: str | None = None,
     updates_existing: bool = False,
+    expected_files: frozenset[str] | None = None,
 ) -> PushOutcome:
     if not bundle.is_file():
         raise RepoError("bundle_missing", "The change's bundle is missing.")
@@ -435,6 +454,15 @@ def _push(
             code="bundle_invalid",
             message="The bundle's branch does not start from the base commit.",
         )
+
+        if expected_files is not None:
+            changed = git(
+                *at, "-c", "core.quotepath=off", "diff", "--no-renames", "--name-only", base_sha, commit,
+                code="bundle_invalid", message="Could not read what the change contains.",
+            )  # fmt: skip
+            if others := (frozenset(changed.split("\n")) - {""}) ^ expected_files:
+                log.warning("change_not_as_reviewed", files=len(others))
+                raise RepoError("change_modified", "The prepared change is not the one that was shown for approval.")
 
         def tips(*refs: str) -> dict[str, str]:
             listed = git(

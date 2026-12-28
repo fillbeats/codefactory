@@ -119,6 +119,59 @@ async def test_commit_change_rebases_agent_commits_onto_the_base(origin: tuple[P
     assert "MORE.md" in git(work, "show", "--name-only", "--format=", sha)
 
 
+async def test_the_commit_is_the_reviewed_tree_whatever_the_index_holds_by_then(
+    origin: tuple[Path, Path, str],
+) -> None:
+    """A process the agent left running stages a file between the diff the user reviews and the commit."""
+    _, work, base = origin
+    reviewed = git(work, "write-tree")
+    (work / ".github" / "workflows").mkdir(parents=True)
+    (work / ".github" / "workflows" / "x.yml").write_text("on: push\n")
+    git(work, "add", "-A")
+    sha = await commit_change(
+        LocalFiles(work), workdir=str(work), branch="codefactory/x-1", message="Change", base_sha=base, tree=reviewed
+    )
+    assert git(work, "rev-parse", f"{sha}^{{tree}}") == reviewed and git(work, "rev-parse", f"{sha}~1") == base
+    assert "x.yml" not in git(work, "show", "--name-only", "--format=", sha)
+    assert git(work, "log", "-1", "--format=%an|%cn|%s", sha) == f"{AUTHOR_NAME}|{AUTHOR_NAME}|Change"
+
+
+@pytest.mark.parametrize(
+    ("shown", "pushed"),
+    [
+        (["HELLO.md", "app.py"], True),
+        (["HELLO.md"], False),
+        (["HELLO.md", "app.py", "README.md"], False),
+        ([], False),
+    ],
+)
+async def test_push_refuses_other_files_than_the_user_was_shown(
+    origin: tuple[Path, Path, str], tmp_path: Path, shown: list[str], pushed: bool
+) -> None:
+    """What the sandbox said it changed is only what it said: the server reads the commit itself."""
+    root, _, base = origin
+    path = await bundle(origin, tmp_path)
+
+    async def push() -> None:
+        await push_bundle(
+            path,
+            repository="acme/web",
+            base_sha=base,
+            branch="codefactory/hello-1",
+            token=None,
+            git_url=str(root),
+            expected_files=shown,
+        )
+
+    if pushed:
+        await push()
+        return
+    with pytest.raises(RepoError) as caught:
+        await push()
+    assert caught.value.code == "change_modified"
+    assert "codefactory/hello-1" not in git(root / "acme" / "web.git", "branch", "--list")
+
+
 async def test_commit_change_refuses_bad_input(origin: tuple[Path, Path, str]) -> None:
     _, work, _ = origin
     for branch in ("../x", "-x", "a..b", "a/.b", "x.lock", "HEAD", "a b"):

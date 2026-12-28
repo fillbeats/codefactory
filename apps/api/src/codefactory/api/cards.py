@@ -7,6 +7,7 @@ characters are removed and every string is cut to the card's limit here, before 
 
 from __future__ import annotations
 
+import unicodedata
 from datetime import datetime
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -126,6 +127,39 @@ def _ready_state(record: TaskRecord) -> str:
     return state if files is None else f"{files} file{'s' if files != 1 else ''} changed, {state}"
 
 
+FILES_SHOWN = 4
+# What runs by itself once it is pushed, with the repository's secrets: worth a sentence of its own before approving.
+_AUTOMATION = (".github/workflows/", ".github/actions/", ".gitlab-ci", ".circleci/", "Jenkinsfile", "azure-pipelines")
+
+
+def shown_path(path: str) -> str:
+    """A changed file's name as text on a card: the agent chose it, so nothing invisible or reordering stays in it
+    (a right-to-left mark can make ``x.yml`` read as something else), and a long one keeps its end."""
+    clean = "".join(ch for ch in path if ch.isprintable() and unicodedata.category(ch) != "Cf")
+    return clean if len(clean) <= 60 else "…" + clean[-59:]
+
+
+def _changed_files(record: TaskRecord) -> list[str]:
+    result = record.result
+    return list(result.diff_stats.files) if result is not None and result.diff_stats is not None else []
+
+
+def automation_files(record: TaskRecord) -> list[str]:
+    return [path for path in _changed_files(record) if path.lstrip('"').startswith(_AUTOMATION)]
+
+
+def _review_note(record: TaskRecord) -> str:
+    """The names of the changed files, those that run on push first: what the user approves, not only how much."""
+    risky = automation_files(record)
+    files = risky + [path for path in _changed_files(record) if path not in risky]
+    if not files:
+        return ""
+    names = ", ".join(shown_path(path) for path in files[:FILES_SHOWN])
+    more = f" and {len(files) - FILES_SHOWN} more" if len(files) > FILES_SHOWN else ""
+    warning = " ⚠ Changes automation that runs on GitHub with the repository's secrets." if risky else ""
+    return f" Files: {names}{more}.{warning}"
+
+
 def _push_plan(record: TaskRecord) -> str:
     """What approving does on GitHub, in one phrase (contracts 1.7.0: existing branches get a commit on top)."""
     delivery = record.delivery
@@ -221,7 +255,10 @@ def detail(record: TaskRecord) -> str:
     elif record.cancel_requested:
         text = "Cancelling…"
     elif status is TaskStatus.awaiting_approval:
-        text = f"Ready: {_ready_state(record)}. Approving {_push_plan(record)}. Say 'approve' to push."
+        text = (
+            f"Ready: {_ready_state(record)}.{_review_note(record)} Approving {_push_plan(record)}. "
+            "Say 'approve' to push."
+        )
     elif status is TaskStatus.pushing:
         text = _pushing_detail(record)
     elif status is TaskStatus.running_agent and record.spec.expect == "answer":
@@ -303,6 +340,11 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
         text = (
             f"{head} is ready for review ({_ready_state(record)}). Approving {_push_plan(record)}. "
             "Nothing is pushed until the user approves; call approve_task only after they agree."
+            + (
+                " It changes automation that runs on GitHub with the repository's secrets: tell the user."
+                if automation_files(record)
+                else ""
+            )
         )
     elif record.cancel_requested and not status.is_terminal:
         text = f"{head} is being cancelled."
