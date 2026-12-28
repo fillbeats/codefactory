@@ -654,14 +654,16 @@ async def test_a_github_task_gets_its_users_package_cache_and_a_local_one_none(t
     from codefactory.contracts import GitHubRepoSource
     from codefactory.runner.runner import cache_volume_for
 
-    def gh(user: str) -> TaskSpec:
+    def gh(user: str, repository: str = "acme/web") -> TaskSpec:
         return spec(checks=[]).model_copy(
-            update={"repo": GitHubRepoSource(repository="acme/web", user_id=user, connection_id="conn-1")}
+            update={"repo": GitHubRepoSource(repository=repository, user_id=user, connection_id="conn-1")}
         )
 
     a, b = cache_volume_for(gh("user-a")), cache_volume_for(gh("user-b"))
     assert a is not None and a.startswith("cf-cache-") and len(a) == len("cf-cache-") + 16
     assert a == cache_volume_for(gh("user-a")) and a != b  # the same for one user, never shared between users
+    # A hostile repository's code can write to its cache: the next repository must not install from it.
+    assert cache_volume_for(gh("user-a", "evil/repo")) != a and cache_volume_for(gh("user-a", "Acme/Web")) == a
     assert cache_volume_for(spec()) is None  # local runs (cf run, the evals) leave no volumes behind
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
     await rig.runner.run(gh("user-a"))

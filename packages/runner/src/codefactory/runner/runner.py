@@ -45,6 +45,7 @@ from codefactory.contracts import (
     DeliveryResult,
     DiffStats,
     ErrorInfo,
+    GitHubRepoSource,
     Limits,
     LiveApp,
     RunMetrics,
@@ -946,12 +947,14 @@ STEP_LIMIT_UNFINISHED = (
 
 
 def cache_volume_for(spec: TaskSpec) -> str | None:
-    """The user's package cache volume (1.9.0): one per Superfill user, named by a hash of their id, never shared
-    between users. Only GitHub tasks have a user; local runs (`cf run`, the evals) get none."""
-    user = getattr(spec.repo, "user_id", None)
-    if not isinstance(user, str) or not user:
+    """The package cache volume (1.9.0): one per Superfill user and repository, named by a hash of both. Never shared
+    between users, nor between one user's repositories: the code of a repository can write to it, and what a hostile
+    one left there would be installed in the next. Only GitHub tasks have a user; local runs (`cf run`, the evals)
+    get none."""
+    if not isinstance(spec.repo, GitHubRepoSource) or not spec.repo.user_id:
         return None
-    return "cf-cache-" + hashlib.sha256(user.encode()).hexdigest()[:16]
+    whose = f"{spec.repo.user_id}\n{spec.repo.repository.lower()}"
+    return "cf-cache-" + hashlib.sha256(whose.encode()).hexdigest()[:16]
 
 
 def unfinished_at_step_limit(outcome: AgentOutcome, *, expects_answer: bool) -> AgentOutcome:

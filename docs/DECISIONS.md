@@ -689,9 +689,10 @@ model writes (about 70%) far more than commands run. Sandbox start 5-11 s, repos
 Each sandbox uses about 0.6 GB at rest (limit 4 GB), so memory is not the constraint; Docker Desktop's 8 GB is, for
 more than two builds at once. Changed:
 
-- **A package cache per user.** Installs took 13-32 s each, several times a task (and `npm ci` again in the checks),
-  always from an empty cache. GitHub tasks now mount `cf-cache-<sha256(user)[:16]>` at /opt/cf-cache, labelled
-  `codefactory.component=package-cache`, with npm, pnpm, yarn and pip pointed at it. One volume per user, never
+- **A package cache per user and repository** (per user until 2026-12-29: a hostile repository's code could leave a
+  poisoned package for the user's next one). Installs took 13-32 s each, several times a task (and `npm ci` again in the checks),
+  always from an empty cache. GitHub tasks now mount `cf-cache-<sha256(user, repository)[:16]>` at /opt/cf-cache, labelled
+  `codefactory.component=package-cache`, with npm, pnpm, yarn and pip pointed at it. One volume each, never
   shared: a sandbox could otherwise plant a package for another user. A Next.js install went from 12 s to 5 s on the
   second run. Only an image labelled `codefactory.package_cache=1` (which makes /opt/cf-cache for the sandbox user)
   gets the mount: on an older image the mount is root-owned and every install would fail, which the new worker on the
@@ -937,5 +938,13 @@ user only (`-m owner`). Setting them needs `docker run --cap-add NET_ADMIN`, whi
 does not; without it `codefactory up` refuses to start (`--allow-private-network` to go on without). Host mode on a
 bare computer cannot have this: there the agent is the user, which is what its question says.
 
-Kubernetes sandboxes use NetworkPolicies (`KubernetesOptions`). A host's own public address is reachable like any
-internet client reaches it.
+Kubernetes sandboxes use NetworkPolicies (`KubernetesOptions`). A host's own public addresses are blocked too when the
+worker can see them (`own_addresses()`); behind a NAT it cannot, so list them in `CF_SANDBOX_BLOCK`.
+
+**A Git server of your own** (`CF_GITHUB_GIT_URL`) is reachable on a private address, on its port only. A user's machine
+gets its address from the server for cloning, but never as an exception in the machine's firewall: a server must not
+open the user's network by naming an address in it.
+
+**Allow-list mode follows the same rule** (2026-12-29). An entry means ports 80 and 443 of a public address; `host:port`
+allows that port, on a private address too. Before, listing the model proxy's host opened every service on it. The
+egress proxy connects to the address it checked, so a name cannot be pointed inside in between.
