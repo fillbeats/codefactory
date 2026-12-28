@@ -16,6 +16,7 @@ from codefactory.repo import SuperfillBroker
 from codefactory.repo.github_api import GitHubApi
 from codefactory.runner import EventSink, JsonlSink, LocalArtifactStore, ProfileStore, TaskRunner
 from codefactory.runner.composition import build_engine, default_repo_sources
+from codefactory.runner.safety import pool_spec
 from codefactory.sandbox.factory import sandbox_provider_from_settings
 from codefactory.sandbox.warm_pool import WarmPoolProvider
 from codefactory.store import PostgresTaskStore, TaskStore, async_database_url
@@ -66,13 +67,17 @@ async def build_worker(
             proxy = ModelProxy.from_settings(settings)
             await proxy.start()
             stack.push_async_callback(proxy.close)
-        sandboxes = sandbox_provider_from_settings(settings, extra_hosts=_proxy_hosts(settings))
+        profiles = ProfileStore(settings.profiles_dir)
+        sandboxes = sandbox_provider_from_settings(
+            settings,
+            extra_hosts=_proxy_hosts(settings),
+            pool=pool_spec(settings, profiles.get(settings.default_profile)) if settings.warm_pool_size else None,
+        )
         if isinstance(sandboxes, WarmPoolProvider):
             await sandboxes.start()
             stack.push_async_callback(sandboxes.close)
 
         artifacts = LocalArtifactStore(settings.artifacts_dir)
-        profiles = ProfileStore(settings.profiles_dir)
         repo_sources = default_repo_sources(settings)
         engine = build_engine(settings)  # the same engines as `cf run`: beats, or a native CLI (D-42)
 

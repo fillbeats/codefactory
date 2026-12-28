@@ -53,7 +53,6 @@ from codefactory.contracts import (
     RunMetrics,
     RunResult,
     SandboxHandle,
-    SandboxSpec,
     TaskEvent,
     TaskEventKind,
     TaskSpec,
@@ -85,7 +84,7 @@ from codefactory.repo import (
 from codefactory.runner.artifacts import ArtifactStore
 from codefactory.runner.ports import ModelAccess, ModelEndpoint, RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
-from codefactory.runner.safety import sandbox_network_policy
+from codefactory.runner.safety import keeps_package_caches, sandbox_spec_for
 from codefactory.runner.sinks import EventSink
 from codefactory.runner.workspace_ops import (
     apply_previous_work,
@@ -368,14 +367,11 @@ class TaskRunner:
             cap = settings.answer_max_iterations if spec.expect == "answer" else settings.change_max_iterations
         if limits.max_iterations > cap:
             limits = limits.model_copy(update={"max_iterations": cap})
-        sandbox_spec = SandboxSpec(
-            image=self._settings.sandbox_image,
-            env=dict(NONINTERACTIVE_ENV),
+        sandbox_spec = sandbox_spec_for(
+            settings,
+            profile,
             ttl_seconds=limits.max_wall_seconds + 1800,
-            labels={"codefactory.profile": profile.name},
-            network=sandbox_network_policy(self._settings, profile),
-            cache_volume=cache_volume_for(spec) if self._settings.package_cache else None,
-            disk_mb=self._settings.sandbox_disk_mb,
+            cache_volume=cache_volume_for(spec) if keeps_package_caches(settings) else None,
         )
         # Not raced against cancel: an interrupted create could leave a container nobody knows about.
         state.handle = await self._sandboxes.create(sandbox_spec, owner=self._owner, task_id=spec.id)
@@ -993,20 +989,6 @@ class TaskRunner:
             )
         return TaskStatus.succeeded, None
 
-
-# Tools in the sandbox must never wait for a person: a prompt nobody answers holds the agent until its command
-# timeout (harness eval: `npx tsc` waited 240 s at "Ok to proceed?"). npm_config_yes=false makes npx refuse to install
-# a missing package instead of asking; CI=true turns off watch modes and most setup wizards.
-NONINTERACTIVE_ENV: dict[str, str] = {
-    "CI": "true",
-    "npm_config_yes": "false",
-    "npm_config_fund": "false",
-    "npm_config_update_notifier": "false",
-    "NEXT_TELEMETRY_DISABLED": "1",
-    "GIT_TERMINAL_PROMPT": "0",
-    "PIP_NO_INPUT": "1",
-    "DEBIAN_FRONTEND": "noninteractive",
-}
 
 NEEDS_INPUT = "needs_input"
 QUESTION_PREFIX = "QUESTION:"

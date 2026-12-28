@@ -10,12 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from codefactory.contracts import SandboxSpec
+from codefactory.contracts import NetworkPolicy, SandboxSpec
 from codefactory.core import SandboxError, Settings
 from codefactory.core.testing import FakeClock
 from codefactory.sandbox import LABEL_OWNER, LABEL_TASK_ID, SandboxProvider
 from codefactory.sandbox.docker_provider import DockerSandboxProvider
 from codefactory.sandbox.factory import sandbox_provider_from_settings
+from codefactory.sandbox.kubernetes import KubernetesSandboxProvider
 from codefactory.sandbox.testing import FakeSandboxProvider
 from codefactory.sandbox.warm_pool import POOL_OWNER, SupportsRelabel, WarmPoolProvider, spec_matches
 
@@ -207,9 +208,11 @@ def test_provider_from_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
         monkeypatch.delenv(name, raising=False)
     assert isinstance(sandbox_provider_from_settings(Settings()), DockerSandboxProvider)
 
-    provider = sandbox_provider_from_settings(
-        Settings(sandbox_provider="kubernetes", warm_pool_size=3, sandbox_network="allowlist")
-    )
+    settings = Settings(sandbox_provider="kubernetes", warm_pool_size=3, sandbox_network="allowlist")
+    assert isinstance(sandbox_provider_from_settings(settings), KubernetesSandboxProvider), "nothing to keep ready"
+    network = NetworkPolicy(mode="allowlist", allow=["pypi.org"])
+    pool = SandboxSpec(image="codefactory-sandbox:local", network=network)
+    provider = sandbox_provider_from_settings(settings, pool=pool)
     assert isinstance(provider, WarmPoolProvider)
     assert provider.name == "kubernetes"
     assert provider.size == 3

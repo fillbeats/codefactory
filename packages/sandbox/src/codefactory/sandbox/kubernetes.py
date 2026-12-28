@@ -185,6 +185,12 @@ class EgressProxy:
     port: int = 3128
 
 
+DEPLOYED_EGRESS_PROXY = EgressProxy(
+    url="http://codefactory-egress-proxy.codefactory.svc:3128",
+    pods=PeerSelector("codefactory", {"app.kubernetes.io/name": "codefactory-egress-proxy"}),
+)
+
+
 @dataclass(frozen=True)
 class KubernetesOptions:
     """Cluster-specific choices. The defaults match the manifests in ``deploy/k8s/``."""
@@ -505,8 +511,13 @@ class KubernetesSandboxProvider:
 
     @classmethod
     def from_settings(cls, settings: Settings, **changes: Any) -> KubernetesSandboxProvider:
-        """Namespace and runtime class from ``CF_K8S_NAMESPACE`` / ``CF_K8S_RUNTIME_CLASS``; other options by name."""
-        options = KubernetesOptions(namespace=settings.k8s_namespace, runtime_class=settings.k8s_runtime_class)
+        """Namespace and runtime class from ``CF_K8S_NAMESPACE`` / ``CF_K8S_RUNTIME_CLASS``; the egress proxy of
+        ``deploy/k8s/optional/`` with ``CF_SANDBOX_NETWORK=allowlist``; other options by name."""
+        options = KubernetesOptions(
+            namespace=settings.k8s_namespace,
+            runtime_class=settings.k8s_runtime_class,
+            egress_proxy=DEPLOYED_EGRESS_PROXY if settings.sandbox_network == "allowlist" else None,
+        )
         option_names = set(KubernetesOptions.__dataclass_fields__)
         option_changes = {key: value for key, value in changes.items() if key in option_names}
         provider_kwargs = {key: value for key, value in changes.items() if key not in option_names}

@@ -1,9 +1,10 @@
 # Egress proxy for CF_SANDBOX_NETWORK=allowlist on Kubernetes. Sandboxes in allowlist mode may only reach DNS, their
-# worker's model proxy and this proxy (their NetworkPolicy), and get HTTP(S)_PROXY pointing here. The proxy image and
-# its configuration are WS-P's (sandbox-image/egress-proxy/); the env names below must match that README.
-# Configure the worker with:
-#   KubernetesOptions(egress_proxy=EgressProxy(url="http://codefactory-egress-proxy.codefactory.svc:3128",
-#                     pods=PeerSelector("codefactory", {"app.kubernetes.io/name": "codefactory-egress-proxy"})))
+# worker's model proxy and this proxy (their NetworkPolicy), and get HTTP(S)_PROXY pointing here. Build the image with
+# sandbox-image/egress-proxy/build.sh. The worker expects it at this name, namespace and port
+# (codefactory.sandbox.kubernetes.DEPLOYED_EGRESS_PROXY).
+#
+# ALLOW_HOSTS is the list every sandbox gets here: CF_NETWORK_ALLOWLIST is for Docker, where each list has a proxy of
+# its own. Add your Git server (CF_GITHUB_GIT_URL) as host:port. A name allows ports 80 and 443 of public addresses.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -37,9 +38,9 @@ spec:
           ports:
             - name: proxy
               containerPort: 3128
-          envFrom:
-            - configMapRef:
-                name: codefactory-config
+          env:
+            - name: ALLOW_HOSTS
+              value: github.com,*.github.com,*.githubusercontent.com,registry.npmjs.org,pypi.org,files.pythonhosted.org
           resources:
             requests:
               cpu: 100m

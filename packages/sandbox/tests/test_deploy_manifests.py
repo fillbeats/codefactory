@@ -12,8 +12,9 @@ import yaml
 from pydantic import SecretStr
 
 from codefactory.contracts import SandboxSpec
+from codefactory.core import Settings
 from codefactory.core.testing import FakeClock
-from codefactory.sandbox.kubernetes import KubernetesOptions, KubernetesSandboxProvider
+from codefactory.sandbox.kubernetes import DEPLOYED_EGRESS_PROXY, KubernetesOptions, KubernetesSandboxProvider
 from codefactory.sandbox.kubernetes_config import KubeConfig
 
 from .fake_kube import FakeKube
@@ -212,3 +213,23 @@ def test_the_api_container_listens_where_compose_and_kubernetes_send_traffic() -
     assert [p["containerPort"] for p in ports] == [8080]
     compose = yaml.safe_load((DEPLOY / "docker-compose.yml").read_text())
     assert any(str(p).endswith(":8080") for p in compose["services"]["api"]["ports"])
+
+
+def test_the_allowlist_setting_finds_the_deployed_egress_proxy() -> None:
+    """CF_SANDBOX_NETWORK=allowlist on Kubernetes once had no way to name the proxy: every task failed. And the proxy
+    was given no list, which means nothing is allowed."""
+    objects = all_k8s()
+    deployment, service = (objects[(kind, "codefactory-egress-proxy")] for kind in ("Deployment", "Service"))
+    meta, port = service["metadata"], service["spec"]["ports"][0]["port"]
+    assert DEPLOYED_EGRESS_PROXY.url == f"http://{meta['name']}.{meta['namespace']}.svc:{port}"
+    assert DEPLOYED_EGRESS_PROXY.port == port
+    assert DEPLOYED_EGRESS_PROXY.pods.namespace == deployment["metadata"]["namespace"]
+    labels = deployment["spec"]["template"]["metadata"]["labels"]
+    assert DEPLOYED_EGRESS_PROXY.pods.labels.items() <= labels.items()
+    env = {e["name"]: e["value"] for e in deployment["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert env["ALLOW_HOSTS"].split(",") == Settings.model_fields["network_allowlist"].get_default(
+        call_default_factory=True
+    )
+    settings = Settings(sandbox_provider="kubernetes", sandbox_network="allowlist")
+    assert KubernetesSandboxProvider.from_settings(settings).options.egress_proxy == DEPLOYED_EGRESS_PROXY
+    assert KubernetesSandboxProvider.from_settings(Settings()).options.egress_proxy is None

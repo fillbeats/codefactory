@@ -171,7 +171,9 @@ whatever the number of workers.
 
 `CF_WARM_POOL_SIZE=N` keeps N ready sandboxes per worker (`codefactory.sandbox.warm_pool.WarmPoolProvider`). A task
 whose sandbox spec matches the pool's (same image, resources, network, env) gets one immediately; the pool then refills
-in the background. Pooled sandboxes have the owner label `pool` until handed over; on Kubernetes their labels are then
+in the background. They are made for the default profile (a native CLI profile in allow-list mode needs other hosts). With
+Docker sandboxes it needs `CF_PACKAGE_CACHE=false`: a task with a package cache of its own cannot use a sandbox that
+already runs, so the worker keeps no pool then and says so (`warm_pool_off`). Pooled sandboxes have the owner label `pool` until handed over; on Kubernetes their labels are then
 rewritten to the real owner and task. The pool's sandboxes count against the ResourceQuota: size the quota for
 `workers × (CF_WORKER_SLOTS + CF_WARM_POOL_SIZE)`.
 

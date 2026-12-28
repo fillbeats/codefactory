@@ -24,7 +24,11 @@ from codefactory.contracts import (
     TaskStatus,
 )
 from codefactory.core import AgentError, SandboxError, Settings, new_id
+from codefactory.runner import ProfileStore
+from codefactory.runner.safety import pool_spec
 from codefactory.sandbox.base import DiskUse
+from codefactory.sandbox.testing import FakeSandboxProvider as PoolSandboxes
+from codefactory.sandbox.warm_pool import WarmPoolProvider
 
 from .fakes import RecordingSink, make_rig
 
@@ -784,3 +788,42 @@ async def test_a_package_cache_that_grew_too_big_is_dropped_after_the_run(tmp_pa
     assert result.status is TaskStatus.succeeded
     assert rig.sandboxes.dropped_caches == [rig.sandboxes.specs[0].cache_volume]
     assert rig.sandboxes.dropped_caches[0] is not None
+
+
+# ------------------------------------------------------------------------------------------------------- warm pool
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"sandbox_provider": "kubernetes"},
+        {"package_cache": False, "model_proxy": True},
+        {"package_cache": False, "sandbox_network": "allowlist", "sandbox_block": ["203.0.113.7"]},
+    ],
+)
+async def test_a_task_gets_the_sandbox_that_waits_for_it(tmp_path: Path, changes: dict[str, object]) -> None:
+    """The pool once held a sandbox no task asked for (another environment, no way to the model proxy): it cost memory
+    and never saved a start."""
+    settings = Settings.model_validate({"warm_pool_size": 1, **changes})
+    rig = make_rig(tmp_path, Script(act=write_hello), settings=settings)
+    profile = ProfileStore(tmp_path / "profiles").get("test")
+    waits = pool_spec(settings, profile)
+    assert waits is not None
+    inner = PoolSandboxes()
+    async with WarmPoolProvider(inner, 1, spec=waits) as pool:
+        for _ in range(200):
+            if pool.ready_ids:
+                break
+            await asyncio.sleep(0.01)
+        (waiting,) = pool.ready_ids
+        rig.runner._sandboxes = pool  # pyright: ignore[reportPrivateUsage]
+        repo = GitHubRepoSource(repository="acme/app", user_id="u1", connection_id="c1")
+        result = await rig.runner.run(spec(repo=repo))
+        assert result.status is TaskStatus.succeeded
+        assert waiting in inner.destroyed, "the task ran in the sandbox that waited"
+
+
+def test_no_pool_where_every_task_brings_a_cache_volume() -> None:
+    profile = ProfileStore(Path(__file__).resolve().parents[3] / "profiles").get("mock")
+    assert pool_spec(Settings(warm_pool_size=2), profile) is None
+    assert pool_spec(Settings(package_cache=False), profile) is None
