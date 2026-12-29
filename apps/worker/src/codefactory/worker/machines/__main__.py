@@ -35,6 +35,8 @@ class _Server(uvicorn.Server):
         self._gateway = gateway
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        for server in self.servers:  # first: a machine that is told connects again within a second
+            server.close()
         await self._gateway.hub.close_all()
         await super().shutdown(sockets)
 

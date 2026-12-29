@@ -432,7 +432,7 @@ async def get_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -
     outcome = await ctx.respond(record)
     if payload.after_seq is not None:
         # Superfill follows the task: the steps since the last read, newest last (at most PROGRESS_MAX_STEPS).
-        events = await ctx.store.list_events(record.id, after_seq=payload.after_seq, limit=500)
+        events = await ctx.store.list_events(record.id, after_seq=payload.after_seq, limit=500, with_data=False)
         steps = [
             {"seq": e.seq, "kind": e.kind.value, "text": cards.clip(printable(e.summary), PROGRESS_STEP_CHARS)}
             for e in events

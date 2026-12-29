@@ -10,231 +10,41 @@ import contextlib
 import hashlib
 import json
 import os
-import socket
 import time
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import httpx
 import pytest
-import uvicorn
 import websockets
 from pydantic import SecretStr, ValidationError
 
-from codefactory.contracts import LiveApp, LocalApp, TaskEvent, TaskEventKind, TaskStatus
+from codefactory.contracts import LiveApp, LocalApp, TaskEventKind, TaskStatus
 from codefactory.contracts.machines import (
     CONNECT_PATH,
     Auth,
     Call,
-    CancelJob,
     Events,
     Finished,
-    Machine,
     RunJob,
     auth_message,
-    fingerprint,
 )
-from codefactory.core import ConfigError, Settings, SystemClock, new_id
+from codefactory.core import ConfigError, Settings, new_id
 from codefactory.core.machine_keys import MachineKey
-from codefactory.core.websockets import LimitedServerWebSocket
-from codefactory.machine.config import MachineConfig
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.remote import upload
-from codefactory.modelproxy.app import ModelProxyApp
-from codefactory.modelproxy.grants import ModelGrants
-from codefactory.modelproxy.upstream import Upstream
 from codefactory.repo import GitToken
-from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import MemoryTaskStore
 from codefactory.store.vault import Vault
-from codefactory.worker.machines import Gateway, GatewayDeps, HandshakeGate
+from codefactory.worker.machines import GatewayDeps, HandshakeGate
 from codefactory.worker.machines.composition import build_gateway, drop_abandoned_uploads
+from codefactory.worker.machines.deps import Handshake
 
 from .fakes import delivery_for, github_spec, run_result
-
-PROFILE = """\
-name: default
-model:
-  model: test-model
-  base_url_env: CF_TEST_MODEL_URL
-  api_key_env: CF_TEST_MODEL_KEY
-tools: [terminal, file_editor]
-limits:
-  max_iterations: 50
-  max_budget_usd: 1.5
-  max_wall_seconds: 600
-"""
-
-
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-@dataclass
-class FakeBroker:
-    calls: list[dict[str, str]] = field(default_factory=lambda: [])
-
-    async def repo_token(self, *, user_id: str, connection_id: str, repository: str, access: str) -> GitToken:
-        self.calls.append({"user": user_id, "connection": connection_id, "repository": repository, "access": access})
-        return GitToken(token=SecretStr("ghs_repo_token"), expires_at=datetime.now(UTC) + timedelta(hours=1))
-
-
-@dataclass
-class Env:
-    url: str
-    store: MemoryTaskStore
-    deps: GatewayDeps
-    broker: FakeBroker
-    grants: ModelGrants
-    gateway: Gateway
-
-    async def machine(self, owner: str = "u1", *, name: str = "laptop") -> tuple[MachineConfig, MachineKey, Machine]:
-        key = MachineKey.generate()
-        machine = await self.store.create_machine(
-            Machine(
-                id=new_id(),
-                owner=owner,
-                name=name,
-                platform="linux",
-                public_key=key.public_key,
-                fingerprint=fingerprint(key.public_key),
-                created_at=datetime.now(UTC),
-            )
-        )
-        config = MachineConfig(
-            server="http://localhost:3000",
-            gateway_url=self.url,
-            machine_id=machine.id,
-            machine_name=machine.name,
-            fingerprint=machine.fingerprint,
-        )
-        return config, key, machine
-
-    async def task(self, owner: str = "u1", *, runs_on: str | None = None) -> str:
-        spec = github_spec(new_id()).model_copy(update={"runs_on": runs_on})
-        if owner != "u1":
-            spec = spec.model_copy(update={"repo": spec.repo.model_copy(update={"user_id": owner})})
-        record = await self.store.create_task(spec, owner=owner, title="Dark mode")
-        return record.id
-
-
-@pytest.fixture
-async def env(tmp_path: Path) -> AsyncIterator[Env]:
-    port = free_port()
-    url = f"http://127.0.0.1:{port}"
-    profiles = tmp_path / "profiles"
-    profiles.mkdir()
-    (profiles / "default.yaml").write_text(PROFILE)
-    dist = tmp_path / "dist"
-    dist.mkdir()
-    (dist / "codefactory_machine-0.1.0-py3-none-any.whl").write_bytes(b"wheel bytes")
-    (dist / "constraints.txt").write_text("httpx==0.28.1\n")
-    settings = Settings(
-        _env_file=None,  # pyright: ignore[reportCallIssue]
-        machine_public_url=url,
-        machine_heartbeat_s=1,
-        profiles_dir=profiles,
-        artifacts_dir=tmp_path / "artifacts",
-        machine_dist_dir=dist,
-        sandbox_image="codefactory-sandbox:test",
-    )
-    store = MemoryTaskStore()
-    grants = ModelGrants(
-        public_base_url=f"{url}/model",
-        upstream_for=lambda _m: Upstream(base_url="http://upstream.invalid", api_key=SecretStr("real-key")),
-    )
-    broker = FakeBroker()
-    deps = GatewayDeps(
-        settings=settings,
-        store=store,
-        profiles=ProfileStore(profiles),
-        artifacts=LocalArtifactStore(tmp_path / "artifacts"),
-        uploads_dir=tmp_path / "artifacts" / ".machine-uploads",
-        broker=broker,  # pyright: ignore[reportArgumentType]
-        grants=grants,
-        clock=SystemClock(),
-        public_url=url,
-        server_version="test",
-    )
-    gateway = Gateway(deps, model_app=ModelProxyApp(grants))
-    server = uvicorn.Server(
-        uvicorn.Config(
-            gateway.app, host="127.0.0.1", port=port, ws=LimitedServerWebSocket, log_config=None, lifespan="on"
-        )
-    )
-    serving = asyncio.create_task(server.serve())
-    for _ in range(200):
-        if server.started:
-            break
-        await asyncio.sleep(0.02)
-    try:
-        yield Env(url=url, store=store, deps=deps, broker=broker, grants=grants, gateway=gateway)
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(serving, timeout=30)
-
-
-async def eventually(check: Callable[[], Awaitable[bool]], *, within: float = 15) -> None:
-    deadline = asyncio.get_running_loop().time() + within
-    while not await check():
-        if asyncio.get_running_loop().time() > deadline:
-            raise AssertionError("condition not met in time")
-        await asyncio.sleep(0.05)
-
-
-def client(config: MachineConfig, key: MachineKey) -> GatewayConnection:
-    return GatewayConnection(config, key, role="client", version="test", platform="linux")
-
-
-def runner(
-    config: MachineConfig,
-    key: MachineKey,
-    on_run: Callable[[RunJob], Awaitable[None]],
-    *,
-    only_task: str | None = None,
-    cancels: list[str] | None = None,
-    mode: Literal["docker", "host"] = "docker",
-) -> GatewayConnection:
-    async def on_cancel(message: CancelJob) -> None:
-        if cancels is not None:
-            cancels.append(message.task_id)
-
-    return GatewayConnection(
-        config,
-        key,
-        role="runner",
-        version="test",
-        platform="linux",
-        mode=mode,
-        slots=1,
-        only_task=only_task,
-        on_run=on_run,
-        on_cancel=on_cancel,
-    )
-
-
-def event(task_id: str, seq: int, status: TaskStatus) -> TaskEvent:
-    return TaskEvent(
-        task_id=task_id,
-        seq=seq,
-        at=datetime.now(UTC),
-        kind=TaskEventKind.status,
-        summary=status.value,
-        data={"status": status.value, "note": "token ghp_" + "a" * 36},
-    )
-
-
-async def status_of(env: Env, task_id: str) -> TaskStatus:
-    record = await env.store.get_task(task_id)
-    assert record is not None
-    return record.status
-
+from .gateway_env import Env, client, event, eventually, has_status, runner, status_of
 
 # ------------------------------------------------------------------------------------------------------------ who
 
@@ -286,25 +96,46 @@ async def test_failures_slow_an_address_down_but_never_lock_its_machines_out(env
         assert (await connection.call("whoami"))["machine"]["name"] == "good"
 
 
-def test_the_handshake_gate_caps_pending_sockets_and_penalizes_one_at_a_time() -> None:
+def test_the_handshake_gate_makes_room_for_the_next_one_by_ending_who_says_nothing() -> None:
     gate = HandshakeGate(max_pending=3, max_pending_per_address=2, max_failures=2, window_s=10)
-    assert gate.admit("a", now=0) and gate.admit("a", now=0)
-    assert not gate.admit("a", now=0)  # per address
-    assert gate.admit("b", now=0)
-    assert not gate.admit("c", now=0)  # in all
-    gate.release("a")
-    gate.release("a")
-    gate.release("b")
-    gate.release("b")  # releasing more than taken changes nothing
-    assert gate.admit("c", now=0)
-    gate.release("c")
+    ended: list[str] = []
+
+    def come(address: str, name: str) -> Handshake | None:
+        return gate.admit(address, lambda: ended.append(name))
+
+    first, second = come("a", "a1"), come("a", "a2")
+    assert first is not None and second is not None and not ended
+    assert come("a", "a3") is not None and ended == ["a1"]  # the third of an address: its oldest goes
+    b = come("b", "b1")
+    assert b is not None and ended == ["a1"]
+    assert come("c", "c1") is not None and ended == ["a1", "a2"]  # three in all: the oldest of all goes
+    for one in (first, second):
+        gate.release(one)  # ended already: releasing again changes nothing
+    b.answered = True
+    assert come("b", "b2") is not None and come("b", "b3") is not None
+    assert "b1" not in ended  # being looked at: it stays
+    gate.release(b)
+
+
+def test_the_handshake_gate_refuses_only_when_all_are_being_answered() -> None:
+    gate = HandshakeGate(max_pending=2, max_pending_per_address=2)
+    places = [gate.admit("a", lambda: None), gate.admit("a", lambda: None)]
+    for place in places:
+        assert place is not None
+        place.answered = True
+    assert gate.admit("a", lambda: None) is None and gate.admit("b", lambda: None) is None
+    assert places[0] is not None
+    gate.release(places[0])
+    assert gate.admit("b", lambda: None) is not None
+
+
+def test_an_address_that_fails_often_is_refused_more_slowly() -> None:
+    gate = HandshakeGate(max_failures=2, window_s=10)
     gate.failed("a", now=1)
+    assert gate.delay("a", now=1) == 0
     gate.failed("a", now=2)
     assert gate.penalized("a", now=3) and gate.delay("a", now=3) > 0
-    assert gate.admit("a", now=3) and not gate.admit("a", now=3)  # one at a time while penalized
-    gate.release("a")
     assert not gate.penalized("a", now=20)  # the window passed
-    assert gate.admit("a", now=20) and gate.admit("a", now=20)
     assert not gate.penalized("never-failed") and "never-failed" not in gate._failures  # pyright: ignore[reportPrivateUsage]
 
 
@@ -418,7 +249,7 @@ async def test_a_task_runs_on_its_machine_and_waits_for_approval(env: Env) -> No
                 events=[event(job.task_id, job.first_seq, TaskStatus.running_agent)],
             )
         )
-        await eventually(lambda: _is(env, job.task_id, TaskStatus.running_agent))
+        await eventually(lambda: has_status(env, job.task_id, TaskStatus.running_agent))
         seen["status_during"] = await status_of(env, job.task_id)
         await upload(connection, job.task_id, "delivery.bundle", b"B" * 700_000)  # two chunks
         await upload(connection, job.task_id, "previews/home.png", b"\x89PNG....")
@@ -437,7 +268,7 @@ async def test_a_task_runs_on_its_machine_and_waits_for_approval(env: Env) -> No
     holder["c"] = connection
     async with connection:
         await asyncio.wait_for(done.wait(), timeout=20)
-        await eventually(lambda: _is(env, task_id, TaskStatus.awaiting_approval))
+        await eventually(lambda: has_status(env, task_id, TaskStatus.awaiting_approval))
 
     job: RunJob = seen["job"]
     assert job.spec.id == task_id and job.profile.name == "default" and job.first_seq == 1
@@ -467,7 +298,7 @@ async def test_a_result_whose_bundle_never_arrived_delivers_nothing(env: Env) ->
     connection = runner(config, key, on_run)
     holder["c"] = connection
     async with connection:
-        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+        await eventually(lambda: has_status(env, task_id, TaskStatus.failed))
     record = await env.store.get_task(task_id)
     assert record is not None and record.error is not None and record.error.code == "delivery_missing"
 
@@ -486,7 +317,7 @@ async def test_a_result_naming_another_branch_is_never_pushed(env: Env) -> None:
     connection = runner(config, key, on_run)
     holder["c"] = connection
     async with connection:
-        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+        await eventually(lambda: has_status(env, task_id, TaskStatus.failed))
     record = await env.store.get_task(task_id)
     assert record is not None and record.delivery is None
 
@@ -599,7 +430,7 @@ async def test_cancel_reaches_the_machine(env: Env) -> None:
         await env.store.update_task(task_id, status=TaskStatus.running_agent)  # as the machine's first event would
         await env.store.request_cancel(task_id)
         await eventually(lambda: _true(bool(cancels)))
-        await eventually(lambda: _is(env, task_id, TaskStatus.cancelled))
+        await eventually(lambda: has_status(env, task_id, TaskStatus.cancelled))
     assert cancels == [task_id]
 
 
@@ -616,7 +447,7 @@ async def test_a_machine_that_disconnects_gives_its_task_back(env: Env) -> None:
     await asyncio.wait_for(started.wait(), timeout=20)
     await env.store.update_task(task_id, status=TaskStatus.running_agent)
     await connection.close()
-    await eventually(lambda: _is(env, task_id, TaskStatus.queued), within=45)
+    await eventually(lambda: has_status(env, task_id, TaskStatus.queued), within=45)
     # It starts again when the machine is back.
     again = asyncio.Event()
 
@@ -644,7 +475,7 @@ async def test_revoking_a_machine_cuts_it_off_and_fails_its_task(env: Env) -> No
     await asyncio.wait_for(connection.closed.wait(), timeout=15)
     assert connection.bye is not None and connection.bye.code == "revoked"
     assert asyncio.get_running_loop().time() - revoked_at < 0.9  # at once, not at the next heartbeat (1 s here)
-    await eventually(lambda: _is(env, task_id, TaskStatus.failed), within=45)
+    await eventually(lambda: has_status(env, task_id, TaskStatus.failed), within=45)
     record = await env.store.get_task(task_id)
     assert record is not None and record.error is not None and record.error.code == "machine_revoked"
 
@@ -714,10 +545,6 @@ def _delivery(task_id: str, *, branch: str | None = None) -> Any:
     return delivery_for(task_id).model_copy(update={"branch": branch or default_branch("Add dark mode", task_id)})
 
 
-async def _is(env: Env, task_id: str, status: TaskStatus) -> bool:
-    return await status_of(env, task_id) is status
-
-
 async def _true(value: bool) -> bool:
     return value
 
@@ -776,7 +603,7 @@ async def test_the_codefactory_command_runs_a_task_through_to_approval(env: Env,
     connection = runner(config, key, executor.on_run, mode="host")
     executor.bind(connection)
     async with connection:
-        await eventually(lambda: _is(env, task_id, TaskStatus.awaiting_approval), within=30)
+        await eventually(lambda: has_status(env, task_id, TaskStatus.awaiting_approval), within=30)
     record = await env.store.get_task(task_id)
     assert record is not None and record.delivery is not None and record.result is not None
     assert record.result.summary == "Added HELLO.md"
@@ -843,7 +670,7 @@ async def test_a_run_gets_one_model_token_and_one_github_token(env: Env) -> None
     connection = runner(config, key, on_run)
     holder["c"] = connection
     async with connection:
-        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+        await eventually(lambda: has_status(env, task_id, TaskStatus.failed))
     assert seen == {"same_token": True, "second_grant": "already_granted"}
     assert len(env.broker.calls) == 1
     assert await env.store.list_events(task_id) == []  # an event out of sequence is refused, not stored
@@ -873,7 +700,7 @@ async def test_events_past_the_limit_are_not_stored_and_the_task_still_ends(
     connection = runner(config, key, on_run)
     holder["c"] = connection
     async with connection:
-        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+        await eventually(lambda: has_status(env, task_id, TaskStatus.failed))
         assert not connection.closed.is_set(), "events past the limit are dropped, not held against the machine"
     assert len(await env.store.list_events(task_id)) == 5
 
@@ -897,7 +724,7 @@ async def test_a_machine_that_never_starts_its_task_is_dropped_and_the_task_requ
     await asyncio.wait_for(got.wait(), timeout=20)
     await asyncio.wait_for(connection.closed.wait(), timeout=15)
     assert connection.bye is not None and connection.bye.code == "protocol_error"
-    await eventually(lambda: _is(env, task_id, TaskStatus.queued), within=45)
+    await eventually(lambda: has_status(env, task_id, TaskStatus.queued), within=45)
     await connection.close()
 
 
@@ -915,7 +742,7 @@ async def test_a_task_that_keeps_taking_its_machine_down_stops_after_a_few_start
         connection = runner(config, key, on_run)
         await connection.open()
         waiting = asyncio.create_task(started.wait())
-        failed = asyncio.create_task(eventually(lambda: _is(env, task_id, TaskStatus.failed), within=20))
+        failed = asyncio.create_task(eventually(lambda: has_status(env, task_id, TaskStatus.failed), within=20))
         await asyncio.wait({waiting, failed}, return_when=asyncio.FIRST_COMPLETED)
         if waiting.done():
             starts += 1
@@ -958,7 +785,7 @@ async def test_a_busy_machine_gets_the_task_again_later_and_it_does_not_count(
     connection = runner(config, key, on_run)
     holder["c"] = connection
     async with connection:
-        await eventually(lambda: _is(env, task_id, TaskStatus.failed), within=30)
+        await eventually(lambda: has_status(env, task_id, TaskStatus.failed), within=30)
     assert offers == 8
     record = await env.store.get_task(task_id)
     assert record is not None and record.error is not None and record.error.code != "machine_busy"
@@ -992,7 +819,7 @@ async def test_a_machine_that_took_something_was_not_busy(env: Env, monkeypatch:
     connection = runner(config, key, on_run)
     holder["c"] = connection
     async with connection:
-        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+        await eventually(lambda: has_status(env, task_id, TaskStatus.failed))
         await asyncio.sleep(0.3)
     record = await env.store.get_task(task_id)
     assert offers == 1 and record is not None and record.error is not None
@@ -1031,7 +858,7 @@ async def test_a_machine_cannot_say_it_is_busy_while_it_waits_for_its_github_tok
     connection = runner(config, key, on_run)
     holder["c"] = connection
     async with connection:
-        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+        await eventually(lambda: has_status(env, task_id, TaskStatus.failed))
         await asyncio.sleep(0.5)
     assert len(env.broker.calls) == 1
     for task in asking:
@@ -1137,7 +964,7 @@ async def test_what_an_earlier_run_still_says_does_not_count_for_the_new_one(env
     connection = runner(config, key, on_run)
     holder["c"] = connection
     async with connection:
-        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+        await eventually(lambda: has_status(env, task_id, TaskStatus.failed))
 
 
 async def test_a_machine_that_does_not_stop_a_task_loses_its_connection(
@@ -1161,10 +988,10 @@ async def test_a_machine_that_does_not_stop_a_task_loses_its_connection(
     holder["c"] = connection
     await connection.open()
     await asyncio.wait_for(started.wait(), 20)
-    await eventually(lambda: _is(env, task_id, TaskStatus.running_agent))
+    await eventually(lambda: has_status(env, task_id, TaskStatus.running_agent))
     await env.store.request_cancel(task_id)
     await asyncio.wait_for(connection.closed.wait(), 15)
-    await eventually(lambda: _is(env, task_id, TaskStatus.cancelled))  # the user's cancel stands
+    await eventually(lambda: has_status(env, task_id, TaskStatus.cancelled))  # the user's cancel stands
     await connection.close()
 
 
@@ -1183,8 +1010,9 @@ async def test_a_planned_gateway_restart_does_not_use_up_a_tasks_starts(env: Env
         await env.gateway.hub.close_all()
         await asyncio.wait_for(connection.closed.wait(), 10)
         await connection.close()
-        await eventually(lambda: _is(env, task_id, TaskStatus.queued), within=20)
+        await eventually(lambda: has_status(env, task_id, TaskStatus.queued), within=20)
         assert connection.bye is not None and connection.bye.code == "shutdown"
+        env.gateway.hub.stopping = False  # the next gateway is this one again
 
 
 async def test_a_task_sent_into_a_breaking_connection_goes_back_to_the_queue(
@@ -1213,7 +1041,7 @@ async def test_a_task_sent_into_a_breaking_connection_goes_back_to_the_queue(
     await connection.open()
     await asyncio.wait_for(broken.wait(), 20)
     await asyncio.wait_for(connection.closed.wait(), 10)
-    await eventually(lambda: _is(env, task_id, TaskStatus.queued), within=20)
+    await eventually(lambda: has_status(env, task_id, TaskStatus.queued), within=20)
     await asyncio.sleep(0.5)
     assert await status_of(env, task_id) is TaskStatus.queued
     await connection.close()
@@ -1249,7 +1077,7 @@ async def test_chunks_sent_at_once_never_mix_or_leave_files_behind(env: Env) -> 
     connection = runner(config, key, on_run)
     holder["c"] = connection
     async with connection:
-        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+        await eventually(lambda: has_status(env, task_id, TaskStatus.failed))
     assert codes.count("ok") <= 2 and set(codes) <= {"ok", "bad_offset"}, codes  # one, or one and the one after it
     stored = env.deps.artifacts.location(task_id)
     patch = Path(stored) / "diff.patch"

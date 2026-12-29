@@ -35,6 +35,7 @@ from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.sql import ColumnElement
 
 from codefactory.contracts import (
     DeliveryResult,
@@ -57,6 +58,7 @@ from codefactory.store.common import (
     MACHINE_REVOKED,
     TAKE_NOT_QUEUED,
     TAKE_OTHER_MACHINE,
+    TAKE_REMOVED,
     TAKE_STARTING,
     repository_of,
 )
@@ -404,9 +406,12 @@ class PostgresTaskStore:
                 .values(last_event_seq=func.greatest(tasks.c.last_event_seq, highest))
             )
 
-    async def list_events(self, task_id: str, *, after_seq: int = 0, limit: int = 500) -> list[TaskEvent]:
+    async def list_events(
+        self, task_id: str, *, after_seq: int = 0, limit: int = 500, with_data: bool = True
+    ) -> list[TaskEvent]:
+        columns = [c for c in task_events.c if with_data or c.name != "data"]
         query = (
-            select(task_events)
+            select(*columns)
             .where(task_events.c.task_id == task_id, task_events.c.seq > min(after_seq, LAST_SEQ))
             .order_by(task_events.c.seq)
             .limit(max(limit, 0))
@@ -419,7 +424,7 @@ class PostgresTaskStore:
                     at=row["at"],
                     kind=TaskEventKind(row["kind"]) if row["kind"] in TaskEventKind else TaskEventKind.other,
                     summary=row["summary"],
-                    data=row["data"],
+                    data=row["data"] if with_data else {},
                 )
                 for row in (await conn.execute(query)).mappings()
             ]
@@ -616,9 +621,14 @@ class PostgresTaskStore:
     async def take_task(self, task_id: str, *, owner: str, machine_id: str) -> TaskRecord:
         now = self._clock.now()
         async with self._engine.begin() as conn:
+            # The machine first, as revoke_machine does: the other way round the two could wait for each other.
+            machine = select(machines.c.revoked_at).where(machines.c.id == machine_id).with_for_update(read=True)
+            removed = (await conn.execute(machine)).scalar() is not None
             row = (await conn.execute(select(tasks).where(tasks.c.id == task_id).with_for_update())).mappings().first()
             if row is None or row["owner"] != owner:
                 raise KeyError(task_id)
+            if removed:
+                raise ValueError(TAKE_REMOVED)
             if row["status"] != TaskStatus.queued.value or row["cancel_requested"]:
                 raise ValueError(TAKE_NOT_QUEUED)
             if row["machine_id"] not in (None, machine_id):
@@ -724,31 +734,35 @@ class PostgresTaskStore:
                 .mappings()
                 .one()
             )
-            waiting = (
-                (
-                    await conn.execute(
-                        delete(jobs)
-                        .where(jobs.c.machine_id == machine_id, jobs.c.worker_id.is_(None))
-                        .returning(jobs.c.task_id)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            if waiting:
-                await conn.execute(
-                    update(tasks)
-                    .where(tasks.c.id.in_(list(waiting)), tasks.c.status.not_in([s.value for s in _TERMINAL]))
-                    .values(
-                        status=TaskStatus.failed.value,
-                        error=_json(MACHINE_REVOKED),
-                        updated_at=now,
-                        finished_at=func.coalesce(tasks.c.finished_at, now),
-                    )
-                )
+            await self._fail_waiting_on(conn, jobs.c.machine_id == machine_id)
             # Delivered when this transaction commits, to every process listening (the machine gateway).
             await conn.execute(text("SELECT pg_notify(:channel, :id)"), {"channel": REVOKED_CHANNEL, "id": machine_id})
             return _machine(revoked)
+
+    async def fail_jobs_of_removed_machines(self) -> list[str]:
+        removed = select(machines.c.id).where(machines.c.revoked_at.is_not(None))
+        async with self._engine.begin() as conn:
+            return await self._fail_waiting_on(conn, jobs.c.machine_id.in_(removed))
+
+    async def _fail_waiting_on(self, conn: AsyncConnection, machine: ColumnElement[bool]) -> list[str]:
+        """Drops the jobs nobody holds and fails their tasks. Returns the tasks it failed."""
+        now = self._clock.now()
+        dropped = delete(jobs).where(machine, jobs.c.worker_id.is_(None)).returning(jobs.c.task_id)
+        waiting = list((await conn.execute(dropped)).scalars())
+        if not waiting:
+            return []
+        failed = (
+            update(tasks)
+            .where(tasks.c.id.in_(waiting), tasks.c.status.not_in([s.value for s in _TERMINAL]))
+            .values(
+                status=TaskStatus.failed.value,
+                error=_json(MACHINE_REVOKED),
+                updated_at=now,
+                finished_at=func.coalesce(tasks.c.finished_at, now),
+            )
+            .returning(tasks.c.id)
+        )
+        return list((await conn.execute(failed)).scalars())
 
     async def release_machine_jobs(self, machine_id: str) -> list[str]:
         running = [status.value for status in RUN_STATUSES]

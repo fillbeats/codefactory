@@ -21,6 +21,7 @@ from codefactory.store import MACHINE_MAX_ATTEMPTS, Job, TaskStore
 from codefactory.store.vault import Vault
 from codefactory.worker.events import StoreEventSink, TaskEvents
 from codefactory.worker.ports import Deliverer, RunnerFactory, TaskNotStarted
+from codefactory.worker.results import fit_result
 
 log = get_logger(__name__)
 
@@ -223,8 +224,8 @@ class Worker:
         watcher = asyncio.create_task(self._watch(record.id, cancel, user_cancel, lost))
         runner = self._runner_factory([StoreEventSink(self._store)])
         try:
-            result = await runner.run(
-                record.spec, cancel=cancel, first_seq=record.last_event_seq + 1, check_env=check_env
+            result = fit_result(
+                await runner.run(record.spec, cancel=cancel, first_seq=record.last_event_seq + 1, check_env=check_env)
             )
         except TaskNotStarted as busy:
             log.info("task_not_started", task_id=record.id, reason=str(busy), retry_in_s=busy.retry_in_s)

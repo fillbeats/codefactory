@@ -17,7 +17,9 @@ import base64
 import binascii
 import contextlib
 import os
+import re
 import secrets
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -35,7 +37,6 @@ from codefactory.contracts import (
     ErrorInfo,
     RunMetrics,
     RunResult,
-    TaskEvent,
     TaskRecord,
     TaskSpec,
     TaskStatus,
@@ -63,15 +64,17 @@ from codefactory.contracts.machines import (
     TasksList,
 )
 from codefactory.core import CodeFactoryError, get_logger, log_context, printable, redact_record, user_settings
-from codefactory.core.event_limits import MAX_EVENTS_PER_RUN, fit_event_data
+from codefactory.core.event_limits import MAX_EVENT_DATA_BYTES, MAX_EVENTS_PER_RUN, fit_event_data, json_size
 from codefactory.repo import GitToken
 from codefactory.repo.delivery import default_branch
 from codefactory.runner import EventSink
 from codefactory.worker.machines.deps import (
     BUSY_RETRY_S,
+    BYE_WAIT_S,
     CALLS_WAIT_S,
     CANCEL_WAIT_S,
     MAX_BAD_MESSAGES,
+    MAX_LARGE_CALLS,
     MAX_PENDING_CALLS,
     MAX_QUEUED_CALLS,
     MAX_UPLOAD_BYTES_PER_TASK,
@@ -80,9 +83,11 @@ from codefactory.worker.machines.deps import (
     READABLE,
     RUN_GRACE_S,
     RUNNER_EVENTS,
+    SEND_WAIT_S,
     SHUTDOWN_WAIT_S,
     START_TIMEOUT_S,
     TOKEN_REUSE_MARGIN_S,
+    UPLOAD_MAX_BYTES,
     UPLOADABLE,
     GatewayDeps,
     RateLimit,
@@ -94,6 +99,10 @@ log = get_logger(__name__)
 
 _MACHINE_MESSAGE: TypeAdapter[MachineMessage] = TypeAdapter(MachineMessage)
 APPS_SETTLE = timedelta(seconds=30)
+EVENTS_TURN_S = 0.02
+_LARGE_CALLS = frozenset({"artifact_get", "tasks_list", "task_get"})
+_SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+_IMAGE_STARTS = (b"\xff\xd8", b"\x89PNG")
 ByeCode = Literal[
     "revoked", "replaced", "shutdown", "protocol_error", "auth_failed", "too_many_connections", "already_connected"
 ]
@@ -188,10 +197,13 @@ class MachineSession:
     _jobs: dict[str, _Job] = field(default_factory=lambda: {})
     _uploads: dict[tuple[str, str], _Upload] = field(default_factory=lambda: {})
     _calls: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(MAX_PENDING_CALLS))
+    _large: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(MAX_LARGE_CALLS))
     _tasks: set[asyncio.Task[None]] = field(default_factory=lambda: set())
     _bad: int = 0
     _over: deque[str] = field(default_factory=lambda: deque(maxlen=256))  # runs that ended here
     _worker_ref: Worker | None = None
+    _ending: asyncio.Task[None] | None = None
+    _gone_task: asyncio.Task[bool] | None = None
     _rate: RateLimit = field(default_factory=lambda: RateLimit(*MESSAGE_RATE))
 
     # ------------------------------------------------------------------------------------------------ lifecycle
@@ -223,6 +235,8 @@ class MachineSession:
                 self.closed.set()
                 stop.set()
                 watchdog.cancel()
+                if self._ending is not None:  # the machine is being told why: the socket goes when this returns
+                    await asyncio.wait([self._ending])
                 if worker_task is not None:
                     with contextlib.suppress(Exception):
                         await worker_task
@@ -245,21 +259,59 @@ class MachineSession:
         return self._pong.is_set() and not self.closed.is_set()
 
     async def close(self, code: ByeCode, message: str) -> None:
-        """Say why, then end the connection."""
+        """End the connection, and wait until the machine was told why (``BYE_WAIT_S`` at most)."""
+        await asyncio.wait([self.begin_close(code, message)])
+
+    def begin_close(self, code: ByeCode, message: str) -> asyncio.Task[None]:
+        """End the connection: from here on nothing the machine says counts. Then it is told why, if it still listens:
+        one that does not read would otherwise keep all it may do for as long as it likes, a removed one too."""
         if code == "revoked":
             self.revoked = True
         if code == "shutdown" and self._worker_ref is not None:
             self._worker_ref.count_interrupted = False  # a planned restart is not the machine's failure
-        with contextlib.suppress(Exception):
-            await self.send(Bye(code=code, message=message))
-        with contextlib.suppress(Exception):
-            if self.ws.application_state is WebSocketState.CONNECTED:
-                await self.ws.close(code=4000 + {"revoked": 403, "replaced": 409, "shutdown": 503}.get(code, 400))
         self.closed.set()
+        if self._ending is None:
+            self._ending = asyncio.create_task(self._hang_up(code, message), name=f"machine-bye-{self.machine.id}")
+        return self._ending
+
+    async def _hang_up(self, code: ByeCode, message: str) -> None:
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(BYE_WAIT_S), self._send_lock:
+                await self.ws.send_text(Bye(code=code, message=message).model_dump_json())
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(1):
+                if self.ws.application_state is WebSocketState.CONNECTED:
+                    await self.ws.close(code=4000 + {"revoked": 403, "replaced": 409, "shutdown": 503}.get(code, 400))
 
     async def send(self, message: BaseModel) -> None:
+        """Give the machine one message. Raises when the connection is over, and ends it when the machine does not
+        take the message in ``SEND_WAIT_S``."""
+        sending = asyncio.create_task(self._send(message.model_dump_json()))
+        try:
+            await asyncio.wait([sending, self._gone()], return_when=asyncio.FIRST_COMPLETED)
+            if not sending.done():
+                raise ConnectionError("the connection is over")
+            await sending
+        except TimeoutError:
+            log.warning("machine_does_not_read", machine_id=self.machine.id)
+            await self.close("protocol_error", "The machine does not read what it is sent.")
+            raise ConnectionError("the machine does not read") from None
+        finally:
+            _drop(sending)
+
+    async def _send(self, text: str) -> None:
         async with self._send_lock:
-            await self.ws.send_text(message.model_dump_json())
+            if self.closed.is_set():
+                raise ConnectionError("the connection is over")
+            async with asyncio.timeout(SEND_WAIT_S):
+                await self.ws.send_text(text)
+
+    def _gone(self) -> asyncio.Task[bool]:
+        """Done once the connection is over. One for the whole connection: a new one for every message is a leak of
+        waiters on an event that may never come."""
+        if self._gone_task is None:
+            self._gone_task = asyncio.create_task(self.closed.wait(), name=f"machine-gone-{self.machine.id}")
+        return self._gone_task
 
     def _worker(self) -> Worker:
         settings = self.deps.settings
@@ -319,10 +371,16 @@ class MachineSession:
 
     async def _read(self) -> None:
         while not self.closed.is_set():
+            receiving = asyncio.create_task(self.ws.receive_text())
             try:
-                text = await self.ws.receive_text()
+                await asyncio.wait([receiving, self._gone()], return_when=asyncio.FIRST_COMPLETED)
+                if self.closed.is_set():
+                    return  # also when a message came in the same moment
+                text = await receiving
             except (WebSocketDisconnect, RuntimeError, KeyError):
                 return
+            finally:
+                _drop(receiving)
             if not self._rate.allow():
                 await self.close("protocol_error", "Too many messages.")
                 return
@@ -384,6 +442,9 @@ class MachineSession:
         if job is None or job.run_id != message.run_id:
             await self._bad_message("events for a task it is not running")
             return
+        if job.finished.done():
+            return  # the task has its outcome: a late "running" would take it back
+        spent = 0.0
         for event in message.events:
             if event.task_id != message.task_id or event.seq != job.next_seq:
                 # Gapless, as the runner numbers them: a jump would push later server events past the column's range.
@@ -397,13 +458,21 @@ class MachineSession:
                 if job.events == limit + 1:
                     log.warning("machine_events_capped", task_id=message.task_id, limit=limit)
                 continue
-            data = fit_event_data(redact_record(dict(event.data)))
-            clean = TaskEvent.model_validate(event.model_dump() | {"data": data})
+            began = time.perf_counter()
+            # Larger than its runner ever sends: looking for secrets in 2 MB takes a second, in which nobody else is
+            # answered. It would be cut to a mark afterwards anyway.
+            honest = json_size(event.data) <= 2 * MAX_EVENT_DATA_BYTES
+            data = fit_event_data(redact_record(dict(event.data))) if honest else {"truncated": True}
+            clean = event.model_copy(update={"data": data})
+            spent += time.perf_counter() - began
             for sink in job.sinks:
                 try:
                     await sink.emit(clean)
                 except Exception as error:
                     log.warning("machine_event_not_stored", task_id=message.task_id, error=type(error).__name__)
+            if spent > EVENTS_TURN_S:
+                await asyncio.sleep(spent)  # as long for everybody else as this machine's events took
+                spent = 0.0
 
     def _finished(self, message: Finished) -> None:
         job = self._jobs.get(message.task_id)
@@ -416,6 +485,13 @@ class MachineSession:
     # ------------------------------------------------------------------------------------------------ calls
 
     async def _call(self, call: Call) -> None:
+        if call.method in _LARGE_CALLS:
+            async with self._large:
+                await self._reply(call)
+        else:
+            await self._reply(call)
+
+    async def _reply(self, call: Call) -> None:
         try:
             data = await self._answer(call)
             reply = Reply(id=call.id, ok=True, data=data)
@@ -519,12 +595,16 @@ class MachineSession:
             raise CallError("bad_offset", "The chunk does not continue the upload.")
         if (
             len(chunk) > ARTIFACT_CHUNK_BYTES
-            or upload.size + len(chunk) > MAX_ARTIFACT_BYTES
+            or upload.size + len(chunk) > UPLOAD_MAX_BYTES.get(put.name.split("/")[0], MAX_ARTIFACT_BYTES)
             or job.uploaded + len(chunk) > MAX_UPLOAD_BYTES_PER_TASK
         ):
             _unlink(upload.path)
             self._uploads.pop(key, None)
             raise CallError("too_large", "The artifact is too large.")
+        if put.offset == 0 and put.name.startswith("previews/") and not chunk.startswith(_IMAGE_STARTS):
+            _unlink(upload.path)
+            self._uploads.pop(key, None)
+            raise CallError("artifact_refused", f"{put.name} is no screenshot.")
         upload.writing = True
         job.uploaded += len(chunk)
         try:
@@ -547,14 +627,15 @@ class MachineSession:
             raise CallError("artifact_refused", f"{get.name} cannot be read back.")
         await self._owned(get.task_id)
         try:
-            data = await self.deps.artifacts.read_bytes(get.task_id, get.name)
+            chunk, size = await self.deps.artifacts.read_part(
+                get.task_id, get.name, offset=get.offset, size=ARTIFACT_CHUNK_BYTES
+            )
         except (FileNotFoundError, KeyError):
             raise CallError("not_found", "The earlier attempt saved nothing.") from None
-        chunk = data[get.offset : get.offset + ARTIFACT_CHUNK_BYTES]
         return {
             "data": base64.b64encode(chunk).decode(),
-            "size": len(data),
-            "eof": get.offset + len(chunk) >= len(data),
+            "size": size,
+            "eof": get.offset + len(chunk) >= size,
         }
 
     async def _whoami(self, _params: Mapping[str, Any]) -> dict[str, Any]:
@@ -578,7 +659,8 @@ class MachineSession:
     async def _task_get(self, params: Mapping[str, Any]) -> dict[str, Any]:
         query = TaskGet.model_validate(params)
         record = await self._owned(query.task_id)
-        events = await self.deps.store.list_events(record.id, after_seq=query.after_seq, limit=200)
+        # Without their details: the command shows a line for each, and 200 with them can be more than one message.
+        events = await self.deps.store.list_events(record.id, after_seq=query.after_seq, limit=200, with_data=False)
         return {"task": task_summary(record), "events": [e.model_dump(mode="json") for e in events]}
 
     async def _task_approve(self, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -841,22 +923,26 @@ class RemoteRunner:
             if delivery.updates_existing and (repo.kind != "github" or repo.work_branch != delivery.branch):
                 # Only a task continuing on a branch adds to it; anything else opens its own.
                 delivery = delivery.model_copy(update={"updates_existing": False})
+            # Nothing is pushed yet, so there is no pull request to name.
+            delivery = delivery.model_copy(
+                update={"pr_url": None, "pr_number": None, "pr_updated": False, "rebased_onto": None}
+            )
             if (
                 delivery.bundle_artifact != "delivery.bundle"
                 or delivery.pushed
+                or not (_SHA.match(delivery.base_sha) and _SHA.match(delivery.commit_sha))
+                or len(delivery.base_branch) > 250
                 or delivery.branch != expected
                 or (base is not None and delivery.base_branch != base)
             ):
                 log.warning("machine_delivery_refused", task_id=task_id, branch=delivery.branch, expected=expected)
                 delivery = None
-            else:
-                try:
-                    await self._session.deps.artifacts.read_bytes(task_id, delivery.bundle_artifact)
-                except (FileNotFoundError, KeyError, OSError):
-                    delivery = None
+            elif not await self._session.deps.artifacts.exists(task_id, delivery.bundle_artifact):
+                delivery = None
         elif delivery is not None:
             delivery = None
-        previews = [name for name in result.previews if await self._has(task_id, f"previews/{name}")]
+        artifacts = self._session.deps.artifacts
+        previews = [name for name in result.previews if await artifacts.exists(task_id, f"previews/{name}")]
         local_app = result.local_app if keep_app_s and result.status is TaskStatus.succeeded else None
         if local_app is not None:
             latest = self._session.deps.clock.now() + timedelta(seconds=keep_app_s)
@@ -872,12 +958,11 @@ class RemoteRunner:
             }
         )
 
-    async def _has(self, task_id: str, name: str) -> bool:
-        try:
-            await self._session.deps.artifacts.read_bytes(task_id, name)
-        except (FileNotFoundError, KeyError, OSError, ValueError):
-            return False
-        return True
+
+def _drop(task: asyncio.Task[Any]) -> None:
+    """End it; nobody asks for its outcome any more (asyncio would report an error of it as one nobody saw)."""
+    task.cancel()
+    task.add_done_callback(lambda t: t.cancelled() or t.exception())
 
 
 async def _first(*waits: asyncio.Future[Any] | asyncio.Event, wait_s: float | None = None) -> int | None:

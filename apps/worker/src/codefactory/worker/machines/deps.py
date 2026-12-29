@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,12 +33,21 @@ CANCEL_WAIT_S = 90.0
 CALLS_WAIT_S = 5.0
 """After the connection ended, how long the requests being answered may take to finish."""
 
+BYE_WAIT_S = 5.0
+"""How long a machine may take to hear why its connection ends. It has ended already: nothing it says counts."""
+
+SEND_WAIT_S = 60.0
+"""A machine that does not take one message (2 MB at most) in this time does not read: its connection ends."""
+
 SHUTDOWN_WAIT_S = 30.0
 """After the connection dropped, how long a task waits for its worker to stop (which puts it back in the queue)."""
 
 MAX_PENDING_CALLS = 16
 """Requests one connection may have answered at once; more wait, up to ``MAX_QUEUED_CALLS``, then are refused."""
 MAX_QUEUED_CALLS = 64
+MAX_LARGE_CALLS = 2
+"""Of those, how many may have a large answer (a list, a piece of a file), from reading it until the machine took it:
+what a machine asks for and does not read stays in the gateway's memory."""
 RUNNER_EVENTS = 1_000
 """Events the runner on a machine adds to its agent's (status, checks, result), on top of what an agent may report."""
 MAX_UPLOAD_BYTES_PER_TASK = 160 * 1024 * 1024
@@ -59,6 +69,11 @@ UPLOADABLE = re.compile(
 )
 """The artifacts a machine may send: what Code Factory shows or pushes. Nothing else lands on the server."""
 
+MIB = 1024 * 1024
+UPLOAD_MAX_BYTES = {"diff.patch": 6 * MIB, "previews": 3 * MIB, "checks": 16 * MIB}
+"""The largest of each kind, a little above what the runner makes (by name, or by folder). The API reads a screenshot
+whole to show it. A bundle may be as large as the protocol allows."""
+
 READABLE = frozenset({"diff.patch"})
 """The artifacts a machine may read back (an earlier attempt's work, to resume it)."""
 
@@ -78,42 +93,58 @@ class GatewayDeps:
     server_version: str
 
 
+@dataclass(slots=True, eq=False)
+class Handshake:
+    """A connection that has not proved its key yet."""
+
+    address: str
+    end: Callable[[], None]
+    answered: bool = False
+    """It sent its answer, which is being looked at. Until then it only takes a place."""
+
+
 @dataclass(slots=True)
 class HandshakeGate:
     """Admission of connections that have not proved a key yet.
 
     Never a lockout: machines behind one proxy or one office network share an address, and blocking the address
     would let anyone who fails on purpose lock all of them out. Instead, unauthenticated sockets are capped (per
-    address and in all), and an address that failed often is slowed down: one handshake at a time, each after a
-    delay. A machine with its key still gets in from there."""
+    address and in all). When there is no place left, the one that has said nothing for the longest makes room: a
+    machine answers in the time one message takes, so somebody who only holds places never keeps it out. An address
+    that failed often gets each refusal later (a lookup in the database each)."""
 
     max_pending: int = 256
     max_pending_per_address: int = 16
     max_failures: int = 20
     window_s: float = 300.0
     penalty_delay_s: float = 1.0
-    _pending: dict[str, int] = field(default_factory=lambda: {})
-    _total: int = 0
+    _pending: dict[Handshake, None] = field(default_factory=lambda: {})  # in the order they came
+    _of: dict[str, dict[Handshake, None]] = field(default_factory=lambda: {})
     _failures: dict[str, deque[float]] = field(default_factory=lambda: {})
 
-    def admit(self, address: str, *, now: float | None = None) -> bool:
-        """Take a handshake slot for ``address``, or False when there is none (refuse the connection)."""
-        limit = 1 if self.penalized(address, now=now) else self.max_pending_per_address
-        if self._total >= self.max_pending or self._pending.get(address, 0) >= limit:
-            return False
-        self._pending[address] = self._pending.get(address, 0) + 1
-        self._total += 1
-        return True
+    def admit(self, address: str, end: Callable[[], None]) -> Handshake | None:
+        """A place for one more connection of ``address``, or None when all of them are being answered. ``end`` is
+        called when it has to make room for another one."""
+        theirs = self._of.get(address, {})
+        among = theirs if len(theirs) >= self.max_pending_per_address else self._pending
+        if among is theirs or len(among) >= self.max_pending:
+            silent = next((one for one in among if not one.answered), None)
+            if silent is None:
+                return None
+            self.release(silent)
+            silent.end()
+        one = Handshake(address, end)
+        self._pending[one] = None
+        self._of.setdefault(address, {})[one] = None
+        return one
 
-    def release(self, address: str) -> None:
-        count = self._pending.get(address, 0)
-        if count <= 0:
-            return
-        self._total -= 1
-        if count == 1:
-            del self._pending[address]
-        else:
-            self._pending[address] = count - 1
+    def release(self, one: Handshake) -> None:
+        self._pending.pop(one, None)
+        theirs = self._of.get(one.address)
+        if theirs is not None:
+            theirs.pop(one, None)
+            if not theirs:
+                del self._of[one.address]
 
     def delay(self, address: str, *, now: float | None = None) -> float:
         return self.penalty_delay_s if self.penalized(address, now=now) else 0.0

@@ -1351,3 +1351,30 @@ GitHub token has begun the task, also before GitHub answers; a short model key i
 
 **Found on the way.** Every task, in the cloud too, ended 5 s late: the SDK waits that long for the thread of its event
 socket, which looks at its stop flag only when another message comes. The session no longer waits for it.
+
+## D-60. A machine that does not read, says too much or was removed holds up nobody (2026-12-29)
+
+**Context.** An independent review of the machine gateway attacked it with a registered machine that means harm. Nothing let
+one user reach another's data. But one machine could hold up or stop the gateway for everybody, and removing it did not end it.
+
+**Decision.**
+- **Closing comes first, saying goodbye second.** The gateway sent the goodbye and then ended the connection. To a machine
+  that does not read, the goodbye never went out: a removed machine kept all it may do (approving changes included) for as
+  long as it liked, and a planned stop waited for it until it was killed. Now nothing counts that a machine says after the
+  decision to end it; it is told within 5 s, or not at all. One that takes a message for longer than 60 s is ended.
+- **Nothing large is held for a machine.** Stored changes are read in parts; two large answers at a time per connection;
+  lists come without the steps' details; a result is cut to what is shown of it before it is stored. Each kind of upload
+  has its own limit (a change 6 MB, a screenshot 3 MB and really an image, a check's output 16 MB).
+- **A change with more file names than can be shown is refused** (`change_too_large`), not shortened: the user approves by
+  that list.
+- **An event larger than an honest runner sends is cut before it is searched for secrets.** Searching 2 MB took a second,
+  in which nobody else was answered. A machine that sends many events waits as long as they took.
+- **The result is the last word.** A late "running" took it back, and the task ran for ever.
+- **Tasks never wait for a machine that is gone.** Those that go back to the queue after it was removed fail with that
+  reason, at the next sweep. A removed machine takes no task.
+- **A stranger cannot fill the door.** An address had one place for connections that have not signed in yet once it had
+  failed often; a stranger who held it kept every machine behind the same proxy out. Now a new connection always gets a
+  place: that of the silent one that waited longest. Failures only make the refusal slower.
+
+**How it is checked.** `apps/worker/tests/test_machine_gateway_limits.py`: each of these against a real gateway, with a
+connection that really stops reading.

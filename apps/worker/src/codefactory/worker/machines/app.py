@@ -44,12 +44,15 @@ from codefactory.worker.machines.deps import (
     HANDSHAKE_TIMEOUT_S,
     MAX_CLIENT_CONNECTIONS,
     GatewayDeps,
+    Handshake,
     HandshakeGate,
 )
 from codefactory.worker.machines.installer import PackageIndex, install_script
 from codefactory.worker.machines.session import MachineSession
 
 log = get_logger(__name__)
+
+RESTARTING = "Code Factory is restarting; reconnecting."
 
 
 class MachineHub:
@@ -59,6 +62,7 @@ class MachineHub:
         self._runners: dict[str, MachineSession] = {}
         self._all: set[MachineSession] = set()
         self._locks: dict[str, asyncio.Lock] = {}  # one per machine ever seen; never removed (a waiter may hold it)
+        self.stopping = False
 
     def online(self, machine_id: str) -> bool:
         return machine_id in self._runners
@@ -92,8 +96,8 @@ class MachineHub:
                 with contextlib.suppress(Exception):
                     for task_id in await session.deps.store.release_machine_jobs(machine_id):
                         log.warning("machine_job_recovered", machine_id=machine_id, task_id=task_id)
-        if old is not None:
-            await old.close("replaced", "This machine connected again from somewhere else.")
+        if old is not None:  # it did not answer just now: the new one does not wait until it was told
+            old.begin_close("replaced", "This machine connected again from somewhere else.")
         return True
 
     def sessions_of(self, machine_id: str) -> list[MachineSession]:
@@ -105,10 +109,12 @@ class MachineHub:
             del self._runners[session.machine.id]
 
     async def close_all(self) -> None:
-        """The gateway is stopping: every machine is told, and its running tasks go back to the queue."""
+        """The gateway is stopping: every machine is told, and its running tasks go back to the queue. One that
+        connects from now on is told the same."""
+        self.stopping = True
         sessions = list(self._all)
         await asyncio.gather(
-            *(s.close("shutdown", "Code Factory is restarting; reconnecting.") for s in sessions),
+            *(s.close("shutdown", RESTARTING) for s in sessions),
             return_exceptions=True,
         )
 
@@ -118,7 +124,7 @@ class Gateway:
         self.deps = deps
         self.hub = MachineHub()
         self.gate = gate or HandshakeGate()
-        self._closing: set[asyncio.Task[None]] = set()
+        self._forwarded_noted = False
         self._model_app = model_app
         folder = deps.settings.machine_dist_dir
         self._dist = PackageIndex(folder) if folder is not None else None
@@ -153,11 +159,7 @@ class Gateway:
         """A machine was revoked (by any process): its connections end now, not at their next heartbeat."""
         for session in self.hub.sessions_of(machine_id):
             log.info("machine_revoked_now", machine_id=machine_id)
-            task = asyncio.get_running_loop().create_task(
-                session.close("revoked", "This machine was removed. Run codefactory login to add it again.")
-            )
-            self._closing.add(task)
-            task.add_done_callback(self._closing.discard)
+            session.begin_close("revoked", "This machine was removed. Run codefactory login to add it again.")
 
     # ------------------------------------------------------------------------------------------------ websocket
 
@@ -167,24 +169,24 @@ class Gateway:
             # A browser page: the command line never sends Origin. Refused before the upgrade (HTTP 403).
             await ws.close(code=1008)
             return
-        if not self.gate.admit(address):
+        self._note_forwarded(ws)
+        limit = asyncio.timeout(HANDSHAKE_TIMEOUT_S)
+        place = self.gate.admit(address, lambda: limit.reschedule(asyncio.get_running_loop().time()))
+        if place is None:
             await ws.close(code=1013)  # try again later; refused before the upgrade (HTTP 403)
             log.warning("machine_connect_refused", address=address, reason="too_many_pending")
             return
         try:
-            delay = self.gate.delay(address)
-            if delay:
-                await asyncio.sleep(delay)
-            async with asyncio.timeout(HANDSHAKE_TIMEOUT_S):
+            async with limit:
                 await ws.accept()
-                found = await self._authenticate(ws, address)
+                found = await self._authenticate(ws, place)
         except Exception as error:  # the database briefly unreachable, the socket gone: end this one cleanly
             log.warning("machine_handshake_failed", address=address, error=type(error).__name__)
             with contextlib.suppress(Exception):
                 await ws.close(code=1011)
             return
         finally:
-            self.gate.release(address)
+            self.gate.release(place)
         if found is None:
             return
         machine, auth = found
@@ -217,19 +219,33 @@ class Gateway:
                 )
             )
         except Exception:
+            session.closed.set()
             self.hub.detach(session)
             with contextlib.suppress(Exception):
                 await ws.close(code=1011)
             return
+        if self.hub.stopping:  # it came in while the others were told: they were all, and it is not one of them
+            session.begin_close("shutdown", RESTARTING)
         await session.serve()
 
-    async def _authenticate(self, ws: WebSocket, address: str) -> tuple[Machine, Auth] | None:
+    def _note_forwarded(self, ws: WebSocket) -> None:
+        if self._forwarded_noted or self.deps.settings.machine_trust_forwarded or "x-forwarded-for" not in ws.headers:
+            return
+        self._forwarded_noted = True
+        log.warning(
+            "machine_proxy_not_trusted",
+            hint="a proxy stands before this gateway: with CF_MACHINE_TRUST_FORWARDED=true the limits on connections "
+            "count each machine's own address, not the proxy's for all of them",
+        )
+
+    async def _authenticate(self, ws: WebSocket, place: Handshake) -> tuple[Machine, Auth] | None:
         nonce = secrets.token_urlsafe(32)
         await ws.send_text(Challenge(nonce=nonce, server_url=self.deps.public_url).model_dump_json())
         try:
             text = await asyncio.wait_for(ws.receive_text(), timeout=AUTH_TIMEOUT_S)
         except (TimeoutError, WebSocketDisconnect, RuntimeError, KeyError):
-            return await self._refuse(ws, address, "The machine did not authenticate.", reason="no_auth")
+            return await self._refuse(ws, place, "The machine did not authenticate.", reason="no_auth")
+        place.answered = True
         try:
             auth = Auth.model_validate_json(text)
         except ValidationError:
@@ -237,29 +253,32 @@ class Gateway:
         if auth is None or auth.protocol != PROTOCOL_VERSION:
             return await self._refuse(
                 ws,
-                address,
+                place,
                 f"This codefactory is too old or too new for the server. Install its version: {self._install_hint()}",
                 reason="protocol",
             )
         machine = await self.deps.store.get_machine(auth.machine_id)
         message = auth_message(server_url=self.deps.public_url, machine_id=auth.machine_id, nonce=nonce)
         if machine is None or not verify(machine.public_key, message, auth.signature):
-            return await self._refuse(ws, address, "This machine is not known: run codefactory login.", reason="key")
+            return await self._refuse(ws, place, "This machine is not known: run codefactory login.", reason="key")
         if machine.revoked:
             return await self._refuse(
-                ws, address, "This machine was removed: run codefactory login to add it again.", reason="revoked"
+                ws, place, "This machine was removed: run codefactory login to add it again.", reason="revoked"
             )
         if auth.role == "runner" and auth.mode is None:
-            return await self._refuse(ws, address, "A runner must say how it runs tasks.", reason="no_mode")
+            return await self._refuse(ws, place, "A runner must say how it runs tasks.", reason="no_mode")
         log.info("machine_authenticated", machine_id=machine.id, role=auth.role, version=auth.version)
         return machine, auth
 
     def _install_hint(self) -> str:
         return f"curl -fsSL {self.deps.public_url}/install.sh | sh"
 
-    async def _refuse(self, ws: WebSocket, address: str, message: str, *, reason: str) -> None:
+    async def _refuse(self, ws: WebSocket, place: Handshake, message: str, *, reason: str) -> None:
+        address = place.address
         self.gate.failed(address)
         log.warning("machine_auth_failed", reason=reason, address=address)
+        place.answered = False  # from here on it only waits: any other connection may have its place
+        await asyncio.sleep(self.gate.delay(address))
         with contextlib.suppress(Exception):
             await ws.send_text(Bye(code="auth_failed", message=message).model_dump_json())
             await ws.close(code=4401)

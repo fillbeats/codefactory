@@ -90,7 +90,9 @@ The machine gateway is the one part that machines connect to. It is part of both
 1. A DNS name with TLS in front of port 8782, for example `https://machines.codefactory.example`. WebSockets must pass,
    with read timeouts of at least a minute (the gateway pings every 20 s).
 2. `CF_MACHINE_PUBLIC_URL` = exactly that address. Machines sign it and refuse any other.
-3. `CF_MACHINE_TRUST_FORWARDED=true` only if the proxy replaces `X-Forwarded-For` (not: adds to it).
+3. `CF_MACHINE_TRUST_FORWARDED=true` when that proxy sets `X-Forwarded-For` or adds to it (the last entry counts), and
+   machines cannot reach port 8782 past it. Without it all machines share the proxy's address, and one stranger's failed
+   attempts slow all of them down; the gateway logs `machine_proxy_not_trusted` when it sees such a proxy.
 4. Push the machine image and name it in `CF_MACHINE_IMAGE`.
 5. Superfill: `CODE_FACTORY_URL` and `CODE_FACTORY_SECRET` as for the plugin. Login is at `<superfill>/cli/activate`.
    The command's default is `https://superfill.fillbeats.com`; another address goes in `codefactory login --server`.

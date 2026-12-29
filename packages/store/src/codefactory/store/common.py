@@ -20,6 +20,7 @@ MACHINE_REVOKED = ErrorInfo(
 )
 """The error a waiting task gets when its machine is revoked (D-44)."""
 
+TAKE_REMOVED = "This machine was removed."
 TAKE_NOT_QUEUED = "The task is not waiting to start any more."
 TAKE_STARTING = "The task is already being started elsewhere."
 TAKE_OTHER_MACHINE = "The task is meant for another of your machines."

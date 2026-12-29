@@ -32,6 +32,7 @@ from codefactory.store.common import (
     MACHINE_REVOKED,
     TAKE_NOT_QUEUED,
     TAKE_OTHER_MACHINE,
+    TAKE_REMOVED,
     TAKE_STARTING,
     repository_of,
     storable,
@@ -246,11 +247,14 @@ class MemoryTaskStore:
                 highest = max(max(event.seq for event in events), row.record.last_event_seq)
                 row.record = row.record.model_copy(update={"last_event_seq": highest})
 
-    async def list_events(self, task_id: str, *, after_seq: int = 0, limit: int = 500) -> list[TaskEvent]:
+    async def list_events(
+        self, task_id: str, *, after_seq: int = 0, limit: int = 500, with_data: bool = True
+    ) -> list[TaskEvent]:
         async with self._lock:
             stored = self._events.get(task_id, {})
             seqs = sorted(seq for seq in stored if seq > after_seq)[: max(limit, 0)]
-            return [stored[seq] for seq in seqs]
+            found = [stored[seq] for seq in seqs]
+            return found if with_data else [event.model_copy(update={"data": {}}) for event in found]
 
     # ------------------------------------------------------------------------------------------------ queue
 
@@ -379,6 +383,9 @@ class MemoryTaskStore:
             row = self._tasks.get(task_id)
             if row is None or row.record.owner != owner:
                 raise KeyError(task_id)
+            machine = self._machines.get(machine_id)
+            if machine is not None and machine.revoked:
+                raise ValueError(TAKE_REMOVED)
             if row.record.status is not TaskStatus.queued or row.record.cancel_requested:
                 raise ValueError(TAKE_NOT_QUEUED)
             if row.record.machine_id not in (None, machine_id):
@@ -453,19 +460,30 @@ class MemoryTaskStore:
             self._machines[machine_id] = machine
             for watcher in list(self._revocation_watchers):
                 watcher(machine_id)
-            for job in [j for j in self._jobs.values() if j.machine_id == machine_id and j.worker_id is None]:
-                del self._jobs[job.id]
-                row = self._tasks.get(job.task_id)
-                if row is not None and not row.record.status.is_terminal:
-                    row.record = row.record.model_copy(
-                        update={
-                            "status": TaskStatus.failed,
-                            "error": MACHINE_REVOKED,
-                            "updated_at": now,
-                            "finished_at": row.record.finished_at or now,
-                        }
-                    )
+            self._fail_waiting_on({machine_id})
             return machine
+
+    async def fail_jobs_of_removed_machines(self) -> list[str]:
+        async with self._lock:
+            return self._fail_waiting_on({m.id for m in self._machines.values() if m.revoked_at is not None})
+
+    def _fail_waiting_on(self, machine_ids: set[str]) -> list[str]:
+        now = self._clock.now()
+        failed: list[str] = []
+        for job in [j for j in self._jobs.values() if j.machine_id in machine_ids and j.worker_id is None]:
+            del self._jobs[job.id]
+            row = self._tasks.get(job.task_id)
+            if row is not None and not row.record.status.is_terminal:
+                failed.append(job.task_id)
+                row.record = row.record.model_copy(
+                    update={
+                        "status": TaskStatus.failed,
+                        "error": MACHINE_REVOKED,
+                        "updated_at": now,
+                        "finished_at": row.record.finished_at or now,
+                    }
+                )
+        return failed
 
     async def release_machine_jobs(self, machine_id: str) -> list[str]:
         async with self._lock:

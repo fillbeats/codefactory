@@ -159,8 +159,7 @@ async def _login(server: str, name: str | None, *, open_browser: bool) -> int:
     if home.logged_in():
         with contextlib.suppress(Exception):
             config, key = home.load()
-            async with _client(config, key) as connection:
-                await connection.call("revoke_self")
+            await _remove_from_account(config, key)
             say(f"The earlier login of this computer ({config.machine_name}) was removed.")
         home.forget()
     device = DeviceLogin(server)
@@ -201,6 +200,16 @@ def logout() -> None:
     _execute(_logout())
 
 
+async def _remove_from_account(config: MachineConfig, key: MachineKey) -> None:
+    """A machine that is removed is cut off at once, in the middle of this very call: being told so is the answer."""
+    async with _client(config, key) as connection:
+        try:
+            await connection.call("revoke_self")
+        except ConnectError as error:
+            if error.code != "revoked":
+                raise
+
+
 async def _logout() -> int:
     home = MachineHome.default()
     if not home.logged_in():
@@ -208,8 +217,7 @@ async def _logout() -> int:
         return 0
     try:
         config, key = home.load()
-        async with _client(config, key) as connection:
-            await connection.call("revoke_self")
+        await _remove_from_account(config, key)
         say(f'Removed "{config.machine_name}" from your account.')
     except (ConnectError, CallFailed, ConfigError) as error:
         warn(error.message)
@@ -566,9 +574,12 @@ async def _logs(task_id: str, follow: bool) -> int:
     async with _client(config, key) as connection:
         while True:
             data = await connection.call("task_get", {"task_id": task_id, "after_seq": after})
-            for event in cast(list[dict[str, Any]], data.get("events") or []):
+            events = cast(list[dict[str, Any]], data.get("events") or [])
+            for event in events:
                 after = max(after, int(event["seq"]))
                 say(f"{event['at'][11:19]}  {event['kind']:<14} {event['summary']}")
+            if events and (not follow or len(events) >= 100):
+                continue  # they come in parts: there may be more
             task = data["task"]
             done = task["status"] in {s.value for s in TaskStatus if s.is_terminal} | {"awaiting_approval"}
             if not follow or done:

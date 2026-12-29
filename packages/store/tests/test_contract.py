@@ -771,6 +771,45 @@ async def test_revoking_a_machine_fails_its_waiting_tasks_and_hides_it(store: Ta
     assert again is not None and again.revoked_at == revoked.revoked_at
 
 
+async def test_what_begins_to_wait_for_a_removed_machine_ends_too(store: TaskStore) -> None:
+    """Given back by a run that was going on when the machine was removed: nobody would ever start it again."""
+    machine = await store.create_machine(a_machine())
+    other = await store.create_machine(a_machine(key_byte=2))
+    running = await create(store, machine_spec(machine.id))
+    job = await store.claim_job(worker_id="m", lease_s=30, per_user_running=5, machine_id=machine.id)
+    assert job is not None
+    cloud, elsewhere = await create(store), await create(store, machine_spec(other.id))
+    await store.revoke_machine(machine.id, owner="user-a")
+    assert await store.fail_jobs_of_removed_machines() == []  # it is still being run: the gateway ends it
+    await store.release_job(job.id, worker_id="m")
+    assert await store.fail_jobs_of_removed_machines() == [running]
+    record = await store.get_task(running)
+    assert record is not None and record.status is TaskStatus.failed and record.finished_at is not None
+    assert record.error is not None and record.error.code == "machine_revoked"
+    assert await store.fail_jobs_of_removed_machines() == []
+    for task_id in (cloud, elsewhere):
+        untouched = await store.get_task(task_id)
+        assert untouched is not None and untouched.status is TaskStatus.queued
+
+
+async def test_a_removed_machine_takes_no_task(store: TaskStore) -> None:
+    machine = await store.create_machine(a_machine())
+    task_id = await create(store)
+    await store.revoke_machine(machine.id, owner="user-a")
+    with pytest.raises(ValueError, match="was removed"):
+        await store.take_task(task_id, owner="user-a", machine_id=machine.id)
+    claimed = await store.claim_job(worker_id="cloud", lease_s=30, per_user_running=5)
+    assert claimed is not None and claimed.task_id == task_id
+
+
+async def test_events_can_be_listed_without_their_details(store: TaskStore) -> None:
+    task_id = await create(store)
+    await store.append_events(task_id, [event(task_id, n, f"step {n}", output="x" * 100) for n in (1, 2)])
+    short = await store.list_events(task_id, with_data=False)
+    assert [(e.seq, e.summary, e.data) for e in short] == [(1, "step 1", {}), (2, "step 2", {})]
+    assert [e.data for e in await store.list_events(task_id)] == [{"output": "x" * 100}] * 2
+
+
 async def test_a_deliver_job_of_a_machine_task_goes_to_cloud_workers(store: TaskStore) -> None:
     machine = await store.create_machine(a_machine())
     task_id = await create(store, machine_spec(machine.id))

@@ -22,7 +22,7 @@ from pathlib import Path
 from codefactory.contracts import ErrorInfo, TaskEventKind, TaskStatus
 from codefactory.contracts.machines import MACHINE_OWNER_PREFIX
 from codefactory.core import Clock, SystemClock, get_logger
-from codefactory.store import MACHINE_MAX_ATTEMPTS, TaskStore
+from codefactory.store import MACHINE_MAX_ATTEMPTS, MACHINE_REVOKED, TaskStore
 from codefactory.worker.events import TaskEvents
 from codefactory.worker.ports import Deliverer, SandboxInfoLike, SandboxSweeper
 
@@ -91,6 +91,7 @@ class Reaper:
             self._live_apps,
             self._sandboxes_past_expiry,
             self._orphaned_jobs,
+            self._tasks_of_removed_machines,
             self._abandoned_sandboxes,
             self._stale_approvals,
             self._finished_bundles,
@@ -236,6 +237,14 @@ class Reaper:
                 await self._store.drop_job(job.id)
                 await events.status(TaskStatus.failed, error.message, code=error.code)
                 report.tasks_failed.append(job.task_id)
+
+    async def _tasks_of_removed_machines(self, report: SweepReport) -> None:
+        """A task that came back to the queue after its machine was removed waits for a computer that never comes."""
+        for task_id in await self._store.fail_jobs_of_removed_machines():
+            await TaskEvents(self._store, task_id, self._clock).status(
+                TaskStatus.failed, MACHINE_REVOKED.message, code=MACHINE_REVOKED.code
+            )
+            report.tasks_failed.append(task_id)
 
     async def _stale_approvals(self, report: SweepReport) -> None:
         older_than = self._clock.now() - self._approval_ttl

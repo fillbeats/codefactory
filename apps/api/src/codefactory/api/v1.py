@@ -28,6 +28,10 @@ from codefactory.store import TaskStore
 _log = get_logger("codefactory.api.v1")
 
 
+BATCH = 50
+"""Events a stream reads at once: each can be 32 KB, and every open stream holds a batch."""
+
+
 @dataclass(frozen=True, slots=True)
 class StreamSettings:
     poll_s: float = 1.0
@@ -126,7 +130,7 @@ def v1_router(*, store: TaskStore, secret: str, clock: Clock, stream: StreamSett
             nonlocal cursor
             started = idle_since = clock.monotonic()
             while True:
-                batch = await store.list_events(task_id, after_seq=cursor, limit=500)
+                batch = await store.list_events(task_id, after_seq=cursor, limit=BATCH)
                 for event in batch:
                     cursor = event.seq
                     yield _sse(data=json.dumps(event.model_dump(mode="json")), event_id=event.seq)
@@ -136,9 +140,10 @@ def v1_router(*, store: TaskStore, secret: str, clock: Clock, stream: StreamSett
                 record = await store.get_task(task_id)
                 if record is None or record.status.is_terminal:
                     # Events are written before the final status: one more read catches the last of them.
-                    for event in await store.list_events(task_id, after_seq=cursor, limit=500):
-                        cursor = event.seq
-                        yield _sse(data=json.dumps(event.model_dump(mode="json")), event_id=event.seq)
+                    while batch := await store.list_events(task_id, after_seq=cursor, limit=BATCH):
+                        for event in batch:
+                            cursor = event.seq
+                            yield _sse(data=json.dumps(event.model_dump(mode="json")), event_id=event.seq)
                     final = record.status.value if record else "unknown"
                     yield _sse(event="end", data=json.dumps({"status": final, "last_event_seq": cursor}))
                     return

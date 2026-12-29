@@ -159,8 +159,11 @@ class TaskStore(Protocol):
         """Store events; a ``(task_id, seq)`` already stored is ignored."""
         ...
 
-    async def list_events(self, task_id: str, *, after_seq: int = 0, limit: int = 500) -> list[TaskEvent]:
-        """Events with ``seq > after_seq``, in order."""
+    async def list_events(
+        self, task_id: str, *, after_seq: int = 0, limit: int = 500, with_data: bool = True
+    ) -> list[TaskEvent]:
+        """Events with ``seq > after_seq``, in order. ``with_data`` False leaves their details out, which can be 32 KB
+        each: for whoever shows one line for each."""
         ...
 
     # ------------------------------------------------------------------------------------------------ queue
@@ -266,6 +269,11 @@ class TaskStore(Protocol):
     async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
         """Revoke the owner's machine (None when it is not theirs). Its tasks no worker holds yet fail at once (their
         jobs are dropped); the gateway ends the ones it is running. Revoking twice changes nothing."""
+        ...
+
+    async def fail_jobs_of_removed_machines(self) -> list[str]:
+        """What ``revoke_machine`` does to waiting tasks, for those that began to wait after it: given back by a run
+        that was going on, or created or taken in the same moment. Nobody else would ever start them. Returns them."""
         ...
 
     async def release_machine_jobs(self, machine_id: str) -> list[str]:

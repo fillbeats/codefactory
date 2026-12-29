@@ -274,7 +274,12 @@ class GatewayConnection:
         self.closed.set()
         for future in self._pending.values():
             if not future.done():
-                future.set_exception(ConnectError("The connection to Code Factory closed."))
+                bye = self.bye  # why, when the gateway said so
+                future.set_exception(
+                    ConnectError(bye.message, code=bye.code)
+                    if bye is not None
+                    else ConnectError("The connection to Code Factory closed.")
+                )
         self._pending.clear()
 
     async def _read(self) -> None:

@@ -84,6 +84,17 @@ async def test_artifact_paths_stay_inside_the_task_directory(tmp_path: Path) -> 
         store.location("../x")
 
 
+async def test_a_part_of_an_artifact_is_read_on_its_own(tmp_path: Path) -> None:
+    store = LocalArtifactStore(tmp_path)
+    await store.write_bytes("t", "diff.patch", b"0123456789")
+    assert await store.read_part("t", "diff.patch", offset=0, size=4) == (b"0123", 10)
+    assert await store.read_part("t", "diff.patch", offset=8, size=4) == (b"89", 10)
+    assert await store.read_part("t", "diff.patch", offset=99, size=4) == (b"", 10)
+    assert await store.exists("t", "diff.patch")
+    for name in ("missing", "", "../other/diff.patch", "a\0b", "x" * 5000):
+        assert not await store.exists("t", name)
+
+
 async def test_artifacts_are_redacted(tmp_path: Path) -> None:
     store = LocalArtifactStore(tmp_path)
     token = "ghp_" + "c" * 36

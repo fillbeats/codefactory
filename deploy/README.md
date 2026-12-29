@@ -203,7 +203,8 @@ Users' own computers connect to it, so it is the one part that faces the interne
   artifacts volume with the workers (a machine's bundle lands there and a worker pushes it after approval).
 - Publish it only over TLS (`k8s/optional/machine-gateway-ingress.yaml`; WebSockets with long read timeouts) and set
   `CF_MACHINE_PUBLIC_URL` to exactly that `https://` address: machines sign every connection to it and refuse others.
-  Set `CF_MACHINE_TRUST_FORWARDED=true` only behind a proxy that replaces `X-Forwarded-For`.
+  Set `CF_MACHINE_TRUST_FORWARDED=true` behind a proxy that sets `X-Forwarded-For` or adds to it (the last entry counts),
+  with Compose too: otherwise all machines share the proxy's address and its limits.
 - With Compose it is off until it has that address: set it in `deploy/.env` and start with `--profile machines`.
 - It needs what a worker needs for a task (database, `CF_SUPERFILL_URL` + `CF_INTERNAL_SERVICE_TOKEN` for GitHub
   tokens, the profiles' model settings for its model proxy), but no Docker or Kubernetes access, and not

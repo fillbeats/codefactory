@@ -71,6 +71,24 @@ class LocalArtifactStore:
     async def read_bytes(self, task_id: str, name: str) -> bytes:
         return await asyncio.to_thread(self._path(task_id, name).read_bytes)
 
+    async def read_part(self, task_id: str, name: str, *, offset: int, size: int) -> tuple[bytes, int]:
+        """``size`` bytes from ``offset`` on, and how large the whole is. Only that part is read."""
+        path = self._path(task_id, name)
+
+        def read() -> tuple[bytes, int]:
+            with path.open("rb") as f:
+                f.seek(offset)
+                return f.read(size), os.fstat(f.fileno()).st_size
+
+        return await asyncio.to_thread(read)
+
+    async def exists(self, task_id: str, name: str) -> bool:
+        """Whether there is such an artifact. A name that is none is not there."""
+        try:
+            return await asyncio.to_thread(self._path(task_id, name).is_file)
+        except (OSError, ValueError):
+            return False
+
     async def delete(self, task_id: str, name: str) -> None:
         await asyncio.to_thread(self._path(task_id, name).unlink, missing_ok=True)
 
