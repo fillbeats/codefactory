@@ -3,14 +3,16 @@ user's files through a task."""
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
 
 from codefactory.contracts import AgentProfile, GitHubRepoSource, LocalRepoSource, ModelRef, TaskSpec
-from codefactory.contracts.machines import ArtifactPut, CancelJob, Events, RunJob, Welcome
+from codefactory.contracts.machines import ArtifactPut, CancelJob, Events, Finished, RunJob, Welcome
+from codefactory.core import ConfigError, Settings
 from codefactory.machine.executor import MachineExecutor, refuse, remove_run_folder
 from codefactory.machine.runtime import build_runtime, sweep_leftovers
 from codefactory.runner.safety import sandbox_network_policy
@@ -137,7 +139,6 @@ def test_tasks_never_run_as_root(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_the_machine_never_runs_more_than_its_slots_whatever_the_server_sends(tmp_path: Path) -> None:
     import asyncio
 
-    from codefactory.contracts.machines import Finished
     from codefactory.core import Settings
     from codefactory.machine.executor import MachineExecutor
 
@@ -180,6 +181,60 @@ async def test_the_machine_never_runs_more_than_its_slots_whatever_the_server_se
     for running in list(executor._running.values()):  # pyright: ignore[reportPrivateUsage]
         running.task.cancel()
     await asyncio.sleep(0)
+
+
+@pytest.mark.parametrize("other_runs", [False, True])
+async def test_a_task_that_comes_while_docker_is_away_goes_back_to_the_queue(tmp_path: Path, other_runs: bool) -> None:
+    """Docker was closed while the command was connected: each task that came failed at once."""
+    sent: list[Finished] = []
+    docker = [True]
+
+    class Connection:
+        closed = asyncio.Event()
+
+        async def send(self, message: Finished) -> None:
+            assert not self.closed.is_set()
+            sent.append(message)
+
+        async def wait_closed(self) -> None:
+            await self.closed.wait()
+
+        async def close(self) -> None:
+            self.closed.set()
+
+    class Hanging:
+        async def run(self, *_a: Any, cancel: asyncio.Event, **_k: Any) -> Any:
+            await cancel.wait()
+            raise RuntimeError("stopped")
+
+    async def able() -> None:
+        if not docker[0]:
+            raise ConfigError("docker_unavailable", "Docker is not reachable.")
+
+    executor = MachineExecutor(
+        settings=Settings(_env_file=None),  # pyright: ignore[reportCallIssue]
+        sandboxes=cast(Any, None),
+        engine=cast(Any, None),
+        mode="docker",
+        runs_dir=tmp_path,
+        machine_id="m",
+        slots=2,
+        able=able,
+    )
+    connection = Connection()
+    executor.bind(cast(Any, connection))
+    executor._runner = lambda _c, _j: Hanging()  # type: ignore[method-assign]  # pyright: ignore[reportAttributeAccessIssue]
+    if other_runs:
+        await executor.on_run(RunJob(task_id=TASK, run_id=RUN, first_seq=1, spec=spec(), profile=PROFILE))
+        await asyncio.sleep(0.01)
+    docker[0] = False
+    other = "01a2be15-0000-72f1-9734-b0f3bbe01729"
+    await executor.on_run(RunJob(task_id=other, run_id=RUN, first_seq=1, spec=spec(id=other), profile=PROFILE))
+    await asyncio.sleep(0.05)
+    assert [(m.task_id, m.result.error.code if m.result.error else None) for m in sent] == [(other, "machine_busy")]
+    assert connection.closed.is_set() is not other_runs, "a task that runs is not ended for it"
+    await executor.stop_all()
+    assert executor.busy == 0
 
 
 async def test_a_task_sent_before_the_executor_exists_waits_for_it() -> None:

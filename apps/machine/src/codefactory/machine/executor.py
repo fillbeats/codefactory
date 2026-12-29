@@ -13,14 +13,14 @@ import asyncio
 import contextlib
 import re
 import shutil
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from codefactory.agent import AgentEngine
 from codefactory.contracts import PREVIEWS_ARTIFACT_DIR, ErrorInfo, LiveApp, RunMetrics, RunResult, TaskStatus
 from codefactory.contracts.machines import TASK_ID_PATTERN, CancelJob, Finished, MachineMode, RunJob, sandbox_owner
-from codefactory.core import Settings, get_logger, log_context
+from codefactory.core import ConfigError, Settings, get_logger, log_context
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.remote import (
@@ -55,6 +55,7 @@ class _Running:
     run_id: str
     cancel: asyncio.Event
     task: asyncio.Task[None]
+    began: bool = False
 
 
 class MachineExecutor:
@@ -77,12 +78,14 @@ class MachineExecutor:
         apps: LocalApps | None = None,
         pass_env: Mapping[str, str] | None = None,
         repo_sources: Callable[[GatewayConnection, str], RepoSourceFactory] | None = None,
+        able: Callable[[], Awaitable[object]] | None = None,
     ) -> None:
         """``git_url``: the server's Git host (its welcome message). Only cloned from, never an exception in the
         firewall: a server must not open this computer's own network by naming an address in it.
         ``apps`` keeps the web apps that tasks leave running and removes sandboxes they leave behind (Docker mode
         only); None: apps end with their task.
         ``pass_env``: variables of the user's shell that they want tasks to have (``passed_env``).
+        ``able`` raises a ``ConfigError`` when this computer cannot run a task now (Docker went away).
         ``repo_sources`` (tests): where a task's repository comes from, instead of a GitHub clone with a token
         from the gateway."""
         self._settings = settings
@@ -96,6 +99,7 @@ class MachineExecutor:
         self._console = console
         self._keep_runs = keep_runs
         self._repo_sources = repo_sources
+        self._able = able
         self._share_cli_logins = share_cli_logins
         self._pass_env = dict(pass_env or {})
         self._slots = max(1, slots)
@@ -126,14 +130,10 @@ class MachineExecutor:
             # Every slot taken (or an earlier run of this very task still stopping). Whatever the gateway says, this
             # computer never runs more at once. Nothing of the task ran: the gateway offers it again later.
             log.warning("task_refused_busy", task_id=job.task_id, slots=self._slots)
-            busy = ErrorInfo(code="machine_busy", message="The machine is still busy with other work.")
-            result = failed_result(job.task_id, busy, self._artifacts.location(job.task_id))
-            if self._connection is not None:
-                with contextlib.suppress(ConnectError):
-                    await self._connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
+            await self._give_back(job)
             return
         cancel = asyncio.Event()
-        task = asyncio.create_task(self._run(job, cancel), name=f"codefactory-task-{job.task_id}")
+        task = asyncio.create_task(self._run_or_give_back(job, cancel), name=f"codefactory-task-{job.task_id}")
         self._running[job.task_id] = _Running(run_id=job.run_id, cancel=cancel, task=task)
         task.add_done_callback(lambda _t: self._running.pop(job.task_id, None))
 
@@ -158,6 +158,30 @@ class MachineExecutor:
             for task in stuck:
                 task.cancel()
             await asyncio.wait(stuck, timeout=30)
+
+    async def _give_back(self, job: RunJob) -> None:
+        """Before anything of the task ran: that does not count as one of its attempts."""
+        busy = ErrorInfo(code="machine_busy", message="The machine is still busy with other work.")
+        result = failed_result(job.task_id, busy, self._artifacts.location(job.task_id))
+        if self._connection is not None:
+            with contextlib.suppress(ConnectError):
+                await self._connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
+
+    async def _run_or_give_back(self, job: RunJob, cancel: asyncio.Event) -> None:
+        """Without Docker each task that comes would fail at once, for as long as it is away. The task goes back
+        instead, and the connection ends: ``codefactory up`` connects again when Docker is there."""
+        try:
+            if self._able is not None:
+                await self._able()
+        except ConfigError as error:
+            log.warning("task_given_back", task_id=job.task_id, reason=error.message)
+            await self._give_back(job)
+            if self._connection is not None and not any(run.began for run in self._running.values()):
+                await self._connection.close()
+            return
+        if (running := self._running.get(job.task_id)) is not None:
+            running.began = True
+        await self._run(job, cancel)
 
     async def _run(self, job: RunJob, cancel: asyncio.Event) -> None:
         """Run the task and always report: a result Code Factory can store, whatever went wrong here (a crash, an

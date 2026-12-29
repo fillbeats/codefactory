@@ -22,6 +22,7 @@ import time
 import webbrowser
 from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from typing import Annotated, Any, cast
 
@@ -29,7 +30,7 @@ import typer
 
 from codefactory.contracts import TaskStatus
 from codefactory.contracts.machines import MAX_SLOTS, MachineMode, Welcome, clean_label, sandbox_owner
-from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_logging, printable
+from codefactory.core import CodeFactoryError, ConfigError, SandboxError, Settings, configure_logging, printable
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import DEFAULT_SERVER, SERVER_ENV, MachineConfig, MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
@@ -503,27 +504,31 @@ async def _take_tasks(
     _on_signals(stop)
     slot = ExecutorSlot()
     delay = 1.0
-    swept = False
+    swept = worked = False
     turned_away = 0
     with contextlib.suppress(ConnectError):  # not reachable now: tried again below, with this
         await _get_image(config, key, mode, gateway=gateway, stop=stop)
     while not stop.is_set():
         executor: MachineExecutor | None = None
         slot.clear()
+        connection = GatewayConnection(
+            config,
+            key,
+            role="runner",
+            version=cli_version(),
+            platform=machine_platform(in_container=in_isolated_container()),
+            mode=mode,
+            slots=slots,
+            connect_url=gateway,
+            on_run=slot.on_run,
+            on_cancel=slot.on_cancel,
+            on_unreadable=slot.on_unreadable,
+        )
         try:
-            connection = GatewayConnection(
-                config,
-                key,
-                role="runner",
-                version=cli_version(),
-                platform=machine_platform(in_container=in_isolated_container()),
-                mode=mode,
-                slots=slots,
-                connect_url=gateway,
-                on_run=slot.on_run,
-                on_cancel=slot.on_cancel,
-                on_unreadable=slot.on_unreadable,
-            )
+            if worked:
+                await pick_mode(
+                    mode
+                )  # Docker is there: else a task could be sent here in the moment before it is missed
             welcome = await _open(connection, stop)
             if welcome is None:
                 break
@@ -558,11 +563,13 @@ async def _take_tasks(
                 slots=slots,
                 apps=apps,
                 pass_env=passed,
+                able=partial(pick_mode, mode),
             )
             executor.bind(connection)
             slot.set(executor)
             say(f"Connected to Code Factory. Waiting for tasks ({_now()}).")
             delay = 1.0
+            worked = True
             turned_away = TURNED_AWAY_MAX
             await _first(connection.closed, stop)
             if stop.is_set():
@@ -584,6 +591,13 @@ async def _take_tasks(
                 raise
             else:
                 warn(error.message)
+            warn(f"Trying again in {delay:.0f}s.")
+        except (SandboxError, ConfigError, OSError) as error:
+            # Docker restarts for an update, or wakes up later than this command; a new image cannot be downloaded now.
+            await connection.close()  # no task is sent here meanwhile
+            if not worked:
+                raise
+            warn(error.message if isinstance(error, CodeFactoryError) else f"{type(error).__name__}: {error}"[:300])
             warn(f"Trying again in {delay:.0f}s.")
         if executor is not None:
             await executor.stop_all()

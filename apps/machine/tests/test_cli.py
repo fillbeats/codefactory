@@ -15,7 +15,8 @@ import typer
 from typer.testing import CliRunner, Result
 from websockets.asyncio.server import ServerConnection, serve
 
-from codefactory.contracts.machines import Bye, Challenge, Welcome
+from codefactory.contracts.machines import Bye, Challenge, MachineMode, Welcome
+from codefactory.core import ConfigError, SandboxError
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine import cli
 from codefactory.machine.config import MachineConfig, MachineHome
@@ -244,7 +245,7 @@ class Turns:
             await ws.send(Bye(code=cast(Any, answer), message=f"said {answer}").model_dump_json())
 
 
-async def take_tasks(home: MachineHome, turns: Turns) -> ConnectError:
+async def take_tasks(home: MachineHome, turns: Turns, mode: MachineMode = "host") -> ConnectError:
     async with serve(turns.handle, "127.0.0.1", 0) as listening:
         turns.url = f"http://127.0.0.1:{next(iter(listening.sockets)).getsockname()[1]}"
         config = saved(home, turns.url)
@@ -252,7 +253,7 @@ async def take_tasks(home: MachineHome, turns: Turns) -> ConnectError:
         with pytest.raises(ConnectError) as ended:
             await asyncio.wait_for(
                 cli._take_tasks(  # pyright: ignore[reportPrivateUsage]
-                    home, config, key, "host", slots=1, gateway=None, share=False, private=False, passed={}, apps=None
+                    home, config, key, mode, slots=1, gateway=None, share=False, private=False, passed={}, apps=None
                 ),
                 20,
             )
@@ -273,6 +274,40 @@ async def test_a_command_that_was_connected_waits_until_its_broken_connection_is
     assert (await take_tasks(home, turns)).code == "revoked" and turns.answers == []
     output = capsys.readouterr()
     assert output.err.count("has not noticed yet") == 2 and output.out.count("Connected to Code Factory") == 2
+
+
+async def test_docker_that_restarts_does_not_end_the_command(
+    home: MachineHome, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Docker Desktop updates itself, or wakes up later than this command: the command ended, and nobody was there to
+    start it again."""
+    told: list[str] = []
+
+    def soon(*_: float) -> float:
+        return 0.01
+
+    async def docker(_mode: str) -> str:
+        told.append("asked")
+        if len(told) in (1, 2):
+            raise ConfigError("docker_unavailable", "Docker is not reachable.")
+        return "docker"
+
+    async def image(_name: str) -> bool:
+        if len(told) == 3:
+            raise SandboxError("docker_unavailable", "Docker went away again.")
+        return True
+
+    async def nothing(*_: object, **__: object) -> None: ...
+
+    monkeypatch.setattr("codefactory.machine.cli.random.uniform", soon)
+    monkeypatch.setattr(cli, "pick_mode", docker)
+    monkeypatch.setattr(cli, "has_image", image)
+    monkeypatch.setattr(cli, "_get_image", nothing)
+    turns = Turns("in", "in", "in", "revoked")
+    assert (await take_tasks(home, turns, "docker")).code == "revoked" and turns.answers == []
+    output = capsys.readouterr()
+    assert output.err.count("Docker is not reachable.") == 2 and output.err.count("Docker went away again.") == 1
+    assert output.out.count("Connected to Code Factory") == 2, "not while Docker was away: a task would be lost"
 
 
 async def test_a_second_command_of_a_machine_ends_at_once(home: MachineHome) -> None:
