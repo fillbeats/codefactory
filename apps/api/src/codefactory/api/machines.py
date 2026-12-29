@@ -8,6 +8,7 @@ every connect to the gateway.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -31,6 +32,10 @@ MACHINES_OFF = ToolFailure(
     code="machines_not_enabled", message="Running tasks on your own computers is not enabled on this server."
 )
 
+APPS_SINCE = (0, 2)
+"""The first codefactory version that keeps web apps running (D-59)."""
+_VERSION = re.compile(r"([0-9]{1,6})\.([0-9]{1,6})")
+
 
 def enabled(settings: Settings | None) -> bool:
     return settings is not None and bool(settings.machine_public_url)
@@ -43,6 +48,26 @@ def gateway_url(settings: Settings) -> str:
 def is_online(machine: Machine, *, settings: Settings, now: datetime) -> bool:
     window = timedelta(seconds=settings.machine_heartbeat_s * ONLINE_BEATS)
     return machine.revoked_at is None and machine.last_seen_at is not None and now - machine.last_seen_at <= window
+
+
+def no_apps(machine: Machine, *, settings: Settings | None) -> ToolFailure | None:
+    """Why an app cannot be started on this machine; None when it can, as far as is known (it may never have been
+    connected). An older command would run the task and leave nothing to open."""
+    if machine.mode == "host":
+        return ToolFailure(
+            code="machine_without_docker",
+            message=f'"{machine.name}" runs tasks without Docker, so an app would stop with its task. Start it with '
+            "codefactory up --mode docker, or run the app in the cloud.",
+        )
+    version = _VERSION.match(machine.version or "")
+    if version is not None and (int(version[1]), int(version[2])) < APPS_SINCE:
+        update = f": curl -fsSL {gateway_url(settings)}/install.sh | sh" if settings is not None else ""
+        return ToolFailure(
+            code="machine_outdated",
+            message=f'The codefactory command on "{machine.name}" is too old to keep an app running. Install it again '
+            f"there{update}, then start codefactory up. Or run the app in the cloud.",
+        )
+    return None
 
 
 def machine_view(machine: Machine, *, settings: Settings, now: datetime) -> dict[str, Any]:

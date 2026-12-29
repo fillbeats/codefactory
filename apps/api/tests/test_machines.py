@@ -174,7 +174,7 @@ async def with_app(
     app = LocalApp(port=5173, title="Portfolio", url=APP, ends_at=clock.now() + timedelta(hours=3))
     done = result(task_id).model_copy(update={"summary": "Open /login.", "local_app": app})
     await store.update_task(task_id, status=TaskStatus.succeeded, result=done)
-    await store.touch_machine(machine["id"], platform="darwin-arm64", mode="docker", version="0.1.0", slots=1)
+    await store.touch_machine(machine["id"], platform="darwin-arm64", mode="docker", version="0.2.0", slots=1)
     return task_id
 
 
@@ -208,23 +208,41 @@ async def test_an_app_past_its_time_or_of_a_removed_computer_is_not_shown(
     task_id = await with_app(superfill, store, clock, machine, tool="create_task")
     assert "live" in (await superfill.ok("get_task", {"task_id": task_id}))["card"]
     clock.advance(3 * 3600)
-    await store.touch_machine(machine["id"], platform="darwin-arm64", mode="docker", version="0.1.0", slots=1)
+    await store.touch_machine(machine["id"], platform="darwin-arm64", mode="docker", version="0.2.0", slots=1)
     assert "live" not in (await superfill.ok("get_task", {"task_id": task_id}))["card"]
     task_id = await with_app(superfill, store, clock, machine)
     await superfill.ok("revoke_machine", {"machine_id": machine["id"]})
     assert "live" not in (await superfill.ok("get_task", {"task_id": task_id}))["card"]
 
 
+async def test_run_app_needs_a_command_that_keeps_apps(superfill: Superfill, store: MemoryTaskStore) -> None:
+    """An older one ran the task and said "your app is running", with nothing to open."""
+    machine = await register(superfill)
+    here: dict[str, Any] = {"platform": "linux", "mode": "docker", "slots": 1}
+    await store.touch_machine(machine["id"], version="0.1.0", **here)
+    refused = await superfill.fail("run_app", {"repository": "acme/web", "machine": "laptop"})
+    assert refused["code"] == "machine_outdated" and f"{GATEWAY}/install.sh" in refused["message"]
+    await superfill.ok("save_settings", {"values": {"run_on": machine["id"]}})  # only the default: the cloud then
+    got = await superfill.ok("run_app", {"repository": "acme/web"})
+    record = await store.get_task(got["data"]["task_id"])
+    assert record is not None and record.spec.runs_on is None
+    for branch, version in enumerate(("0.2.0", "0.10.1", "1.0", "0+unknown", None)):
+        await store.touch_machine(machine["id"], version=version, **here)
+        got = await superfill.ok("run_app", {"repository": "acme/web", "branch": f"b{branch}"})
+        record = await store.get_task(got["data"]["task_id"])
+        assert record is not None and record.spec.runs_on == machine["id"], version
+
+
 async def test_run_app_needs_docker_on_the_machine(superfill: Superfill, store: MemoryTaskStore) -> None:
     machine = await register(superfill)
-    await store.touch_machine(machine["id"], platform="linux", mode="host", version="0.1.0", slots=1)
+    await store.touch_machine(machine["id"], platform="linux", mode="host", version="0.2.0", slots=1)
     refused = await superfill.fail("run_app", {"repository": "acme/web", "machine": "laptop"})
     assert refused["code"] == "machine_without_docker" and "--mode docker" in refused["message"]
     await superfill.ok("save_settings", {"values": {"run_on": machine["id"]}})  # only the default: the cloud then
     got = await superfill.ok("run_app", {"repository": "acme/web"})
     record = await store.get_task(got["data"]["task_id"])
     assert record is not None and record.spec.runs_on is None
-    await store.touch_machine(machine["id"], platform="linux", mode="docker", version="0.1.0", slots=1)
+    await store.touch_machine(machine["id"], platform="linux", mode="docker", version="0.2.0", slots=1)
     got = await superfill.ok("run_app", {"repository": "acme/web", "branch": "x"})
     record = await store.get_task(got["data"]["task_id"])
     assert record is not None and record.spec.runs_on == machine["id"]

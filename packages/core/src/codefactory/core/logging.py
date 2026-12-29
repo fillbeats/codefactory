@@ -9,13 +9,14 @@ What libraries say through Python's own ``logging`` (uvicorn, asyncio, SQLAlchem
 those lines carry tracebacks and answers of other servers, which nobody checked for secrets.
 """
 
+import contextlib
 import logging
 import re
 import sys
 import time
 from collections.abc import Generator, Mapping, MutableMapping
 from contextlib import contextmanager
-from typing import Any, cast
+from typing import Any, TextIO, cast
 
 import structlog
 from pydantic import BaseModel, SecretBytes, SecretStr
@@ -179,6 +180,24 @@ def _redact_processor(_logger: WrappedLogger, _method: str, event_dict: EventDic
     return cast(MutableMapping[str, Any], redact_record(event_dict))
 
 
+class _Stderr:
+    """Where log lines go, as long as somebody is there to read them. A terminal that was closed, a pipe without a
+    reader or a full disk makes each write fail, and a line is often written in the middle of an error's clean-up:
+    raised there, it would leave the task's sandbox running. So the line is lost, and nothing else."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        with contextlib.suppress(OSError, ValueError):  # ValueError: the stream was closed in this process
+            self._stream.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            self._stream.flush()
+
+
 def configure_logging(settings: Settings) -> None:
     """Configure structlog for this process. Safe to call again (tests, CLI re-entry)."""
     processors: list[Processor] = [
@@ -195,7 +214,7 @@ def configure_logging(settings: Settings) -> None:
     structlog.configure(
         processors=processors,
         wrapper_class=structlog.make_filtering_bound_logger(_LEVELS[settings.log_level]),
-        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
+        logger_factory=structlog.PrintLoggerFactory(file=cast(TextIO, _Stderr(sys.stderr))),
         cache_logger_on_first_use=False,
     )
     root = logging.getLogger()
@@ -256,7 +275,7 @@ class LibraryLogs(logging.StreamHandler[Any]):
             )
         except Exception as error:
             # logging's own way would print the message and its values as they are.
-            sys.stderr.write(f"a log line of {record.name} could not be written: {type(error).__name__}\n")
+            _Stderr(sys.stderr).write(f"a log line of {record.name} could not be written: {type(error).__name__}\n")
 
 
 def _level(number: int) -> int:

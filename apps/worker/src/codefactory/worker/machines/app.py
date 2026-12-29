@@ -205,9 +205,7 @@ class Gateway:
             )
             return
         try:
-            await self.deps.store.touch_machine(
-                machine.id, platform=auth.platform, mode=auth.mode, version=auth.version, slots=auth.slots
-            )
+            await session.record_here()
             await session.send(
                 Welcome(
                     machine_id=machine.id,

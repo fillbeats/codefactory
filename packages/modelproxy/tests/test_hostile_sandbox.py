@@ -308,6 +308,21 @@ async def test_a_provider_that_repeats_its_key_does_not_give_it_to_the_sandbox()
             assert "[REDACTED]" in response.text
 
 
+async def test_a_short_key_is_taken_out_of_an_error_and_the_error_stays_readable() -> None:
+    said = "x: Incorrect API key provided: x. This model's maximum context is 8 tokens; x-api-key: x"
+
+    async def wrong(_: dict[str, Any]) -> Response:
+        return JSONResponse({"error": said}, status_code=401)
+
+    async with rig(wrong, key="x") as (client, _, _got):
+        told = (await client.post("/v1/chat/completions", json=ASK)).json()["error"]
+        assert "provided: [REDACTED]. This model's maximum context" in told and told.endswith("key: [REDACTED]")
+        listing = (await client.get("/v1/models")).json()["error"]  # the headers it was sent
+        assert listing["authorization"] == "Bearer [REDACTED]"
+    async with rig(wrong, key="dev-key-7") as (client, _, _got):
+        assert (await client.post("/v1/chat/completions", json=ASK)).json()["error"] == said
+
+
 @pytest.mark.parametrize("key", ["x", "none", "EMPTY"])
 async def test_what_the_model_writes_is_not_changed_by_a_key_that_is_none(key: str) -> None:
     """A model server on one's own computer takes any key. "x" was taken out of every answer: index.html was written

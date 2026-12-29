@@ -75,6 +75,10 @@ MIB = 1024 * 1024
 # What a sandbox prints is kept by Docker on the host's disk, without a limit unless one is set. Its processes run as
 # the agent-server's user and can write there (/proc/1/fd/1), so the last 20 MB are kept, whatever the daemon's default.
 CACHE_MEASURE_S = 60
+CACHE_SLOW_MAX = 3
+CACHE_FULL = 2**62
+"""What a cache counts as when it took longer than ``CACHE_MEASURE_S`` that many times in a row: a sandbox could switch
+its disk limit off with millions of tiny files."""
 CACHE_MAX_AGE = timedelta(days=30)
 """A package cache is made anew after this long: caches of repositories nobody works on any more do not pile up, and
 nothing a task left in one stays for good."""
@@ -249,6 +253,10 @@ def _container_name(task_id: str) -> str:
     return f"cf-{safe}-{uuid.uuid4().hex[:6]}"
 
 
+class _TooSlow(Exception):
+    """Something did not end in the time it had."""
+
+
 class DockerSandboxProvider:
     """``SandboxProvider`` on the local Docker daemon. Also answers ``cf doctor``'s Docker questions."""
 
@@ -278,6 +286,7 @@ class DockerSandboxProvider:
         self._sleep = sleep
         self._client: docker.DockerClient | None = None
         self._client_lock = threading.Lock()
+        self._slow_caches: dict[str, int] = {}  # by volume: how often in a row it could not be measured in time
 
     # ------------------------------------------------------------------------------------------------ plumbing
 
@@ -625,7 +634,7 @@ class DockerSandboxProvider:
             ]
             if not with_cache or not volumes:
                 return DiskUse(written)
-            return DiskUse(written, self._cache_size(client, volumes[0], str(found[0].get("Image") or "")))
+            return DiskUse(written, self._cache_use(client, volumes[0], str(found[0].get("Image") or "")))
 
         return await self._run(read, code="sandbox_disk_unknown", doing="measure the sandbox's disk use")
 
@@ -647,6 +656,20 @@ class DockerSandboxProvider:
             return "memory" if state.get("OOMKilled") else "other"
 
         return await self._run(read, code="sandbox_inspect_failed", doing="look at the sandbox")
+
+    def _cache_use(self, client: docker.DockerClient, volume: str, image: str) -> int | None:
+        """Bytes in a package cache; None when they cannot be told now: what the sandbox wrote itself counts anyway."""
+        try:
+            size = self._cache_size(client, volume, image)
+        except _TooSlow:
+            slow = self._slow_caches[volume] = self._slow_caches.get(volume, 0) + 1
+            log.warning("package_cache_slow", volume=volume, times=slow)
+            return CACHE_FULL if slow >= CACHE_SLOW_MAX else None
+        except (SandboxError, docker.errors.DockerException, OSError) as error:
+            log.warning("package_cache_not_measured", volume=volume, error=type(error).__name__)
+            return None
+        self._slow_caches.pop(volume, None)
+        return size
 
     @staticmethod
     def _cache_size(client: docker.DockerClient, volume: str, image: str) -> int:
@@ -673,7 +696,13 @@ class DockerSandboxProvider:
                 detach=True,
             )
             # Files that go away while it measures make du's exit code 1; the total is still printed, last.
-            helper.wait(timeout=CACHE_MEASURE_S)
+            began = time.monotonic()
+            try:
+                helper.wait(timeout=CACHE_MEASURE_S)
+            except OSError as error:  # what ``requests`` raises, for a lost connection to Docker too
+                if time.monotonic() - began < CACHE_MEASURE_S * 0.9:
+                    raise
+                raise _TooSlow from error
             return int(helper.logs(stdout=True, stderr=False, tail=1).split()[0])
         except (IndexError, ValueError) as error:
             raise SandboxError("sandbox_disk_unknown", "The package cache could not be measured.") from error

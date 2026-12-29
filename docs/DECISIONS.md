@@ -1309,12 +1309,32 @@ thrown away with its sandbox. Somebody who runs Code Factory on their own comput
   name, such a machine is refused with a reason (`machine_without_docker`); as the user's default, the app runs in the cloud.
 - A user who turned live apps off gets none on their machines either.
 
+- The machine tells the server which apps run: when it connects, on every change and once a minute (`apps_running`). A
+  link whose app ended leaves the card; the port behind an old one may be another app's by then.
+- `codefactory` before 0.2.0 cannot keep an app. `run_app` refuses such a machine by name and says how to update it
+  (`machine_outdated`); as the user's default, the app runs in the cloud.
+- Nothing else on the user's computer removes sandboxes, so the command does: one that a task of its own left behind
+  (Docker did not answer, a clean-up was cut short) goes within seconds of the task's end, or as soon as Docker answers.
+  It never touches those of another `codefactory` process.
+
 **What the user should know.** The app is code from a repository, running in its sandbox but opened in their browser, like
-any dev server they start themselves. Other programs of the same computer can reach the port; the network cannot.
+any dev server they start themselves. The network cannot reach its port, with one exception: Docker Engine before version
+28 on Linux lets computers of the same local network reach ports that are published on 127.0.0.1 only. What runs on the
+user's own computer can reach it, and that includes other web pages in their browser: a page can send requests to
+`127.0.0.1:<port>`, and one that re-points its own name to that address (DNS rebinding) can read the answers. The app is
+the user's own test copy with example data; an app with real data does not belong in it.
 
 **How it is checked.** `W1` in `evals/machines/harness.py`: a gateway, `codefactory up` as a user starts it, a real sandbox
 and `cf-live` with a scripted model. The link opens, not on the computer's network address; it outlives a restarted gateway;
 nothing is left after Ctrl-C, nor after `kill -9` and a new start.
+
+**Independent review (2026-12-29)** of this decision's code found ten things, none of which lets one user reach another.
+Changed: a terminal that is closed no longer interrupts the clean-up it causes (a log line that cannot be written is only
+lost); a Code Factory worker on the same computer leaves a machine's sandboxes alone (it removed kept apps after two
+minutes); `codefactory status` and other commands no longer make the machine look online, nor forget how it runs tasks;
+an app whose package cache cannot be measured is still held to its disk limit, and one with more files than can be counted
+in a minute, three times in a row, counts as over it; a task that runs again keeps its new app; a machine that asked for a
+GitHub token has begun the task, also before GitHub answers; a short model key is taken out of error messages again.
 
 **Found on the way.** Every task, in the cloud too, ended 5 s late: the SDK waits that long for the thread of its event
 socket, which looks at its stop flag only when another message comes. The session no longer waits for it.

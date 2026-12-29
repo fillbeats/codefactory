@@ -26,12 +26,12 @@ from typing import Annotated, Any, cast
 import typer
 
 from codefactory.contracts import TaskStatus
-from codefactory.contracts.machines import MAX_SLOTS, MachineMode, clean_label
+from codefactory.contracts.machines import MAX_SLOTS, MachineMode, clean_label, sandbox_owner
 from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_logging, printable
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import DEFAULT_SERVER, SERVER_ENV, MachineConfig, MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
-from codefactory.machine.executor import ExecutorSlot, MachineExecutor, ensure_runs_dir, sandbox_owner
+from codefactory.machine.executor import ExecutorSlot, MachineExecutor, ensure_runs_dir
 from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.login import (
     DeviceLogin,
@@ -332,7 +332,7 @@ async def _up(
     mode = await pick_mode(requested)
     _confirm_host(mode, yes)
     say(f"codefactory {cli_version()} · {config.machine_name} · {mode} mode · {slots} task(s) at a time")
-    apps = local_apps(mode, say=say)
+    apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say)
     try:
         return await _take_tasks(
             home, config, key, mode, slots=slots, gateway=gateway, share=share, private=private, apps=apps
@@ -467,7 +467,7 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
     with contextlib.suppress(Exception):
         await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_id))
     # Somebody who watches can open the task's app and end it with Ctrl-C; a script waits for the task only.
-    apps = local_apps(chosen, say=say) if sys.stdout.isatty() else None
+    apps = local_apps(chosen, owner=sandbox_owner(config.machine_id), say=say, keeps=sys.stdout.isatty())
     executor = MachineExecutor(
         settings=runtime.settings,
         sandboxes=runtime.sandboxes,

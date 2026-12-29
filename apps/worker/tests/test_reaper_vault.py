@@ -9,6 +9,7 @@ import pytest
 from pydantic import SecretStr
 
 from codefactory.contracts import LiveApp, LiveState, SandboxSpec, TaskStatus
+from codefactory.contracts.machines import sandbox_owner
 from codefactory.core import ConfigError
 from codefactory.core.testing import FakeClock
 from codefactory.sandbox.testing import FakeSandboxProvider
@@ -108,6 +109,23 @@ async def test_a_sandbox_goes_when_its_task_is_over_but_not_one_that_is_used_or_
     clock.advance(120)
     await reaper(store, clock, sandboxes).sweep()
     assert sandboxes.destroyed == [boxes["t-over"]]
+
+
+async def test_a_worker_leaves_the_sandboxes_of_a_machine_on_the_same_computer_alone() -> None:
+    """``codefactory up`` beside a worker: the app it keeps for its user after the task was removed two minutes later,
+    and one kept past its sandbox's expiry would have been as well."""
+    clock = FakeClock(NOW)
+    store = MemoryTaskStore(clock=clock)
+    sandboxes = FakeSandboxProvider(clock=clock)
+    await store.create_task(github_spec("t-app"), owner="u1", title="t")
+    await store.update_task("t-app", status=TaskStatus.succeeded)
+    kept = await sandboxes.create(SandboxSpec(image="i", ttl_seconds=3600), owner=sandbox_owner("m-1"), task_id="t-app")
+    for hours in (0.1, 1, 11):
+        clock.advance(hours * 3600)
+        await reaper(store, clock, sandboxes).sweep()
+    assert sandboxes.destroyed == []
+    clock.advance(2 * 3600)  # nobody looks after it any more
+    assert (await reaper(store, clock, sandboxes).sweep()).sandboxes_destroyed == [kept.id]
 
 
 async def test_a_dead_workers_job_is_retried_then_failed() -> None:

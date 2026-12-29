@@ -26,7 +26,7 @@ from codefactory.sandbox import (
 from codefactory.sandbox.base import DiskUse
 from codefactory.sandbox.docker_provider import build_run_kwargs, info_from_attrs, session_key_hash
 
-from .fake_docker import FakeClient, FakeContainer, api_error
+from .fake_docker import FakeClient, FakeContainer, FakeHelper, api_error
 
 START = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
 
@@ -570,13 +570,46 @@ async def test_a_memory_kill_that_docker_notes_a_moment_later_is_still_one(monke
     assert await provider.stopped_by(handle.id) == "memory"
 
 
-async def test_a_cache_that_cannot_be_measured_is_an_error_not_zero() -> None:
+async def test_a_cache_that_cannot_be_measured_does_not_hide_the_sandboxs_own_files() -> None:
+    """It was an error, and everybody who asked took it for "not known now": the disk limit was off for as long as the
+    cache could not be measured."""
     provider, client, _, box = await with_cache()
+    client.api.sizes[box] = 1000
     client.containers.du_prints = b""
-    with pytest.raises(SandboxError) as caught:
-        await provider.disk_used(box)
-    assert caught.value.code == "sandbox_disk_unknown"
+    for _ in range(5):  # not a reason to stop the task either
+        assert await provider.disk_used(box) == DiskUse(1000, cache=None)
     assert client.containers.helpers == set()
+
+
+async def test_a_cache_with_too_many_files_to_count_is_over_every_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    monkeypatch.setattr("codefactory.sandbox.docker_provider.time.monotonic", lambda: now)
+
+    def slow(_self: Any, timeout: float | None = None) -> dict[str, int]:
+        nonlocal now
+        now += timeout or 0
+        raise requests.exceptions.ConnectionError("Read timed out.")
+
+    provider, client, _, box = await with_cache()
+    client.api.sizes[box] = 1000
+    measured = FakeHelper.wait
+    monkeypatch.setattr(FakeHelper, "wait", slow)
+    assert [(await provider.disk_used(box)) for _ in range(2)] == [DiskUse(1000)] * 2  # a busy computer, perhaps
+    used = await provider.disk_used(box)
+    assert used is not None and used.total > 10**15
+    monkeypatch.setattr(FakeHelper, "wait", measured)
+    assert await provider.disk_used(box) == DiskUse(1000, cache=4096)
+    assert client.containers.helpers == set(), "each one that was too slow was stopped"
+
+
+async def test_docker_out_of_reach_is_not_a_cache_with_too_many_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    def gone(_self: Any, timeout: float | None = None) -> dict[str, int]:
+        raise requests.exceptions.ConnectionError("refused")
+
+    provider, client, _, box = await with_cache()
+    client.api.sizes[box] = 1000
+    monkeypatch.setattr(FakeHelper, "wait", gone)
+    assert [await provider.disk_used(box) for _ in range(4)] == [DiskUse(1000)] * 4
 
 
 async def test_dropping_a_cache_spares_one_in_use_and_volumes_of_others() -> None:

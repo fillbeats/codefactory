@@ -20,16 +20,20 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from codefactory.contracts import ErrorInfo, TaskEventKind, TaskStatus
+from codefactory.contracts.machines import MACHINE_OWNER_PREFIX
 from codefactory.core import Clock, SystemClock, get_logger
 from codefactory.store import MACHINE_MAX_ATTEMPTS, TaskStore
 from codefactory.worker.events import TaskEvents
-from codefactory.worker.ports import Deliverer, SandboxSweeper
+from codefactory.worker.ports import Deliverer, SandboxInfoLike, SandboxSweeper
 
 log = get_logger(__name__)
 
 CACHES_CHECK_EVERY = timedelta(hours=1)
 ABANDONED_AFTER = timedelta(minutes=2)
 """How long after its last change of status a task's sandbox may still be needed: its run is being wound up."""
+LEFT_BY_A_MACHINE = timedelta(hours=12)
+"""A user's machine on the same computer (``codefactory up`` beside a worker) keeps an app past its sandbox's expiry
+and removes it itself. What is still there this long after it was left behind for good."""
 IN_A_SANDBOX = frozenset(
     {TaskStatus.provisioning, TaskStatus.preparing_repo, TaskStatus.running_agent, TaskStatus.checking}
 )
@@ -169,7 +173,7 @@ class Reaper:
             return
         now = self._clock.now()
         for info in await self._sandboxes.list():
-            if info.is_expired(now):
+            if info.is_expired(now - LEFT_BY_A_MACHINE if _of_a_machine(info) else now):
                 await self._remove(info.id, report)
 
     async def _abandoned_sandboxes(self, report: SweepReport) -> None:
@@ -178,6 +182,8 @@ class Reaper:
         if self._sandboxes is None:
             return
         for info in await self._sandboxes.list():
+            if _of_a_machine(info):
+                continue
             record = await self._store.get_task(info.task_id) if info.task_id else None
             if record is None or record.status in IN_A_SANDBOX:
                 continue
@@ -263,3 +269,8 @@ class Reaper:
                     report.bundles_deleted.append(bundle.parent.name)
         if report.bundles_deleted:
             log.info("bundles_deleted", task_ids=report.bundles_deleted)
+
+
+def _of_a_machine(info: SandboxInfoLike) -> bool:
+    """A sandbox of a user's machine that runs on this computer too: its ``codefactory`` command looks after it."""
+    return (info.owner or "").startswith(MACHINE_OWNER_PREFIX)

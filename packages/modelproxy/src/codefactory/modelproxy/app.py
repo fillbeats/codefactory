@@ -143,7 +143,8 @@ class _SseUsage:
             self.usage = found
 
 
-KEY_MIN = 16  # shorter ones are not keys
+KEY_MIN = 16
+"""Shorter ones may be no key at all: "none", "EMPTY", "x", for a model server on one's own computer."""
 
 
 class ModelProxyApp:
@@ -231,12 +232,16 @@ class ModelProxyApp:
         log.warning("model_proxy_denied", reason=code, task_id=state.task_id)
         return _error(status, code, message)
 
-    def _without_key(self, state: GrantState, data: bytes) -> bytes:
-        """Providers repeat the key they were given in some errors, and a test endpoint all headers. A key too short to
-        be one ("none", "EMPTY", "x", for a model server on one's own computer) also stands in the code that the model
-        writes: taking it out there would change the code."""
+    def _without_key(self, state: GrantState, data: bytes, *, error: bool) -> bytes:
+        """Providers repeat the key they were given in some errors, and a test endpoint all headers. A short one also
+        stands in the code that the model writes, where taking it out would change the code: it is taken out of errors
+        only, and there as a word of its own ("maximum context" stays readable with the key "x")."""
         key = state.upstream.api_key.get_secret_value().encode()
-        return data.replace(key, b"[REDACTED]") if len(key) >= KEY_MIN else data
+        if len(key) >= KEY_MIN:
+            return data.replace(key, b"[REDACTED]")
+        if not key or not error:
+            return data
+        return re.sub(rb"(?<![A-Za-z0-9])" + re.escape(key) + rb"(?![A-Za-z0-9])", b"[REDACTED]", data)
 
     def _charge(self, state: GrantState, usage: Usage | None, *, sent: int, received: int) -> None:
         estimated = usage is None
@@ -270,7 +275,7 @@ class ModelProxyApp:
             log.warning("model_proxy_upstream_failed", task_id=state.task_id, path="models")
             return _error(502, "upstream_unavailable", "The model service could not be reached.")
         if upstream.status_code != 200:
-            data = self._without_key(state, upstream.content)
+            data = self._without_key(state, upstream.content, error=True)
             return Response(data, status_code=upstream.status_code, media_type="application/json")
         try:
             listing: object = parse_json(upstream.content)
@@ -367,7 +372,8 @@ class ModelProxyApp:
                 log.warning("model_proxy_upstream_status", task_id=state.task_id, status=upstream.status_code)
                 if upstream.status_code in (400, 404, 413, 422):  # the request was wrong, and is free
                     state.refused(time.monotonic())
-            return Response(self._without_key(state, data), status_code=upstream.status_code, media_type=media_type)
+            data = self._without_key(state, data, error=upstream.status_code >= 400)
+            return Response(data, status_code=upstream.status_code, media_type=media_type)
 
         return StreamingResponse(
             self._relay(state, upstream, sent=len(content), ticket=ticket),

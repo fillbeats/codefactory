@@ -254,8 +254,7 @@ async def test_a_machine_with_its_key_gets_in_and_sees_only_its_owners_tasks(env
         assert refused.value.code == "not_found"
         with pytest.raises(CallFailed):
             await connection.call("task_cancel", {"task_id": theirs})
-    touched = await env.store.get_machine(machine.id)
-    assert touched is not None and touched.last_seen_at is not None
+    assert not await _seen(env, machine.id)  # a command is not a machine that takes tasks
 
 
 async def test_a_wrong_key_an_unknown_or_a_revoked_machine_is_refused(env: Env) -> None:
@@ -998,6 +997,108 @@ async def test_a_machine_that_took_something_was_not_busy(env: Env, monkeypatch:
     record = await env.store.get_task(task_id)
     assert offers == 1 and record is not None and record.error is not None
     assert record.error.code == "machine_bad_result"
+
+
+async def test_a_machine_cannot_say_it_is_busy_while_it_waits_for_its_github_token(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Asked for, answered "busy" before GitHub did, and nothing was counted: a new token every five seconds, out of
+    the limits all users share."""
+    import codefactory.worker.machines.session as session_module
+    from codefactory.contracts import ErrorInfo
+
+    monkeypatch.setattr(session_module, "BUSY_RETRY_S", 0.05)
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    holder: dict[str, GatewayConnection] = {}
+    asking: list[asyncio.Task[Any]] = []
+    ask, begun = env.broker.repo_token, asyncio.Event()
+
+    async def slow(**asked: str) -> GitToken:
+        begun.set()
+        await asyncio.sleep(0.2)
+        return await ask(**asked)
+
+    monkeypatch.setattr(env.broker, "repo_token", slow)
+
+    async def on_run(job: RunJob) -> None:
+        asking.append(asyncio.create_task(holder["c"].call("github_token", {"task_id": job.task_id})))
+        await begun.wait()
+        busy = ErrorInfo(code="machine_busy", message="busy")
+        result = run_result(job.task_id, TaskStatus.failed).model_copy(update={"error": busy})
+        await holder["c"].send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
+
+    connection = runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+        await asyncio.sleep(0.5)
+    assert len(env.broker.calls) == 1
+    for task in asking:
+        with contextlib.suppress(CallFailed, ConnectError):
+            await task
+
+
+async def test_a_command_does_not_make_its_machine_look_online(env: Env) -> None:
+    """``codefactory status`` in the morning, and for the next minutes tasks went to a machine that took none."""
+    config, key, machine = await env.machine()
+    async with client(config, key) as connection:
+        await connection.call("whoami")
+        await asyncio.sleep(1.2)  # a heartbeat
+    seen = await env.store.get_machine(machine.id)
+    assert seen is not None and seen.last_seen_at is None and seen.mode is None
+
+    async def on_run(_: RunJob) -> None: ...
+
+    async with runner(config, key, on_run):
+        await eventually(lambda: _seen(env, machine.id))
+        async with client(config, key) as connection:
+            await connection.call("whoami")
+    seen = await env.store.get_machine(machine.id)
+    assert seen is not None and seen.mode == "docker" and seen.version == "test"
+
+
+async def _seen(env: Env, machine_id: str) -> bool:
+    machine = await env.store.get_machine(machine_id)
+    return machine is not None and machine.last_seen_at is not None
+
+
+async def test_an_app_that_ended_leaves_the_tasks_card(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its link stayed for hours, and the port behind it could be another app's by then."""
+    import codefactory.worker.machines.session as session_module
+
+    config, key, machine = await env.machine()
+    app = LocalApp(
+        port=5173,
+        title="Portfolio",
+        url="http://app-0123456789abcdef.localhost:55012/",
+        ends_at=datetime.now(UTC) + timedelta(hours=3),
+    )
+    ids: list[str] = []
+    for runs_on in (machine.id, machine.id, (await env.machine("u2"))[2].id):
+        ids.append(await env.task(runs_on=runs_on))
+        done = run_result(ids[-1], TaskStatus.succeeded).model_copy(update={"local_app": app})
+        await env.store.update_task(ids[-1], status=TaskStatus.succeeded, result=done)
+
+    async def links() -> list[bool]:
+        records = [await env.store.get_task(i) for i in ids]
+        return [r is not None and r.result is not None and r.result.local_app is not None for r in records]
+
+    async def on_run(_: RunJob) -> None: ...
+
+    async with client(config, key) as command:
+        with pytest.raises(CallFailed, match="Only a machine that runs tasks"):
+            await command.call("apps_running", {"task_ids": []})
+    async with runner(config, key, on_run) as connection:
+        await connection.call("apps_running", {"task_ids": []})
+        assert await links() == [True, True, True], "one that ended moments ago may have been sent before this"
+        monkeypatch.setattr(session_module, "APPS_SETTLE", timedelta(0))
+        await connection.call("apps_running", {"task_ids": [ids[0], ids[2]]})
+        assert await links() == [True, False, True]
+        with pytest.raises(CallFailed):
+            await connection.call("apps_running", {"task_ids": ["../x"]})
+        await connection.call("apps_running", {"task_ids": []})
+        assert await links() == [False, False, True], "another user's stay"
 
 
 async def test_the_users_workspace_secrets_never_go_to_a_machine(env: Env) -> None:

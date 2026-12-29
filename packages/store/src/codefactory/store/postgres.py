@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -681,6 +681,20 @@ class PostgresTaskStore:
             changes["platform"] = platform
         async with self._engine.begin() as conn:
             await conn.execute(update(machines).where(machines.c.id == machine_id).values(changes))
+
+    async def end_local_apps(self, machine_id: str, *, except_for: Collection[str], before: datetime) -> int:
+        # By owner first: that is what tasks are indexed by.
+        owner = select(machines.c.owner).where(machines.c.id == machine_id).scalar_subquery()
+        gone = (
+            tasks.c.owner == owner,
+            tasks.c.machine_id == machine_id,
+            tasks.c.id.not_in(list(except_for)),
+            tasks.c.updated_at < before,
+            func.jsonb_typeof(tasks.c.result["local_app"]) == "object",
+        )
+        without = func.jsonb_set(tasks.c.result, text("'{local_app}'"), text("'null'::jsonb"))
+        async with self._engine.begin() as conn:
+            return (await conn.execute(update(tasks).where(*gone).values(result=without))).rowcount
 
     async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
         now = self._clock.now()

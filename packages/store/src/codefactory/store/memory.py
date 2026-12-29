@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -427,6 +427,19 @@ class MemoryTaskStore:
                     "slots": slots,
                 }
             )
+
+    async def end_local_apps(self, machine_id: str, *, except_for: Collection[str], before: datetime) -> int:
+        async with self._lock:
+            ended = 0
+            for row in self._tasks.values():
+                record = row.record
+                if record.machine_id != machine_id or record.id in except_for or record.updated_at >= before:
+                    continue
+                if record.result is None or record.result.local_app is None:
+                    continue
+                row.record = record.model_copy(update={"result": record.result.model_copy(update={"local_app": None})})
+                ended += 1
+            return ended
 
     async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
         async with self._lock:

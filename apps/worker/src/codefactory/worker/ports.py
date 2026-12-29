@@ -54,6 +54,9 @@ class SandboxInfoLike(Protocol):
     @property
     def task_id(self) -> str | None: ...
 
+    @property
+    def owner(self) -> str | None: ...
+
     def is_expired(self, now: datetime) -> bool: ...
 
 

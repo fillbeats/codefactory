@@ -43,6 +43,7 @@ from codefactory.contracts import (
 from codefactory.contracts.machines import (
     ARTIFACT_CHUNK_BYTES,
     MAX_ARTIFACT_BYTES,
+    AppsRunning,
     ArtifactGet,
     ArtifactPut,
     Auth,
@@ -92,6 +93,7 @@ from codefactory.worker.worker import Worker, WorkerConfig
 log = get_logger(__name__)
 
 _MACHINE_MESSAGE: TypeAdapter[MachineMessage] = TypeAdapter(MachineMessage)
+APPS_SETTLE = timedelta(seconds=30)
 ByeCode = Literal[
     "revoked", "replaced", "shutdown", "protocol_error", "auth_failed", "too_many_connections", "already_connected"
 ]
@@ -155,11 +157,12 @@ class _Job:
     uploaded: int = 0
     previews: int = 0
     git_token: GitToken | None = None
+    git_asked: bool = False
 
     @property
     def untouched(self) -> bool:
-        """The machine got nothing for it and said nothing of it: it cannot have begun."""
-        return not (self.grant_used or self.git_token is not None or self.events or self.uploaded)
+        """The machine asked for nothing of it and said nothing of it: it cannot have begun."""
+        return not (self.grant_used or self.git_asked or self.events or self.uploaded)
 
 
 @dataclass(slots=True)
@@ -284,6 +287,19 @@ class MachineSession:
         )
         return self._worker_ref
 
+    async def record_here(self) -> None:
+        """The machine takes tasks now, and this is how it runs them. Not for a command (``codefactory status``): the
+        machine would look online for the next minutes, and tasks sent to it would wait for nobody."""
+        if self.role != "runner":
+            return
+        await self.deps.store.touch_machine(
+            self.machine.id,
+            platform=self.auth.platform,
+            mode=self.auth.mode,
+            version=self.auth.version,
+            slots=self.auth.slots,
+        )
+
     async def _watchdog(self) -> None:
         """Every heartbeat: still not revoked? Then record that the machine is here."""
         interval = self.deps.settings.machine_heartbeat_s
@@ -293,13 +309,7 @@ class MachineSession:
                 if current is None or current.revoked:
                     await self.close("revoked", "This machine was removed. Run codefactory login to add it again.")
                     return
-                await self.deps.store.touch_machine(
-                    self.machine.id,
-                    platform=self.auth.platform,
-                    mode=self.auth.mode,
-                    version=self.auth.version,
-                    slots=self.auth.slots,
-                )
+                await self.record_here()
             except Exception as error:  # the database is briefly unreachable: try again next beat
                 log.warning("machine_watchdog_failed", error=type(error).__name__)
             with contextlib.suppress(TimeoutError):
@@ -444,6 +454,7 @@ class MachineSession:
             raise CallError("not_github", "The task's repository is not on GitHub.")
         # Read access only: the clone happens on the machine, the push after approval happens here. One token per
         # run, handed out again while it lasts: the broker and GitHub's rate limits are shared by every user.
+        job.git_asked = True  # before GitHub answers: a machine cannot say "busy" meanwhile and ask again for free
         token = job.git_token
         now = self.deps.clock.now()
         if token is None or (token.expires_at - now).total_seconds() < TOKEN_REUSE_MARGIN_S:
@@ -595,6 +606,18 @@ class MachineSession:
             raise CallError("not_takeable", str(error)) from None
         return {"task": task_summary(record)}
 
+    async def _apps_running(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        """Links to apps that are gone leave the task's card. Results of the last moments are left alone: an app that
+        started after the machine wrote this list is not on it."""
+        if self.role != "runner":
+            raise CallError("not_runner", "Only a machine that runs tasks has apps.")
+        before = self.deps.clock.now() - APPS_SETTLE
+        running = AppsRunning.model_validate(params).task_ids
+        ended = await self.deps.store.end_local_apps(self.machine.id, except_for=running, before=before)
+        if ended:
+            log.info("local_apps_ended", count=ended)
+        return {}
+
     async def _revoke_self(self, _params: Mapping[str, Any]) -> dict[str, Any]:
         await self.deps.store.revoke_machine(self.machine.id, owner=self.machine.owner)
         log.info("machine_logged_out")
@@ -652,6 +675,7 @@ _HANDLERS: dict[str, _Handler] = {
     "task_approve": MachineSession._task_approve,  # pyright: ignore[reportPrivateUsage]
     "task_cancel": MachineSession._task_cancel,  # pyright: ignore[reportPrivateUsage]
     "task_take": MachineSession._task_take,  # pyright: ignore[reportPrivateUsage]
+    "apps_running": MachineSession._apps_running,  # pyright: ignore[reportPrivateUsage]
     "revoke_self": MachineSession._revoke_self,  # pyright: ignore[reportPrivateUsage]
 }
 

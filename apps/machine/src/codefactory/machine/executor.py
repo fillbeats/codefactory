@@ -19,7 +19,7 @@ from pathlib import Path
 
 from codefactory.agent import AgentEngine
 from codefactory.contracts import PREVIEWS_ARTIFACT_DIR, ErrorInfo, LiveApp, RunMetrics, RunResult, TaskStatus
-from codefactory.contracts.machines import TASK_ID_PATTERN, CancelJob, Finished, MachineMode, RunJob
+from codefactory.contracts.machines import TASK_ID_PATTERN, CancelJob, Finished, MachineMode, RunJob, sandbox_owner
 from codefactory.core import Settings, get_logger, log_context
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.local_apps import LocalApps
@@ -78,7 +78,8 @@ class MachineExecutor:
     ) -> None:
         """``git_url``: the server's Git host (its welcome message). Only cloned from, never an exception in the
         firewall: a server must not open this computer's own network by naming an address in it.
-        ``apps`` keeps the web apps that tasks leave running (Docker mode only); None: they end with their task.
+        ``apps`` keeps the web apps that tasks leave running and removes sandboxes they leave behind (Docker mode
+        only); None: apps end with their task.
         ``repo_sources`` (tests): where a task's repository comes from, instead of a GitHub clone with a token
         from the gateway."""
         self._settings = settings
@@ -97,10 +98,13 @@ class MachineExecutor:
         self._apps = apps if mode == "docker" else None
         self._running: dict[str, _Running] = {}
         self._connection: GatewayConnection | None = None
+        self._telling: asyncio.Task[None] | None = None
         self.finished: asyncio.Queue[RunResult] = asyncio.Queue()
 
     def bind(self, connection: GatewayConnection) -> None:
         self._connection = connection
+        if self._apps is not None:
+            self._telling = asyncio.create_task(tell_apps(connection, self._apps), name="codefactory-tell-apps")
 
     async def on_unreadable(self, task_id: str, run_id: str) -> None:
         """A task this version cannot read: it ends with "update codefactory" instead of being offered forever."""
@@ -137,6 +141,8 @@ class MachineExecutor:
 
     async def stop_all(self) -> None:
         """The connection is gone or the machine is stopping: stop every task and wait for their clean-up."""
+        if self._telling is not None:
+            self._telling.cancel()
         for running in list(self._running.values()):
             running.cancel.set()
         tasks = [r.task for r in self._running.values()]
@@ -155,6 +161,8 @@ class MachineExecutor:
         connection = self._connection
         if connection is None:
             return
+        if self._apps is not None:
+            self._apps.begins(job.task_id)
         with log_context(task_id=job.task_id):
             log.info("task_started", profile=job.profile.name, mode=self._mode)
             watcher = asyncio.create_task(_cancel_when_closed(connection, cancel))
@@ -192,8 +200,10 @@ class MachineExecutor:
                 log.warning("task_not_reported", reason=str(error))
             finally:
                 watcher.cancel()
-                if not reported and self._apps is not None:  # the task runs again; nobody was told of its app
-                    await self._apps.stop(job.task_id)
+                if self._apps is not None:
+                    self._apps.ended(job.task_id)
+                    if not reported:  # the task runs again; nobody was told of its app
+                        await self._apps.stop(job.task_id)
                 if not self._keep_runs:
                     remove_run_folder(self._runs_dir, job.task_id)
 
@@ -215,7 +225,7 @@ class MachineExecutor:
             settings=self._settings,
             owner=self._owner,
             model_access=RemoteModelAccess(connection, job.task_id, docker_sandbox=self._mode == "docker"),
-            keep_live=self._apps is not None and job.keep_app_s > 0,
+            keep_live=self._apps is not None and self._apps.keeps and job.keep_app_s > 0,
         )
 
     async def _keep_app(self, job: RunJob, result: RunResult, live: LiveApp) -> RunResult:
@@ -245,6 +255,26 @@ class MachineExecutor:
 async def _cancel_when_closed(connection: GatewayConnection, cancel: asyncio.Event) -> None:
     await connection.wait_closed()
     cancel.set()
+
+
+TELL_APPS_S = 60.0
+
+
+async def tell_apps(connection: GatewayConnection, apps: LocalApps) -> None:
+    """Code Factory shows a link as long as the app behind it runs, and only this computer knows how long that is: it is
+    told which ones do when the machine connects, whenever one starts or stops, and every minute. (Another app may get
+    the port of one that ended: an old link would then open the wrong one.)"""
+    while not connection.closed.is_set():
+        try:
+            await connection.call("apps_running", {"task_ids": apps.tasks}, wait_s=TELL_APPS_S)
+        except CallFailed as error:
+            if error.code == "timeout":  # a server that does not know the question never answers it
+                log.info("apps_not_told", reason=error.code)
+                return
+            log.warning("apps_not_told", reason=error.code)
+        except ConnectError:
+            return
+        await apps.changed(wait_s=TELL_APPS_S)
 
 
 EXECUTOR_READY_S = 120.0
@@ -286,12 +316,6 @@ class ExecutorSlot:
             await asyncio.wait_for(self._ready.wait(), timeout=EXECUTOR_READY_S)
         if self._executor is not None:
             await self._executor.on_unreadable(task_id, run_id)
-
-
-def sandbox_owner(machine_id: str) -> str:
-    """The owner label of this machine's sandboxes (``sweep_leftovers`` finds them by it). By id: two logins on one
-    computer often have the same name (the host's), and must not remove each other's running tasks."""
-    return f"machine-{machine_id}"
 
 
 def refuse(job: RunJob, *, share_cli_logins: bool = False) -> ErrorInfo | None:

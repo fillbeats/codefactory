@@ -16,6 +16,7 @@ from codefactory.contracts import (
     GitHubRepoSource,
     LiveApp,
     LiveState,
+    LocalApp,
     LocalRepoSource,
     RunMetrics,
     RunResult,
@@ -665,6 +666,39 @@ async def test_touch_records_when_and_how_a_machine_connected(store: TaskStore, 
         "0.2.0",
         2,
     )
+
+
+async def test_links_to_apps_that_ended_on_a_machine_are_forgotten(store: TaskStore, clock: FakeClock) -> None:
+    mine = await store.create_machine(a_machine(key_byte=1))
+    other = await store.create_machine(a_machine(key_byte=2))
+    app = LocalApp(
+        port=5173,
+        title="App",
+        url="http://app-0123456789abcdef.localhost:55012/",
+        ends_at=clock.now() + timedelta(hours=3),
+    )
+    made: dict[str, str] = {}
+    for name, machine in (("ended", mine), ("runs", mine), ("others", other), ("without", mine), ("new", mine)):
+        if name == "new":
+            clock.advance(60)
+        made[name] = await create(store, machine_spec(machine.id))
+        done = run_result(made[name]).model_copy(update={"local_app": None if name == "without" else app})
+        await store.update_task(made[name], status=TaskStatus.succeeded, result=done)
+    unfinished = await create(store, machine_spec(mine.id))
+    before = clock.now() - timedelta(seconds=30)
+    assert await store.end_local_apps(mine.id, except_for=[made["runs"]], before=before) == 1
+
+    async def link(name: str) -> bool:
+        record = await store.get_task(made[name])
+        assert record is not None and record.result is not None and record.result.summary == "Added the toggle."
+        return record.result.local_app is not None
+
+    assert [await link(name) for name in made] == [False, True, True, False, True]
+    assert (await store.get_task(unfinished)) is not None
+    assert await store.end_local_apps(mine.id, except_for=[made["runs"]], before=before) == 0
+    clock.advance(60)
+    assert await store.end_local_apps(mine.id, except_for=[], before=clock.now()) == 2
+    assert await store.end_local_apps("nobody", except_for=[], before=clock.now()) == 0
 
 
 async def test_cloud_workers_never_claim_a_machines_job_and_machines_only_their_own(store: TaskStore) -> None:

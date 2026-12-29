@@ -342,14 +342,9 @@ async def run_app(ctx: ToolContext, request: ToolRequest, payload: BaseModel) ->
     )
     if refused is not None:
         return refused
-    if machine is not None and machine.mode == "host":
-        # Tasks that run without Docker end with everything they started.
+    if machine is not None and (why_not := machine_tools.no_apps(machine, settings=ctx.settings)) is not None:
         if payload.machine is not None:
-            return ToolFailure(
-                code="machine_without_docker",
-                message=f'"{machine.name}" runs tasks without Docker, so an app would stop with its task. Start it '
-                "with codefactory up --mode docker, or run the app in the cloud.",
-            )
+            return why_not
         machine = None
     if machine is None and ctx.settings is not None and (off := ctx.settings.live_off_reason()) is not None:
         return ToolFailure(code="live_apps_off", message=off)

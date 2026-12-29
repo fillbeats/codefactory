@@ -1,6 +1,9 @@
 import asyncio
+import contextlib
 import json
 import logging
+import os
+import sys
 from collections.abc import Generator
 
 import pytest
@@ -96,6 +99,29 @@ def test_exception_text_is_redacted(capsys: pytest.CaptureFixture[str]) -> None:
     err = capsys.readouterr().err
     assert "abcdefghijklmnop1234567890" not in err
     assert "upstream said" in err
+
+
+@pytest.mark.parametrize("log_format", ["json", "console"])
+def test_a_terminal_that_was_closed_stops_nothing_but_the_lines(
+    root: logging.Logger, monkeypatch: pytest.MonkeyPatch, log_format: str
+) -> None:
+    """The line was written while a task was stopped because its terminal had been closed: the error it raised skipped
+    the rest of the clean-up, and the sandbox stayed."""
+    read, write = os.pipe()
+    os.close(read)  # nobody reads any more: each write fails with EPIPE
+    with os.fdopen(write, "w", buffering=1) as gone:
+        monkeypatch.setattr(sys, "stderr", gone)
+        configure_logging(Settings(log_format=log_format, _env_file=None))  # type: ignore[call-arg]
+        try:
+            raise RuntimeError("the task's own error")
+        except RuntimeError:
+            get_logger("test").exception("failed")
+        get_logger("test").warning("sandbox_destroy_failed", sandbox_id="x")
+        logging.getLogger("uvicorn.error").error("a library says something")
+        monkeypatch.undo()
+        with contextlib.suppress(OSError):
+            gone.close()
+    configure_logging(Settings(log_format=log_format, _env_file=None))  # type: ignore[call-arg]
 
 
 @pytest.fixture

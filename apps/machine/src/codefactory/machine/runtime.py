@@ -183,12 +183,13 @@ def build_runtime(
     return MachineRuntime(mode=mode, settings=settings, sandboxes=sandboxes, engine=build_engine(settings))
 
 
-def local_apps(mode: MachineMode, *, say: Callable[[str], None]) -> LocalApps | None:
-    """What keeps the apps that tasks leave running. None in host mode: there an app ends with its task."""
+def local_apps(mode: MachineMode, *, owner: str, say: Callable[[str], None], keeps: bool = True) -> LocalApps | None:
+    """What keeps the apps that tasks leave running (``keeps``), and removes sandboxes they leave behind. None in host
+    mode: there everything ends with its task."""
     if mode != "docker":
         return None
     limit = Settings(_env_file=None).sandbox_disk_mb * 1024 * 1024  # pyright: ignore[reportCallIssue]
-    return LocalApps(DockerSandboxProvider, disk_limit=limit, say=say)
+    return LocalApps(DockerSandboxProvider, owner=owner, disk_limit=limit, keeps=keeps, say=say)
 
 
 async def sweep_leftovers(runtime: MachineRuntime, *, owner: str) -> int:

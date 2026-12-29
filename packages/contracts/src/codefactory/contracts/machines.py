@@ -50,6 +50,8 @@ PUBLIC_KEY_PATTERN = r"^[A-Za-z0-9_-]{43}$"
 """An Ed25519 public key: its 32 raw bytes in base64url without padding."""
 
 MACHINE_ID_PATTERN = r"^[A-Za-z0-9-]{1,64}$"
+MACHINE_OWNER_PREFIX = "machine-"
+"""How the owner label of a machine's sandboxes begins, on whatever computer they run (``sandbox_owner``)."""
 TASK_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{0,99}$"
 """A task id as it travels between gateway and machine: it names folders on the machine, so nothing path-like."""
 GIT_URL_PATTERN = r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._/-]*)?$"  # no user, no query
@@ -98,6 +100,13 @@ def fingerprint(public_key: str) -> str:
 def clean_label(value: str) -> str:
     """A machine name or platform as stored: control characters removed, spaces trimmed."""
     return _CONTROL.sub("", value).strip()
+
+
+def sandbox_owner(machine_id: str) -> str:
+    """The owner label of this machine's sandboxes. By id: two logins on one computer often have the same name (the
+    host's), and must not remove each other's running tasks. A Code Factory worker on the same computer knows by it
+    that the sandbox is not its own."""
+    return f"{MACHINE_OWNER_PREFIX}{machine_id}"
 
 
 def auth_message(*, server_url: str, machine_id: str, nonce: str) -> bytes:
@@ -299,6 +308,7 @@ class Call(_Msg):
         "task_approve",
         "task_cancel",
         "task_take",
+        "apps_running",
         "revoke_self",
     ]
     params: dict[str, Any] = Field(default_factory=dict)
@@ -340,3 +350,9 @@ class TasksList(_Msg):
 class TaskGet(_Msg):
     task_id: str = Field(pattern=TASK_ID_PATTERN)
     after_seq: int = Field(default=0, ge=0, le=2_147_483_647)
+
+
+class AppsRunning(_Msg):
+    """The tasks whose web apps this machine still runs (1.11.0, D-59). The links of its other tasks open nothing."""
+
+    task_ids: list[Annotated[str, Field(pattern=TASK_ID_PATTERN)]] = Field(max_length=50)

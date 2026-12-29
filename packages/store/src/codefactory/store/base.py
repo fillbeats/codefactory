@@ -21,7 +21,7 @@ Rules every implementation keeps:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol
@@ -256,6 +256,11 @@ class TaskStore(Protocol):
         self, machine_id: str, *, platform: str, mode: str | None, version: str | None, slots: int | None
     ) -> None:
         """Record that the machine is connected now, and how it said it runs tasks."""
+        ...
+
+    async def end_local_apps(self, machine_id: str, *, except_for: Collection[str], before: datetime) -> int:
+        """Forget the links to web apps on this machine (``RunResult.local_app``) that no longer run: those of its
+        tasks last changed before ``before``, but for ``except_for``. Returns how many."""
         ...
 
     async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
