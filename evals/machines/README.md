@@ -19,4 +19,6 @@ CF_EVAL_USER=… CF_EVAL_CONNECTION=… CF_EVAL_REPO=owner/name uv run python ev
 
 It needs Postgres, the API and the machine gateway running with this checkout's `.env`; `--live` also needs a worker,
 Docker and `codefactory-machine:local`. It makes its own owners, machines, containers and tasks and removes them;
-live tasks stop at approval, so nothing is pushed. Reports go to `results/`. Exit code 1 when a scenario fails.
+live tasks stop at approval, so nothing is pushed. It works next to a real user's tasks: only owners that start with
+`eval-` are emptied afterwards, tasks on a real account are removed one by one by their id, and every run ends with a check
+that no other task is gone (Z1). Reports go to `results/`. Exit code 1 when a scenario fails.

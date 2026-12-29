@@ -78,6 +78,7 @@ ROOT = Path(__file__).resolve().parents[2]
 API = "http://127.0.0.1:8780"
 IMAGE = "codefactory-machine:local"
 RESULTS = Path(__file__).parent / "results"
+THROWAWAY = "eval-"  # how an owner starts whose tasks are deleted afterwards; a real user's never are
 TERMINAL = {"succeeded", "failed", "cancelled", "timed_out", "budget_exceeded"}
 
 
@@ -120,8 +121,10 @@ class Ctx:
     # ---------------------------------------------------------------------------------------------------- makers
 
     async def machine(self, owner: str | None = None, name: str = "eval") -> tuple[MachineConfig, MachineKey, Machine]:
-        owner = owner or f"eval-{new_id()[:8]}"
-        self.owners.add(owner)
+        """``owner``: a throwaway one unless given. A real user's machine is removed afterwards, never their tasks."""
+        owner = owner or f"{THROWAWAY}{new_id()[:8]}"
+        if owner.startswith(THROWAWAY):
+            self.owners.add(owner)
         key = MachineKey.generate()
         machine = await self.store.create_machine(
             Machine(
@@ -188,6 +191,7 @@ class Ctx:
     async def cleanup(self) -> None:
         async with self.store.engine.begin() as conn:
             for owner in self.owners:
+                check(owner.startswith(THROWAWAY), f"not a throwaway owner: {owner}")
                 await conn.execute(text("DELETE FROM tasks WHERE owner = :o"), {"o": owner})
             for machine in self.machines:
                 await conn.execute(text("DELETE FROM machines WHERE id = :m"), {"m": machine})
@@ -200,6 +204,13 @@ class Ctx:
             _docker("rm", "-f", container, check=False)
         for volume in self.volumes:
             _docker("volume", "rm", "-f", volume, check=False)
+
+
+async def tasks_of_others(ctx: Ctx) -> set[str]:
+    """Every task the harness did not make. It works next to a real user's tasks and may not lose one."""
+    async with ctx.store.engine.connect() as conn:
+        rows = await conn.execute(text("SELECT id, owner FROM tasks"))
+        return {str(i) for i, owner in rows if i not in ctx.live_tasks and not str(owner).startswith(THROWAWAY)}
 
 
 def _docker(*args: str, check: bool = True, timeout: float = 300) -> str:
@@ -1070,6 +1081,7 @@ async def run(selected: set[str] | None, live_on: bool, disrupt_on: bool, attack
         first_line = (last.detail.splitlines() or [""])[0]
         print(f"{'PASS' if last.passed else 'FAIL'} {sid} {title} ({last.seconds:.1f}s): {first_line}")
 
+    before = await tasks_of_others(ctx)
     try:
         chosen = [item for item in SECURITY if selected is None or item[0] in selected]
         await asyncio.gather(*(one(s, t, work(ctx)) for s, t, work in chosen if s not in EXCLUSIVE))
@@ -1109,6 +1121,13 @@ async def run(selected: set[str] | None, live_on: bool, disrupt_on: bool, attack
                     signed(ctx, "revoke_machine", {"machine_id": live.machine_id}, live.user)
     finally:
         await ctx.cleanup()
+
+        async def nothing_lost() -> str:
+            lost = before - await tasks_of_others(ctx)
+            check(not lost, f"{len(lost)} tasks of others are gone, restore them: {sorted(lost)[:5]}")
+            return f"all {len(before)} are still there"
+
+        await one("Z1", "No task of anybody else was lost", nothing_lost())
         await store.close()
     return outcomes
 
