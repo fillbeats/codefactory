@@ -15,6 +15,7 @@ from codefactory.api.tools import ArtifactFiles, tools_router
 from codefactory.api.v1 import StreamSettings, v1_router
 from codefactory.contracts import CONTRACT_VERSION
 from codefactory.core import Clock, ConfigError, Settings, SystemClock, get_logger
+from codefactory.core.user_settings import profile_facts
 from codefactory.store import TaskStore
 
 _log = get_logger("codefactory.api")
@@ -32,6 +33,15 @@ def create_app(
         raise ConfigError("superfill_secret_missing", "Set CF_SUPERFILL_SECRET (Superfill's CODE_FACTORY_SECRET).")
     secret = settings.superfill_secret.get_secret_value()
     used_clock: Clock = clock or SystemClock()
+    offered = profile_facts(settings)
+    if offered.default != settings.default_profile:
+        _log.warning(
+            "default_profile_not_usable",
+            wanted=settings.default_profile[:100],
+            used=offered.default or "none",
+            help="CF_DEFAULT_PROFILE must name a profile in CF_PROFILES_DIR with a real model (and be in "
+            "CF_USER_PROFILES, when that is set). Until then tasks run with the one named here as used.",
+        )
 
     app = FastAPI(title="Code Factory", version=CONTRACT_VERSION, docs_url=None, redoc_url=None)
     app.include_router(ops_router(store=store))

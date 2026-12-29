@@ -20,8 +20,8 @@ from codefactory.contracts import AgentProfile
 from codefactory.contracts.tools import SettingsField, SettingsOption, SettingsValue
 from codefactory.core.settings import Settings
 
-# Profiles that are never offered: test doubles, not models; and a model name still left as a placeholder (the same
-# pattern as `cf doctor`'s check, plus "SET-ME", the README's own placeholder).
+# Profiles that are not offered, unless one is the server's own default: test doubles, not models; and a model name
+# still left as a placeholder (the same pattern as `cf doctor`'s check, plus "SET-ME", the README's own placeholder).
 HIDDEN_PROFILES = frozenset({"mock"})
 _PLACEHOLDER_MODEL = re.compile(r"change[_-]?me|set[_-]?me|placeholder|^<.*>$|^todo$|set[_-]?model", re.IGNORECASE)
 DEFAULT_BUDGET_USD = 5.0
@@ -61,7 +61,7 @@ def profile_facts(settings: Settings) -> ProfileFacts:
     profiles = {
         n: p
         for n, p in read_profiles(settings.profiles_dir).items()
-        if n not in HIDDEN_PROFILES
+        if (n not in HIDDEN_PROFILES or n == settings.default_profile)
         and not _PLACEHOLDER_MODEL.search(p.model.model)
         # The operator's list (CF_USER_PROFILES): only models this deployment can actually run (a Vizhi profile
         # without Vizhi, or OpenCode without its bridge, would fail every task started with it).

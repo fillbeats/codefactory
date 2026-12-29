@@ -71,6 +71,13 @@ def test_the_fields_offer_this_servers_usable_profiles_and_its_defaults(settings
     }
 
 
+def test_the_mock_is_used_where_the_operator_made_it_the_default(settings: Settings) -> None:
+    """It was left out, and every task went to the first profile by name, set up or not."""
+    assert "mock" not in profile_facts(settings).names
+    trial = profile_facts(settings.model_copy(update={"default_profile": "mock"}))
+    assert trial.default == "mock" and "mock" in trial.names
+
+
 def test_a_missing_default_profile_falls_back_to_the_first_usable_one(settings: Settings) -> None:
     other = settings.model_copy(update={"default_profile": "gone"})
     facts = profile_facts(other)
