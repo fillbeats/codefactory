@@ -24,7 +24,7 @@ def _configure_and_run(connection: Connection) -> None:
 
 
 async def _run_online(url: str) -> None:
-    engine = create_async_engine(async_database_url(url), poolclass=NullPool)
+    engine = create_async_engine(async_database_url(url), poolclass=NullPool, hide_parameters=True)
     try:
         async with engine.connect() as connection:
             await connection.run_sync(_configure_and_run)

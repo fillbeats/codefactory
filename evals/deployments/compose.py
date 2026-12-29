@@ -339,6 +339,14 @@ def c11_a_worker_dies() -> str:
     tasks.working(task)
     pid = on_host("docker", "inspect", "-f", "{{.State.Pid}}", service("worker")).strip()
     on_host("kill", "-9", pid)
+
+    def again() -> bool:
+        """Docker waits a moment before it starts a container again, and nothing can be asked of it meanwhile."""
+        fields = "{{.State.Running}} {{.State.Restarting}} {{.State.Pid}}"
+        running, restarting, now = on_host("docker", "inspect", "-f", fields, service("worker")).split()
+        return running == "true" and restarting == "false" and now not in ("0", pid)
+
+    wait_for("the worker's restart", again, 60)
     result = tasks.finished(task, 300)
     check(result["status"] == "succeeded", f"{result['status']}: {result.get('error')}")
     return "finished after a restart"

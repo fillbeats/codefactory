@@ -63,7 +63,7 @@ def _account(database_url: str, live_url: str) -> tuple[str, str]:
 async def grant_live_role(database_url: str, live_url: str) -> str:
     """Create or update the account and set its rights. ``database_url``: the tables' owner. Returns its name."""
     name, password = _account(database_url, live_url)
-    engine = create_async_engine(async_database_url(database_url), poolclass=NullPool)
+    engine = create_async_engine(async_database_url(database_url), poolclass=NullPool, hide_parameters=True)
     try:
         async with engine.begin() as conn:
 

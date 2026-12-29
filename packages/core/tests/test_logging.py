@@ -1,10 +1,13 @@
+import asyncio
 import json
+import logging
+from collections.abc import Generator
 
 import pytest
 from pydantic import BaseModel, SecretStr
 
 from codefactory.core import REDACTED, Settings, configure_logging, get_logger, log_context, redact_record, redact_value
-from codefactory.core.logging import redact_text
+from codefactory.core.logging import LibraryLogs, redact_text
 
 BEARER = "Bearer abcdefghijklmnop1234567890"
 
@@ -93,3 +96,90 @@ def test_exception_text_is_redacted(capsys: pytest.CaptureFixture[str]) -> None:
     err = capsys.readouterr().err
     assert "abcdefghijklmnop1234567890" not in err
     assert "upstream said" in err
+
+
+@pytest.fixture
+def root() -> Generator[logging.Logger]:
+    """The root logger, given back as it was."""
+    logger = logging.getLogger()
+    before = (list(logger.handlers), logger.level)
+    yield logger
+    logger.handlers[:], level = before
+    logger.setLevel(level)
+
+
+def lines_of(capsys: pytest.CaptureFixture[str]) -> list[dict[str, object]]:
+    return [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+
+
+def test_what_libraries_log_is_redacted_too(root: logging.Logger, capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging(Settings(log_format="json", _env_file=None))  # type: ignore[call-arg]
+    try:
+        raise RuntimeError("password=hunter2hunter2")
+    except RuntimeError:
+        with log_context(task_id="task-1"):
+            logging.getLogger("uvicorn.error").exception("Exception for %s", {"api_key": "sk-abcdefghijklmnopqrstuv"})
+    (line,) = lines_of(capsys)
+    assert (line["logger"], line["event"], line["level"]) == ("uvicorn.error", "library_log", "error")
+    assert line["task_id"] == "task-1"
+    assert "Exception for" in str(line["message"])
+    assert "RuntimeError" in str(line["exception"])
+    assert "hunter2" not in str(line)
+    assert "sk-abc" not in str(line)
+
+
+def test_a_library_line_is_written_once_and_only_by_us(
+    root: logging.Logger, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root.addHandler(logging.StreamHandler())  # what a library does when it is imported
+    for _ in range(3):
+        configure_logging(Settings(log_format="json", _env_file=None))  # type: ignore[call-arg]
+    logging.getLogger("some.library").warning("once")
+    assert [line["message"] for line in lines_of(capsys)] == ["once"]
+
+
+def test_levels_of_libraries(root: logging.Logger, capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging(Settings(log_format="json", log_level="WARNING", _env_file=None))  # type: ignore[call-arg]
+    root.setLevel(logging.DEBUG)
+    for level in (5, 10, 20, 25, 30, 35, 50, 70):
+        logging.getLogger("some.library").log(level, "at %d", level)
+    assert [(line["message"], line["level"]) for line in lines_of(capsys)] == [
+        ("at 30", "warning"),
+        ("at 35", "warning"),
+        ("at 50", "critical"),
+        ("at 70", "critical"),
+    ]
+
+
+def test_a_library_line_that_cannot_be_written_says_so_without_its_values(
+    root: logging.Logger, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_logging(Settings(log_format="json", _env_file=None))  # type: ignore[call-arg]
+    ours = next(handler for handler in root.handlers if isinstance(handler, LibraryLogs))  # pytest's own would raise
+    ours.handle(logging.LogRecord("some.library", logging.WARNING, "x.py", 1, "%d of them", ("hunter2hunter2",), None))
+    err = capsys.readouterr().err
+    assert err == "a log line of some.library could not be written: TypeError\n"
+
+
+def test_a_task_nobody_waited_for_is_logged_redacted(root: logging.Logger, capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging(Settings(log_format="json", _env_file=None))  # type: ignore[call-arg]
+
+    async def fails() -> None:
+        raise RuntimeError(f"upstream said {BEARER}")
+
+    async def main() -> None:
+        task = asyncio.create_task(fails())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        del task
+
+    asyncio.run(main())
+    (line,) = lines_of(capsys)
+    assert line["logger"] == "asyncio"
+    assert "upstream said" in str(line["exception"])
+    assert "abcdefghijklmnop1234567890" not in str(line)
+
+
+def test_how_postgres_keeps_a_password_is_redacted() -> None:
+    text = redact_text("[SQL: ALTER ROLE live PASSWORD 'SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy' ]")
+    assert text == f"[SQL: ALTER ROLE live PASSWORD '{REDACTED}' ]"

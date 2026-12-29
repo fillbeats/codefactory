@@ -1193,3 +1193,13 @@ in front (the ingress, a CDN).
 
 **How it was found.** `evals/fuzz/fuzz.py`: real processes, a throwaway Postgres, eight kinds of hostile traffic at once,
 and the questions whether anything failed, waited, grew, or showed another user's data.
+
+## D-55. What libraries log is written, and redacted, by us (2026-12-29)
+
+**What was found.** Redaction was on our own log lines only. What uvicorn, asyncio, SQLAlchemy and the agent SDK say
+through Python's `logging` went to the same stream as it was: tracebacks, other servers' answers, SQL values. A key in
+such an answer stood in the worker's log in plain text, and the lines were not JSON.
+
+**Decision** (`core/logging.py`). `configure_logging` takes the root logger over. A library's line becomes a
+`library_log` line of ours: same format, same redaction, with the task's id. Handlers a library installs at import are
+removed. The database engines hide statement values in their errors, which hold what users wrote.

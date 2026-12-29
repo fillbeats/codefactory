@@ -4,8 +4,12 @@ Call ``configure_logging(settings)`` once at process start. Logs go to stderr so
 ``cf run --json``) stays machine-readable. ``redact_value`` and ``redact_record`` are the same redaction the logs use;
 the runner applies them to stored events and artifacts too. Redaction is a last line of defence: secrets should never
 reach a log call in the first place.
+
+What libraries say through Python's own ``logging`` (uvicorn, asyncio, SQLAlchemy, the agent SDK) goes the same way:
+those lines carry tracebacks and answers of other servers, which nobody checked for secrets.
 """
 
+import logging
 import re
 import sys
 from collections.abc import Generator, Mapping, MutableMapping
@@ -49,6 +53,8 @@ _SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
         REDACTED,
     ),
     *_TOKEN_SHAPES,
+    # How Postgres keeps a password: enough to try passwords against. It stands in the statement that sets one.
+    (re.compile(r"SCRAM-SHA-256\$[0-9]{1,9}:[A-Za-z0-9+/=$:]+"), REDACTED),
     # name=value / name: value where the name looks secret (WS-2 R-6), e.g. SESSION_API_KEY=..., "api_key": "...".
     # The value needs 8+ characters and at least one letter, so "max_tokens=4096" or "tokens: 400" stay readable.
     # A name is matched once, from its first character and never given back (`++`): trying every start and every split
@@ -153,6 +159,37 @@ def configure_logging(settings: Settings) -> None:
         logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
         cache_logger_on_first_use=False,
     )
+    root = logging.getLogger()
+    for handler in [h for h in root.handlers if _writes_to_console(h)]:
+        root.removeHandler(handler)
+    root.addHandler(LibraryLogs())
+
+
+def _writes_to_console(handler: logging.Handler) -> bool:
+    """Ours from an earlier call, or one a library put there when it was imported (the agent SDK does)."""
+    streams = (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__)
+    return (
+        isinstance(handler, LibraryLogs) or hasattr(handler, "console") or getattr(handler, "stream", None) in streams
+    )
+
+
+class LibraryLogs(logging.StreamHandler[Any]):
+    """Writes what libraries log through ``logging`` the way our own lines are written: same format, redacted.
+
+    A ``StreamHandler`` because the agent SDK, imported later, adds its own handler unless it finds one of these."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            log = structlog.get_logger().bind(logger=record.name)
+            log.log(_level(record.levelno), "library_log", message=record.getMessage(), exc_info=record.exc_info)
+        except Exception as error:
+            # logging's own way would print the message and its values as they are.
+            sys.stderr.write(f"a log line of {record.name} could not be written: {type(error).__name__}\n")
+
+
+def _level(number: int) -> int:
+    """The nearest level structlog has a name for: libraries make up levels of their own."""
+    return max((level for level in (*_LEVELS.values(), logging.CRITICAL) if level <= number), default=logging.DEBUG)
 
 
 def get_logger(name: str) -> FilteringBoundLogger:

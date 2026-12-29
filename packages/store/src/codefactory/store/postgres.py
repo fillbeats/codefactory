@@ -139,7 +139,12 @@ class PostgresTaskStore:
 
     @classmethod
     def connect(cls, database_url: str, *, clock: Clock | None = None, pool_size: int = 5) -> PostgresTaskStore:
-        engine = create_async_engine(async_database_url(database_url), pool_size=pool_size, pool_pre_ping=True)
+        engine = create_async_engine(
+            async_database_url(database_url),
+            pool_size=pool_size,
+            pool_pre_ping=True,
+            hide_parameters=True,  # an error's text goes to the log: the statement, never what users wrote
+        )
         return cls(engine, clock=clock)
 
     @property
