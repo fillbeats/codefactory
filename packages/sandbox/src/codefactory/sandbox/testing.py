@@ -31,6 +31,7 @@ from codefactory.sandbox.base import (
     LABEL_TASK_ID,
     DiskUse,
     SandboxInfo,
+    StoppedBy,
 )
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -53,6 +54,8 @@ class FakeSandboxProvider:
     log_text: str = "fake agent-server log\n"
     disk: dict[str, DiskUse] = field(default_factory=dict[str, DiskUse])
     """What ``disk_used`` answers, by sandbox id."""
+    stopped: dict[str, StoppedBy] = field(default_factory=dict[str, StoppedBy])
+    """What ``stopped_by`` answers, by sandbox id."""
     dropped_caches: list[str] = field(default_factory=list[str])
     version: str = "fake-docker"
     images: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -134,6 +137,11 @@ class FakeSandboxProvider:
 
     async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
         return self.disk.get(sandbox_id) if sandbox_id in self.sandboxes else None
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
+        if sandbox_id not in self.sandboxes:
+            return "gone"
+        return self.stopped.get(sandbox_id)
 
     async def drop_cache(self, volume: str) -> bool:
         self.dropped_caches.append(volume)

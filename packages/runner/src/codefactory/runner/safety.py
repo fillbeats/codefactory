@@ -38,6 +38,8 @@ def sandbox_spec_for(
     exactly what it holds."""
     return SandboxSpec(
         image=settings.sandbox_image,
+        cpus=settings.sandbox_cpus,
+        memory_mb=settings.sandbox_memory_mb,
         env=dict(NONINTERACTIVE_ENV),
         ttl_seconds=ttl_seconds,
         labels={"codefactory.profile": profile.name},

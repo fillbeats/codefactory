@@ -53,6 +53,7 @@ from codefactory.contracts import (
     RunMetrics,
     RunResult,
     SandboxHandle,
+    SandboxSpec,
     TaskEvent,
     TaskEventKind,
     TaskSpec,
@@ -96,6 +97,7 @@ from codefactory.runner.workspace_ops import (
     stage_check_files,
     write_check_env,
 )
+from codefactory.sandbox.base import StoppedBy
 
 log = get_logger(__name__)
 
@@ -109,6 +111,13 @@ EVENT_DRAIN_S = 10.0
 SANDBOX_LOG_TAIL = 500
 MIB = 1024 * 1024
 DISK_CHECK_S = 15.0
+# When a run failed, how often it is asked whether its sandbox ended: Kubernetes notes it a second or two later.
+EXPLAIN_AFTER_S = (0.0, 1.0, 2.0)
+STOPPED_EVENTS = {
+    "sandbox_disk_limit": ("Disk limit reached; stopping the agent", "disk_limit"),
+    "sandbox_memory_limit": ("Memory limit reached; the sandbox is gone", "memory_limit"),
+    "sandbox_stopped": ("The sandbox has stopped", "sandbox_stopped"),
+}
 DISK_CACHE_EVERY = 4
 BUNDLE_ARTIFACT = "delivery.bundle"
 PREVIEW_MAX_BYTES = 3 * 1024 * 1024
@@ -188,9 +197,10 @@ class _RunState:
     model_endpoint: ModelEndpoint | None = None
     expects_answer: bool = False  # TaskSpec.expect == "answer": the final message is the result, no change needed
     resume_note: str = ""  # told to the agent when an earlier attempt's work was applied (TaskSpec.resume_from)
-    disk_watch: asyncio.Task[None] | None = None
-    disk_full: ErrorInfo | None = None  # the sandbox was over its disk limit and is gone (D-46)
-    disk_is_full: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    limit_watch: asyncio.Task[None] | None = None
+    limits: SandboxSpec | None = None
+    stopped: ErrorInfo | None = None  # the sandbox is gone: over a limit (D-46), or ended by something else (D-49)
+    is_stopped: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     cache_bytes: int = 0  # its package cache, when last measured
 
 
@@ -273,6 +283,7 @@ class TaskRunner:
         model_access: ModelAccess | None = None,
         keep_live: bool = False,
         disk_check_s: float = DISK_CHECK_S,
+        explain_after_s: Sequence[float] = EXPLAIN_AFTER_S,
     ) -> None:
         """``model_access`` (step 5): when given, the agent gets a per-task model-proxy token instead of the profile's
         key (D-16)."""
@@ -291,6 +302,7 @@ class TaskRunner:
         self._keep_live = keep_live
         self._model_access = model_access
         self._disk_check_s = disk_check_s
+        self._explain_after_s = explain_after_s
 
     async def run(
         self,
@@ -375,7 +387,8 @@ class TaskRunner:
         )
         # Not raced against cancel: an interrupted create could leave a container nobody knows about.
         state.handle = await self._sandboxes.create(sandbox_spec, owner=self._owner, task_id=spec.id)
-        state.disk_watch = asyncio.create_task(self._watch_disk(state, state.handle.id, sandbox_spec.disk_mb))
+        state.limits = sandbox_spec
+        state.limit_watch = asyncio.create_task(self._watch_limits(spec.id, state, state.handle, sandbox_spec))
         workdir = workdir_for(state.handle)
         with log_context(task_id=spec.id, sandbox_id=state.handle.id):
             await self._unless_cancelled(self._sandboxes.wait_ready(state.handle), cancel)
@@ -757,16 +770,16 @@ class TaskRunner:
         pump = asyncio.create_task(self._pump(session, emitter))
         waiter = asyncio.create_task(session.wait())
         stop = asyncio.create_task(cancel.wait())
-        full = asyncio.create_task(state.disk_is_full.wait())
+        gone = asyncio.create_task(state.is_stopped.wait())
         try:
             done, _ = await asyncio.wait(
-                {waiter, stop, full}, timeout=limits.max_wall_seconds, return_when=asyncio.FIRST_COMPLETED
+                {waiter, stop, gone}, timeout=limits.max_wall_seconds, return_when=asyncio.FIRST_COMPLETED
             )
             if waiter not in done:
-                if full in done:
-                    await emitter.emit(
-                        TaskEventKind.status, "Disk limit reached; stopping the agent", {"stage": "disk_limit"}
-                    )
+                if gone in done:
+                    code = state.stopped.code if state.stopped is not None else ""
+                    text, stage = STOPPED_EVENTS.get(code, STOPPED_EVENTS["sandbox_stopped"])
+                    await emitter.emit(TaskEventKind.status, text, {"stage": stage})
                 elif stop in done:
                     state.cancelled = True
                     await emitter.emit(TaskEventKind.status, "Stopping the agent", {"stage": "cancelling"})
@@ -788,7 +801,7 @@ class TaskRunner:
         finally:
             state.agent_ended_at = self._clock.monotonic()
             stop.cancel()
-            full.cancel()
+            gone.cancel()
             if not waiter.done():
                 # Reached when this task itself is cancelled: stop the agent first, so its event stream ends now
                 # instead of after EVENT_DRAIN_S.
@@ -799,8 +812,8 @@ class TaskRunner:
                 await asyncio.wait_for(asyncio.shield(pump), EVENT_DRAIN_S)
             if not pump.done():
                 pump.cancel()
-        if state.disk_full is not None:
-            raise SandboxError(state.disk_full.code, state.disk_full.message)  # it is gone: nothing to collect
+        if state.stopped is not None:
+            raise SandboxError(state.stopped.code, state.stopped.message)  # it is gone: nothing to collect
 
     async def _pump(self, session: AgentSession, emitter: _Emitter) -> None:
         try:
@@ -809,37 +822,73 @@ class TaskRunner:
         except Exception as e:
             log.warning("event_pump_failed", error=type(e).__name__)
 
-    async def _watch_disk(self, state: _RunState, sandbox_id: str, limit_mb: int) -> None:
-        """Remove the sandbox once it has written more than its limit (D-46): everything it has not finished then
-        fails at once, and the disk is free again for the other tasks. Its package cache, which counts, goes too."""
+    async def _watch_limits(self, task_id: str, state: _RunState, handle: SandboxHandle, limits: SandboxSpec) -> None:
+        """Notice a sandbox that is over a limit, or gone, while the agent works. One that has written more than it may
+        is removed (D-46): everything it has not finished then fails at once, and the disk is free again for the other
+        tasks. Its package cache, which counts, goes too."""
+        sandbox_id = handle.id
         for turn in itertools.count():
             await asyncio.sleep(self._disk_check_s)
-            try:
-                # The cache is measured less often: it takes longer.
-                used = await self._sandboxes.disk_used(sandbox_id, with_cache=turn % DISK_CACHE_EVERY == 0)
-            except Exception as e:
-                log.warning("disk_use_unknown", error=type(e).__name__)
+            # The cache is measured less often: it takes longer.
+            stopped = await self._why_stopped(state, sandbox_id, limits, with_cache=turn % DISK_CACHE_EVERY == 0)
+            if stopped is None:
                 continue
-            if used is None:
-                return  # gone, or kept to its limit by something else
-            if used.cache is not None:
-                state.cache_bytes = used.cache
-            written = used.written + state.cache_bytes
-            if written <= limit_mb * MIB:
-                continue
-            log.warning("sandbox_disk_limit", written_mb=written // MIB, limit_mb=limit_mb)
-            state.disk_full = ErrorInfo(
-                code="sandbox_disk_limit",
-                message=f"The task wrote more than {_gb(limit_mb)} GB to disk, the most one task may, so it was "
-                "stopped. Usually a command writes without end.",
-            )
-            state.disk_is_full.set()
+            log.warning(stopped.code, sandbox_id=sandbox_id[:12])
+            state.stopped = stopped
+            if state.opened is not None:
+                state.opened.workspace.disconnect()  # nothing waits for its answers any more
+            state.is_stopped.set()
+            await self._keep_log(task_id, handle)
             try:
                 await self._sandboxes.destroy(sandbox_id)
             except Exception as e:
                 log.error("sandbox_destroy_failed", sandbox_id=sandbox_id, error=type(e).__name__)
                 continue
             return
+
+    async def _why_stopped(
+        self, state: _RunState, sandbox_id: str, limits: SandboxSpec, *, with_cache: bool
+    ) -> ErrorInfo | None:
+        """Why the sandbox ended or must end; None while all is well, or when it cannot be told now."""
+        try:
+            by = await self._sandboxes.stopped_by(sandbox_id)
+            if by is not None:
+                return _stopped_error(by, limits)
+            used = await self._sandboxes.disk_used(sandbox_id, with_cache=with_cache)
+        except Exception as e:
+            log.warning("sandbox_limits_unknown", error=type(e).__name__)
+            return None
+        if used is None:
+            return None  # kept to its limit by something else, which ``stopped_by`` then tells
+        if used.cache is not None:
+            state.cache_bytes = used.cache
+        written = used.written + state.cache_bytes
+        return _stopped_error("disk", limits) if written > limits.disk_mb * MIB else None
+
+    async def _explain_failure(self, state: _RunState, sandbox_id: str) -> None:
+        """A run that failed because its sandbox ended says so, not that a connection was lost. The watch may not have
+        looked since, and the provider may learn of it a moment after the connection broke."""
+        if state.limits is None or state.stopped is not None or state.cancelled:
+            return
+        outcome = state.outcome
+        failure = state.error or (outcome.error if outcome is not None else None)
+        if failure is None and outcome is not None and all(c.passed for c in state.checks or []):
+            return
+        # Only a failure that may be a lost connection is worth a second look.
+        maybe_lost = (
+            state.error is not None or outcome is None or (failure is not None and failure.code == "agent_error")
+        )
+        for wait_s in self._explain_after_s if maybe_lost else self._explain_after_s[:1]:
+            await asyncio.sleep(wait_s)
+            try:
+                state.stopped = await asyncio.wait_for(
+                    self._why_stopped(state, sandbox_id, state.limits, with_cache=True), 30
+                )
+            except TimeoutError:
+                return
+            if state.stopped is not None:
+                log.warning(state.stopped.code, sandbox_id=sandbox_id[:12])
+                return
 
     async def _unless_cancelled(self, work: Awaitable[T], cancel: asyncio.Event) -> T:
         if cancel.is_set():
@@ -871,6 +920,16 @@ class TaskRunner:
             except Exception as e:
                 log.error("model_revoke_failed", error=type(e).__name__)
 
+    async def _keep_log(self, task_id: str, handle: SandboxHandle) -> None:
+        try:
+            text = await self._sandboxes.logs(handle.id, tail=SANDBOX_LOG_TAIL)
+            session_key = handle.session_key.get_secret_value()
+            if session_key:  # whatever the provider's redaction missed, this sandbox's own key never reaches disk
+                text = text.replace(session_key, REDACTED)
+            await self._artifacts.write_text(task_id, "sandbox.log", text)
+        except Exception as e:
+            log.warning("sandbox_logs_failed", error=type(e).__name__)
+
     async def _cleanup(self, spec: TaskSpec, state: _RunState, emitter: _Emitter, keep_sandbox: bool) -> None:
         """Close the session, keep the sandbox log, destroy the sandbox. Each step is independent of the others."""
         if state.opened is not None:
@@ -879,20 +938,15 @@ class TaskRunner:
             except Exception as e:
                 log.warning("session_close_failed", error=type(e).__name__)
         await self._revoke_model(spec, state)
-        if state.disk_watch is not None:
-            state.disk_watch.cancel()
-            await asyncio.wait({state.disk_watch})
+        if state.limit_watch is not None:
+            state.limit_watch.cancel()
+            await asyncio.wait({state.limit_watch})
         handle, state.handle = state.handle, None  # cleanup runs at most once per sandbox
         if handle is None:
             return
-        try:
-            text = await self._sandboxes.logs(handle.id, tail=SANDBOX_LOG_TAIL)
-            session_key = handle.session_key.get_secret_value()
-            if session_key:  # whatever the provider's redaction missed, this sandbox's own key never reaches disk
-                text = text.replace(session_key, REDACTED)
-            await self._artifacts.write_text(spec.id, "sandbox.log", text)
-        except Exception as e:
-            log.warning("sandbox_logs_failed", error=type(e).__name__)
+        await self._explain_failure(state, handle.id)
+        if state.stopped is None or not state.is_stopped.is_set():  # else the watch kept it, and removed the sandbox
+            await self._keep_log(spec.id, handle)
         if keep_sandbox:
             log.warning("sandbox_kept", sandbox_id=handle.id, url=handle.url)
             return
@@ -956,8 +1010,8 @@ class TaskRunner:
     def _verdict(state: _RunState) -> tuple[TaskStatus, ErrorInfo | None]:
         if state.cancelled:
             return TaskStatus.cancelled, ErrorInfo(code="cancelled", message="The task was stopped.")
-        if state.disk_full is not None:  # whatever else then went wrong went wrong because of it
-            return TaskStatus.failed, state.disk_full
+        if state.stopped is not None:  # whatever else then went wrong went wrong because of it
+            return TaskStatus.failed, state.stopped
         if state.timed_out:
             return TaskStatus.timed_out, ErrorInfo(code="timed_out", message="The agent ran out of time.")
         if state.error is not None:
@@ -988,6 +1042,26 @@ class TaskRunner:
                 code="checks_failed", message=f"{len(failed)} check(s) failed: {failed[0].command}"
             )
         return TaskStatus.succeeded, None
+
+
+def _stopped_error(by: StoppedBy, limits: SandboxSpec) -> ErrorInfo:
+    if by == "disk":
+        return ErrorInfo(
+            code="sandbox_disk_limit",
+            message=f"The task wrote more than {_gb(limits.disk_mb)} GB to disk, the most one task may, so it was "
+            "stopped. Usually a command writes without end.",
+        )
+    if by == "memory":
+        return ErrorInfo(
+            code="sandbox_memory_limit",
+            message=f"The task used more than {_gb(limits.memory_mb)} GB of memory, the most one task may, so it was "
+            "stopped. Usually a build or a test run needs less at once: fewer workers, or one part at a time.",
+        )
+    return ErrorInfo(
+        code="sandbox_stopped",
+        message="The task's sandbox stopped before the work was done: the server it ran on restarted or ran short of "
+        "room, or a command in it ended it. Start the task again.",
+    )
 
 
 NEEDS_INPUT = "needs_input"

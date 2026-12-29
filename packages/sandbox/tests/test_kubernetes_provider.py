@@ -462,6 +462,56 @@ async def test_wait_ready_timeout_includes_redacted_logs_and_destroys() -> None:
     assert kube.objects == {}
 
 
+EVICTED = {
+    "phase": "Failed",
+    "reason": "Evicted",
+    "containerStatuses": [{"state": {"terminated": {"reason": "Error"}}}],
+}
+
+
+@pytest.mark.parametrize(
+    ("status", "by"),
+    [  # as a real cluster (v1.37) writes them
+        ({"phase": "Running", "containerStatuses": [{"state": {"running": {}}}]}, None),
+        ({"phase": "Pending"}, None),
+        ({"phase": "Failed", "containerStatuses": [{"state": {"terminated": {"reason": "OOMKilled"}}}]}, "memory"),
+        (
+            {**EVICTED, "message": "Pod ephemeral local storage usage exceeds the total limit of containers 300Mi. "},
+            "disk",
+        ),
+        ({**EVICTED, "message": 'Container agent-server exceeded its local ephemeral storage limit "300Mi". '}, "disk"),
+        ({**EVICTED, "message": 'Usage of EmptyDir volume "tmp" exceeds the limit "1Gi". '}, "disk"),
+        (
+            {
+                **EVICTED,
+                "message": "The node was low on resource: ephemeral-storage. Container agent-server was using 9Gi, "
+                "which exceeds its request of 1Gi. ",
+            },
+            "other",
+        ),
+        ({**EVICTED, "message": "The node was low on resource: memory. "}, "other"),
+        (
+            {"phase": "Failed", "reason": "Terminated", "message": "Pod was terminated in response to node shutdown."},
+            "other",
+        ),
+        ({"phase": "Succeeded"}, "other"),
+    ],
+)
+async def test_what_ended_a_sandbox(status: dict[str, Any], by: str | None) -> None:
+    provider, kube, _ = make()
+    handle = await provider.create(spec(), owner="alice", task_id="task-1")
+    kube.set_pod_status(handle.id, status)
+    assert await provider.stopped_by(handle.id) == by
+
+
+async def test_a_sandbox_that_is_gone_or_not_ours_is_gone() -> None:
+    provider, _, _ = make()
+    handle = await provider.create(spec(), owner="alice", task_id="task-1")
+    await provider.destroy(handle.id)
+    assert await provider.stopped_by(handle.id) == "gone"
+    assert await provider.stopped_by("../nodes/x") == "gone"
+
+
 async def test_wait_ready_fails_fast_when_the_container_exits() -> None:
     provider, kube, clock = make()
     handle = await provider.create(spec(), owner="alice", task_id="task-1")

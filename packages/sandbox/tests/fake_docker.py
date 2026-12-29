@@ -14,6 +14,8 @@ class FakeContainer:
     id: str
     labels: dict[str, str]
     status: str = "running"
+    oom_killed: bool = False
+    exit_code: int = 0
     host_port: str | None = "49999"
     live_host_port: str | None = "49998"  # 9000/tcp, cf-live's port (1.9.0), when run() published it
     log_bytes: bytes = b""
@@ -35,7 +37,7 @@ class FakeContainer:
         return {
             "Id": self.id,
             "Config": {"Labels": self.labels, "Image": self.run_kwargs.get("image", "img")},
-            "State": {"Status": self.status},
+            "State": {"Status": self.status, "OOMKilled": self.oom_killed, "ExitCode": self.exit_code},
             "NetworkSettings": {"Ports": ports, "Networks": {n: {"IPAddress": ip} for n, ip in self.networks.items()}},
         }
 

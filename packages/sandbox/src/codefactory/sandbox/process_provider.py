@@ -39,7 +39,7 @@ from pydantic import SecretStr
 
 from codefactory.contracts import SandboxHandle, SandboxSpec
 from codefactory.core import SandboxError, get_logger, redact_text
-from codefactory.sandbox.base import DiskUse, SandboxInfo
+from codefactory.sandbox.base import DiskUse, SandboxInfo, StoppedBy
 from codefactory.sandbox.docker_provider import DEFAULT_ENV, PROBE_TIMEOUT_S, Probe, http_status, session_key_hash
 
 log = get_logger(__name__)
@@ -280,6 +280,13 @@ class ProcessSandboxProvider:
     async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
         """None: not measured. The disk is the user's own, or their machine container's."""
         return None
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
+        """Never a limit: a task directly on the machine has none of its own."""
+        running = self._running.get(sandbox_id)
+        if running is None:
+            return "gone"
+        return None if running.process.returncode is None else "other"
 
     async def drop_cache(self, volume: str) -> bool:
         """False: there are no cache volumes here."""

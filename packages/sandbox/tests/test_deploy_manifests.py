@@ -197,6 +197,15 @@ def test_compose_services_and_exposure(compose: dict[str, Any]) -> None:
     assert "/var/run/docker.sock:/var/run/docker.sock" in services["worker"]["volumes"]
     assert not any("docker.sock" in str(volume) for volume in services["api"].get("volumes") or [])
     assert services["egress-proxy"]["profiles"] == ["allowlist"]
+    # These two need an address of their own, which only the operator has: without a profile the README's plain
+    # ``up`` left the machine gateway starting and ending forever (evals/deployments C0).
+    example = (DEPLOY / ".env.example").read_text()
+    for name, profile, setting in (
+        ("machine-gateway", "machines", "CF_MACHINE_PUBLIC_URL"),
+        ("live-gateway", "live", "CF_LIVE_URL_TEMPLATE"),
+    ):
+        assert services[name]["profiles"] == [profile]
+        assert f"# {setting}=https://" in example
     assert services["api"]["build"]["dockerfile"] == "deploy/api.Dockerfile"
     assert services["worker"]["build"]["dockerfile"] == "deploy/worker.Dockerfile"
 
@@ -312,3 +321,17 @@ def test_compose_keeps_them_apart_too(compose: dict[str, Any]) -> None:
         blank = {key for key, value in compose["services"][name]["environment"].items() if value == ""}
         assert blank == secret - needed, name
     assert "env_file" not in compose["services"]["migrate"]
+
+
+def test_the_migrations_need_only_what_exists_before_the_rest_is_applied() -> None:
+    """README step 4 applies the Job before ``kubectl apply -k``: anything else it names would keep it waiting forever
+    (evals/deployments/k8s.py K0 found it waiting for its service account and the ConfigMap)."""
+    job = documents(K8S / "migrations-job.yaml")
+    assert [doc["kind"] for doc in job] == ["Job"]
+    pod = job[0]["spec"]["template"]["spec"]
+    assert "serviceAccountName" not in pod
+    assert all(set(volume) == {"name", "emptyDir"} for volume in pod["volumes"])
+    container = pod["containers"][0]
+    assert "envFrom" not in container
+    names = {str(source) for var in container["env"] for source in (var.get("valueFrom") or {}).values()}
+    assert names and all("codefactory-secrets" in name for name in names)

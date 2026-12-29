@@ -48,7 +48,8 @@ RUN git config --system user.name "Code Factory" \
     && git config --system --add safe.directory /workspace/project
 
 # The agent-server runs non-dumpable, so the agent's commands (same user) cannot read its memory, where it holds the
-# model key (nodump/nodump.c; harness eval F2). The library acts only in the agent-server process.
+# model key (nodump/nodump.c; harness eval F2). Every other process it is loaded into becomes the kernel's first choice
+# when memory runs out, so that a hungry command does not take the agent-server with it (D-49).
 COPY nodump/nodump.c /tmp/nodump.c
 RUN gcc -O2 -shared -fPIC -o /usr/local/lib/codefactory-nodump.so /tmp/nodump.c \
     && rm /tmp/nodump.c \

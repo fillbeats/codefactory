@@ -18,7 +18,7 @@ from pydantic import SecretStr
 from codefactory.agent import ModelEndpoint
 from codefactory.contracts import ModelRef, RepoSourceSpec, SandboxHandle, SandboxSpec
 from codefactory.repo import RepoBaseline, RepoSource
-from codefactory.sandbox.base import DiskUse
+from codefactory.sandbox.base import DiskUse, StoppedBy
 
 __all__ = ["ModelAccess", "ModelEndpoint", "RepoBaseline", "RepoSource", "RepoSourceFactory", "SandboxProvider"]
 
@@ -39,6 +39,8 @@ class SandboxProvider(Protocol):
     async def live_url(self, sandbox_id: str) -> str | None: ...
 
     async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None: ...
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None: ...
 
     async def drop_cache(self, volume: str) -> bool: ...
 

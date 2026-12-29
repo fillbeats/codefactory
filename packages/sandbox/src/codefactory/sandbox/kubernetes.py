@@ -54,6 +54,7 @@ from codefactory.sandbox.base import (
     LABEL_TASK_ID,
     DiskUse,
     SandboxInfo,
+    StoppedBy,
 )
 from codefactory.sandbox.docker_provider import DEFAULT_ENV, build_labels, session_key_hash
 from codefactory.sandbox.firewall import BLOCKED_V4, BLOCKED_V6, check_blocks
@@ -446,6 +447,23 @@ def pod_status(pod: Mapping[str, Any]) -> str:
     return str((pod.get("status") or {}).get("phase") or "unknown").lower()
 
 
+def pod_stopped_by(pod: Mapping[str, Any]) -> StoppedBy | None:
+    """What ended the sandbox, None while it runs. Unlike on Docker, one command over the memory limit ends all of it:
+    the kernel kills everything in the container, unless the kubelet is set to ``singleProcessOOMKill``."""
+    status = cast(dict[str, Any], pod.get("status") or {})
+    for container in cast(list[dict[str, Any]], status.get("containerStatuses") or []):
+        ended = cast(dict[str, Any], (container.get("state") or {}).get("terminated") or {})
+        if ended.get("reason") == "OOMKilled":
+            return "memory"
+    if status.get("phase") not in {"Failed", "Succeeded"} and not (pod.get("metadata") or {}).get("deletionTimestamp"):
+        return None
+    # "Pod ephemeral local storage usage exceeds the total limit of containers 300Mi." (or a container's, a volume's).
+    # A node that runs out of disk evicts too ("The node was low on resource: ephemeral-storage"): not the task's doing.
+    message = str(status.get("message") or "")
+    over = status.get("reason") == "Evicted" and "exceed" in message and "node was low" not in message
+    return "disk" if over else "other"
+
+
 @dataclass(frozen=True)
 class PodProgress:
     ready: bool = False
@@ -821,8 +839,12 @@ class KubernetesSandboxProvider:
         return self.options.service_url.format(name=sandbox_id, namespace=self._ns, port=LIVE_PORT)
 
     async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
-        """None: the kubelet evicts a pod over its ephemeral-storage limit (``SandboxSpec.disk_mb``)."""
+        """None: the kubelet evicts a pod over its ephemeral-storage limit (``SandboxSpec.disk_mb``, ``stopped_by``)."""
         return None
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
+        pod = await self._get_managed_pod(sandbox_id, doing="read the sandbox pod", code="sandbox_inspect_failed")
+        return "gone" if pod is None else pod_stopped_by(pod)
 
     async def drop_cache(self, volume: str) -> bool:
         """False: sandboxes have no package cache on Kubernetes."""

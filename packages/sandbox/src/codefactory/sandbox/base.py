@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
 from codefactory.contracts import SandboxHandle, SandboxSpec
 
@@ -53,6 +53,12 @@ class DiskUse:
         return self.written + (self.cache or 0)
 
 
+StoppedBy = Literal["disk", "memory", "other", "gone"]
+"""What ended a sandbox that Code Factory did not end (D-49): its disk limit, its memory limit, or something else (the
+server it ran on, a person, a command in it that ended its agent-server). ``gone``: this provider does not have it, or
+no longer; another worker's host may."""
+
+
 class SandboxProvider(Protocol):
     """Creates, checks, lists and destroys sandboxes. Every method is async (D-7)."""
 
@@ -86,6 +92,10 @@ class SandboxProvider(Protocol):
     async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
         """What the sandbox has written to disk (D-46). None when it is gone, or when something else keeps it to its
         limit (Kubernetes) or nothing does (a task running directly on the user's machine)."""
+        ...
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
+        """What ended the sandbox, or None while it runs (D-49)."""
         ...
 
     async def drop_cache(self, volume: str) -> bool:

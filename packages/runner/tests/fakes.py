@@ -22,7 +22,7 @@ from codefactory.runner import (
     RepoBaseline,
     TaskRunner,
 )
-from codefactory.sandbox.base import DiskUse
+from codefactory.sandbox.base import DiskUse, StoppedBy
 
 
 @dataclass
@@ -36,6 +36,8 @@ class FakeSandboxProvider:
     fail_destroy: bool = False
     disk: list[DiskUse | Exception | None] = field(default_factory=lambda: [])
     """What ``disk_used`` answers, one after the other; the last one again and again. Empty: nothing written."""
+    stopped: list[StoppedBy | None] = field(default_factory=lambda: [])
+    """What ``stopped_by`` answers, in the same way. Empty: it runs."""
     dropped_caches: list[str] = field(default_factory=lambda: [])
 
     @property
@@ -78,6 +80,9 @@ class FakeSandboxProvider:
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
+        return self.stopped.pop(0) if len(self.stopped) > 1 else (self.stopped[0] if self.stopped else None)
 
     async def drop_cache(self, volume: str) -> bool:
         self.dropped_caches.append(volume)
@@ -186,6 +191,7 @@ def make_rig(
     keep_live: bool = False,
     base_branch: str | None = None,
     disk_check_s: float = 60.0,
+    explain_after_s: tuple[float, ...] = (0.0,),
 ) -> Rig:
     profiles = tmp_path / "profiles"
     profiles.mkdir(exist_ok=True)
@@ -214,6 +220,7 @@ def make_rig(
         settings=settings or Settings(),
         keep_live=keep_live,
         disk_check_s=disk_check_s,
+        explain_after_s=explain_after_s,
     )
     return Rig(
         runner=runner,

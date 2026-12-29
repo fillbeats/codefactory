@@ -536,6 +536,40 @@ async def test_disk_use_of_a_sandbox_without_a_cache_or_gone() -> None:
     assert await provider.disk_used(handle.id) is None
 
 
+@pytest.mark.parametrize(
+    ("status", "oom_killed", "by"),
+    [
+        ("running", False, None),
+        ("running", True, None),  # one command was killed; the agent goes on
+        ("exited", True, "memory"),
+        ("exited", False, "other"),
+        ("dead", False, "other"),
+    ],
+)
+async def test_what_ended_a_sandbox(status: str, oom_killed: bool, by: str | None) -> None:
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="w1", task_id="t1")
+    container = client.containers.by_id[handle.id]
+    container.status, container.oom_killed = status, oom_killed
+    assert await provider.stopped_by(handle.id) == by
+    await provider.destroy(handle.id)
+    assert await provider.stopped_by(handle.id) == "gone"
+
+
+async def test_a_memory_kill_that_docker_notes_a_moment_later_is_still_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seen with a real sandbox: exited with 137, and OOMKilled still false."""
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="w1", task_id="t1")
+    container = client.containers.by_id[handle.id]
+    container.status, container.exit_code = "exited", 137
+
+    def later(_: float) -> None:
+        container.oom_killed = True
+
+    monkeypatch.setattr("codefactory.sandbox.docker_provider.time.sleep", later)
+    assert await provider.stopped_by(handle.id) == "memory"
+
+
 async def test_a_cache_that_cannot_be_measured_is_an_error_not_zero() -> None:
     provider, client, _, box = await with_cache()
     client.containers.du_prints = b""

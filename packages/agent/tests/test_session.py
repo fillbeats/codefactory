@@ -19,8 +19,10 @@ from typing import Any
 import pytest
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
 import codefactory.agent.openhands_engine as engine_mod
+from codefactory.agent.bounded import bound_client
 from codefactory.agent.openhands_engine import OpenHandsSession
 from codefactory.agent.types import AgentEvent, OutcomeKind
 from codefactory.contracts import Limits, TaskEventKind
@@ -103,7 +105,8 @@ class FakeConversation:
 def session(monkeypatch: pytest.MonkeyPatch) -> OpenHandsSession:
     monkeypatch.setattr(engine_mod, "Conversation", FakeConversation)
     limits = Limits(max_iterations=7, max_budget_usd=1.5, max_wall_seconds=60)
-    return OpenHandsSession(workspace=object(), agent=object(), limits=limits, model="m", clock=FakeClock())  # type: ignore[arg-type]
+    workspace = bound_client(RemoteWorkspace(host="http://127.0.0.1:9", api_key="k", working_dir="/w"))
+    return OpenHandsSession(workspace=workspace, agent=object(), limits=limits, model="m", clock=FakeClock())  # type: ignore[arg-type]
 
 
 async def collect(s: OpenHandsSession) -> list[AgentEvent]:
@@ -192,6 +195,8 @@ async def test_close_never_hangs_on_an_unresponsive_run(
     outcome = await asyncio.wait_for(session.wait(), 3)
     assert outcome.kind is OutcomeKind.cancelled  # cancel was requested by close()
     await asyncio.wait_for(events_task, 3)
+    client = session._workspace.client  # pyright: ignore[reportPrivateUsage]
+    assert client.get("/api/conversations/1").status_code == 410, "the SDK's thread would ask it until the time limit"
 
 
 async def test_start_twice_is_refused(session: OpenHandsSession) -> None:

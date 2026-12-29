@@ -130,8 +130,9 @@ class ModelProxy:
         self._pinned = False  # started explicitly: keep running when grants drop to zero
 
     @classmethod
-    def from_settings(cls, settings: Settings) -> ModelProxy:
-        host, port = parse_bind(settings.model_proxy_bind)
+    def from_settings(cls, settings: Settings, *, bind: str) -> ModelProxy:
+        """``bind``: where to listen when ``model_proxy_bind`` does not say (``codefactory.sandbox.proxy_bind``)."""
+        host, port = parse_bind(settings.model_proxy_bind or bind)
         return cls(public_base_url=settings.model_proxy_url, host=host, port=port)
 
     async def start(self) -> None:

@@ -153,7 +153,12 @@ class Settings(BaseSettings):
     model_proxy: bool = Field(
         default=False, description="Give sandboxes a per-task model token through Code Factory's model proxy (D-8)."
     )
-    model_proxy_bind: str = Field(default="0.0.0.0:8790", description="host:port the model proxy listens on.")
+    model_proxy_bind: str | None = Field(
+        default=None,
+        description="host:port the model proxy listens on. Not set: port 8790 on the one address of this host that "
+        "sandboxes use (127.0.0.1 with Docker Desktop, Docker's bridge on Linux), so nobody on the network reaches it; "
+        "on Kubernetes every address of the pod, which a NetworkPolicy closes (D-50).",
+    )
     model_proxy_url: str = Field(
         default="http://host.docker.internal:8790", description="The model proxy's base URL as sandboxes reach it."
     )
@@ -174,6 +179,13 @@ class Settings(BaseSettings):
         default_factory=lambda: [],
         description="Further addresses or networks sandboxes may not reach: public addresses of your own servers, for "
         "example. The Docker host's own addresses are blocked by themselves when the worker can see them.",
+    )
+    sandbox_cpus: float = Field(default=2.0, gt=0, le=64, description="CPU cores one sandbox may use.")
+    sandbox_memory_mb: int = Field(
+        default=4096,
+        ge=512,
+        description="Memory one sandbox may use, in MiB. On Kubernetes it is reserved for it, and one command over it "
+        "ends the whole sandbox; on Docker only that command.",
     )
     sandbox_disk_mb: int = Field(
         default=20480,

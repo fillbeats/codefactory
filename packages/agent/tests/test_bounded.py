@@ -208,6 +208,26 @@ async def test_a_sandbox_that_is_gone_is_one_clear_error() -> None:
         await ws.download("/w/a")
 
 
+def test_a_sandbox_that_is_cut_off_is_not_asked_again() -> None:
+    """The SDK tries a server that does not answer again until the run's time limit; 410 ends that at once."""
+    sandbox = Sandbox([])
+    remote = workspace(sandbox)
+    RemoteAgentWorkspace(remote, "/w").disconnect()
+    assert remote.client.get("/api/conversations/1").status_code == 410
+    result = run_command(remote, "true", "/w", 60)
+    assert (result.exit_code, result.timed_out) == (-1, False)
+    assert sandbox.asked == []
+
+
+def test_a_request_that_waits_when_the_sandbox_is_cut_off_ends_the_same_way() -> None:
+    def ends(_: httpx.Request) -> httpx.Response:
+        bounded.cut_off(remote)
+        raise httpx.ReadError("connection reset")
+
+    remote = workspace(ends)
+    assert remote.client.get("/api/conversations/1").status_code == 410
+
+
 def test_the_engines_client_is_bounded_and_asks_for_plain_answers() -> None:
     remote = bound_client(RemoteWorkspace(host="http://sandbox:8000/", api_key="secret", working_dir="/w"))
     client = remote.client

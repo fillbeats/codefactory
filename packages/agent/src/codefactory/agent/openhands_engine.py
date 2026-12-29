@@ -32,7 +32,7 @@ from openhands.sdk import Agent, Conversation
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
-from codefactory.agent.bounded import bound_client, run_command
+from codefactory.agent.bounded import bound_client, cut_off, run_command
 from codefactory.agent.llm import build_agent, build_llm
 from codefactory.agent.mapping import agent_reply, finish_message, is_agent_step, map_record, slim_raw
 from codefactory.agent.types import AgentEvent, AgentOutcome, CommandResult, ModelEndpoint, OpenedAgent, OutcomeKind
@@ -247,6 +247,9 @@ class RemoteAgentWorkspace:
 
     async def execute(self, command: str, *, cwd: str | None = None, timeout_s: float = 600) -> CommandResult:
         return await asyncio.to_thread(run_command, self._remote, command, cwd or self._workdir, timeout_s)
+
+    def disconnect(self) -> None:
+        cut_off(self._remote)
 
 
 @dataclass(slots=True)
@@ -485,9 +488,10 @@ class OpenHandsSession:
             await self.cancel()
             await asyncio.to_thread(thread.join, CLOSE_JOIN_SECONDS)
             if thread.is_alive():
-                # Bounded by the SDK's own run timeout; the runner destroys the sandbox either way. Resolve the
-                # outcome now so wait() can never hang on an unresponsive run.
+                # The sandbox does not answer, and the SDK would ask it again until the run's time limit: refuse its
+                # next request, which ends the thread. Resolve the outcome now so wait() can never hang on it.
                 log.warning("agent_run_thread_still_running")
+                cut_off(self._workspace)
                 self._resolve(_RunEnd(failed=True, error_code="run_thread_unresponsive"))
         conv = self._conv
         if conv is not None:

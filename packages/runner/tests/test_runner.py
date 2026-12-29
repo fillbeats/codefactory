@@ -26,7 +26,7 @@ from codefactory.contracts import (
 from codefactory.core import AgentError, SandboxError, Settings, new_id
 from codefactory.runner import ProfileStore
 from codefactory.runner.safety import pool_spec
-from codefactory.sandbox.base import DiskUse
+from codefactory.sandbox.base import DiskUse, StoppedBy
 from codefactory.sandbox.testing import FakeSandboxProvider as PoolSandboxes
 from codefactory.sandbox.warm_pool import WarmPoolProvider
 
@@ -768,6 +768,43 @@ async def test_a_check_over_the_disk_limit_fails_for_that_reason(tmp_path: Path)
     result = await asyncio.wait_for(rig.runner.run(spec(checks=["sleep 1; exit 1"])), 15)
     assert result.status is TaskStatus.failed
     assert result.error is not None and result.error.code == "sandbox_disk_limit"
+
+
+@pytest.mark.parametrize(
+    ("by", "code", "says"),
+    [
+        ("disk", "sandbox_disk_limit", "more than 20 GB"),
+        ("memory", "sandbox_memory_limit", "more than 4 GB of memory"),
+        ("other", "sandbox_stopped", "Start the task again"),
+        ("gone", "sandbox_stopped", "Start the task again"),
+    ],
+)
+async def test_a_sandbox_that_ends_under_the_agent_ends_the_task_and_says_why(
+    tmp_path: Path, by: StoppedBy, code: str, says: str
+) -> None:
+    """D-49: Kubernetes ends a pod over its limits itself; the agent would wait for a server that is gone."""
+    rig = make_rig(tmp_path, Script(act=write_hello, hang=True), disk_check_s=0.05)
+    rig.sandboxes.stopped = [None, None, by]
+    result = await asyncio.wait_for(rig.runner.run(spec(checks=["true"])), 10)
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == code and says in result.error.message
+    assert rig.sandboxes.alive == set()
+    assert "log of" in (tmp_path / "runs" / result.task_id / "sandbox.log").read_text(), "kept before the sandbox went"
+
+
+async def test_a_lost_connection_is_explained_by_the_sandbox_that_ended(tmp_path: Path) -> None:
+    """The connection breaks before the watch looks again, and Kubernetes notes why a moment later."""
+    lost = Script(start_error=AgentError("workspace_failed", "The connection was lost."))
+    rig = make_rig(tmp_path, lost, explain_after_s=(0.0, 0.01, 0.01))
+    rig.sandboxes.stopped = [None, "memory"]
+    result = await asyncio.wait_for(rig.runner.run(spec()), 10)
+    assert result.error is not None and result.error.code == "sandbox_memory_limit"
+
+
+async def test_a_failure_with_its_sandbox_still_there_keeps_its_own_reason(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), explain_after_s=(0.0, 0.01))
+    result = await asyncio.wait_for(rig.runner.run(spec(checks=["false"])), 10)
+    assert result.error is not None and result.error.code == "checks_failed"
 
 
 async def test_normal_disk_use_changes_nothing_and_the_watch_ends_with_the_run(tmp_path: Path) -> None:

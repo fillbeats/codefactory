@@ -91,6 +91,11 @@ class AgentWorkspace(Protocol):
         """Read a file at an absolute path in the sandbox."""
         ...
 
+    def disconnect(self) -> None:
+        """The sandbox is gone: from now on every request, the session's too, fails at once instead of being tried
+        again. Idempotent."""
+        ...
+
 
 class AgentSession(Protocol):
     """One agent run in one sandbox. ``start`` once, consume ``events`` while awaiting ``wait``, then ``close``."""

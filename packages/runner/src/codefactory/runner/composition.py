@@ -21,6 +21,7 @@ from codefactory.runner.profiles import ProfileStore
 from codefactory.runner.runner import TaskRunner
 from codefactory.runner.sinks import ConsoleSink, EventSink, JsonlSink
 from codefactory.sandbox import DockerSandboxProvider
+from codefactory.sandbox.host import proxy_bind
 
 
 def build_task_runner(
@@ -40,7 +41,7 @@ def build_task_runner(
     ``model_proxy_bind`` while a task holds a grant (a long-running worker passes one it started itself).
     """
     if model_access is None and settings.model_proxy:
-        model_access = ModelProxy.from_settings(settings)
+        model_access = ModelProxy.from_settings(settings, bind=proxy_bind(settings))
     if sandboxes is None:
         sandboxes = DockerSandboxProvider(extra_hosts=_proxy_hosts(settings))
     if repo_sources is None:

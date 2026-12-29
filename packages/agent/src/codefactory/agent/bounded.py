@@ -8,6 +8,8 @@ sandbox may grow without a limit here:
 - ``run_command``: a command's output is read in small pages and only its beginning and its end are kept. The command
   itself runs to its end, so its exit code is still true. (The SDK's own ``execute_command`` collects everything:
   measured, a check that prints without end took 30 MB of the worker's memory per second.)
+- ``cut_off``: once the sandbox is gone, every request is answered "410 Gone" here, at once. The SDK tries a server that
+  does not answer again every second for the rest of the task's time limit, and only an answer like this ends that.
 
 The WebSocket of the conversation has the SDK's own limit of 16 MB per message.
 """
@@ -33,6 +35,7 @@ MAX_FILE_BYTES = 100 * MIB
 """The largest file that is ever copied out: the bundle of a change (``repo.delivery.MAX_BUNDLE_BYTES``)."""
 MAX_ANSWER_SECONDS = 300.0
 _FILE_PATH = "/file/download"
+GONE = "The sandbox is gone."
 
 KEEP_HEAD_CHARS = 6 * MIB
 KEEP_TAIL_CHARS = 1 * MIB
@@ -84,9 +87,21 @@ class BoundedTransport(httpx.BaseTransport):
         self._max_bytes = max_bytes
         self._max_file_bytes = max_file_bytes
         self._max_seconds = max_seconds
+        self._gone = False
+
+    def cut_off(self) -> None:
+        """The sandbox is gone. Safe from any thread."""
+        self._gone = True
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        response = self._inner.handle_request(request)
+        if self._gone:
+            return httpx.Response(410, json={"detail": GONE}, request=request)
+        try:
+            response = self._inner.handle_request(request)
+        except httpx.TransportError:
+            if self._gone:  # it ended while this request was waiting
+                return httpx.Response(410, json={"detail": GONE}, request=request)
+            raise
         if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
             response.close()
             raise AnswerTooLarge("The sandbox sent a compressed answer, which was not asked for.")
@@ -97,6 +112,13 @@ class BoundedTransport(httpx.BaseTransport):
 
     def close(self) -> None:
         self._inner.close()
+
+
+def cut_off(remote: RemoteWorkspace) -> None:
+    """See ``BoundedTransport.cut_off``: for the workspace and the conversation that uses its client."""
+    transport = remote.client._transport  # pyright: ignore[reportPrivateUsage]
+    if isinstance(transport, BoundedTransport):
+        transport.cut_off()
 
 
 def bound_client(remote: RemoteWorkspace) -> RemoteWorkspace:

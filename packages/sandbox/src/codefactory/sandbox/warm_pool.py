@@ -30,7 +30,7 @@ from typing import Protocol, Self, runtime_checkable
 
 from codefactory.contracts import SandboxHandle, SandboxSpec
 from codefactory.core import Clock, SandboxError, SystemClock, get_logger
-from codefactory.sandbox.base import LABEL_OWNER, LABEL_TASK_ID, DiskUse, SandboxInfo, SandboxProvider
+from codefactory.sandbox.base import LABEL_OWNER, LABEL_TASK_ID, DiskUse, SandboxInfo, SandboxProvider, StoppedBy
 
 log = get_logger(__name__)
 
@@ -295,6 +295,9 @@ class WarmPoolProvider:
 
     async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
         return await self._inner.disk_used(sandbox_id, with_cache=with_cache)
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
+        return await self._inner.stopped_by(sandbox_id)
 
     async def drop_cache(self, volume: str) -> bool:
         return await self._inner.drop_cache(volume)

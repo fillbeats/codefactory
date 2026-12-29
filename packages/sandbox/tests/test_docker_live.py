@@ -190,6 +190,35 @@ async def test_agent_commands_run_without_the_preload(provider: DockerSandboxPro
         await provider.destroy(handle.id)
 
 
+MANY_WORKERS = """
+pids=
+for i in $(seq 1 20); do
+    python3 -c 'import time; b = b"x" * (150 << 20); time.sleep(8)' &
+    pids="$pids $!"
+done
+killed=0
+for pid in $pids; do wait $pid || killed=$((killed + 1)); done
+echo "killed=$killed server=$(cat /proc/1/oom_score_adj) command=$(cat /proc/self/oom_score_adj)"
+"""
+
+
+async def test_when_memory_runs_out_commands_die_not_the_agent_server(provider: DockerSandboxProvider) -> None:
+    """D-49. Twenty workers, each smaller than the agent-server, need twice the memory: the kernel would choose the
+    largest process, which is the agent-server, and the task would end with it."""
+    handle = await provider.create(SandboxSpec(image=IMAGE, cpus=2, memory_mb=1536), owner=OWNER, task_id=new_id())
+    try:
+        await provider.wait_ready(handle, timeout_s=120)
+        files = AgentServerFiles(handle)
+        done = await files.execute(MANY_WORKERS)
+        assert done.exit_code == 0, done.stdout + done.stderr
+        said = dict(word.split("=") for word in done.stdout.split() if "=" in word)
+        assert int(said["killed"]) > 0, "the test must run out of memory"
+        assert (said["server"], said["command"]) == ("0", "500")
+        assert await provider.stopped_by(handle.id) is None
+    finally:
+        await provider.destroy(handle.id)
+
+
 async def test_disk_use_of_a_sandbox_and_its_cache_even_when_it_hides_files(provider: DockerSandboxProvider) -> None:
     """D-46. The cache is measured from outside: closing its folders to everyone hides nothing."""
     volume = f"cf-cache-{secrets.token_hex(8)}"

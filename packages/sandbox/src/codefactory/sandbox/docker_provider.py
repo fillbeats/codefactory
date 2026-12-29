@@ -36,6 +36,7 @@ from codefactory.sandbox.base import (
     LABEL_TASK_ID,
     DiskUse,
     SandboxInfo,
+    StoppedBy,
 )
 from codefactory.sandbox.connection import connect
 from codefactory.sandbox.firewall import firewall_args, own_addresses
@@ -78,6 +79,8 @@ FIREWALL_WAIT_S = 60
 # How long Docker may take to show a started container's published port. A deadline, not a count of attempts: on a
 # busy Docker Desktop one inspect took 3 s (harness run 2026-12-24, P4).
 PORT_WAIT_S = 20.0
+SIGKILLED = 137  # a container's exit code: the kernel's memory killer, or ``docker kill``
+OOM_NOTED_AFTER_S = 1.0
 
 
 class _PortNotPublished(Exception):
@@ -619,6 +622,25 @@ class DockerSandboxProvider:
             return DiskUse(written, self._cache_size(client, volumes[0], str(found[0].get("Image") or "")))
 
         return await self._run(read, code="sandbox_disk_unknown", doing="measure the sandbox's disk use")
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
+        """A command over the memory limit is killed alone (sandbox-image/nodump); only when the agent-server itself was
+        chosen is the sandbox gone. The disk limit is kept by whoever asks ``disk_used``."""
+
+        def read() -> StoppedBy | None:
+            container = self._managed(sandbox_id)
+            if container is None:
+                return "gone"
+            state = cast(dict[str, Any], container.attrs.get("State") or {})
+            if state.get("Status") not in {"exited", "dead"}:
+                return None
+            if not state.get("OOMKilled") and state.get("ExitCode") == SIGKILLED:
+                time.sleep(OOM_NOTED_AFTER_S)  # Docker notes that it was for its memory a moment after the end
+                container = self._managed(sandbox_id)
+                state = cast(dict[str, Any], container.attrs.get("State") or {}) if container is not None else {}
+            return "memory" if state.get("OOMKilled") else "other"
+
+        return await self._run(read, code="sandbox_inspect_failed", doing="look at the sandbox")
 
     @staticmethod
     def _cache_size(client: docker.DockerClient, volume: str, image: str) -> int:

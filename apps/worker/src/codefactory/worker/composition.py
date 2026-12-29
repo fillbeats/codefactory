@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import socket
@@ -18,6 +19,7 @@ from codefactory.runner import EventSink, JsonlSink, LocalArtifactStore, Profile
 from codefactory.runner.composition import build_engine, default_repo_sources
 from codefactory.runner.safety import pool_spec
 from codefactory.sandbox.factory import sandbox_provider_from_settings
+from codefactory.sandbox.host import proxy_bind
 from codefactory.sandbox.warm_pool import WarmPoolProvider
 from codefactory.store import PostgresTaskStore, TaskStore, async_database_url
 from codefactory.store.vault import Vault
@@ -66,7 +68,7 @@ async def build_worker(
         stack.push_async_callback(store.close)
         proxy: ModelProxy | None = None
         if settings.model_proxy:
-            proxy = ModelProxy.from_settings(settings)
+            proxy = ModelProxy.from_settings(settings, bind=await asyncio.to_thread(proxy_bind, settings))
             await proxy.start()
             stack.push_async_callback(proxy.close)
         profiles = ProfileStore(settings.profiles_dir)

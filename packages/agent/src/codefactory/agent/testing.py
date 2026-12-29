@@ -37,6 +37,7 @@ class LocalAgentWorkspace:
         self._sandbox_root = sandbox_root.rstrip("/")
         self.local_path(workdir).mkdir(parents=True, exist_ok=True)
         self.commands: list[str] = []
+        self.disconnected = False
 
     @property
     def workdir(self) -> str:
@@ -65,6 +66,9 @@ class LocalAgentWorkspace:
         (commands are only rewritten for ``sandbox_root``, so e.g. ``/tmp/x`` in a command is the host's)."""
         local = self.local_path(path) if path.startswith(self._sandbox_root + "/") else Path(path)
         return await asyncio.to_thread(local.read_bytes)
+
+    def disconnect(self) -> None:
+        self.disconnected = True
 
     async def execute(self, command: str, *, cwd: str | None = None, timeout_s: float = 600) -> CommandResult:
         self.commands.append(command)
