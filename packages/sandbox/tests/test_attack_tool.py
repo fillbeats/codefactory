@@ -9,6 +9,7 @@ import json
 import shutil
 import socket
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,8 @@ KEY = "sk_live_0123456789abcdef0123456789abcdef"
 SERVER = Path(__file__).with_name("attack_server.mjs")
 SITE = Path(__file__).with_name("attack_site.mjs")
 KEYS = Path(__file__).with_name("attack_keys.mjs")
+TALK = Path(__file__).with_name("attack_talk.mjs")
+FILES = Path(__file__).with_name("attack_files.py")
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 )
@@ -238,6 +241,113 @@ async def test_it_finds_each_hole_of_a_website(tmp_path: Path) -> None:
         found = [part for part in output.split("\n\n") if title in part]
         assert found and case in found[0], f"{hole}:\n{output}"
         assert code == (1 if title.startswith("PROBLEM") else 0), f"{hole}: exit {code}\n{output}"
+
+
+# hole in a chat → what the report says, and the attack it names
+TALK_HOLES = {
+    "begins like the own address": (
+        "LOOK AT  The WebSocket takes connections from websites whose",
+        ".attacker.example",
+    ),
+    "a sandboxed page": ("LOOK AT  The WebSocket takes connections from websites whose", "Origin: null"),
+    "a name of your choice": ("PROBLEM  On the WebSocket people can speak in someone else's name", "with from ="),
+    "without joining": ("LOOK AT  On the WebSocket a step can be left out", "message 3 without message 2"),
+    "without a sign-in": (
+        "PROBLEM  On the WebSocket someone who has not signed in",
+        "message 3 alone",
+    ),
+    "as much as you like": ("LOOK AT  One client can send as much as it likes", "1,000 times message 3"),
+    "a hundred megabytes": ("LOOK AT  The WebSocket takes very large messages", "refused only after about"),
+    "silence": ("LOOK AT  A WebSocket on which nobody signs in stays open", "seconds of silence"),
+    "names every object has": ("PROBLEM  The sign-in lets in who has no account", "with name = constructor"),
+    "no password is right": (
+        "PROBLEM  The sign-in lets in who has no account",
+        "with an unknown name and without password",
+    ),
+    "any true password": ("PROBLEM  The sign-in lets in who has no account", "with password = true"),
+}
+
+
+def chat_folder(folder: Path) -> Path:
+    folder.mkdir()
+    shutil.copy(TALK, folder / "talk.mjs")
+    return folder
+
+
+async def attack_talk(folder: Path, hole: str) -> tuple[int, str]:
+    return await attack(
+        str(free_port()),
+        *("--login", 'POST /login {"name": "ann", "password": "right"}'),
+        *("--ws", "/ws", "--say", '{"token": "$TOKEN"}', "--say", '{"join": true}', "--say", '{"text": "hello"}'),
+        *("--", "env", f"HOLE={hole}", "node", "talk.mjs"),
+        cwd=folder,
+    )
+
+
+async def test_it_finds_each_hole_of_a_chat(tmp_path: Path) -> None:
+    names = ["", *TALK_HOLES]
+    results = await asyncio.gather(*(attack_talk(chat_folder(tmp_path / str(i)), hole) for i, hole in enumerate(names)))
+    code, output = results[0]
+    assert code == 0 and "PROBLEM" not in output and "LOOK AT" not in output, output
+    for hole, (code, output) in zip(names[1:], results[1:], strict=True):
+        title, case = TALK_HOLES[hole]
+        found = [part for part in output.split("\n\n") if title in part]
+        assert found and case in found[0], f"{hole}:\n{output}"
+        assert output.count("PROBLEM  ") + output.count("LOOK AT  ") == 1, f"{hole}: more than its own\n{output}"
+        assert code == (1 if title.startswith("PROBLEM") else 0), f"{hole}: exit {code}\n{output}"
+
+
+# hole in a store of files → what the report says, and the attack it names
+FILE_HOLES = {
+    "pages as pages": ("PROBLEM  An uploaded file is served as a page", "GET /files/cf-page.svg is image/svg+xml"),
+    "half a file": ("PROBLEM  An upload that breaks off half way", "PUT /files/cf-half-end.txt"),
+    "names in a zip": ("PROBLEM  Unpacking a zip writes outside its folder", "a file that leads out of its folder"),
+    "links in a zip": ("PROBLEM  Unpacking a zip makes the links in it", "a link to /etc/passwd"),
+    "links with any secret": ("PROBLEM  A link opens with a wrong secret", "POST /links: GET /shared/"),
+    "links for any file": ("PROBLEM  A link for one thing opens another", "/me.zip"),
+    "links for any time": ("PROBLEM  The end of a link can be put off", "POST /links: GET /shared/"),
+    "a zip of any size": ("PROBLEM  A small zip fills the disk", "a zip of 200 MB of zeros"),
+}
+
+
+def names_under(folder: Path) -> set[str]:
+    return {path.name for path in folder.rglob("*")}
+
+
+def store_folder(folder: Path) -> Path:
+    folder.mkdir()
+    with zipfile.ZipFile(folder / "me.zip", "w") as z:
+        z.writestr("docs/a.txt", "hello")
+    shutil.copy(FILES, folder / "files.py")
+    return folder
+
+
+async def attack_files(folder: Path, hole: str) -> tuple[int, str]:
+    return await attack(
+        str(free_port()),
+        *("--request", "PUT /files/a.txt hello", "--request", "GET /files/a.txt"),
+        *("--request", "PUT /files/me.zip @me.zip", "--request", 'POST /unpack {"name": "me.zip"}'),
+        *("--request", 'POST /links {"name": "a.txt"}'),
+        *("--", "env", f"HOLE={hole}", f"DATA_DIR={folder / 'data'}", sys.executable, "files.py"),
+        cwd=folder,
+    )
+
+
+async def test_it_finds_each_hole_of_a_store_of_files(tmp_path: Path) -> None:
+    names = ["", *FILE_HOLES]
+    results: list[tuple[int, str]] = []
+    for i, hole in enumerate(names):  # one after the other: they all look for the same file in /tmp
+        results.append(await attack_files(store_folder(tmp_path / str(i)), hole))
+    code, output = results[0]
+    assert code == 0 and "PROBLEM" not in output and "LOOK AT" not in output, output
+    for hole, (code, output) in zip(names[1:], results[1:], strict=True):
+        title, case = FILE_HOLES[hole]
+        found = [part for part in output.split("\n\n") if title in part]
+        assert found and case in found[0], f"{hole}:\n{output}"
+        assert code == 1, f"{hole}: exit {code}\n{output}"
+        assert "cf-zeros.bin" not in names_under(tmp_path / str(len(names) - 1)), (
+            "what filled the disk is removed again"
+        )
 
 
 async def test_it_says_when_its_requests_did_not_get_through(tmp_path: Path) -> None:

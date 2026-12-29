@@ -9,7 +9,8 @@
 //
 //   --request 'METHOD /path [BODY]'   A request the app understands (repeatable). cf-attack changes it: every field of
 //                                     the body, the end of the path, every query value. BODY is JSON, or a form as
-//                                     name=Ann&age=7; picture=@me.png uploads that file. Hidden fields (CSRF tokens)
+//                                     name=Ann&age=7; picture=@me.png uploads that file, and @me.zip alone is that
+//                                     file as the whole body (any other text is sent as it is). Hidden fields (CSRF tokens)
 //                                     are taken from the page the form is on: give that page as a GET --request.
 //   --login 'METHOD /path BODY'       A sign-in that works. Its token or cookie goes with the other requests.
 //   --other 'METHOD /path BODY'       A second account's sign-in or sign-up: is it refused what belongs to the first?
@@ -38,6 +39,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 
 const HOST = "127.0.0.1";
 const ANSWER_MS = 5000;
@@ -79,6 +81,9 @@ function parseRequest(text) {
   const form = json === undefined && /^[^=&\s{["]+=/.test(found[3] ?? "") ? [...new URLSearchParams(found[3])] : undefined;
   return { method: found[1].toUpperCase(), path: found[2], body: found[3], json, form };
 }
+
+/** A body that is neither JSON nor a form: a file, mostly. */
+const isRaw = (r) => r.body !== undefined && r.json === undefined && !r.form;
 
 function fileFrom(name, cwd) {
   const types = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", pdf: "application/pdf", csv: "text/csv", txt: "text/plain", zip: "application/zip" };
@@ -123,6 +128,7 @@ function parseArguments(argv) {
   for (const { form } of [options.login, options.other, ...options.requests, ...options.once].filter((r) => r?.form)) {
     for (const entry of form) if (entry[1].startsWith("@")) entry[1] = fileFrom(entry[1].slice(1), options.cwd);
   }
+  for (const r of [...options.requests, ...options.once]) if (isRaw(r) && r.body.startsWith("@")) r.body = fileFrom(r.body.slice(1), options.cwd).bytes;
   if (options.headers.some((h) => !/^[\w-]+:\s*\S/.test(h) || /[\r\n]/.test(h))) fail("write a header as 'Name: value'");
   return options;
 }
@@ -289,7 +295,8 @@ function joined(chunks) {
   }
 }
 
-/** Write ``bytes`` as they are and read what comes back. ``then``: "wait" for the answer, or "reset" the connection. */
+/** Write ``bytes`` as they are and read what comes back. ``then``: "wait" for the answer, "end" what we send, or "reset"
+ *  the connection. */
 function exchange(bytes, { ms = ANSWER_MS, then = "wait", from } = {}) {
   return new Promise((resolve) => {
     let got = Buffer.alloc(0);
@@ -312,6 +319,7 @@ function exchange(bytes, { ms = ANSWER_MS, then = "wait", from } = {}) {
     socket.on("connect", () => {
       socket.write(bytes, () => {
         if (then === "reset") setTimeout(() => (socket.resetAndDestroy(), done()), 30);
+        if (then === "end") socket.end();
       });
     });
     socket.on("data", (chunk) => {
@@ -346,7 +354,8 @@ function request(method, target, { headers = [], body, signed = true, own = true
 
 const JSON_TYPE = "Content-Type: application/json";
 const FORM_TYPE = "Content-Type: application/x-www-form-urlencoded";
-const typeOf = (r) => (r.form ? FORM_TYPE : JSON_TYPE);
+const RAW_TYPE = "Content-Type: application/octet-stream";
+const typeOf = (r) => (r.form ? FORM_TYPE : isRaw(r) ? RAW_TYPE : JSON_TYPE);
 const cookieLine = (cookies) => `Cookie: ${[...cookies].map(([name, { value }]) => `${name}=${value}`).join("; ")}`;
 
 function keepCookies(cookies, answer) {
@@ -712,9 +721,21 @@ async function afterwards() {
 }
 
 /** Files that are no picture, or say they are something else: what the app then serves must never be a page of its own. */
+const PAGE = `<!doctype html><script>${MARK}()</script>`;
+const SVG = `<svg xmlns="http://www.w3.org/2000/svg" onload="${MARK}()"/>`;
+
+/** What we uploaded, as the app gives it back: would a browser run it as a page of the app? */
+function givenBack(served, what) {
+  const type = /^content-type:\s*([^;\r\n]*)/im.exec(served.head)?.[1].toLowerCase() ?? "";
+  const kept = /^content-disposition:\s*attachment/im.test(served.head) || /^content-security-policy:.*\bsandbox\b(?!.*allow-scripts)/im.test(served.head);
+  if (served.status !== 200 || kept || !(served.body.startsWith(PAGE) || served.body.startsWith(SVG) || served.body.endsWith(PAGE))) return;
+  if (/html|svg|xml/.test(type) || type === "") report(true, "An uploaded file is served as a page of the site, and its script runs as the visitor: decide by the first bytes what it is, serve only that type with X-Content-Type-Options: nosniff, all else as a download", `${what} is ${type || "without a type"}`);
+  else if (!/^x-content-type-options:\s*nosniff/im.test(served.head)) report(false, "Uploaded files are served without X-Content-Type-Options: nosniff, so a browser may decide for itself that one is a web page", what);
+}
+
 async function uploads() {
-  const page = `<!doctype html><script>${MARK}()</script>`;
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" onload="${MARK}()"/>`;
+  const page = PAGE;
+  const svg = SVG;
   for (const r of options.requests.filter((o) => o.form?.some(([, v]) => typeof v !== "string"))) {
     const [field, real] = r.form.find(([, v]) => typeof v !== "string");
     const what = `${r.method} ${r.path} with ${field} =`;
@@ -740,15 +761,101 @@ async function uploads() {
       collect(answer.body);
       for (const target of shownPages()) collect((await exchange(request("GET", target))).body);
       for (const link of [...links].map((l) => new URL(l, OWN)).filter((l) => l.host === `localhost:${options.port}`).slice(0, 60)) {
-        const served = await exchange(request("GET", link.pathname + link.search));
-        const type = /^content-type:\s*([^;\r\n]*)/im.exec(served.head)?.[1].toLowerCase() ?? "";
-        const kept = /^content-disposition:\s*attachment/im.test(served.head) || /^content-security-policy:.*\bsandbox\b(?!.*allow-scripts)/im.test(served.head);
-        if (served.status !== 200 || kept || !(served.body.startsWith(page) || served.body.startsWith(svg) || served.body.endsWith(page))) continue;
-        if (/html|svg|xml/.test(type) || type === "") report(true, "An uploaded file is served as a page of the site, and its script runs as the visitor: decide by the first bytes what it is, serve only that type with X-Content-Type-Options: nosniff, all else as a download", `${what} ${name}: GET ${short(link.pathname, 60)} is ${type || "without a type"}`);
-        else if (!/^x-content-type-options:\s*nosniff/im.test(served.head)) report(false, "Uploaded files are served without X-Content-Type-Options: nosniff, so a browser may decide for itself that one is a web page", `${what} ${name}: GET ${short(link.pathname, 60)}`);
+        givenBack(await exchange(request("GET", link.pathname + link.search)), `${what} ${name}: GET ${short(link.pathname, 60)}`);
       }
     }
   }
+}
+
+/** Files sent as the whole body, to an address that names them: PUT /files/a.txt. */
+async function rawUploads() {
+  const seen = new Set();
+  for (const r of options.requests.filter((o) => isRaw(o) && /\/[^/?]*\.[^/?]*$/.test(o.path))) {
+    const place = r.path.replace(/[^/]*$/, "");
+    if (seen.has(place) || seen.size >= 2) continue;
+    seen.add(place);
+    const send = (name, body, how, lines = []) => attack(`${r.method} ${place}${name}`, request(r.method, place + name, { headers: [RAW_TYPE, ...lines], body }), how);
+    for (const [name, body] of [["cf-page.html", PAGE], ["cf-page.svg", SVG]]) {
+      if (accepted(await send(name, body))) givenBack(await exchange(request("GET", place + name)), `${r.method} ${place}${name}: GET ${place}${name}`);
+    }
+    for (const then of ["end", "reset"]) {
+      const name = `cf-half-${then}.txt`;
+      if (!accepted(await send(name, "a".repeat(2000)))) break;
+      await send(name, "b".repeat(1000), { then }, ["Content-Length: 2000"]);
+      const now = await exchange(request("GET", place + name));
+      if (now.status !== 200 || now.body.startsWith("b")) report(true, "An upload that breaks off half way takes the place of the file that was there: count the bytes, and rename the new file into place when all of them came", `${r.method} ${place}${name}, broken off after half of it`);
+    }
+  }
+}
+
+/** A zip file as an attacker makes one: any names, links, and much more inside than it looks like. */
+function zip(entries) {
+  const parts = [];
+  const list = [];
+  let at = 0;
+  for (const { name, data, mode = 0o100644 } of entries) {
+    const packed = zlib.deflateRawSync(data);
+    const text = Buffer.from(name);
+    const common = Buffer.alloc(26);
+    [[20, 0], [0x800, 2], [8, 4], [0, 6], [0x5a21, 8], [text.length, 22]].forEach(([value, place]) => common.writeUInt16LE(value, place));
+    [[zlib.crc32(data), 10], [packed.length, 14], [data.length, 18]].forEach(([value, place]) => common.writeUInt32LE(value, place));
+    const tail = Buffer.alloc(14);
+    tail.writeUInt32LE((mode << 16) >>> 0, 6);
+    tail.writeUInt32LE(at, 10);
+    list.push(Buffer.from([0x50, 0x4b, 1, 2, 20, 3]), common, tail, text);
+    parts.push(Buffer.from([0x50, 0x4b, 3, 4]), common, text, packed);
+    at += 30 + text.length + packed.length;
+  }
+  const directory = Buffer.concat(list);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  [[entries.length, 8], [entries.length, 10]].forEach(([value, place]) => end.writeUInt16LE(value, place));
+  [[directory.length, 12], [at, 16]].forEach(([value, place]) => end.writeUInt32LE(value, place));
+  return Buffer.concat([...parts, directory, end]);
+}
+
+const ESCAPED = "/tmp/cf-attack-escaped";
+/** Zips in the place of one the app takes; then its other requests, one of which may unpack it. */
+async function zips() {
+  const isZip = (bytes) => Buffer.isBuffer(bytes) && bytes.subarray(0, 4).equals(Buffer.from("PK\x03\x04"));
+  const at = options.requests.findIndex((r) => isZip(r.body) || r.form?.some(([, v]) => isZip(v.bytes)));
+  if (at < 0) return;
+  const r = options.requests[at];
+  const text = Buffer.from("cf-attack");
+  const linkName = "cf-link.txt";
+  const cases = {
+    "a file that leads out of its folder": zip([{ name: `${"../".repeat(12)}${ESCAPED.slice(1)}`, data: text }]), "a file with a whole path": zip([{ name: ESCAPED, data: text }]),
+    "a link to /etc/passwd": zip([{ name: linkName, data: Buffer.from("/etc/passwd"), mode: 0o120777 }]),
+    "a link to /tmp and a file in it": zip([{ name: "cf-dir", data: Buffer.from("/tmp"), mode: 0o120777 }, { name: `cf-dir/${path.basename(ESCAPED)}`, data: text }]),
+    "200 MB of zeros": zip([{ name: "cf-zeros.bin", data: Buffer.alloc(200 * 1024 * 1024) }]), "the same name twice": zip([{ name: "a", data: text }, { name: "a", data: text }]),
+    "20,000 files": zip(Array.from({ length: 20_000 }, (_, i) => ({ name: `cf-many/${i}`, data: Buffer.alloc(0) }))), "nothing": zip([]), "only its first half": (isZip(r.body) ? r.body : r.form.find(([, v]) => isZip(v.bytes))[1].bytes).subarray(0, 40),
+  };
+  for (const [name, bytes] of Object.entries(cases)) {
+    const what = `${r.method} ${r.path} with a zip of ${name}`;
+    fs.rmSync(ESCAPED, { force: true });
+    const before = memory();
+    let most = 0;
+    const watch = setInterval(() => (most = Math.max(most, (memory() ?? 0) - (before ?? 0))), 100);
+    await attack(what, r.form ? await filled(r, r.form.map(([k, v]) => [k, isZip(v.bytes) ? { ...v, bytes } : v])) : request(r.method, r.path, { headers: [typeOf(r)], body: bytes }), { ms: 20_000 });
+    for (const next of options.requests.slice(at + 1)) {
+      if (next.method !== "GET" && next.method !== "DELETE" && !isWayOut(next.path)) await attack(`${what}, then ${next.method} ${next.path}`, await asItIs(next), { ms: 20_000 });
+    }
+    clearInterval(watch);
+    if (fs.existsSync(ESCAPED)) report(true, "Unpacking a zip writes outside its folder: refuse names with .. or a leading /, and links", what);
+    const left = [];
+    walk((place, stat) => {
+      if (/^cf-(link\.txt|dir)$/.test(path.basename(place)) && stat.isSymbolicLink()) left.push([place, "link"]);
+      else if (path.basename(place) === "cf-zeros.bin" && stat.size > 100e6) left.push([place, "big"]);
+    });
+    for (const [place, kind] of left) {
+      if (kind === "link") report(true, "Unpacking a zip makes the links in it, and whoever opens one reads any file of the server: refuse them", what);
+      else report(true, "A small zip fills the disk: add up what comes out while unpacking, and stop at a limit (the sizes it names itself may be wrong)", `${what} (${short(`${Math.round(bytes.length / 1024)} KB`)})`);
+      fs.rmSync(place, { force: true });
+    }
+    if (before !== null && most > TOO_MUCH_MB) report(true, "A small zip fills the memory: unpack it in pieces, and stop at a limit", `${what}: ${Math.round(most)} MB more memory`);
+  }
+  fs.rmSync(ESCAPED, { force: true });
+  await exchange(await asItIs(r));
 }
 
 let second = null; // the --other account, signed in (a sign-up works only once)
@@ -876,6 +983,49 @@ async function asGiven() {
     if (doneByOthers.has(r) || (answer.status >= 200 && answer.status < 400 && (!options.login || leadsTo(answer)?.pathname !== loginPath()))) continue;
     const unknown = usesId(r) && id === "none" ? " ($ID is not known: no POST --request was answered with an id)" : "";
     report(false, "These requests do not work as they were given, so the attacks made from them prove little: correct them and run cf-attack again", `${r.method} ${r.path} was answered with ${answer.status}${unknown}`);
+  }
+}
+
+/** A link that opens for whoever has it: its secret must cover what it opens and until when. */
+async function sharedLinks() {
+  // A secret: long, and not one word. In hex, in base64, or an id of random letters.
+  const SECRET = /[\w+-]{16,}={0,2}/g;
+  const isSecret = (part) => /\d/.test(part) && /[a-z]/i.test(part);
+  const opened = async (target) => await exchange(request("GET", target, { signed: false }));
+  const names = [...new Set(options.requests.flatMap((r) => [r.path.split("?")[0].split("/").pop(), r.path.split("?")[0].split("/").slice(2).join("/")]))].filter((name) => name && !name.includes("$"));
+  for (const r of options.requests.filter((o) => o.method === "POST" || o.method === "PUT")) {
+    await made(r);
+    const answer = await exchange(await asItIs(r));
+    const what = `${r.method} ${r.path}`;
+    const text = plain(answer.body.replaceAll("\\/", "/"));
+    const targets = [...text.matchAll(/["'\s=](?:https?:\/\/[^/\s"'<>]+)?(\/[^\s"'<>\\]+)/g)].map((m) => m[1]).filter((target) => (target.match(SECRET) ?? []).some(isSecret));
+    for (const target of new Set(targets.slice(0, 3))) {
+      const right = await opened(target);
+      if (right.status !== 200 || isPage(right)) continue; // needs a sign-in, or is a page that looks the same for every link
+      const other = (secret) => [...secret].map((c) => (/\d/.test(c) ? String((Number(c) + 1) % 10) : /[a-f]/.test(c) ? String.fromCharCode(97 + ((c.charCodeAt(0) - 96) % 6)) : c)).join("");
+      const broken = target.replace(SECRET, (part) => (isSecret(part) ? other(part) : part));
+      const wrong = await opened(broken);
+      attacks++;
+      if (wrong.status === 200 && wrong.body === right.body) {
+        report(true, "A link opens with a wrong secret in it too", `${what}: GET ${short(broken, 120)}`);
+        continue;
+      }
+      const tries = [];
+      const later = target.replace(/(?<![\w%.-])(1\d{9}|1\d{12})(?![\w.-])/g, (time) => String(Number(time) + (time.length > 10 ? 1000 : 1) * 864_000));
+      if (later !== target) tries.push(["The end of a link can be put off by changing it: sign the time together with the rest", later]);
+      const values = Object.values(Object(r.json)).filter((v) => typeof v === "string" && v.length > 1);
+      for (const value of [...new Set(values)].filter((v) => target.includes(v) || target.includes(encodeURIComponent(v)))) {
+        for (const name of names.filter((n) => !values.includes(n))) {
+          tries.push(["A link for one thing opens another one too: sign the name together with the rest", target.replace(value, () => name).replace(encodeURIComponent(value), () => name)]);
+        }
+      }
+      for (const [title, changed] of tries) {
+        attacks++;
+        const got = await opened(changed);
+        if (got.status === 200 && got.body !== wrong.body) report(true, title, `${what}: GET ${short(changed, 120)}`);
+      }
+    }
+    await stillThere(`changed links of ${what}`);
   }
 }
 
@@ -1027,12 +1177,50 @@ async function slowClients() {
   }
 }
 
+/** The sign-in's two fields: who, and the secret; [who, name, secret, word]. */
+function signInFields() {
+  const login = options.login;
+  const values = login?.form?.filter(([, v]) => typeof v === "string") ?? (login?.json && typeof login.json === "object" ? Object.entries(login.json).filter(([, v]) => typeof v === "string") : []);
+  const [secret, word] = values.find(([key]) => /pass|pin|secret|code|key/i.test(key)) ?? [];
+  const [who, known] = values.find(([key]) => key !== secret) ?? [];
+  return [who, known, secret, word];
+}
+
+/** Names that no account has but that mean something to the program that looks them up, and secrets that are none. */
+async function noAccount() {
+  const login = options.login;
+  const [who, known, secret, word] = signInFields();
+  if (!secret || !who) return;
+  const enters = async (given) => {
+    const filledIn = (key, value) => (key in given ? given[key] : value);
+    if (login.form) return (await enter({ ...login, form: login.form.map(([k, v]) => [k, filledIn(k, v)]).filter(([, v]) => v !== undefined) })).fine;
+    return (await enter({ ...login, body: JSON.stringify({ ...login.json, ...given }) })).fine;
+  };
+  // Where any name is let in, a name is no account.
+  const nobody = known.replace(/[a-z0-9]+/i, crypto.randomBytes(16).toString("hex").slice(0, 12));
+  if (await enters({ [who]: nobody })) return;
+  const names = ["constructor", "__proto__", "toString"];
+  const cases = [
+    ...names.flatMap((name) => [[{ [who]: name }, `with ${who} = ${name}`], [{ [who]: name, [secret]: undefined }, `with ${who} = ${name}, without ${secret}`]]),
+    ...["' OR '1'='1' -- ", `${known}' -- `, "%", "*"].map((name) => [{ [who]: name, [secret]: "x" }, `with ${who} = ${name}`]),
+    // What is stored for nobody is nothing, and so is a password that was not sent: the two are equal.
+    [{ [who]: nobody, [secret]: undefined }, `with an unknown ${who} and without ${secret}`],
+    ...(login.form ? [] : [[{ [who]: nobody, [secret]: null }, `with an unknown ${who} and ${secret} = null`]]),
+    [{ [secret]: "' OR '1'='1" }, `with ${secret} = ' OR '1'='1`], [{ [secret]: "" }, `with an empty ${secret}`], [{ [secret]: undefined }, `without ${secret}`],
+    ...(login.form ? [] : [null, true, [], [word], { $ne: null }, { length: word.length }].map((odd) => [{ [secret]: odd }, `with ${secret} = ${JSON.stringify(odd)}`])),
+    ...(login.form ? [] : [[{ [who]: { $ne: null }, [secret]: { $ne: null } }, `with {"$ne": null} as ${who} and ${secret}`]]),
+  ];
+  for (const [given, how] of cases) {
+    attacks++;
+    if (await enters(given)) report(true, "The sign-in lets in who has no account or no password: look a name up in a Map or with Object.hasOwn, give it to SQL as a parameter, and take only text for both", `${login.method} ${login.path} ${how}`);
+  }
+  await stillThere("sign-ins without an account");
+}
+
 /** Does the sign-in tell which accounts exist, by what it says or by how long it takes? */
 async function whoExists() {
   const login = options.login;
-  const values = login?.form?.filter(([, v]) => typeof v === "string") ?? (login?.json && typeof login.json === "object" ? Object.entries(login.json).filter(([, v]) => typeof v === "string") : []);
-  const secret = values.find(([key]) => /pass|pin|secret|code|key/i.test(key))?.[0];
-  const [who, known] = values.find(([key]) => key !== secret) ?? [];
+  const [who, known, secret] = signInFields();
   if (!secret || !who) return;
   const kinds = { known: [], unknown: [] };
   for (let i = 0; i < 5; i++) {
@@ -1058,20 +1246,19 @@ async function whoExists() {
 const began = Date.now();
 /** What a person writes, not the app: a demo password in a test is no finding. */
 const SOURCE = /\.([cm]?[jt]sx?|py|go|rb|php|java|kt|rs|cs|sh|md|html?|css|ya?ml|toml|ini|conf)$|\/\.env[^/]*$/i;
-/** The files the app wrote to: those it has open, and those that changed in its folder and in the folders its environment names. */
-function dataFiles() {
-  const files = new Set();
+/** Everything in the app's folder and in the folders its environment names, and the files it has open. */
+function walk(visit) {
   const look = (place, depth) => {
     let stat;
     try {
-      stat = fs.statSync(place);
+      stat = fs.lstatSync(place);
       if (stat.isDirectory() && depth > 0) for (const name of fs.readdirSync(place)) if (!/^(node_modules|\.git|\.venv|__pycache__)$/.test(name)) look(path.join(place, name), depth - 1);
     } catch {
       return; // gone, or not ours to read
     }
-    if (stat.isFile() && stat.mtimeMs >= began - 1000 && stat.size < 100e6 && files.size < 2000 && !SOURCE.test(place) && !place.startsWith(folder)) files.add(fs.realpathSync(place));
+    visit(place, stat);
   };
-  look(options.cwd, 6);
+  look(fs.realpathSync(options.cwd), 6);
   for (const [name, value] of Object.entries(process.env)) if (/DATA|DB|STORAGE|STATE|UPLOAD/i.test(name) && value.startsWith("/")) look(value, 4);
   if (app && fs.existsSync("/proc/self/fd")) {
     for (const pid of appProcesses()) {
@@ -1082,6 +1269,14 @@ function dataFiles() {
       }
     }
   }
+}
+
+/** The files the app wrote to. */
+function dataFiles() {
+  const files = new Set();
+  walk((place, stat) => {
+    if (stat.isFile() && stat.mtimeMs >= began - 1000 && stat.size < 100e6 && files.size < 2000 && !SOURCE.test(place) && !place.startsWith(folder)) files.add(fs.realpathSync(place));
+  });
   return [...files];
 }
 
@@ -1274,6 +1469,33 @@ class Client {
   text = "";
   status = 0;
   closed = false;
+  pongs = 0;
+
+  /** What the server sent, frame by frame. */
+  get frames() {
+    const all = [];
+    const size = (from, count) => [...this.text.slice(from, from + count)].reduce((n, c) => n * 256 + c.charCodeAt(0), 0);
+    for (let at = this.text.indexOf("\r\n\r\n") + 4; this.status === 101 && at >= 4 && at + 2 <= this.text.length; ) {
+      const opcode = this.text.charCodeAt(at) & 15;
+      const said = this.text.charCodeAt(at + 1) & 127;
+      const more = said === 126 ? 2 : said === 127 ? 8 : 0;
+      const length = more ? size(at + 2, more) : said;
+      at += 2 + more;
+      if (at + length > this.text.length) break;
+      all.push({ opcode, text: Buffer.from(this.text.slice(at, at + length), "latin1").toString() });
+      at += length;
+    }
+    return all;
+  }
+
+  get said() {
+    return this.frames.filter((f) => f.opcode === 1).map((f) => f.text);
+  }
+
+  /** The server ended it, or said that it does. */
+  get over() {
+    return this.closed || this.frames.some((f) => f.opcode === 8);
+  }
 
   constructor(target, extra = []) {
     this.ready = new Promise((resolve) => {
@@ -1284,7 +1506,13 @@ class Client {
         })));
       const limit = setTimeout(resolve, ANSWER_MS);
       this.socket.on("data", (d) => {
-        if (this.text.length < 1e6) this.text += d.toString("latin1");
+        if (this.text.length < 1e7) this.text += d.toString("latin1");
+        if (this.status === 101 && this.text.length < 1e5) {
+          // As any client does: a server that asks whether we are still there must not take us for gone.
+          const pings = this.frames.filter((f) => f.opcode === 9);
+          for (const { text } of pings.slice(this.pongs)) this.send(frame(text, { opcode: 10 }));
+          this.pongs = pings.length;
+        }
         if (!this.status && this.text.includes("\r\n\r\n")) {
           this.status = Number(/^HTTP\/1\.1 (\d{3})/.exec(this.text)?.[1] ?? 0);
           clearTimeout(limit);
@@ -1332,6 +1560,17 @@ async function websocket() {
   if (foreign.status === 101) report(false, "The WebSocket takes connections from pages of any website (check Origin against the app's own address)", `${options.ws} with Origin: ${FOREIGN}`);
   foreign.end();
   await stillThere(`${options.ws} from another website`);
+  const own = origin?.replace(/^origin:\s*/i, "").trim() ?? OWN;
+  for (const alike of foreign.status === 101 ? [] : [`${own}.attacker.example`, ...(own === OWN ? LOOKALIKES : []), own.replace("://", "://attacker-"), "null"]) {
+    const c = new Client(options.ws, [`Origin: ${alike}`]);
+    await c.ready;
+    if (c.status === 101) report(false, "The WebSocket takes connections from websites whose address only looks like the app's own: compare the whole Origin with ===, not its beginning or a part of it", `${options.ws} with Origin: ${alike}`);
+    c.end();
+    await stillThere(`${options.ws} with Origin: ${alike}`);
+  }
+  const signsIn = options.say.some((text) => text.includes("$TOKEN"));
+  const silent = signsIn ? new Client(options.ws, mine) : null;
+  const silentSince = Date.now();
 
   const upgrades = {
     "an upgrade on another path, then a reset": ["/no-such-path", []], "an upgrade on //, then a reset": ["//", []],
@@ -1403,22 +1642,168 @@ async function websocket() {
     }
   }
 
-  // Forty megabytes in one message: taken whole, a few of them fill the memory.
+  await asSomeoneElse(again, mine);
+  await withoutAStep(again, mine);
+  await flood(again, mine);
+
+  // One message without an end: taken whole, a few of them fill the memory.
   const before = memory();
   const big = new Client(options.ws, mine);
   await big.ready;
   const block = Buffer.alloc(1024 * 1024, "a");
   big.send(frame("a", { fin: false }));
   let most = 0;
-  for (let i = 0; i < 200 && !big.closed; i++) {
-    big.send(frame(block, { opcode: 0, fin: false }));
+  let taken = 0; // MB
+  for (; taken < 200 && !big.over; taken++) {
+    await Promise.race([new Promise((resolve) => big.socket.write(frame(block, { opcode: 0, fin: false }), resolve)), sleep(2000)]);
     await sleep(2);
     most = Math.max(most, (memory() ?? 0) - (before ?? 0));
   }
   await sleep(300);
-  if (!big.closed) report(true, "The WebSocket takes a message of 200 MB (set the largest message, e.g. ws: maxPayload)", `${options.ws}${before === null ? "" : `: ${Math.round(most)} MB more memory`}`);
+  const memoryUsed = before === null ? "" : `: ${Math.round(most)} MB more memory`;
+  if (!big.over) report(true, "The WebSocket takes a message of 200 MB (set the largest message, e.g. ws: maxPayload)", `${options.ws}${memoryUsed}`);
+  else if (taken > 32) report(false, "The WebSocket takes very large messages, and each is kept in memory until it is whole: set the largest one to what the app needs, e.g. ws: maxPayload", `${options.ws}: refused only after about ${taken} MB${memoryUsed}`);
   big.end();
   await stillThere(`a message of 200 MB on ${options.ws}`);
+
+  if (silent) {
+    while (!silent.over && Date.now() - silentSince < 35_000) await sleep(500);
+    if (!silent.over) report(false, "A WebSocket on which nobody signs in stays open: opening them costs nothing and each takes a place. Close one that has not signed in after some seconds", `${options.ws}: still open after ${Math.round((Date.now() - silentSince) / 1000)} seconds of silence`);
+    silent.end();
+  }
+}
+
+/** A connection on which the messages before the ``i``th were sent. */
+async function upTo(i, again, mine) {
+  const c = new Client(options.ws, mine);
+  await c.ready;
+  for (const text of again().slice(0, i)) {
+    c.send(frame(text));
+    await sleep(40);
+  }
+  await sleep(60);
+  return c;
+}
+
+/** Every value of these keys in a message, one level down too. */
+const NAMES = ["from", "name", "user", "username", "userName", "sender", "author", "userId", "user_id", "nick", "nickname"];
+function namesIn(text) {
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const levels = [value, ...Object.values(value ?? {})].filter((v) => v && typeof v === "object" && !Array.isArray(v));
+  return levels.flatMap((o) => NAMES.filter((key) => key in o).map((key) => [key, o[key]]));
+}
+
+/** Messages that also say who they are from: the server knows that from the sign-in, and must not believe it. */
+async function asSomeoneElse(again, mine) {
+  for (let i = 1; i < options.say.length; i++) {
+    let value;
+    try {
+      value = JSON.parse(again()[i]);
+    } catch {
+      continue;
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const c = await upTo(i, again, mine);
+    let from = c.said.length;
+    c.send(frame(JSON.stringify(value)));
+    await sleep(100);
+    const usual = new Set(c.said.slice(from).flatMap(namesIn).map(([key]) => key));
+    from = c.said.length;
+    const extra = Object.fromEntries(NAMES.filter((key) => !(key in value)).map((key) => [key, "cf-someone"]));
+    c.send(frame(JSON.stringify({ ...value, ...extra })));
+    await sleep(100);
+    const taken = c.said.slice(from).flatMap(namesIn).find(([key, v]) => v === "cf-someone" && usual.has(key));
+    if (taken) report(true, "On the WebSocket people can speak in someone else's name: take who it is from the sign-in, never from the message", `message ${i + 1} with ${taken[0]} = "cf-someone"`);
+    c.end();
+    await stillThere(`message ${i + 1} on ${options.ws} with someone else's name`);
+  }
+}
+
+/** Leaves out one of the messages that come before another: does what it says still reach the others? */
+async function withoutAStep(again, mine) {
+  for (let i = 1; i < options.say.length; i++) {
+    const earlier = options.say.slice(0, i).join("\n");
+    let value;
+    try {
+      value = JSON.parse(again()[i]);
+    } catch {
+      continue;
+    }
+    // Its own words, not the room or the kind of message.
+    const words = Object.entries(value ?? {}).filter(([key, v]) => typeof v === "string" && !/^(type|event|kind|action|op)$/.test(key) && !earlier.includes(JSON.stringify(v))).pop()?.[0];
+    if (!words) continue;
+    const reaches = async (without) => {
+      const listener = await upTo(i, again, mine); // not further: the next one may be "leave"
+      const c = new Client(options.ws, mine);
+      await c.ready;
+      for (const [k, text] of again().slice(0, i).entries()) {
+        if (without.includes(k)) continue;
+        c.send(frame(text));
+        await sleep(40);
+      }
+      const mark = `cf-${crypto.randomBytes(6).toString("hex")}`;
+      c.send(frame(JSON.stringify({ ...value, [words]: mark })));
+      await sleep(200);
+      const heard = listener.said.some((text) => text.includes(mark));
+      c.end();
+      listener.end();
+      return heard;
+    };
+    if (!(await reaches([]))) continue;
+    const before = [...Array(i).keys()];
+    for (const without of [...before.map((k) => [k]), ...(i > 1 ? [before] : [])]) {
+      attacks++;
+      if (!(await reaches(without))) continue;
+      const how = without.length > 1 ? `message ${i + 1} alone` : `message ${i + 1} without message ${without[0] + 1}`;
+      if (without.some((k) => options.say[k].includes("$TOKEN"))) report(true, "On the WebSocket someone who has not signed in reaches the others", how);
+      else report(false, "On the WebSocket a step can be left out, and what is said still reaches the others: is that meant? (whoever may write in a room should be in it)", `${how} (${without.map((k) => short(options.say[k], 60)).join(", ")})`);
+    }
+    await stillThere(`message ${i + 1} on ${options.ws} without the ones before it`);
+  }
+}
+
+/** The kind of a message: its type, or else the names of its fields. */
+function kindOf(text) {
+  try {
+    const value = JSON.parse(text);
+    return String(value.type ?? value.event ?? value.kind ?? value.action ?? Object.keys(value).sort());
+  } catch {
+    return text.slice(0, 10);
+  }
+}
+
+/** One client that sends as fast as it can: each of its messages is work for the server, and may go to everyone. */
+async function flood(again, mine) {
+  const COUNT = 1000;
+  for (let i = 1; i < options.say.length; i++) {
+    const c = await upTo(i, again, mine);
+    const text = again()[i];
+    let from = c.said.length;
+    c.send(frame(text));
+    await sleep(100);
+    const usual = c.said.slice(from).map(kindOf)[0];
+    if (usual === undefined || c.over) {
+      c.end();
+      continue;
+    }
+    from = c.said.length;
+    c.send(Buffer.concat(Array.from({ length: COUNT }, () => frame(text))));
+    let handled = 0;
+    for (let quiet = 0; quiet < 5 && handled < COUNT && !c.over; ) {
+      await sleep(100);
+      const now = c.said.slice(from).filter((t) => kindOf(t) === usual).length;
+      quiet = now === handled ? quiet + 1 : 0;
+      handled = now;
+    }
+    if (handled >= COUNT) report(false, "One client can send as much as it likes on the WebSocket: limit the messages of each connection, and close one that goes on", `${options.ws}: ${COUNT.toLocaleString("en")} times message ${i + 1} (${short(text, 40)}) in one go, and all were answered`);
+    c.end();
+    await stillThere(`${COUNT} messages at once on ${options.ws}`);
+  }
 }
 
 // ------------------------------------------------------------------------------------------------------- the report
@@ -1456,9 +1841,9 @@ if (signedIn.cookies.size && !signedIn.token) for (const r of [...options.reques
 const steps = [
   atOnce,
   otherSites, // before the app's own requests were sent once: a second one may be refused for that alone
-  someoneElse, asGiven, promoted, whoExists,
+  someoneElse, asGiven, sharedLinks, promoted, whoExists, noAccount,
   sessions, // before many wrong passwords close the account
-  wayBack, addresses, headers, bodies, inside, uploads, sessions, afterwards, slowClients, hugeBody, websocket, storedPasswords, crash, guesses, rightKey,
+  wayBack, addresses, headers, bodies, inside, uploads, rawUploads, zips, sessions, afterwards, slowClients, hugeBody, websocket, storedPasswords, crash, guesses, rightKey,
   takenOver, // last: the --login account may be gone after it
 ];
 for (const step of steps) {

@@ -48,7 +48,9 @@ How to work:
     Limit bodies, messages and uploads while reading them, and how often an address or account may guess a password.
     Wrong keys never shut out a right one: many people share an address, and a long random key needs no such limit.
   - Never put input unchecked into SQL, a shell command, a file path, HTML or an address to fetch. Hash passwords
-    slowly with a salt (scrypt, argon2, bcrypt). A WebSocket checks Origin, and the sign-in before anything else.
+    slowly with a salt (scrypt, argon2, bcrypt). A WebSocket compares the whole Origin, asks for the sign-in before
+    anything else and closes whoever stays silent, takes who a message is from the sign-in and never from the message,
+    and limits the size and the number of messages of each connection.
   - A sign-in by cookie: HttpOnly, SameSite=Lax, Secure on https; a new one at each sign-in, ended on the server at
     sign-out. Refuse a POST whose Origin is not the site's own. Lead on (`?next=`) only to the own origin. Decide by its
     first bytes what an upload is, and serve only that. What may happen once is looked up and written in one step.
@@ -56,12 +58,13 @@ How to work:
   Then attack it. `cf-attack 3000 --login 'POST /login {"name": "ann", "password": "x"}' --request 'POST /notes
   {"title": "a"}' --request 'GET /notes?q=a' --ws /ws --say '{"type": "auth", "token": "$TOKEN"}' -- npm start` starts
   the app, sends it what an attacker would and lists what breaks. Give it one working example of every request and
-  message; `'DELETE /notes/$ID'` is for what the POST before it made. A form is written as
-  `'POST /me name=Ann&picture=@me.png'`, with its page as a GET; `--once 'POST /bookings …'` may work only once (a
-  seat, or a payment of all that is there). `--other 'POST /login …'` is a second account: anyone else's data, or an
-  administrator's pages when you `--login` as one, must be refused to it. Who asks with a key instead of a sign-in:
-  `--header 'Authorization: Bearer …'` and `--other-header` with a second customer's. Fix each PROBLEM, judge each LOOK AT, and run it once more. (Not for static pages or a
-  dev server.)
+  message (`--say` for each, in their order); `'DELETE /notes/$ID'` is for what the POST before it made. A form is
+  written as `'POST /me name=Ann&picture=@me.png'`, with its page as a GET, a file as the whole body as
+  `'PUT /files/me.zip @me.zip'`; `--once 'POST /bookings …'` may work only once (a seat, or a payment of all that is
+  there). `--other 'POST /login …'` is a second account: anyone else's data, or an administrator's pages when you
+  `--login` as one, must be refused to it. Who asks with a key instead of a sign-in: `--header 'Authorization: Bearer …'`
+  and `--other-header` with a second customer's. Fix each PROBLEM, judge each LOOK AT, and run it once more. (Not for
+  static pages or a dev server.)
 - Some facts only the user has: values that are not in the repository and have no sensible default (brand colours,
   URLs, credentials, names, prices). Never invent them and do not make placeholder or preparatory changes instead.
   Change nothing and call the finish tool with a message that starts with `QUESTION:` followed by exactly what you

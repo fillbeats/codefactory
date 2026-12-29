@@ -1082,6 +1082,21 @@ left out (LOOK AT), and the prompt says to refuse what is missing instead of gue
 hidden test. It finds 15 of the 35 holes of that project, without a false alarm on the safe version. The other 20 are
 about money, signatures and callbacks: that is what the project's own tests are for.
 
+**WebSockets, files and links (the same day).** The two oldest projects had never been counted. Of the chat's 15 holes
+the tool found 7, of the file drop's 14 it found 5. It now also tries:
+- on a WebSocket: websites whose address only begins like the app's own, `Origin: null`, a connection on which nobody
+  signs in, 1,000 messages in one go, a message that grows without an end, a message that says it is from someone else,
+  a message without the ones that must come before it (sign in, join);
+- at a sign-in: `constructor` and `__proto__` as a name, no password for someone who does not exist (nothing equals
+  nothing), a password that is `true`, a list or an object, SQL;
+- with files (`PUT /files/a.txt hello`, `PUT /files/me.zip @me.zip`): an upload that breaks off, one that comes back as a
+  page, a zip whose names or links lead out of its folder, one of 200 KB that becomes 200 MB;
+- with links that open for whoever has them: another secret, a later end, another file.
+
+Now it finds 14 of 15 and 10 of 14. The other five: markup that only a script puts into the page, and four rules that
+only the order states. No false alarm on any of the five safe versions. Writing the test servers for it found two real
+flaws in them: a sign-in broken off half way ended the server, and so did a password that was an object.
+
 ## D-49. The Kubernetes manifests are proven on a cluster, and a task says what ended its sandbox (2026-12-29)
 
 **What was found.** `deploy/k8s` and the Kubernetes provider had only been tested against a fake API. On a real cluster:
