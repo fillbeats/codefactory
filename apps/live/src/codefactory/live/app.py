@@ -82,9 +82,6 @@ def _names_the_visit(name: str) -> bool:
 
 
 _LOOPBACK_URL = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::(\d+))?(/[^\s]*)?$", re.I)
-# A cookie's Domain attribute (never its name and value, which come first): with it an app could set cookies for every
-# other live app, and for Superfill when both are below one domain. Without it a cookie stays with the app's own host.
-_COOKIE_DOMAIN = re.compile(r"(?<=[^;])\s*;\s*domain\s*=[^;]*", re.I)
 _TIMEOUT = httpx.Timeout(connect=5.0, read=None, write=None, pool=5.0)
 # No common ceiling: with one, an app that never answers would use up every other app's connections. See _Share.
 _LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=100)
@@ -249,6 +246,15 @@ def rewrite_location(value: str, target: _Target) -> str:
     return target.public_origin + (found.group(2) or "/")
 
 
+def without_cookie_domain(cookie: str) -> str:
+    """The cookie without its ``Domain`` attribute (never its name and value, which come first): with it an app could
+    set cookies for every other live app, and for Superfill when both are below one domain. Without it a cookie stays
+    with the app's own host."""
+    first, *attributes = cookie.split(";")
+    kept = [a for a in attributes if a.partition("=")[0].strip().lower() != "domain"]
+    return ";".join([first, *kept])
+
+
 def downstream_headers(headers: Iterable[tuple[str, str]], target: _Target) -> list[tuple[bytes, bytes]]:
     """The response headers the browser gets: hop-by-hop dropped, redirects rewritten, never indexed."""
     pairs = list(headers)
@@ -261,7 +267,7 @@ def downstream_headers(headers: Iterable[tuple[str, str]], target: _Target) -> l
         if low == "location":
             value = rewrite_location(value, target)
         elif low == "set-cookie":
-            value = _COOKIE_DOMAIN.sub("", value)
+            value = without_cookie_domain(value)
         out.append((low.encode("latin-1"), value.encode("latin-1")))
     out.append((b"x-robots-tag", b"noindex"))
     return out

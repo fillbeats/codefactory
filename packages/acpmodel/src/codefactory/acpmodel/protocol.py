@@ -14,18 +14,20 @@ import hashlib
 import json
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-TOOL_CALL = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+# Blocks are found with ``blocks_of``: an opening and the next closing, never a pattern that spans the whole block (it
+# would look for the end again from every opening).
+TOOL_CALL = (re.compile(r"<tool_call>"), "</tool_call>")
 # Claude's native function-call markup, which a model sometimes falls back to in long sessions (harness eval: a reply
 # of <invoke> blocks was taken as a plain message and the agent "finished" after one step with no change).
-INVOKE = re.compile(r'<invoke\s+name="([^"]+)"\s*>(.*?)</invoke>', re.DOTALL)
-PARAMETER = re.compile(r'<parameter\s+name="([^"]+)"\s*>(.*?)</parameter>', re.DOTALL)
+INVOKE = (re.compile(r'<invoke\s+name="([^"]+)"\s*>'), "</invoke>")
+PARAMETER = (re.compile(r'<parameter\s+name="([^"]+)"\s*>'), "</parameter>")
 # Any of these in a reply means the model meant to call a tool; if nothing parses, the reply must be corrected.
 CALL_MARKUP = re.compile(r"<tool_call>|<invoke\b|<function_calls>")
-_FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
+_FENCE = "```"
 # A line starting like the bridge's own rendering of a tool result. A model never receives one inside its own reply,
 # so writing one means it is inventing the results of calls nobody ran (coding eval C11: a whole task simulated in
 # one 118 s reply, then "finished" with "18 tests pass"). Everything from there on is fiction.
@@ -57,6 +59,28 @@ Reply with a short message, then your tool calls. Write each tool call as one bl
   to end a task.
 - Messages you receive are marked [user], [tool_result ...] or [assistant] (your own earlier turns, when replayed).
 """
+
+
+@dataclass(frozen=True, slots=True)
+class Block:
+    """One marked part of a reply: where it is, the name its opening gives, and what is inside."""
+
+    start: int
+    end: int
+    name: str
+    body: str
+
+
+def blocks_of(text: str, kind: tuple[re.Pattern[str], str]) -> Iterator[Block]:
+    """Every complete block of ``kind`` in ``text``, in order; an opening without an end is none."""
+    opening, closing = kind
+    at = 0
+    while (found := opening.search(text, at)) is not None:
+        inner_end = text.find(closing, found.end())
+        if inner_end < 0:
+            return  # nothing after this one has an end either
+        at = inner_end + len(closing)
+        yield Block(found.start(), at, found.group(1) if opening.groups else "", text[found.end() : inner_end])
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,9 +327,8 @@ def context_update(before: str, now: str, *, max_chars: int) -> str | None:
 
 def _load_call(raw: str) -> dict[str, Any]:
     body = raw.strip()
-    fenced = _FENCE.match(body)
-    if fenced:
-        body = fenced.group(1)
+    if len(body) >= 2 * len(_FENCE) and body.startswith(_FENCE) and body.endswith(_FENCE):
+        body = body[len(_FENCE) : -len(_FENCE)].removeprefix("json").strip()
     # strict=False: control characters (raw newlines, tabs) inside strings are allowed. Models write multi-line
     # shell commands that way; the intent is unambiguous, so asking again would only cost a turn.
     value = json.loads(body, strict=False)
@@ -327,12 +350,12 @@ def _typed(value: str, schema: dict[str, Any] | None) -> object:
 
 def _invoke_calls(text: str, schemas: dict[str, dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
     calls: list[tuple[str, dict[str, Any]]] = []
-    for match in INVOKE.finditer(text):
-        name = match.group(1)
+    for block in blocks_of(text, INVOKE):
+        name = block.name
         props = cast(dict[str, Any], (schemas.get(name) or {}).get("properties") or {})
         args: dict[str, Any] = {}
-        for param in PARAMETER.finditer(match.group(2)):
-            key, raw = param.group(1), param.group(2)
+        for param in blocks_of(block.body, PARAMETER):
+            key, raw = param.name, param.body
             raw = raw[1:] if raw.startswith("\n") else raw
             raw = raw[:-1] if raw.endswith("\n") else raw
             args[key] = _typed(raw, cast(dict[str, Any] | None, props.get(key)))
@@ -357,19 +380,21 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
     invented = _invented_result(text)
     if invented is not None:
         return _cut_at_invented(text, invented, tool_names, schemas)
-    matches = list(TOOL_CALL.finditer(text))
+    matches = list(blocks_of(text, TOOL_CALL))
     if not matches:
         invoked = _invoke_calls(text, schemas or {})
         if invoked:
-            first = min(m.start() for m in (INVOKE.search(text), re.search(r"<function_calls>", text)) if m)
-            last = max(m.end() for m in INVOKE.finditer(text))
+            found = list(blocks_of(text, INVOKE))
+            wrapper = text.find("<function_calls>")
+            first = found[0].start if wrapper < 0 else min(found[0].start, wrapper)
+            last = found[-1].end
             errors = [
                 f"unknown tool {name!r}; the tools are: {', '.join(sorted(tool_names))}"
                 for name, _ in invoked
                 if name not in tool_names
             ]
             calls = [_openai_call(name, args) for name, args in invoked if name in tool_names]
-            tail = re.sub(r"</function_calls>", "", text[last:]).strip()
+            tail = text[last:].replace("</function_calls>", "").strip()
             return _finish_alone(
                 ParsedReply(content=text[:first].strip(), tool_calls=calls, errors=errors, dropped_tail=tail)
             )
@@ -385,14 +410,14 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
                 errors=[f"the {bare.group(1)!r} call has no <tool_call> tags around it, so it was not run"],
             )
         return ParsedReply(content=text.strip())
-    content = text[: matches[0].start()].strip()
+    content = text[: matches[0].start].strip()
     calls: list[dict[str, Any]] = []
     errors: list[str] = []
     for match in matches:
         try:
-            call = _load_call(match.group(1))
+            call = _load_call(match.body)
         except ValueError as error:
-            errors.append(f"tool call is not valid JSON ({error}): {match.group(1)[:200]}")
+            errors.append(f"tool call is not valid JSON ({error}): {match.body.strip()[:200]}")
             continue
         name = call.get("name")
         args = call.get("arguments", {})
@@ -409,16 +434,19 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
             errors.append(f"arguments of {name!r} must be a JSON object")
             continue
         calls.append(_openai_call(name, cast(dict[str, Any], args)))
-    tail = text[matches[-1].end() :].strip()
+    tail = text[matches[-1].end :].strip()
     return _finish_alone(ParsedReply(content=content, tool_calls=calls, errors=errors, dropped_tail=tail))
 
 
 def _invented_result(text: str) -> int | None:
     """Where the first invented tool result starts, outside any <tool_call> block (a heredoc inside a call may hold
     such a line as data), or None."""
-    blocks = [(m.start(), m.end()) for m in TOOL_CALL.finditer(text)]
+    blocks = blocks_of(text, TOOL_CALL)
+    block = next(blocks, None)
     for found in INVENTED_RESULT.finditer(text):
-        if not any(start <= found.start() < end for start, end in blocks):
+        while block is not None and block.end <= found.start():
+            block = next(blocks, None)
+        if block is None or found.start() < block.start:
             return found.start()
     return None
 

@@ -17,7 +17,8 @@ from pathlib import Path
 
 PACKAGE = "codefactory-machine"
 CONSTRAINTS = "constraints.txt"
-_FILE = re.compile(r"^(?P<name>[A-Za-z0-9_.]+?)-(?P<version>[0-9][A-Za-z0-9_.+!-]*?)(-[^/]+)?\.(whl|tar\.gz)$")
+# One way to split a name (anyone can ask for any file name, and the time must not grow with its square).
+_FILE = re.compile(r"\A(?P<name>[A-Za-z0-9_.]++)-[0-9][A-Za-z0-9_.+!-]*\.(?:whl|tar\.gz)\Z")
 _PROJECT = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 
 _SCRIPT = """#!/bin/sh
@@ -114,7 +115,7 @@ class PackageIndex:
 
     def file(self, name: str) -> Path | None:
         """The file of that exact name in the folder, or None (no paths, no links out of the folder)."""
-        if not _FILE.match(name) or "/" in name or name.startswith("."):
+        if len(name) > 255 or not _FILE.match(name) or name.startswith("."):
             return None
         path = self._folder / name
         if not path.is_file() or path.is_symlink() or path.resolve().parent != self._folder.resolve():
