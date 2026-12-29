@@ -10,9 +10,11 @@ from typing import Any
 
 import pytest
 import uvicorn
+from starlette.requests import ClientDisconnect
+from starlette.responses import PlainTextResponse
 from websockets.asyncio.client import connect
 
-from codefactory.core import servers
+from codefactory.core import Settings, configure_logging, servers
 from codefactory.core.servers import LimitedHTTP, limited_http
 from codefactory.core.websockets import LimitedServerWebSocket
 
@@ -40,9 +42,16 @@ async def app(scope: Any, receive: Callable[[], Awaitable[Any]], send: Callable[
         return
     if scope["type"] != "http":
         return
+    if scope["path"] == "/late":
+        await asyncio.sleep(0.1)
+    if scope["path"] in ("/early", "/late"):
+        await PlainTextResponse("no", 404)(scope, receive, send)
+        return
     size = 0
     while True:
         message = await receive()
+        if message["type"] == "http.disconnect" and scope["method"] == "POST" and size:
+            raise ClientDisconnect
         if message["type"] == "http.disconnect":
             return
         size += len(message.get("body", b""))
@@ -176,6 +185,31 @@ async def test_a_flood_is_one_line_in_the_log(capsys: pytest.CaptureFixture[str]
         assert len(held) == 200
     said = capsys.readouterr()
     assert (said.out + said.err).count("connections_ended") == 1
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        [b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"],
+        [b"POST /early HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", b"ZZ\r\nabc\r\n"],
+        [b"POST /late HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", b"ZZ\r\nabc\r\n"],
+        [b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", b"\0\1\r\n\r\n"],
+    ],
+    ids=["breaks off", "invalid after its answer", "invalid before its answer", "goes on after the end"],
+)
+async def test_a_broken_request_is_no_error_of_ours(sent: list[bytes], capsys: pytest.CaptureFixture[str]) -> None:
+    """Each of them wrote a traceback: anyone could fill the log with what looked like crashes."""
+    configure_logging(Settings(_env_file=None))  # pyright: ignore[reportCallIssue]
+    async with serving() as (port, _):
+        streams = await opened(port, b"")
+        for piece in sent:
+            streams[1].write(piece)
+            await asyncio.sleep(0.05)
+        streams[1].close()
+        await asyncio.sleep(0.15)
+        assert b"200" in await answer(await opened(port, WHOLE))
+    said = capsys.readouterr()
+    assert "Traceback" not in said.err + said.out and "error" not in (said.err + said.out).replace("uvicorn.error", "")
 
 
 async def test_a_websocket_is_left_alone_and_does_not_count_as_waiting() -> None:

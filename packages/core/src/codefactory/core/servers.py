@@ -164,6 +164,15 @@ class LimitedHTTP(H11Protocol):
         super().on_response_complete()  # and begins with the next request, if that has arrived
         self._place()
 
+    def send_400_response(self, msg: str) -> None:
+        if self.conn.our_state in (h11.IDLE, h11.SEND_RESPONSE):
+            if self._busy:  # the application is still at it: its own answer would meet a connection that has ended
+                self.cycle.disconnected = True
+                self.cycle.message_event.set()
+            super().send_400_response(msg)
+        else:  # it has its answer (a 404, before all of the request was here): there is nothing more to say
+            self.transport.close()
+
     def handle_websocket_upgrade(self, event: h11.Request) -> None:
         self.places.leave(self)  # the timer stays: it ends a WebSocket too that is closed and whose rest nobody reads
         super().handle_websocket_upgrade(event)
@@ -226,14 +235,16 @@ class LimitedHTTP(H11Protocol):
 
 
 class _Expected(logging.Filter):
-    """Leaves out what uvicorn logs as its own error although the other side did it, or we did on purpose."""
+    """Leaves out what uvicorn logs as its own error although the other side did it (a request whose body never came to
+    its end: starlette's ``ClientDisconnect``), or we did on purpose."""
 
     def __init__(self, lines: frozenset[str]) -> None:
         super().__init__()
         self._lines = lines
 
     def filter(self, record: logging.LogRecord) -> bool:
-        return record.msg not in self._lines
+        error = record.exc_info[1] if record.exc_info else None
+        return record.msg not in self._lines and type(error).__name__ != "ClientDisconnect"
 
 
 def limited_http(

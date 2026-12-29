@@ -711,6 +711,65 @@ async def idle_connections(world: World) -> None:
         await asyncio.sleep(3)
 
 
+PATHS = {
+    "api": ["/healthz", "/v1/tasks", "/v1/tools/get_task", "/nowhere"],
+    "gateway": [
+        "/healthz",
+        "/install.sh",
+        "/dist/simple/x/",
+        "/model/v1/chat/completions",
+        "/v1/machines/connect",
+        "/x",
+    ],
+    "live": ["/healthz", "/", "/a/b?c=d"],
+    "proxy": ["/healthz", "/v1/chat/completions", "/v1/models", "/x"],
+}
+
+
+def broken_request(odd: Odd, path: str) -> list[bytes]:
+    """The pieces of a request that breaks one of HTTP's rules, or ends before its end."""
+    rnd = odd.rnd
+    close = rnd.choice(["", "Connection: close\r\n", "Expect: 100-continue\r\n"])
+    head = f"{rnd.choice(['GET', 'POST', 'POST', 'PUT', 'BREW'])} {path} HTTP/{rnd.choice(['1.1', '1.1', '1.0', '9'])}\r\nHost: x\r\n{close}"
+    chunked = f"{head}Transfer-Encoding: chunked\r\n\r\n".encode()
+    sized = f"{head}Content-Type: application/json\r\nContent-Length: {rnd.choice(['100', '100', '3', '-1', '9' * 30])}\r\n\r\n".encode()
+    garbage = rnd.choice([b"\0\1\r\n\r\n", b"ZZ\r\nabc\r\n", b"5\r\nabc", b"\r\n\r\n", os.urandom(80), b"0\r\nX: y"])
+    kinds = [
+        [chunked, garbage], [chunked, b"3\r\nabc\r\n", garbage], [sized, b'{"a": '], [sized, b"abcdefg\r\n\r\n"],
+        [f"{head}\r\n".encode(), garbage], [f"{head}\r\n".encode() + garbage], [garbage, garbage],
+        [f"{head}X\0Y: z\r\n\r\n".encode()], [f"{head}Content-Length: 1\r\nContent-Length: 2\r\n\r\na".encode()],
+        [sized[: rnd.randrange(1, len(sized))]],
+    ]  # fmt: skip
+    return rnd.choice(kinds)
+
+
+async def broken_requests(world: World) -> None:
+    """Requests no library would send: cut off in the middle, or going on after their answer with what is no HTTP."""
+    name = "broken-requests"
+    odd = world.odd(name)
+    ports = {"api": world.api, "gateway": world.gateway, "live": world.live, "proxy": world.proxy}
+    while world.on():
+        service = odd.rnd.choice(list(ports))
+        pieces = broken_request(odd, odd.rnd.choice(PATHS[service]))
+        world.findings.last[name] = f"{service}: {pieces}"[:600]
+        with contextlib.suppress(OSError, TimeoutError):
+            reader, writer = await asyncio.open_connection("127.0.0.1", ports[service])
+            for piece in pieces:
+                writer.write(piece)
+                await writer.drain()
+                await asyncio.sleep(odd.rnd.choice([0, 0.01, 0.05]))
+            if odd.rnd.random() < 0.6:
+                answer = (await asyncio.wait_for(reader.read(2000), 0.5)).decode("latin-1")
+                world.findings.answers[f"{name} {answer[9:12]}"] += 1
+                world.findings.check_answer(name, answer, world.findings.last[name])
+                if answer[9:10] == "5" and service != "live":
+                    world.findings.add(f"{name}: status {answer[9:12]}", world.findings.last[name])
+            if odd.rnd.random() < 0.3:
+                writer.transport.abort()
+            writer.close()
+        world.findings.done[name] += 1
+
+
 TOOLS: dict[str, dict[str, Any]] = {
     "create_task": {
         "repository": "attacker/web", "task": "Add dark mode", "base_branch": "main", "deliver": "pull_request",
@@ -990,6 +1049,7 @@ TARGETS: dict[str, tuple[Callable[[World], Awaitable[None]], int]] = {
     "gateway-strangers": (gateway_strangers, 1),
     "gateway-floods": (gateway_floods, 1),
     "idle-connections": (idle_connections, 1),
+    "broken-requests": (broken_requests, 2),
     "api-tools": (api_tools, 2),
     "api-reads": (api_reads, 1),
     "live-links": (live_links, 6),
