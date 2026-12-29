@@ -192,10 +192,9 @@ async def test_who_hangs_up_pays_what_was_sent_and_said(after: float) -> None:
     async with rig(slowly(20, last)) as (client, state, got):
         while not got:  # on a busy computer the first 10 ms can end before anything was asked
             await hang_up(client, after, ASK)
-        await until(lambda: state.calls == 1)
-        assert state.spent_usd >= 0.01  # the 40,000 characters it asked with
-        assert not state._in_flight  # pyright: ignore[reportPrivateUsage]
-        assert len(got) == 1
+        # One of several can still be on its way: the count is of all that arrived.
+        await until(lambda: not state._in_flight and state.calls >= len(got))  # pyright: ignore[reportPrivateUsage]
+        assert state.spent_usd >= 0.01 * len(got)  # the 40,000 characters each asked with
 
 
 async def test_who_hangs_up_does_not_escape_a_cost_that_comes_at_the_end() -> None:
