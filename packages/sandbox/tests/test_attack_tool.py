@@ -17,9 +17,11 @@ TOOL = Path(__file__).parents[3] / "sandbox-image" / "attack" / "cf-attack.mjs"
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="cf-attack runs on Node")
 
 LOGIN = json.dumps({"name": "ann", "password": "right"})
+KEY = "sk_live_0123456789abcdef0123456789abcdef"
 
 SERVER = Path(__file__).with_name("attack_server.mjs")
 SITE = Path(__file__).with_name("attack_site.mjs")
+KEYS = Path(__file__).with_name("attack_keys.mjs")
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 )
@@ -97,6 +99,59 @@ async def test_it_finds_each_hole_and_nothing_else(tmp_path: Path) -> None:
         assert title in output and case in output, f"{hole}:\n{output}"
         assert code == (1 if title.startswith("PROBLEM") else 0), f"{hole}: exit {code}"
     assert "An answer shows a stack trace" in results[names.index("wrong types")][1]
+
+
+async def attack_keys(folder: Path, hole: str) -> tuple[int, str]:
+    keys = [f"sk_live_{letter * 32}" for letter in "ab"]
+    return await attack(
+        str(free_port()),
+        *("--header", f"Authorization: Bearer {keys[0]}", "--other-header", f"Authorization: Bearer {keys[1]}"),
+        *("--request", 'POST /orders {"item": "tea", "amount": 5}', "--request", "GET /orders/$ID"),
+        *("--request", 'PUT /told {"url": "https://example.com/hook"}'),
+        *("--", "env", f"HOLE={hole}", f"KEY_A={keys[0]}", f"KEY_B={keys[1]}", "node", "keys.mjs"),
+        cwd=folder,
+    )
+
+
+# hole in a service with keys → what the report says, and the attack it names
+KEY_HOLES = {
+    "without a key": ("LOOK AT  These also work without the key", "POST /orders"),
+    "an order by its id for anyone": ("LOOK AT  These also work with the key of --other-header", "GET /orders/$ID"),
+    "below zero": ("LOOK AT  A number below zero", "POST /orders with amount = -1"),
+    "true is one": ("LOOK AT  A number below zero", "POST /orders with amount = true"),
+    "calls any address": (
+        "PROBLEM  The app calls addresses that only it can reach",
+        "PUT /told with url = http://127.0.0.1:",
+    ),
+    "calls it later": (
+        "PROBLEM  The app calls addresses that only it can reach",
+        "PUT /told with url = http://localhost:",
+    ),
+    "127.0.0.1 is the only inside": (
+        "PROBLEM  The app calls addresses that only it can reach",
+        "PUT /told with url = http://[::ffff:127.0.0.1]:",
+    ),
+    "keys as they are": ("PROBLEM  Keys are kept as they are", "keys.json"),
+    "keys in the log": ("PROBLEM  Keys are written to the log", "--header"),
+}
+
+
+async def test_it_finds_each_hole_of_a_service_with_keys(tmp_path: Path) -> None:
+    names = ["", *KEY_HOLES]
+    folders = [tmp_path / str(i) for i in range(len(names))]
+    for folder in folders:
+        folder.mkdir()
+        shutil.copy(KEYS, folder / "keys.mjs")
+    results = await asyncio.gather(*(attack_keys(f, hole) for f, hole in zip(folders, names, strict=True)))
+    code, output = results[0]
+    # Writing an order and choosing one's own address are for everyone with a key.
+    assert code == 0 and "0 problems, 1 to look at" in output and "GET /orders/$ID" not in output, output
+    for hole, (code, output) in zip(names[1:], results[1:], strict=True):
+        title, case = KEY_HOLES[hole]
+        found = [part for part in output.split("\n\n") if title in part]
+        assert found and case in found[0], f"{hole}:\n{output}"
+        assert code == (1 if title.startswith("PROBLEM") else 0), f"{hole}: exit {code}\n{output}"
+        assert "sk_live_" not in output, "the report itself gives no key away"
 
 
 def site_folder(folder: Path) -> Path:
@@ -193,19 +248,29 @@ async def test_it_says_when_its_requests_did_not_get_through(tmp_path: Path) -> 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads memory from /proc and uses addresses of 127.0.0.0/8")
 async def test_on_linux_it_also_sees_memory_and_guesses(tmp_path: Path) -> None:
-    folders = [tmp_path / name for name in ("size", "guesses")]
+    folders = [tmp_path / name for name in ("size", "guesses", "key", "header")]
     for folder in folders:
         folder.mkdir()
-    size, guesses, form, believes = await asyncio.gather(
+    shutil.copy(SERVER, folders[3] / "server.mjs")
+    size, guesses, form, believes, key, header = await asyncio.gather(
         attack_server(folders[0], "any size"),
         attack_server(folders[1], "endless guesses"),
         attack_site(tmp_path / "form", "a form of any size"),
         attack_site(tmp_path / "believes", "believes X-Forwarded-For"),
+        attack_server(folders[2], "a right key among wrong ones"),
+        attack(
+            str(free_port()),
+            *("--header", f"Authorization: Bearer {KEY}", "--request", "GET /notes/1"),
+            *("--", "env", "HOLE=a right key among wrong ones", f"KEY={KEY}", "node", "server.mjs"),
+            cwd=folders[3],
+        ),
     )
     for _, output in (size, form):
         assert "keeps whatever it is sent in memory" in output, output
     for _, output in (guesses, believes):
         assert "Passwords can be guessed without end" in output, output
+    for code, output in (key, header):
+        assert code == 1 and "The right key is refused after wrong ones from the same address" in output, output
 
 
 async def test_one_slow_client_is_enough_for_a_server_that_serves_one_at_a_time(tmp_path: Path) -> None:

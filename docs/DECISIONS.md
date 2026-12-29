@@ -1069,6 +1069,15 @@ out: before that, everything after the app's own `POST /logout` was refused and 
 Of the 38 holes of the two web projects it finds 35 (N4: 24 of 26, N1: 11 of 12), with no false alarm on the safe
 versions. The other three depend on what the app is for: that is what its own tests are for.
 
+**Services used with a key (the same day).** For testfactory's N5 (prepaid credit for shops, with payment events and
+callbacks) the agent wrote a service that shut an address out after 20 wrong keys, the right key included: one till
+with an old key stops a whole shop. The tool could not have told it: it knew only sign-ins, and found 5 of that
+project's 34 holes. Now `--header 'Authorization: Bearer …'` is who asks and `--other-header` a second customer's key,
+and it also tries: the right key after fifty wrong ones; everything without a key and with the other's; a number below
+zero, a part of one, or `true` where a whole number was given (LOOK AT); an address the app is told to call, in ten
+spellings of "this computer" (PROBLEM when it calls, SSRF); keys kept as they are, or written to the log. It finds 14 of
+the 34, without a false alarm on the safe version. The other 20 are about money, signatures and callbacks: its own tests.
+
 ## D-49. The Kubernetes manifests are proven on a cluster, and a task says what ended its sandbox (2026-12-29)
 
 **What was found.** `deploy/k8s` and the Kubernetes provider had only been tested against a fake API. On a real cluster:

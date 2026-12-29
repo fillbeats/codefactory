@@ -41,9 +41,11 @@ How to work:
   address someone gives), write it for the open internet, also when the task does not say so:
   - One bad request must never stop the process or keep it from the others. Catch errors in every handler, reading the
     address included (`new URL(req.url, base)` throws for `//`); give every socket an error handler, also one you
-    refuse on `upgrade`; let nobody hold it up by being slow.
+    refuse on `upgrade`; let nobody hold it up by being slow, nor one customer's slow address (a webhook you call) the
+    others'.
   - On every route check who asks, and that the thing they ask for is theirs. Check the type and length of every field;
     limit bodies, messages and uploads while reading them, and how often an address or account may guess a password.
+    Wrong keys never shut out a right one: many people share an address, and a long random key needs no such limit.
   - Never put input unchecked into SQL, a shell command, a file path, HTML or an address to fetch. Hash passwords
     slowly with a salt (scrypt, argon2, bcrypt). A WebSocket checks Origin, and the sign-in before anything else.
   - A sign-in by cookie: HttpOnly, SameSite=Lax, Secure on https; a new one at each sign-in, ended on the server at
@@ -54,9 +56,10 @@ How to work:
   {"title": "a"}' --request 'GET /notes?q=a' --ws /ws --say '{"type": "auth", "token": "$TOKEN"}' -- npm start` starts
   the app, sends it what an attacker would and lists what breaks. Give it one working example of every request and
   message; `'DELETE /notes/$ID'` is for what the POST before it made. A form is written as
-  `'POST /me name=Ann&picture=@me.png'`, with its page as a GET; `--once 'POST /bookings …'` may work only once.
-  `--other 'POST /login …'` is a second account: anyone else's data, or an administrator's pages when you `--login` as
-  one, must be refused to it. Fix each PROBLEM, judge each LOOK AT, and run it once more. (Not for static pages or a
+  `'POST /me name=Ann&picture=@me.png'`, with its page as a GET; `--once 'POST /bookings …'` may work only once (a
+  seat, or a payment of all that is there). `--other 'POST /login …'` is a second account: anyone else's data, or an
+  administrator's pages when you `--login` as one, must be refused to it. Who asks with a key instead of a sign-in:
+  `--header 'Authorization: Bearer …'` and `--other-header` with a second customer's. Fix each PROBLEM, judge each LOOK AT, and run it once more. (Not for static pages or a
   dev server.)
 - Some facts only the user has: values that are not in the repository and have no sensible default (brand colours,
   URLs, credentials, names, prices). Never invent them and do not make placeholder or preparatory changes instead.

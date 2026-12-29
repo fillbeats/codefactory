@@ -6,8 +6,10 @@ const hole = process.env.HOLE ?? "";
 const people = { ann: "right", bob: "right as well" };
 const tokens = new Map(); // token → name
 let wrong = 0;
+const strangers = new Map(); // address → wrong tokens
 const saved = () => { try { return JSON.parse(fs.readFileSync("notes.json", "utf8")); } catch { return []; } };
 const notes = new Map(saved()); // id → {by, title}
+if (process.env.KEY) { tokens.set(process.env.KEY, "ann"); notes.set("1", { by: "ann", title: "one" }); }
 const save = () => { if (hole !== "only in memory") fs.writeFileSync("notes.json", JSON.stringify([...notes])); };
 const answer = (res, status, value) => {
   if (res.headersSent) return res.end();
@@ -49,7 +51,9 @@ async function route(req, res) {
     return answer(res, 200, { token });
   }
   const me = tokens.get((req.headers.authorization ?? "").slice(7));
-  if (!me) return answer(res, 401, { error: "sign in" });
+  const from = req.socket.remoteAddress;
+  if (hole === "a right key among wrong ones" && strangers.get(from) >= 20) return answer(res, 429, { error: "later" });
+  if (!me) { if (req.headers.authorization) strangers.set(from, (strangers.get(from) ?? 0) + 1); return answer(res, 401, { error: "sign in" }); }
   if (path === "/logout" && req.method === "POST") {
     tokens.delete((req.headers.authorization ?? "").slice(7));
     return answer(res, 200, {});

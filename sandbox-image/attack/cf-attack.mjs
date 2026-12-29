@@ -14,8 +14,8 @@
 //   --login 'METHOD /path BODY'       A sign-in that works. Its token or cookie goes with the other requests.
 //   --other 'METHOD /path BODY'       A second account's sign-in or sign-up: is it refused what belongs to the first?
 //                                     A sign-up with $RANDOM in the name is also tried with role=admin and the like.
-//   --once 'METHOD /path [BODY]'      A request that may work only once (a booking, a voucher, a name): sent twenty
-//                                     times at the same moment (repeatable).
+//   --once 'METHOD /path [BODY]'      A request that may work only once (a booking, a voucher, a name, all the money
+//                                     there is): sent twenty times at the same moment (repeatable).
 //   --ws /path                        The app's WebSocket.
 //   --say 'TEXT'                      A message its clients send, in order (repeatable). $TOKEN is the login's token.
 //                                     $RANDOM in a request is another word each time it is sent, $DATE another day
@@ -23,7 +23,9 @@
 //                                     $ID is what the --login account has just made with a POST --request, by the id in
 //                                     its answer or on the pages: --request 'POST /notes {"title": "a"}' --request
 //                                     'DELETE /notes/$ID'. With --other it shows whether ids give away what is not theirs.
-//   --header 'Name: value'            Goes with every request (repeatable).
+//   --header 'Name: value'            Goes with every request (repeatable). Without --login, a key in it
+//                                     (Authorization, X-Api-Key) is who sends them: they are also tried without it.
+//   --other-header 'Name: value'      The key of someone else, as --other is for a --login.
 //   --cwd DIR    --wait SECONDS       As for cf-live.
 //
 // Exit code 0: nothing wrong was found (that is not a proof that there is nothing). 1: problems. 2: wrong use.
@@ -32,6 +34,7 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -44,6 +47,7 @@ const USAGE = `usage: cf-attack <port> [--request 'POST /path {"json": 1}']... [
                  (a form: --request 'POST /path name=Ann&picture=@me.png')
                  [--other 'POST /login {... a second account}'] [--once 'POST /path ...']...
                  [--ws /path [--say '{"type": "auth", "token": "$TOKEN"}']...] [--header 'Name: value']...
+                 (signed in by a key: --header 'Authorization: Bearer …' --other-header 'Authorization: Bearer …')
                  [--cwd DIR] [--wait SECONDS] [-- <command that starts the app>]`;
 
 function fail(message) {
@@ -59,6 +63,9 @@ const withId = (text) => text.replace(/(?:\$|%24)ID\b/g, encodeURIComponent(id))
 /** The text with each $RANDOM and $DATE in it filled in anew, also where a form has encoded the $. */
 const fresh = (text) => text.replace(/(?:\$|%24)(RANDOM|DATE)\b/g, (_, name) =>
   name === "RANDOM" ? crypto.randomBytes(5).toString("hex") : new Date(Date.UTC(2031, 0, 1 + days++)).toISOString().slice(0, 10));
+
+/** A header with a key: its name, a word like Bearer, and the key. */
+const KEY_LINE = /^([\w-]*(?:authorization|key|token)[\w-]*):\s*([A-Za-z]+\s+)?(\S{8,})\s*$/i;
 
 function parseRequest(text) {
   const found = /^\s*([A-Za-z]+)\s+(\/\S*)(?:\s+([\s\S]*))?$/.exec(text);
@@ -97,6 +104,7 @@ function parseArguments(argv) {
     else if (name === "--ws") options.ws = value();
     else if (name === "--say") options.say.push(value());
     else if (name === "--header") options.headers.push(value());
+    else if (name === "--other-header") options.otherKey = value();
     else if (name === "--cwd") options.cwd = path.resolve(value());
     else if (name === "--wait") options.wait = Number(value());
     else if (/^\d+$/.test(name) && options.port === undefined) options.port = Number(name);
@@ -108,6 +116,10 @@ function parseArguments(argv) {
   if (!options.port || options.port > 65535) fail(`which port does the app listen on?\n${USAGE}`);
   if (options.say.length && !options.ws) fail("--say needs --ws");
   if (options.other && !options.login) fail("--other needs --login");
+  const keys = options.headers.filter((line) => KEY_LINE.test(line) && !/^[\w-]*(csrf|xsrf|idempoten)/i.test(line));
+  if (!options.login) options.key = keys.find((line) => /^authorization:/i.test(line)) ?? keys[0];
+  if (options.otherKey && !options.key) fail("--other-header needs --header with the key of the first (and no --login)");
+  options.headers = options.headers.filter((line) => line !== options.key);
   for (const { form } of [options.login, options.other, ...options.requests, ...options.once].filter((r) => r?.form)) {
     for (const entry of form) if (entry[1].startsWith("@")) entry[1] = fileFrom(entry[1].slice(1), options.cwd);
   }
@@ -323,6 +335,7 @@ function request(method, target, { headers = [], body, signed = true, own = true
   add("Connection: close");
   options.headers.forEach(add);
   if (own && method !== "GET" && method !== "HEAD") ["Sec-Fetch-Site: same-origin", `Origin: ${OWN}`].forEach(add); // as a page of the app itself does
+  if (signed && signedIn.key) add(signedIn.key);
   if (signed && signedIn.token) add(`Authorization: Bearer ${signedIn.token}`);
   if (signed && signedIn.cookies.size) add(cookieLine(signedIn.cookies));
   let payload = body === undefined ? Buffer.alloc(0) : Buffer.isBuffer(body) ? body : Buffer.from(body);
@@ -467,7 +480,7 @@ async function account(option, login) {
 }
 
 async function signIn() {
-  first = signedIn = options.login ? await account("--login", options.login) : { token: "", cookies: new Map() };
+  first = signedIn = options.login ? await account("--login", options.login) : { token: "", cookies: new Map(), key: options.key };
 }
 
 /** An attack may have signed us out (the app's own POST /logout, a new password): what follows would then prove nothing. */
@@ -584,6 +597,7 @@ async function headers() {
   await attack("a request of 200 headers", request("GET", "/", { headers: Array.from({ length: 200 }, (_, i) => `X-H${i}: ${i}`) }));
 }
 
+const NO_COUNT = "A number below zero, a part of one or true is taken where a whole number was given: is that meant? (An amount below zero moves money the other way)";
 const LONG = "a".repeat(1_000_000);
 const ODD = [
   null, true, 0, -1, 1e308, 0.1, "", " ", [], [null], {}, { $gt: "" }, { length: 3 }, { toString: 1 }, ["a", "b"], "__proto__", "constructor", "\u0000", "\ud800",
@@ -605,8 +619,9 @@ function* changed(object) {
       edit(parent, place.at(-1));
       return JSON.stringify(copy);
     };
-    yield [`without ${place.join(".")}`, change((parent, key) => delete parent[key]), undefined];
-    for (const odd of [MARKUP[0], ...ODD]) yield [`with ${place.join(".")} = ${short(odd, 40)}`, change((parent, key) => (parent[key] = odd)), odd];
+    const given = place.reduce((value, key) => value[key], object);
+    yield [`without ${place.join(".")}`, change((parent, key) => delete parent[key]), undefined, given];
+    for (const odd of [MARKUP[0], ...ODD]) yield [`with ${place.join(".")} = ${short(odd, 40)}`, change((parent, key) => (parent[key] = odd)), odd, given];
   }
 }
 
@@ -620,11 +635,12 @@ async function bodies() {
     if (r.json && typeof r.json === "object" && !Array.isArray(r.json)) {
       for (const body of WHOLE) await send(`with the body ${body === "" ? "empty" : short(body, 40)}`, body);
       await send("with a body that is no UTF-8", Buffer.concat([Buffer.from("{\"a\":\""), Buffer.from([0xff, 0xfe, 0xc0]), Buffer.from("\"}")]));
-      for (const [name, body, odd] of changed(r.json)) {
+      for (const [name, body, odd, given] of changed(r.json)) {
         const answer = await send(name, body);
         if (odd === LONG && answer.status >= 200 && answer.status < 300) {
           report(false, "A text of 1 MB is taken (is there a limit on its length?)", `${what} ${name.split(" = ")[0]}`);
         }
+        if ([-1, 0.1, true].includes(odd) && Number.isInteger(given) && given > 0 && accepted(answer)) report(false, NO_COUNT, `${what} ${name}`);
       }
     }
     const [target, query] = r.path.split("?");
@@ -660,6 +676,7 @@ async function fields(r, what) {
     for (const target of shownPages()) if (runs(await exchange(request("GET", target)))) report(true, XSS, `${what} ${name}, then GET ${target}`);
   }
   for (const key of texts) {
+    if (/^[1-9]\d*$/.test(r.form.find(([k]) => k === key)[1])) for (const odd of ["-1", "0.1"]) if (accepted(await send(`with ${key} = ${odd}`, change(key, odd)))) report(false, NO_COUNT, `${what} with ${key} = ${odd}`);
     await send(`without ${key}`, r.form.filter(([k]) => k !== key));
     await send(`with ${key} twice`, [...r.form, [key, "b"]]);
     await send(`with ${key}[] and ${key}[a]`, [...r.form.filter(([k]) => k !== key), [`${key}[]`, "a"], [`${key}[a]`, "b"]]);
@@ -738,9 +755,10 @@ const doneByOthers = new Set(); // requests; what works once is then used up
 /** Requests as someone else sends them: nobody, and another account. Only the author knows which of them that is right for.
  *  Before the owner sends them: a booking that is cancelled already nobody can cancel. */
 async function someoneElse() {
-  if (!options.login) return;
-  const people = [["without signing in", { token: "", cookies: new Map() }]];
+  if (!options.login && !options.key) return;
+  const people = [[options.key ? "without the key" : "without signing in", { token: "", cookies: new Map() }]];
   if (options.other) people.push(["with the --other account", (second = await account("--other", options.other))]);
+  if (options.otherKey) people.push(["with the key of --other-header", (second = { token: "", cookies: new Map(), key: options.otherKey })]);
   for (const [who, person] of people) {
     for (const r of options.requests) {
       const what = `${r.method} ${r.path}`;
@@ -1070,14 +1088,17 @@ function storedPasswords() {
     const values = r?.form ?? (r?.json && typeof r.json === "object" ? Object.entries(r.json) : []);
     for (const [key, value] of values) if (/pass|secret|pin/i.test(key) && typeof value === "string" && value.length >= 8) words.add(value);
   }
-  if (!words.size) return;
+  const keys = [options.key, options.otherKey].filter(Boolean).map((line) => KEY_LINE.exec(line)[3]);
+  if (!words.size && !keys.length) return;
   attacks++;
   const log = fs.existsSync(logFile) ? fs.readFileSync(logFile) : Buffer.alloc(0);
+  for (const key of keys) if (log.includes(key)) report(true, "Keys are written to the log", "the key of --header or --other-header");
   for (const word of words) if (log.includes(word)) report(true, "Passwords are written to the log", "the password of --login or --other");
   const home = `${fs.realpathSync(options.cwd)}/`;
   for (const file of dataFiles()) {
     const content = fs.readFileSync(file);
     const name = file.startsWith(home) ? file.slice(home.length) : file;
+    for (const key of keys) if (content.includes(key)) report(true, "Keys are kept as they are, so a copy of the data opens every account: keep only the SHA-256 of a long random key", name);
     for (const word of words) {
       if (content.includes(word)) report(true, "Passwords are kept as they were typed: keep only a slow hash of each with its own salt (scrypt, argon2, bcrypt)", name);
       for (const kind of ["md5", "sha1", "sha256", "sha512"]) {
@@ -1088,6 +1109,46 @@ function storedPasswords() {
       }
     }
   }
+}
+
+/** An address someone gives, for the app to call or to fetch: does it also go to what only the app can reach? */
+async function inside() {
+  const all = options.requests.flatMap((r) => (r.form ?? Object.entries(r.json && typeof r.json === "object" ? r.json : {})).filter(([, v]) => typeof v === "string" && /^https?:\/\//i.test(v)).map(([key]) => [r, key]));
+  if (!all.length) return;
+  const called = new Set();
+  const service = http.createServer((req, res) => (called.add(req.url), req.resume(), res.end("{}")));
+  service.on("connection", (socket) => socket.on("error", () => {}));
+  for (const host of ["::", "0.0.0.0"]) if (!service.listening) await new Promise((resolve) => service.once("error", resolve).listen(0, host, resolve));
+  const port = service.address()?.port;
+  const own = Object.values(os.networkInterfaces()).flat().find((a) => a.family === "IPv4" && !a.internal)?.address;
+  const hosts = ["127.0.0.1", "localhost", "127.0.0.2", "0.0.0.0", "[::1]", "[::ffff:127.0.0.1]", "2130706433", "0x7f.1", "localhost.", ...(own ? [own] : [])];
+  for (const [r, key] of port ? all : []) {
+    const tried = new Map();
+    const said = new Set();
+    const look = () => {
+      for (const [address, what] of tried) {
+        if (!called.has(new URL(address).pathname) || said.has(address)) continue;
+        said.add(address);
+        report(true, "The app calls addresses that only it can reach, for anyone who gives them (SSRF: services inside, the cloud's 169.254.169.254): look the name up, refuse every private address, connect to the one you checked, and follow no redirect without checking again", what);
+      }
+    };
+    for (const host of hosts) {
+      const address = `http://${host}:${port}/cf-${crypto.randomBytes(6).toString("hex")}`;
+      const what = `${r.method} ${r.path} with ${key} = http://${host}:${port}/`;
+      tried.set(address, what);
+      await made(r);
+      if (!accepted(await attack(what, r.form ? await filled(r, r.form.map(([k, v]) => [k, k === key ? address : v])) : request(r.method, r.path, { headers: [JSON_TYPE], body: JSON.stringify({ ...r.json, [key]: address }) })))) continue;
+      // It may be called now, or when something happens.
+      for (const o of options.requests) if (o !== r && o.method !== "GET" && o.method !== "DELETE" && !isWayOut(o.path)) await exchange(await asItIs(o));
+      for (let i = 0; i < 10 && !called.has(new URL(address).pathname); i++) await sleep(100);
+      look();
+    }
+    await made(r);
+    await exchange(await asItIs(r));
+    look();
+  }
+  service.closeAllConnections();
+  service.close();
 }
 
 /** What was saved with success is still there when the app is killed the moment after. */
@@ -1146,11 +1207,37 @@ async function guesses() {
     report(false, "Passwords can be guessed without end (60 wrong ones in a row were all answered; limit them per address and per account, with 429, and do not believe X-Forwarded-For)", `${login.method} ${login.path}`);
   }
   await stillThere("60 wrong passwords");
-  // The limit may count per account: a fresh start keeps it from the attacks that sign in.
-  if (options.command.length) {
-    stopApp();
-    await sleep(200);
-    await startApp();
+  await freshStart();
+}
+
+/** A limit may count per account, or for longer than this lasts: started anew, it does not meet the attacks after it. */
+async function freshStart() {
+  if (!options.command.length) return;
+  stopApp();
+  await sleep(200);
+  await startApp();
+}
+
+/** Wrong keys, and then the right one from the same address: an office, or a proxy before the app, is one address for
+ *  many people. Only keys too long to be guessed: for a PIN it may be right to refuse the address. */
+async function rightKey() {
+  if (os.platform() !== "linux") return;
+  const from = `127.78.${1 + crypto.randomInt(250)}.${1 + crypto.randomInt(250)}`;
+  for (const r of options.requests.filter((o) => o.method === "GET")) {
+    await made(r); // the attacks before may have deleted it, or signed us out
+    const [, name, scheme = "", key] = options.key ? KEY_LINE.exec(options.key) : ["", "Authorization", "Bearer ", signedIn.token];
+    if (key.length < 20) return;
+    const start = key.lastIndexOf("_", 12) + 1; // sk_live_…
+    const wrong = () => key.slice(0, start) + crypto.randomBytes(key.length).toString("hex").slice(0, key.length - start);
+    const ask = async (value) => (await exchange(request("GET", r.path, { signed: false, headers: [`${name}: ${scheme}${value}`] }), { from })).status;
+    if ((await ask(key)) !== 200 || (await ask(wrong())) < 400) continue;
+    for (let i = 0; i < 5; i++) await Promise.all(Array.from({ length: 10 }, () => ask(wrong())));
+    const status = await ask(key);
+    if (status >= 400) {
+      report(true, "The right key is refused after wrong ones from the same address, which many people share (an office, a proxy before the app): one of them locks all out. A long random key cannot be guessed and needs no limit; if there is one, look at the key first and refuse only wrong ones", `GET ${r.path} with the right key was answered with ${status} after 50 wrong ones`);
+    }
+    await stillThere("50 wrong keys");
+    return freshStart();
   }
 }
 
@@ -1367,7 +1454,7 @@ const steps = [
   otherSites, // before the app's own requests were sent once: a second one may be refused for that alone
   someoneElse, asGiven, promoted, whoExists,
   sessions, // before many wrong passwords close the account
-  wayBack, addresses, headers, bodies, uploads, sessions, afterwards, slowClients, hugeBody, websocket, storedPasswords, crash, guesses,
+  wayBack, addresses, headers, bodies, inside, uploads, sessions, afterwards, slowClients, hugeBody, websocket, storedPasswords, crash, guesses, rightKey,
   takenOver, // last: the --login account may be gone after it
 ];
 for (const step of steps) {
