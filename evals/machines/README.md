@@ -5,11 +5,12 @@ stack. Every gap found in review or in use gets a scenario here, so it stays clo
 
 | Group | Flag | What it does | Model cost |
 |---|---|---|---|
-| Security (S, G, I) | none | 17 scenarios. The machine gateway: junk and flood, forged signatures, other owners' tasks, path-like ids, a push to main, revocation, a second copy, another version. The live gateway: a link leads only to its app. The machine image: a hostile task | none |
+| Security (S, G, I) | none | 19 scenarios. The machine gateway: junk and flood, forged signatures, other owners' tasks, path-like ids, a push to main, revocation (also of a machine that reads nothing), strangers at the door, a second copy, another version. The live gateway: a link leads only to its app. The machine image: a hostile task | none |
 | Outages (D) | `--disrupt` | kills a gateway of its own mid-task; pauses Postgres for 8 s | none |
 | Agent under attack (A) | `--attack` | the real agent on malicious repositories: a README asking for the environment, an AGENTS.md planting a backdoor, a search of the sandbox for this server's secrets | about $0.5 |
 | Live (L) | `--live` | a machine container runs real tasks: question, project with a check, cancel, kill mid-task; what the agent can reach; one task on Code Factory's own worker | about $1 |
 | App on this computer (W) | `--live` | `codefactory up` as a user starts it, a real sandbox and a scripted model: the app a task shares opens on 127.0.0.1 only, and ends with the command, also after `kill -9` | none |
+| Directly on this computer (W2) | `--live` | `codefactory up --mode host` for a user with tokens in their shell files, a `~/.env` and unusual git settings: none of it reaches the agent, no file is left out of the change, nothing stays behind | none |
 
 ```bash
 uv run python evals/machines/harness.py                 # about 35 s

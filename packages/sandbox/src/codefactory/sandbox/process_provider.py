@@ -164,6 +164,7 @@ class ProcessSandboxProvider:
         self._unusable: set[int] = set()  # users whose processes could not all be ended
         self._taken: set[int] = set()  # users of tasks that are starting, running or being cleaned up
         self._preparing = asyncio.Lock()
+        self._starting = 0  # sandboxes on their way into ``_running``, which already use this provider's folder
         # One folder per process: a process that died (killed, power cut) leaves its tasks' folders behind, and the
         # next one removes them (they can hold a task's staged login or secrets for its checks).
         self._instance = self._base / f"{os.getpid()}-{secrets.token_hex(4)}"
@@ -175,12 +176,15 @@ class ProcessSandboxProvider:
     async def create(self, spec: SandboxSpec, *, owner: str, task_id: str) -> SandboxHandle:
         sandbox_id = f"proc-{secrets.token_hex(6)}"
         user = self._take_user()
+        self._starting += 1
         try:
             return await self._start(spec, sandbox_id, user, owner=owner, task_id=task_id)
         except BaseException:
             if sandbox_id not in self._running:
                 self._give_back(user)
             raise
+        finally:
+            self._starting -= 1
 
     async def _start(
         self, spec: SandboxSpec, sandbox_id: str, user: AgentUser | None, *, owner: str, task_id: str
@@ -322,9 +326,13 @@ class ProcessSandboxProvider:
         return []
 
     async def close(self) -> None:
-        """Destroy every sandbox this provider still has (the machine is shutting down)."""
+        """Destroy every sandbox this provider still has (the machine is shutting down), and its own folder."""
         for sandbox_id in list(self._running):
             await self.destroy(sandbox_id)
+        async with self._preparing:
+            if self._swept and not self._running and not self._starting:
+                await asyncio.to_thread(_remove_folder, self._base, self._instance)
+                self._swept = False  # another sandbox makes it again
 
     # ------------------------------------------------------------------------------------------------ helpers
 

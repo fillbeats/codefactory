@@ -43,18 +43,19 @@ def check(condition: object, message: str) -> None:
         raise AssertionError(message)
 
 
-def _plan(_script: str, step: int, tools: list[dict[str, Any]], _msgs: Any = None) -> dict[str, Any]:
-    if step < len(STEPS):
-        call = mock_model.call(mock_model.tool_name(tools, "terminal"), {"command": STEPS[step], "timeout": 60})
-        return {"role": "assistant", "content": f"Step {step}.", "tool_calls": [call]}
-    call = mock_model.call(mock_model.tool_name(tools, "finish"), {"message": "The app runs."})
-    return {"role": "assistant", "content": None, "tool_calls": [call]}
-
-
 @contextlib.contextmanager
-def scripted_model() -> Generator[str]:
+def scripted_model(steps: list[str] = STEPS) -> Generator[str]:
+    """A model that runs these commands, one after the other, and is done."""
+
+    def plan(_script: str, step: int, tools: list[dict[str, Any]], _msgs: Any = None) -> dict[str, Any]:
+        if step < len(steps):
+            call = mock_model.call(mock_model.tool_name(tools, "terminal"), {"command": steps[step], "timeout": 60})
+            return {"role": "assistant", "content": f"Step {step}.", "tool_calls": [call]}
+        call = mock_model.call(mock_model.tool_name(tools, "finish"), {"message": "Done."})
+        return {"role": "assistant", "content": None, "tool_calls": [call]}
+
     before = mock_model.plan
-    mock_model.plan = _plan
+    mock_model.plan = plan
     server, port = mock_model.start()
     try:
         yield f"http://127.0.0.1:{port}/v1"
@@ -72,15 +73,18 @@ class Command:
     log: Path = field(init=False)
     process: subprocess.Popen[bytes] | None = None
     terminal: int | None = None  # our end of its terminal, when it has one
+    mode: list[str] = field(default_factory=lambda: ["--mode", "docker"])
+    env: dict[str, str] = field(default_factory=lambda: {})  # the user's own, beside this computer's
 
     def __post_init__(self) -> None:
         self.log = self.home / "up.log"
 
     def start(self) -> None:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("CF_")} | {"CODEFACTORY_HOME": str(self.home)}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CF_")} | self.env
+        env |= {"CODEFACTORY_HOME": str(self.home)}
         with self.log.open("ab") as out:
             self.process = subprocess.Popen(  # noqa: S603
-                [sys.executable, "-c", "from codefactory.machine.cli import main; main()", "up", "--mode", "docker",
+                [sys.executable, "-c", "from codefactory.machine.cli import main; main()", "up", *self.mode,
                  "--gateway", self.gateway],
                 cwd=self.home, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
             )  # fmt: skip

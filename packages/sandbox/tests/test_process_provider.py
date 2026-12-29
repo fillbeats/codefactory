@@ -114,6 +114,10 @@ async def test_live_url_is_none_and_close_destroys_all(tmp_path: Path) -> None:
     assert await sandboxes.live_url(one.id) is None
     await sandboxes.close()
     assert not Path(one.root).parent.exists() and not Path(two.root).parent.exists()
+    left = [name for _, folders, files in os.walk(tmp_path / "sandboxes") for name in folders + files]
+    assert left == [], "the next start would say it removes what an earlier run left"
+    await sandboxes.create(spec(), owner="u", task_id="c")  # it can go on
+    await sandboxes.close()
 
 
 def users(n: int) -> list[AgentUser]:

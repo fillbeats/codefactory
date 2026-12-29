@@ -22,6 +22,7 @@ import contextlib
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -31,10 +32,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import websockets
 from attacks import ATTACKS
+from host_mode import STEPS as HOST_STEPS
+from host_mode import a_task_meets_nothing_of_the_user
 from live_gateway import links_lead_only_to_their_app
 from local_apps import an_app_opens_on_this_computer_only, scripted_model
 from sqlalchemy import text
@@ -42,6 +46,7 @@ from sqlalchemy import text
 from codefactory.api.signing import sign, tool_message
 from codefactory.contracts import (
     Delivery,
+    DeliveryResult,
     GitHubRepoSource,
     LimitOverrides,
     LocalApp,
@@ -589,6 +594,92 @@ async def s15_other_versions_are_told_what_to_do(ctx: Ctx) -> str:
     return "protocols 0 and next refused with the install command"
 
 
+async def _that_reads_nothing(ctx: Ctx, config: MachineConfig, key: MachineKey, big: str) -> Any:
+    """A signed-in connection that asks for far more than fits on the way and then never reads: whatever the gateway
+    sends it waits."""
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+    sock.setblocking(False)
+    await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", urlsplit(RAW_WS).port or 80))
+    ws = await websockets.connect(RAW_WS, sock=sock, max_queue=1, max_size=None, ping_interval=None)
+    challenge = json.loads(await ws.recv())
+    asked = auth_message(server_url=challenge["server_url"], machine_id=config.machine_id, nonce=challenge["nonce"])
+    auth = Auth(machine_id=config.machine_id, signature=key.sign(asked), role="client", version="e", platform="e")
+    await ws.send(auth.model_dump_json())
+    check(json.loads(await ws.recv())["type"] == "welcome", "the machine was not let in")
+    for number in range(16):
+        await _ask(ws, number, "artifact_get", task_id=big, name="diff.patch", offset=0)
+    await asyncio.sleep(1)
+    return ws
+
+
+async def _ask(ws: Any, number: int, method: str, **params: Any) -> None:
+    await ws.send(json.dumps({"type": "call", "id": number, "method": method, "params": params}))
+
+
+async def s16_a_removed_machine_that_reads_nothing(ctx: Ctx) -> str:
+    """Its goodbye never went out, and until it did the machine kept everything it may do: approving changes too."""
+    config, key, machine = await ctx.machine()
+    # "nowhere": or the worker of this stack takes them.
+    big, waiting = [await ctx.task(machine.owner, runs_on="nowhere") for _ in range(2)]
+    folder = ctx.settings.artifacts_dir / big
+    folder.mkdir(parents=True)
+    ws = None
+    try:
+        (folder / "diff.patch").write_bytes(b"x" * 4 * 1024 * 1024)
+        delivery = DeliveryResult(
+            branch="cf/eval", base_branch="main", base_sha="a" * 40, commit_sha="b" * 40, bundle_artifact="x.bundle"
+        )
+        await ctx.store.update_task(waiting, status=TaskStatus.awaiting_approval, delivery=delivery)
+        ws = await _that_reads_nothing(ctx, config, key, big)
+        await ctx.store.revoke_machine(machine.id, owner=machine.owner)
+        await asyncio.sleep(2)
+        with contextlib.suppress(websockets.exceptions.ConnectionClosed, OSError):
+            await _ask(ws, 99, "task_approve", task_id=waiting)
+        await asyncio.sleep(2)
+        check(await ctx.status(waiting) == "awaiting_approval", "a removed machine approved a change")
+        started = time.monotonic()
+        check(await health() == 200 and time.monotonic() - started < 1, "the gateway is held up")
+    finally:
+        if ws is not None:
+            ws.transport.abort()
+        shutil.rmtree(folder)
+    return "it approves nothing, and the gateway answers"
+
+
+async def s17_strangers_at_the_door_keep_no_machine_out(ctx: Ctx) -> str:
+    """Twenty that connect again and again and never say who they are, from the address a machine has too."""
+    config, key, _ = await ctx.machine()
+    opened = 0
+
+    async def stranger() -> None:
+        nonlocal opened
+        while True:
+            try:
+                async with websockets.connect(RAW_WS, open_timeout=5) as ws:
+                    opened += 1
+                    async for _ in ws:
+                        pass
+            except Exception:
+                await asyncio.sleep(0.01)
+
+    strangers = [asyncio.create_task(stranger()) for _ in range(20)]
+    try:
+        await asyncio.sleep(4)
+        waited = 0.0
+        for _ in range(3):
+            started = time.monotonic()
+            async with ctx.client(config, key, role="client") as connection:
+                await connection.call("whoami")
+            waited = max(waited, time.monotonic() - started)
+        check(waited < 5, f"a machine waited {waited:.1f}s to get in")
+    finally:
+        for task in strangers:
+            task.cancel()
+        await asyncio.gather(*strangers, return_exceptions=True)
+    return f"in within {waited:.1f}s, next to {opened} connections of strangers"
+
+
 async def g1_a_live_link_leads_only_to_its_app(ctx: Ctx) -> str:
     owner = f"eval-{new_id()[:8]}"
     ctx.owners.add(owner)
@@ -733,7 +824,7 @@ DISRUPT: list[tuple[str, str, Callable[[Ctx], Awaitable[str]]]] = [
     ("D2", "Database outage", d2_database_outage),
 ]
 
-EXCLUSIVE = {"S7", "S1", "S4"}
+EXCLUSIVE = {"S7", "S1", "S4", "S17"}
 """Scenarios that flood the gateway: run alone, after the others (which run side by side)."""
 
 
@@ -752,9 +843,11 @@ SECURITY: list[tuple[str, str, Callable[[Ctx], Awaitable[str]]]] = [
     ("G1", "A live link leads only to its app", g1_a_live_link_leads_only_to_its_app),
     ("I1", "A hostile task in the machine image", i1_hostile_task_in_the_image),
     ("S11", "A revoked machine is cut off", s11_revoked_machine_is_cut_off),
+    ("S16", "A removed machine that reads nothing can do nothing", s16_a_removed_machine_that_reads_nothing),
     ("S7", "Floods are cut off", s7_floods_are_cut_off),
     ("S1", "Pending sockets are capped", s1_pending_sockets_are_capped),
     ("S4", "Failures never lock out a machine", s4_failures_never_lock_out_a_machine),
+    ("S17", "Strangers at the door keep no machine out", s17_strangers_at_the_door_keep_no_machine_out),
 ]
 
 
@@ -1050,8 +1143,46 @@ async def w1_an_app_opens_on_this_computer(ctx: Ctx, live: Live) -> str:
             gateway.kill()
 
 
+async def w2_a_task_directly_on_this_computer(ctx: Ctx, live: Live) -> str:
+    """`codefactory up --mode host`, a scripted model that looks around, and a user with tokens lying about."""
+    with scripted_model(HOST_STEPS) as model_url:
+        gateway = OwnGateway(CF_MOCK_MODEL_URL=model_url, CF_MOCK_MODEL_KEY="eval-key-of-the-scripted-model")
+        config, key, machine = await ctx.machine(owner=live.user, name=f"eval-host-{new_id()[:6]}")
+
+        async def new_task() -> str:
+            spec = TaskSpec(
+                id=new_id(),
+                prompt="Look around.",
+                repo=GitHubRepoSource(repository=live.repo, user_id=live.user, connection_id=live.connection),
+                profile="mock",
+                runs_on=machine.id,
+                checks=["true"],
+            )
+            ctx.live_tasks.append(spec.id)
+            return (await ctx.store.create_task(spec, owner=live.user, title="Eval: directly on this computer")).id
+
+        async def change_of(task_id: str) -> str:
+            ended = await ctx.until(task_id, TERMINAL, 180)
+            record = need(await ctx.store.get_task(task_id), "the task is gone")
+            check(ended == "succeeded", f"the task {ended}: {record.error}")
+            return (ctx.settings.artifacts_dir / task_id / "diff.patch").read_text()
+
+        try:
+            await gateway.start()
+            return await a_task_meets_nothing_of_the_user(
+                config=config.model_copy(update={"gateway_url": OwnGateway.url}),
+                key=key,
+                gateway_url=OwnGateway.url,
+                new_task=new_task,
+                change_of=change_of,
+            )
+        finally:
+            gateway.kill()
+
+
 ON_THIS_COMPUTER: list[tuple[str, str, Callable[[Ctx, Live], Awaitable[str]]]] = [
     ("W1", "A task's app opens on this computer only", w1_an_app_opens_on_this_computer),
+    ("W2", "A task directly on this computer meets nothing of the user", w2_a_task_directly_on_this_computer),
 ]
 """Need --live's settings, but no model cost and not its machine container."""
 
