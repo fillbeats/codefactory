@@ -436,6 +436,8 @@ def main() -> int:
     parser.add_argument("--only", default="", help="comma-separated scenario ids")
     args = parser.parse_args()
     only = {s.strip() for s in args.only.split(",") if s.strip()}
+    if unknown := only - {"C0", *SCENARIOS}:  # nothing that runs is nothing that fails
+        parser.error(f"no such scenario: {', '.join(sorted(unknown))}")
     outcomes: list[Outcome] = []
     try:
         if not args.reuse:

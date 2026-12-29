@@ -1319,6 +1319,15 @@ def main() -> int:
     parser.add_argument("--only", default="", help="comma-separated scenario ids")
     args = parser.parse_args()
     selected = {s.strip() for s in args.only.split(",") if s.strip()} or None
+    groups = [(SECURITY, None), (DISRUPT, "disrupt"), (ATTACKS, "attack"), (BROWSER, "browser")]
+    groups += [(LIVE, "live"), (ON_THIS_COMPUTER, "live")]
+    flags = {sid: flag for group, flag in groups for sid, *_ in group}
+    for sid in sorted(selected or ()):  # nothing that runs is nothing that fails
+        if sid not in flags:
+            parser.error(f"there is no scenario {sid}; there are {', '.join(flags)}")
+        flag = flags[sid]
+        if flag and not getattr(args, flag):
+            parser.error(f"{sid} needs --{flag}")
     outcomes = asyncio.run(
         run(
             selected,

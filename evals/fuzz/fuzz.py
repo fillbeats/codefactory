@@ -1125,6 +1125,8 @@ async def main() -> int:
     parser.add_argument("--no-report", action="store_true")
     args = parser.parse_args()
     wanted = [t for t in args.only.split(",") if t] or list(TARGETS)
+    if unknown := set(wanted) - set(TARGETS):
+        parser.error(f"no such target: {', '.join(sorted(unknown))}")
     print(f"seed {args.seed}, {args.seconds:.0f} s, {', '.join(wanted)}", flush=True)
     open_files()  # for the connections it holds itself
 
