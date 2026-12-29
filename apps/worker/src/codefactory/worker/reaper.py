@@ -6,7 +6,9 @@ Each sweep:
 - removes package caches made too long ago, once an hour;
 - retries or fails jobs whose worker died (lease ran out);
 - cancels tasks that waited for approval longer than ``approval_ttl`` and drops their bundles;
-- deletes delivery bundles of tasks that are finished (for example cancelled while waiting for approval).
+- deletes delivery bundles of tasks that are finished (for example cancelled while waiting for approval). One whose task
+  is not in the database is kept as long as an approval may take: the database can be the wrong one, or restored from a
+  backup, and the bundle is the only copy of a change that somebody still wants to approve.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from codefactory.contracts import ErrorInfo, TaskEventKind, TaskStatus
@@ -250,7 +252,14 @@ class Reaper:
         bundles = await asyncio.to_thread(lambda: sorted(root.glob(f"*/{self._bundle_name}")))
         for bundle in bundles:
             record = await self._store.get_task(bundle.parent.name)
-            if record is None or record.status.is_terminal:
-                with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError):
+                if record is None:
+                    written = datetime.fromtimestamp((await asyncio.to_thread(bundle.stat)).st_mtime, UTC)
+                    done_with = self._clock.now() - written > self._approval_ttl
+                else:
+                    done_with = record.status.is_terminal
+                if done_with:
                     await asyncio.to_thread(bundle.unlink)
                     report.bundles_deleted.append(bundle.parent.name)
+        if report.bundles_deleted:
+            log.info("bundles_deleted", task_ids=report.bundles_deleted)

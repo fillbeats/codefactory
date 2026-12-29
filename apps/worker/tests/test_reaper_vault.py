@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -204,3 +206,23 @@ async def test_bundles_of_finished_tasks_are_deleted(tmp_path: Path) -> None:
     assert report.bundles_deleted == ["t-done"]
     assert (tmp_path / "t-live" / "delivery.bundle").exists()
     assert not (tmp_path / "t-done" / "delivery.bundle").exists()
+
+
+async def test_a_bundle_whose_task_is_unknown_is_kept_as_long_as_an_approval_may_take(tmp_path: Path) -> None:
+    """A worker on the wrong database, or on one restored from a backup, knows none of the changes that wait."""
+    store = MemoryTaskStore()
+    bundle = tmp_path / "t-unknown" / "delivery.bundle"
+    bundle.parent.mkdir()
+    bundle.write_bytes(b"bundle")
+
+    def reaper() -> Reaper:
+        ttl = timedelta(hours=72)
+        return Reaper(store=store, sandboxes=None, deliverer=None, approval_ttl=ttl, artifacts_root=tmp_path)
+
+    assert (await reaper().sweep()).bundles_deleted == []
+    assert bundle.exists()
+
+    old = time.time() - timedelta(hours=73).total_seconds()
+    os.utime(bundle, (old, old))
+    assert (await reaper().sweep()).bundles_deleted == ["t-unknown"]
+    assert not bundle.exists()
