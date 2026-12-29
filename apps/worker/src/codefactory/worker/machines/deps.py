@@ -13,7 +13,6 @@ from codefactory.modelproxy.grants import ModelGrants
 from codefactory.repo.base import GitTokenProvider
 from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import TaskStore
-from codefactory.store.vault import Vault
 
 AUTH_TIMEOUT_S = 5.0
 """A connection that has not proved its key this long after the challenge is closed."""
@@ -74,7 +73,6 @@ class GatewayDeps:
     """Where chunked uploads collect until complete (on the same volume as the artifacts)."""
     broker: GitTokenProvider
     grants: ModelGrants
-    vault: Vault | None
     clock: Clock
     public_url: str
     server_version: str

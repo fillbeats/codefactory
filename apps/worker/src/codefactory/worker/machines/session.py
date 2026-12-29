@@ -105,6 +105,11 @@ class CallError(Exception):
         self.message = message
 
 
+MACHINE_NOT_BUSY = ErrorInfo(
+    code="machine_bad_result", message="The machine began the task and then said it was too busy for it."
+)
+
+
 def empty_result(task_id: str, status: TaskStatus, error: ErrorInfo | None, artifacts_path: str) -> RunResult:
     """A run the machine never reported on (it went away, or never started it)."""
     return RunResult(
@@ -149,6 +154,11 @@ class _Job:
     uploaded: int = 0
     previews: int = 0
     git_token: GitToken | None = None
+
+    @property
+    def untouched(self) -> bool:
+        """The machine got nothing for it and said nothing of it: it cannot have begun."""
+        return not (self.grant_used or self.git_token is not None or self.events or self.uploaded)
 
 
 @dataclass(slots=True)
@@ -268,7 +278,7 @@ class MachineSession:
             runner_factory=runner_factory,
             deliverer=_RunOnly(self.deps),
             config=config,
-            vault=self.deps.vault,
+            vault=None,  # workspace secrets never go to a machine: its sandboxes have the open network (D-17)
             clock=self.deps.clock,
         )
         return self._worker_ref
@@ -712,7 +722,6 @@ class RemoteRunner:
                         first_seq=first_seq,
                         spec=spec,
                         profile=profile,
-                        check_env=dict(check_env),
                     )
                 )
             except Exception as error:  # the connection went at this very moment: the task goes back to the queue
@@ -746,7 +755,11 @@ class RemoteRunner:
             if job.finished.done():
                 said = job.finished.result()
                 if said.error is not None and said.error.code == "machine_busy":
-                    raise TaskNotStarted("the machine is still busy", retry_in_s=BUSY_RETRY_S)
+                    if job.untouched:
+                        raise TaskNotStarted("the machine is still busy", retry_in_s=BUSY_RETRY_S)
+                    # Being turned away is not counted as a start, and each start has a model budget of its own.
+                    log.warning("machine_busy_after_it_began", task_id=spec.id)
+                    return empty_result(spec.id, TaskStatus.failed, MACHINE_NOT_BUSY, artifacts_path)
                 return await self._accept(spec.id, job.finished.result(), artifacts_path)
             if session.revoked:
                 return empty_result(spec.id, TaskStatus.failed, MACHINE_REVOKED, artifacts_path)

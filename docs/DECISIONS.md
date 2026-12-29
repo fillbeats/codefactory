@@ -911,6 +911,13 @@ carries it.
   loses its connection (which makes it stop everything). A run ends 15 min after its time limit at the latest. A
   machine that says it is busy gets the task again later. A task may be started 5 times; planned restarts do not
   count. After a gateway crash a machine's task starts again when it is back.
+- *Being busy is no way to start again for free* (independent review, 2026-12-29). A busy machine's refusal is not
+  counted as a start, and each start has a model budget of its own: a machine that spent the budget and then said it
+  was busy got the task again, 40 budgets in 20 minutes. It now counts only while the machine got nothing for the task
+  and said nothing of it; so a task costs at most its 5 starts.
+- *Workspace secrets never go to a machine.* The gateway decrypted them for every task though no machine may use them
+  (checks get them only with the allow-list network, D-17). It no longer has the vault's key, and the protocol has no
+  field for them.
 - *One runner per machine.* A second copy is refused while the first one answers; revoking cuts a machine off at once
   (LISTEN/NOTIFY). Failed connects slow an address down, they never lock it out.
 
@@ -1244,7 +1251,9 @@ provider knows the price, hang up before it was told.
 - A body has at most a million commas and brackets. After 30 wrong requests in a minute a task's requests are not read.
 - A call whose prompt alone costs more than what is left of the budget is not made; calls under way count.
 - After a hang-up it reads on for the price, at most a minute; the call still counts as one of three under way.
-- An answer that breaks off says so in the stream. The provider's key is taken out of its answers.
+- An answer that breaks off says so in the stream. The provider's key is taken out of its answers, if it is one: a
+  model server on one's own computer takes "none" or "x", and taking those out changed the code that the model wrote
+  (the Compose run found `inde[REDACTED].html`).
 
 - Half of an emoji (a tool cut a text there) becomes a replacement character. Providers refuse the whole request for one,
   and as it stays in the conversation, every further step of the task would fail.

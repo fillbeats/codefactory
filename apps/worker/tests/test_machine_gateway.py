@@ -14,10 +14,10 @@ import socket
 import time
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx
 import pytest
@@ -50,6 +50,7 @@ from codefactory.modelproxy.upstream import Upstream
 from codefactory.repo import GitToken
 from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import MemoryTaskStore
+from codefactory.store.vault import Vault
 from codefactory.worker.machines import Gateway, GatewayDeps, HandshakeGate
 from codefactory.worker.machines.composition import build_gateway, drop_abandoned_uploads
 
@@ -157,7 +158,6 @@ async def env(tmp_path: Path) -> AsyncIterator[Env]:
         uploads_dir=tmp_path / "artifacts" / ".machine-uploads",
         broker=broker,  # pyright: ignore[reportArgumentType]
         grants=grants,
-        vault=None,
         clock=SystemClock(),
         public_url=url,
         server_version="test",
@@ -899,6 +899,60 @@ async def test_a_busy_machine_gets_the_task_again_later_and_it_does_not_count(
     assert offers == 8
     record = await env.store.get_task(task_id)
     assert record is not None and record.error is not None and record.error.code != "machine_busy"
+
+
+@pytest.mark.parametrize("took", ["model_grant", "github_token", "event"])
+async def test_a_machine_that_took_something_was_not_busy(env: Env, monkeypatch: pytest.MonkeyPatch, took: str) -> None:
+    """Each start has a model budget of its own, and being busy is no start: a machine that spent its budget and then
+    said so was offered the task again, 40 budgets in 20 minutes."""
+    import codefactory.worker.machines.session as session_module
+    from codefactory.contracts import ErrorInfo
+
+    monkeypatch.setattr(session_module, "BUSY_RETRY_S", 0.05)
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    holder: dict[str, GatewayConnection] = {}
+    offers = 0
+
+    async def on_run(job: RunJob) -> None:
+        nonlocal offers
+        offers += 1
+        if took == "event":
+            said = [event(job.task_id, job.first_seq, TaskStatus.running_agent)]
+            await holder["c"].send(Events(task_id=job.task_id, run_id=job.run_id, events=said))
+        else:
+            await holder["c"].call(cast(Any, took), {"task_id": job.task_id})
+        busy = ErrorInfo(code="machine_busy", message="busy")
+        result = run_result(job.task_id, TaskStatus.failed).model_copy(update={"error": busy})
+        await holder["c"].send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
+
+    connection = runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+        await asyncio.sleep(0.3)
+    record = await env.store.get_task(task_id)
+    assert offers == 1 and record is not None and record.error is not None
+    assert record.error.code == "machine_bad_result"
+
+
+async def test_the_users_workspace_secrets_never_go_to_a_machine(env: Env) -> None:
+    """They were decrypted and sent, though no machine may use them (its sandboxes have the open network)."""
+    vault = Vault(SecretStr(Vault.generate_key()))
+    await vault.put(env.store, owner="u1", repository="acme/web", name="DB_PASSWORD", value="hunter2-hunter2")
+    config, key, machine = await env.machine()
+    await env.task(runs_on=machine.id)
+    seen: list[str] = []
+    got = asyncio.Event()
+
+    async def on_run(job: RunJob) -> None:
+        seen.append(job.model_dump_json())
+        got.set()
+
+    async with runner(config, key, on_run):
+        await asyncio.wait_for(got.wait(), 10)
+    assert "hunter2" not in seen[0] and "DB_PASSWORD" not in seen[0]
+    assert not any("vault" in f.name for f in fields(GatewayDeps))
 
 
 async def test_what_an_earlier_run_still_says_does_not_count_for_the_new_one(env: Env) -> None:

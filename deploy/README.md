@@ -206,8 +206,8 @@ Users' own computers connect to it, so it is the one part that faces the interne
   Set `CF_MACHINE_TRUST_FORWARDED=true` only behind a proxy that replaces `X-Forwarded-For`.
 - With Compose it is off until it has that address: set it in `deploy/.env` and start with `--profile machines`.
 - It needs what a worker needs for a task (database, `CF_SUPERFILL_URL` + `CF_INTERNAL_SERVICE_TOKEN` for GitHub
-  tokens, the profiles' model settings for its model proxy, `CF_VAULT_KEY` for check secrets), but no Docker or
-  Kubernetes access.
+  tokens, the profiles' model settings for its model proxy), but no Docker or Kubernetes access, and not
+  `CF_VAULT_KEY`: users' workspace secrets never go to a machine.
 - One replica (`Recreate`): during a rollout machines reconnect by themselves and their tasks continue.
 - Push `codefactory-machine` (`machine.Dockerfile`) where users can pull it and set `CF_MACHINE_IMAGE`; the plugin
   page shows the commands with it.

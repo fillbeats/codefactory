@@ -207,9 +207,19 @@ async def remove_check_env(ws: AgentWorkspace, path: str) -> None:
     await ws.execute(f"rm -f {shlex.quote(path)}", timeout_s=30)
 
 
+PLAIN_VALUES = frozenset(
+    {
+        *("true", "false", "null", "none", "test", "debug", "info", "warn", "error", "local", "localhost"),
+        *("development", "staging", "production", "0.0.0.0", "127.0.0.1", "3000", "5432", "6379", "8000", "8080"),  # noqa: S104
+    }
+)
+"""Settings that users keep with their secrets (``NODE_ENV=test``). Taking them out would hide half of what a check
+says from the agent that has to understand it."""
+
+
 def _scrub(text: str, secrets: tuple[str, ...]) -> str:
     for value in secrets:
-        if len(value) >= 4:
+        if len(value) >= 4 and value.lower() not in PLAIN_VALUES:
             text = text.replace(value, REDACTED)
     return redact_text(text)
 

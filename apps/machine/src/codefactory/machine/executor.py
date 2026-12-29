@@ -161,7 +161,7 @@ class MachineExecutor:
                 else:
                     try:
                         result = await self._runner(connection, job).run(
-                            job.spec, cancel=cancel, first_seq=job.first_seq, check_env=job.check_env
+                            job.spec, cancel=cancel, first_seq=job.first_seq
                         )
                     except Exception:
                         log.exception("task_crashed_on_machine")

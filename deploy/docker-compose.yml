@@ -140,6 +140,7 @@ services:
       CF_DATABASE_URL: *database-url
       # Not for this process: whoever has it can act as any user (the API checks requests with it).
       CF_SUPERFILL_SECRET: ""
+      CF_VAULT_KEY: ""
       GITHUB_TOKEN: ""
       CF_MACHINE_BIND: 0.0.0.0:8782
       CF_ARTIFACTS_DIR: /data/runs

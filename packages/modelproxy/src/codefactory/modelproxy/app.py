@@ -143,6 +143,9 @@ class _SseUsage:
             self.usage = found
 
 
+KEY_MIN = 16  # shorter ones are not keys
+
+
 class ModelProxyApp:
     """The ASGI app plus its upstream HTTP client. ``asgi`` is what a server runs; ``aclose`` releases the client."""
 
@@ -229,8 +232,11 @@ class ModelProxyApp:
         return _error(status, code, message)
 
     def _without_key(self, state: GrantState, data: bytes) -> bytes:
-        """Providers repeat the key they were given in some errors, and a test endpoint all headers."""
-        return data.replace(state.upstream.api_key.get_secret_value().encode(), b"[REDACTED]")
+        """Providers repeat the key they were given in some errors, and a test endpoint all headers. A key too short to
+        be one ("none", "EMPTY", "x", for a model server on one's own computer) also stands in the code that the model
+        writes: taking it out there would change the code."""
+        key = state.upstream.api_key.get_secret_value().encode()
+        return data.replace(key, b"[REDACTED]") if len(key) >= KEY_MIN else data
 
     def _charge(self, state: GrantState, usage: Usage | None, *, sent: int, received: int) -> None:
         estimated = usage is None

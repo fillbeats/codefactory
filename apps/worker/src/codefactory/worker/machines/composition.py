@@ -16,7 +16,6 @@ from codefactory.modelproxy.grants import ModelGrants
 from codefactory.repo import SuperfillBroker
 from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import PostgresTaskStore, TaskStore, async_database_url
-from codefactory.store.vault import Vault
 from codefactory.worker.machines.app import Gateway
 from codefactory.worker.machines.deps import GatewayDeps
 
@@ -70,7 +69,6 @@ async def build_gateway(settings: Settings, *, store: TaskStore | None = None) -
         uploads_dir=settings.artifacts_dir / UPLOADS_DIRNAME,
         broker=SuperfillBroker.from_settings(settings),
         grants=grants,
-        vault=Vault(settings.vault_key) if settings.vault_key is not None else None,
         clock=SystemClock(),
         public_url=public_url,
         server_version=server_version(),

@@ -109,7 +109,7 @@ def event(content: str = "", **more: Any) -> bytes:
 
 @asynccontextmanager
 async def rig(
-    answer: Answer, model: ModelRef = PRICED, *, budget: float | None = 5.0
+    answer: Answer, model: ModelRef = PRICED, *, budget: float | None = 5.0, key: str = KEY
 ) -> AsyncGenerator[tuple[httpx.AsyncClient, GrantState, list[dict[str, Any]]]]:
     """A provider and the proxy, both real servers; a client with a granted token."""
     got: list[dict[str, Any]] = []
@@ -130,7 +130,7 @@ async def rig(
         await asyncio.sleep(0.01)
     port = provider.servers[0].sockets[0].getsockname()[1]
     grants = ModelGrants(
-        public_base_url="http://proxy", upstream_for=lambda _: Upstream(f"http://127.0.0.1:{port}", SecretStr(KEY))
+        public_base_url="http://proxy", upstream_for=lambda _: Upstream(f"http://127.0.0.1:{port}", SecretStr(key))
     )
     grant = grants.grant(task_id="t", owner="o", model=model, budget_usd=budget)
     app = ModelProxyApp(grants)
@@ -190,7 +190,8 @@ ASK: dict[str, Any] = {"model": "cheap", "stream": True, "messages": [{"role": "
 async def test_who_hangs_up_pays_what_was_sent_and_said(after: float) -> None:
     last = event(usage={"prompt_tokens": 10_000, "completion_tokens": 9_000})
     async with rig(slowly(20, last)) as (client, state, got):
-        await hang_up(client, after, ASK)
+        while not got:  # on a busy computer the first 10 ms can end before anything was asked
+            await hang_up(client, after, ASK)
         await until(lambda: state.calls == 1)
         assert state.spent_usd >= 0.01  # the 40,000 characters it asked with
         assert not state._in_flight  # pyright: ignore[reportPrivateUsage]
@@ -306,6 +307,20 @@ async def test_a_provider_that_repeats_its_key_does_not_give_it_to_the_sandbox()
             assert response.status_code == 401
             assert KEY not in response.text
             assert "[REDACTED]" in response.text
+
+
+@pytest.mark.parametrize("key", ["x", "none", "EMPTY"])
+async def test_what_the_model_writes_is_not_changed_by_a_key_that_is_none(key: str) -> None:
+    """A model server on one's own computer takes any key. "x" was taken out of every answer: index.html was written
+    as inde[REDACTED].html."""
+    said = "write_file index.html: none of them is EMPTY"
+
+    async def answer(_: dict[str, Any]) -> Response:
+        return JSONResponse({"choices": [{"message": {"content": said}}]})
+
+    async with rig(answer, key=key) as (client, _, _got):
+        response = await client.post("/v1/chat/completions", json=ASK)
+        assert response.json()["choices"][0]["message"]["content"] == said
 
 
 @pytest.mark.parametrize(

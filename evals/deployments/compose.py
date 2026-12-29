@@ -299,7 +299,7 @@ def c6_two_sandboxes_do_not_meet() -> str:
 def c7_each_process_is_shut_in() -> str:
     """Each process: not root, no capabilities, a read-only disk, and only the secrets it reads."""
     names = ("CF_SUPERFILL_SECRET", "CF_INTERNAL_SERVICE_TOKEN", "CF_VIZHI_API_KEY", "CF_VAULT_KEY")
-    needs = {"api": names[:1], "worker": names[1:], "machine-gateway": names[1:], "live-gateway": ()}
+    needs = {"api": names[:1], "worker": names[1:], "machine-gateway": names[1:3], "live-gateway": ()}
     for name in OWN:
         out = in_box(service(name), "id -u; grep -E 'CapEff|CapBnd|NoNewPrivs' /proc/1/status; touch /app/x 2>&1; env")
         check(out.startswith("10001"), f"{name} runs as {out.split()[0]}")

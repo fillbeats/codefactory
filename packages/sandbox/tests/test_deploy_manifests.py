@@ -303,7 +303,7 @@ NEEDS = {
     "codefactory-live-gateway": {"CF_LIVE_DATABASE_URL"},
     "codefactory-worker": {"CF_DATABASE_URL", "CF_INTERNAL_SERVICE_TOKEN", "CF_VIZHI_API_KEY", "CF_VAULT_KEY"},
 }
-NEEDS["codefactory-machine-gateway"] = NEEDS["codefactory-worker"]
+NEEDS["codefactory-machine-gateway"] = NEEDS["codefactory-worker"] - {"CF_VAULT_KEY"}
 
 
 def test_each_process_gets_only_the_secrets_it_reads() -> None:
@@ -326,7 +326,7 @@ def test_compose_keeps_them_apart_too(compose: dict[str, Any]) -> None:
     for name, needed in (
         ("api", {"CF_SUPERFILL_SECRET"}),
         ("worker", NEEDS["codefactory-worker"]),
-        ("machine-gateway", NEEDS["codefactory-worker"]),
+        ("machine-gateway", NEEDS["codefactory-machine-gateway"]),
     ):
         blank = {key for key, value in compose["services"][name]["environment"].items() if value == ""}
         assert blank == secret - needed, name

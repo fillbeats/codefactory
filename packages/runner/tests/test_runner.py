@@ -329,6 +329,13 @@ async def test_workspace_secrets_are_withheld_without_the_network_allowlist(tmp_
     assert any(e.data.get("stage") == "secrets_withheld" for e in rig.sink.events)
 
 
+async def test_a_setting_kept_with_the_secrets_does_not_blank_out_what_a_check_says(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), settings=Settings(sandbox_network="allowlist"))
+    env = {"NODE_ENV": "test", "DB_PASSWORD": "fake-value-1"}
+    result = await rig.runner.run(spec(checks=['echo "1 test failed: $NODE_ENV $DB_PASSWORD"']), check_env=env)
+    assert result.checks[0].output_tail.strip() == "1 test failed: test [REDACTED]"
+
+
 async def test_workspace_secrets_reach_the_checks_only_and_never_the_output(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(act=write_hello), settings=Settings(sandbox_network="allowlist"))
     secret = "s3cret-value-for-db"  # noqa: S105 - a fake value for the test

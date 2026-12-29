@@ -173,7 +173,8 @@ class Welcome(_Msg):
 
 
 class RunJob(_Msg):
-    """Run one task. Everything the machine needs comes with it: it never reads profiles or secrets of its own."""
+    """Run one task. Everything the machine needs comes with it: it never reads profiles or secrets of its own. The
+    user's workspace secrets are not among it: checks get those only where the network is an allow-list."""
 
     type: Literal["run"] = "run"
     task_id: str = Field(pattern=TASK_ID_PATTERN)
@@ -181,7 +182,6 @@ class RunJob(_Msg):
     first_seq: int = Field(ge=1, description="Number the task's next event must carry.")
     spec: TaskSpec
     profile: AgentProfile = Field(description="The task's agent profile, as the server resolved it.")
-    check_env: dict[str, str] = Field(default_factory=dict, description="Workspace secrets for the checks.")
 
     @model_validator(mode="after")
     def _only_what_a_machine_runs(self) -> RunJob:
