@@ -26,6 +26,11 @@ from codefactory.worker.ports import Deliverer, SandboxSweeper
 log = get_logger(__name__)
 
 CACHES_CHECK_EVERY = timedelta(hours=1)
+ABANDONED_AFTER = timedelta(minutes=2)
+"""How long after its last change of status a task's sandbox may still be needed: its run is being wound up."""
+IN_A_SANDBOX = frozenset(
+    {TaskStatus.provisioning, TaskStatus.preparing_repo, TaskStatus.running_agent, TaskStatus.checking}
+)
 
 
 @dataclass(slots=True)
@@ -80,6 +85,7 @@ class Reaper:
             self._live_apps,
             self._sandboxes_past_expiry,
             self._orphaned_jobs,
+            self._abandoned_sandboxes,
             self._stale_approvals,
             self._finished_bundles,
             self._old_caches,
@@ -116,7 +122,7 @@ class Reaper:
             if live is None:
                 continue
             wanted = live.active(now) and record.status is not TaskStatus.cancelled
-            if wanted and not await self._over_disk_limit(live.app.sandbox_id):
+            if wanted and not await self._has_ended(live.app.sandbox_id):
                 continue
             if self._sandboxes is not None:
                 try:
@@ -126,13 +132,19 @@ class Reaper:
             await self._store.set_live(record.id, live.model_copy(update={"stopped_at": now}))
             report.live_stopped.append(record.id)
 
-    async def _over_disk_limit(self, sandbox_id: str) -> bool:
+    async def _has_ended(self, sandbox_id: str) -> bool:
+        """The app's sandbox stopped (its server restarted, it used too much memory), or wrote more than it may. One
+        that is not here may run on another worker's host: that one's reaper looks after it."""
         if self._sandboxes is None:
             return False
         try:
+            stopped = await self._sandboxes.stopped_by(sandbox_id)
+            if stopped is not None and stopped != "gone":
+                log.warning("live_sandbox_stopped", sandbox_id=sandbox_id[:12], by=stopped)
+                return True
             used = await self._sandboxes.disk_used(sandbox_id)
         except Exception as error:
-            log.warning("disk_use_unknown", sandbox_id=sandbox_id[:12], error=type(error).__name__)
+            log.warning("sandbox_limits_unknown", sandbox_id=sandbox_id[:12], error=type(error).__name__)
             return False
         if used is None or used.total <= self._disk_limit:
             return False
@@ -156,11 +168,43 @@ class Reaper:
         now = self._clock.now()
         for info in await self._sandboxes.list():
             if info.is_expired(now):
-                try:
-                    await self._sandboxes.destroy(info.id)
-                    report.sandboxes_destroyed.append(info.id)
-                except Exception as error:
-                    log.warning("reaper_destroy_failed", sandbox_id=info.id[:12], error=type(error).__name__)
+                await self._remove(info.id, report)
+
+    async def _abandoned_sandboxes(self, report: SweepReport) -> None:
+        """A worker that was killed left its sandbox behind, which would hold its memory until its time is over: more
+        than an hour. One whose task is not running goes now. A task nobody here knows (``cf run``) is left alone."""
+        if self._sandboxes is None:
+            return
+        for info in await self._sandboxes.list():
+            record = await self._store.get_task(info.task_id) if info.task_id else None
+            if record is None or record.status in IN_A_SANDBOX:
+                continue
+            if self._clock.now() - record.updated_at < ABANDONED_AFTER:
+                continue
+            if record.live is not None and record.live.app.sandbox_id == info.id and record.live.stopped_at is None:
+                continue  # its app is up; ``_live_apps`` ends it
+            await self._remove(info.id, report)
+
+    async def _remove(self, sandbox_id: str, report: SweepReport) -> None:
+        if self._sandboxes is None:
+            return
+        try:
+            await self._sandboxes.destroy(sandbox_id)
+            report.sandboxes_destroyed.append(sandbox_id)
+        except Exception as error:
+            log.warning("reaper_destroy_failed", sandbox_id=sandbox_id[:12], error=type(error).__name__)
+
+    async def _remove_sandboxes_of(self, task_id: str, report: SweepReport) -> None:
+        """Those of an attempt that ended with its worker, before the next one starts: both may not fit."""
+        if self._sandboxes is None:
+            return
+        try:
+            left = [info.id for info in await self._sandboxes.list() if info.task_id == task_id]
+        except Exception as error:
+            log.warning("reaper_list_failed", error=type(error).__name__)
+            return
+        for sandbox_id in left:
+            await self._remove(sandbox_id, report)
 
     async def _orphaned_jobs(self, report: SweepReport) -> None:
         for job in await self._store.expired_jobs():
@@ -170,6 +214,8 @@ class Reaper:
                 await self._store.drop_job(job.id)
                 continue
             limit = MACHINE_MAX_ATTEMPTS if job.kind == "run" and job.machine_id is not None else self._max[job.kind]
+            if job.kind == "run":
+                await self._remove_sandboxes_of(job.task_id, report)
             if job.attempts < limit:
                 if job.kind == "run":
                     await self._store.update_task(job.task_id, status=TaskStatus.queued, clear_error=True)

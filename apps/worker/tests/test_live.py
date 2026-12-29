@@ -164,6 +164,31 @@ async def test_the_reaper_stops_a_live_app_that_filled_its_disk() -> None:
     assert sandboxes.destroyed == ["fake-3"]
 
 
+async def test_the_reaper_ends_a_live_app_whose_sandbox_stopped_but_not_another_hosts() -> None:
+    clock = FakeClock(NOW)
+    store = MemoryTaskStore(clock=clock)
+    sandboxes = FakeSandboxProvider(clock=clock)
+    ids = {"t-runs": "", "t-memory": "", "t-elsewhere": "another-hosts-sandbox"}
+    for task, there in ids.items():
+        box = there or (await sandboxes.create(SandboxSpec(image="i"), owner="w1", task_id=task)).id
+        ids[task] = box
+        await store.create_task(github_spec(task), owner="u1", title="t")
+        await store.set_live(
+            task,
+            LiveState(
+                token=box.replace("-", "").ljust(24, "0"),
+                app=app(box),
+                started_at=NOW,
+                expires_at=NOW + timedelta(hours=1),
+                ends_at=NOW + timedelta(hours=3),
+            ),
+        )
+    sandboxes.stopped[ids["t-memory"]] = "memory"
+    report = await reaper(store, clock, sandboxes).sweep()
+    assert report.live_stopped == ["t-memory"]
+    assert sandboxes.destroyed == [ids["t-memory"]]
+
+
 async def test_the_reaper_looks_for_old_package_caches_once_an_hour() -> None:
     clock = FakeClock(NOW)
     asked: list[object] = []
