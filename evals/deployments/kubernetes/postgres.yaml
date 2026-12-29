@@ -1,0 +1,49 @@
+# A database for the throwaway cluster, and a pod with nothing special about it (a neighbour in the cluster).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: postgres
+  namespace: codefactory
+  labels: { app: postgres }
+spec:
+  securityContext: { runAsNonRoot: true, runAsUser: 70, fsGroup: 70, seccompProfile: { type: RuntimeDefault } }
+  containers:
+    - name: postgres
+      image: docker.io/library/postgres:16-alpine
+      imagePullPolicy: Never
+      env:
+        - { name: POSTGRES_USER, value: codefactory }
+        - { name: POSTGRES_PASSWORD, value: throwaway }
+        - { name: PGDATA, value: /data/pg }
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+      readinessProbe: { exec: { command: ["pg_isready", "-U", "codefactory"] }, periodSeconds: 1 }
+      volumeMounts:
+        - { name: data, mountPath: /data }
+        - { name: run, mountPath: /var/run/postgresql }
+  volumes:
+    - { name: data, emptyDir: {} }
+    - { name: run, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: postgres, namespace: codefactory }
+spec:
+  selector: { app: postgres }
+  ports: [{ port: 5432 }]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: neighbour
+  namespace: codefactory
+  labels: { app: neighbour }
+spec:
+  automountServiceAccountToken: false
+  securityContext: { runAsNonRoot: true, runAsUser: 10001, seccompProfile: { type: RuntimeDefault } }
+  containers:
+    - name: neighbour
+      image: docker.io/library/codefactory-api:local
+      imagePullPolicy: Never
+      command: ["python", "-m", "http.server", "8000"]
+      workingDir: /tmp
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }

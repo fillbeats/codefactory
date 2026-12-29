@@ -3,6 +3,7 @@
 #
 #   docker compose -f deploy/docker-compose.yml up -d --build                       # open network mode
 #   docker compose -f deploy/docker-compose.yml --profile allowlist up -d --build   # with the egress proxy
+#   ... --profile live --profile machines                                           # with links to apps, and machines
 #
 # Secrets come from deploy/.env (copy deploy/.env.example); nothing secret is written here. The default Postgres
 # password below is a local-only placeholder: set POSTGRES_PASSWORD in deploy/.env for anything else.
@@ -119,9 +120,11 @@ services:
     restart: unless-stopped
     <<: *hardening
 
-  # The machine gateway (D-44): users' own computers connect here. Put it behind TLS at CF_MACHINE_PUBLIC_URL (set
-  # in deploy/.env) before letting machines on other networks connect; it shares the artifacts volume with the worker.
+  # The machine gateway (D-44): users' own computers connect here. Off until CF_MACHINE_PUBLIC_URL (deploy/.env) names
+  # its https:// address, with TLS in front of 127.0.0.1:8782 (--profile machines): it does not start without one. It
+  # shares the artifacts volume with the worker.
   machine-gateway:
+    profiles: [machines]
     image: codefactory-worker:local
     command: ["python", "-m", "codefactory.worker.machines"]
     env_file:

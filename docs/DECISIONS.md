@@ -979,9 +979,9 @@ it the run goes on without the rest, or ends with a reason of its own:
 a task runs, and at every sweep of the reaper while its live app stays up: Docker reports what a container has written
 (about 40 ms). The package cache is a volume, which Docker does not count, so a helper container reads its size (0.2 to
 1 s, every minute): a process in the sandbox could be stopped or misled by what runs there. On Kubernetes the kubelet
-does this (`ephemeral-storage`). A quota in the filesystem would be exact, but Docker has one only on XFS with project
-quotas. So a task can be over the limit for up to 15 s: give Docker's data a disk of its own in production
-(`deploy/README.md`).
+does this (`ephemeral-storage`), and the runner asks what ended the sandbox (D-49). A quota in the filesystem would be
+exact, but Docker has one only on XFS with project quotas. So a task can be over the limit for up to 15 s: give Docker's
+data a disk of its own in production (`deploy/README.md`).
 
 **Package caches** are removed after a run that left one over half the limit, and 30 days after they were made. There
 is one per user and repository, and nothing removed them before.
@@ -1044,3 +1044,73 @@ agent has and the runner does not.
 
 Tests: a small server with one switch per hole must be found out for each, and be clean without
 (`packages/sandbox/tests/test_attack_tool.py`).
+
+## D-49. The Kubernetes manifests are proven on a cluster, and a task says what ended its sandbox (2026-12-29)
+
+**What was found.** `deploy/k8s` and the Kubernetes provider had only been tested against a fake API. On a real cluster:
+- The README's own steps never finished: the migrations Job, applied first, needed a service account and a ConfigMap that
+  come with everything else.
+- A task over its disk or memory limit said that a connection was lost. And there one command over the memory limit ends
+  the **whole** sandbox, not only that command as on Docker: the kubelet tells the kernel to kill all of a container.
+- Once the sandbox was gone the agent's SDK asked it again every second for the rest of the task's time limit, in a
+  thread of its own, long after the task had failed; and the task failed 65 s late, for waiting on a server that was gone.
+- Memory and CPU of a sandbox were fixed in the code (4 GB, 2 cores), whatever the size of the nodes.
+- On Docker it was no better than believed: the kernel kills the **largest** process, and next to twenty test runners
+  that is the agent-server. Measured at 1 GB: the sandbox ended every time.
+
+**Decision.**
+- `evals/deployments/k8s.py` starts a cluster in a container (k3s, which enforces NetworkPolicy), follows the README,
+  runs tasks with a scripted model, attacks the deployment from inside, and removes it. It changes the manifests only
+  where `kubernetes/kustomization.yaml` says: images, storage for one node, and small limits so that they are reached. It costs nothing and
+  takes about eight minutes.
+- Every provider answers **`stopped_by`**: `disk`, `memory`, `other` (its server restarted, a command ended it) or
+  `gone`. The runner asks every 15 s while the agent works, and once more when a run failed, since the connection breaks
+  a moment before Kubernetes knows why. The task then fails with `sandbox_disk_limit`, `sandbox_memory_limit` or
+  `sandbox_stopped`, and a sentence that says what to do. The reaper ends the live app of a sandbox that stopped, but
+  not of one that is `gone`: with several Docker hosts it may be on another.
+- **A sandbox that is gone is not asked again.** Every request to it then gets "410 Gone" from our own client
+  (`agent/bounded.py`), which the SDK takes for final. The task ends within a few seconds and nothing of it is left.
+- **Commands die before the agent-server.** Every process in the sandbox except the agent-server raises its own
+  `oom_score_adj` as it loads (`sandbox-image/nodump`), and what it starts inherits that. Measured after it, at 1, 2 and
+  4 GB: the agent-server survived all 18 times; once the agent's terminal went too, which the SDK makes anew.
+- **`CF_SANDBOX_MEMORY_MB`** and **`CF_SANDBOX_CPUS`** set the size of a sandbox. The deployment text asks for the
+  kubelet setting `singleProcessOOMKill`, with which only the command dies.
+
+| | What the harness proves on the cluster |
+|---|---|
+| K0 to K3 | the README's steps work; only signed requests; a task runs and its live link opens, a guessed one does not |
+| K4 to K6 | a sandbox reaches the internet and the model proxy, not the cluster, the node, the cloud's metadata or another sandbox; only the worker reaches its agent-server, only the live gateway its app |
+| K7 to K9 | the live gateway reaches the database and the apps; the worker's account can only manage sandboxes; inside a sandbox: no root, no capability, no token, no secret |
+| K10 to K13 | a full disk and too much memory say so; a killed worker's task is finished by the next; nothing is left behind |
+
+## D-50. The Compose deployment is proven on a server, and a dead worker's sandbox is removed (2026-12-29)
+
+**What was found.** `deploy/docker-compose.yml` had been read and parsed by tests, never used on a server. On one:
+- The worker's model proxy listened on **every** address of the server. Every other port was closed to the network; this
+  one answered from another computer. It hands out nothing without a run's own token, but a sandbox's way to the model is
+  no service for the network. The same on a developer's Mac.
+- The machine gateway restarted for ever when `CF_MACHINE_PUBLIC_URL` was not set, though machines are optional.
+- A worker that was killed left its sandbox behind for more than an hour (the cluster showed it: K13). The next attempt
+  of the same task started beside it, and on a small server there is no memory for both.
+
+**Decision.**
+- **The model proxy listens where sandboxes reach it and nowhere else** (`sandbox/host.py`): the address of Docker's
+  bridge on Linux, `127.0.0.1` with Docker Desktop. On Kubernetes it is the pod's own address, which the NetworkPolicy
+  closes. If the address cannot be learnt it listens on all of them and logs `model_proxy_on_every_address`, since
+  without the proxy no task runs. `CF_MODEL_PROXY_BIND` decides instead when it is set.
+- **`machine-gateway` starts with `--profile machines`** only, like the other optional parts.
+- **The reaper removes abandoned sandboxes**: those of a task whose worker is gone, before the task is tried again; and
+  any sandbox of a task that has not been running for two minutes, unless its live app is still up. A sandbox of a task
+  this database does not know (`cf run`, the warm pool) is left until its own time is over.
+- `evals/deployments/compose.py` proves it all on a throwaway server: a container with a Docker of its own, and a second
+  one as "another computer in its network".
+
+| | What the harness proves on the server |
+|---|---|
+| C0 to C3 | the README's steps work; only signed requests; a task runs and its live link opens, a guessed one does not |
+| C4 to C6 | a sandbox reaches the internet and the model proxy, not the server or its network or another sandbox; from outside not one of the 65,535 ports is open |
+| C7, C8 | each process: not root, no capability, a read-only disk, only its own secrets; a sandbox: no Docker socket, no secret |
+| C9, C10 | a full disk says so; a command over the memory limit dies and the agent goes on |
+| C11, C12, C14 | a killed worker, a restarted server and an update in the middle of a task: the task is finished, the data is there |
+| C13 | a user's computer installs `codefactory` from the machine gateway |
+| C15, C16 | nothing is left behind; the allow-list opens the listed hosts and nothing else |

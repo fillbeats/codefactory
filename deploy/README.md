@@ -42,8 +42,8 @@ docker compose -f deploy/docker-compose.yml config   # check the file without st
 ```
 
 Services: `postgres` (port 5432 on 127.0.0.1), `migrate` (runs once, then exits), `api` (127.0.0.1:8080), `worker`,
-`machine-gateway` (127.0.0.1:8782), `live-gateway` (127.0.0.1:8781, only with `--profile live`) and `egress-proxy` (only
-with `--profile allowlist`).
+`machine-gateway` (127.0.0.1:8782, only with `--profile machines`), `live-gateway` (127.0.0.1:8781, only with `--profile
+live`) and `egress-proxy` (only with `--profile allowlist`).
 
 The worker's constraints follow from the Docker driver:
 
@@ -53,9 +53,10 @@ The worker's constraints follow from the Docker driver:
   host's `127.0.0.1` and hands that URL to the runner, so the worker must share the host's network to reach it. This
   needs a Linux host (or Docker Desktop with host networking turned on). That is also why Postgres is published on
   127.0.0.1 and the worker connects to `127.0.0.1:5432`.
-- **The model proxy** (when `CF_MODEL_PROXY=true`) listens on the host's 8790. Sandboxes reach it at
-  `CF_MODEL_PROXY_URL` (default `http://host.docker.internal:8790`). Linux needs the sandbox to get a
-  `host.docker.internal:host-gateway` entry (`DockerSandboxProvider(extra_hosts=...)`).
+- **The model proxy** (when `CF_MODEL_PROXY=true`) listens on port 8790 of Docker's bridge address (`172.17.0.1` as a
+  rule), which only this host and its containers reach. Sandboxes find it as `host.docker.internal`
+  (`CF_MODEL_PROXY_URL`). Where the worker cannot learn that address it listens on all of them and says so
+  (`model_proxy_on_every_address`): close the port in the firewall then, or set `CF_MODEL_PROXY_BIND`.
 - **Give Docker's data its own disk** (`/var/lib/docker` on a separate volume). A sandbox may write
   `CF_SANDBOX_DISK_MB` (20 GB, D-46), but that is measured every 15 seconds: until then a hostile command can use more.
   On its own disk that hurts only other sandboxes, not Postgres, the artifacts or the host. Plan at least
@@ -123,14 +124,14 @@ On every release: build and push, delete and re-apply the migrations Job, then `
 `KubernetesSandboxProvider` (`packages/sandbox/src/codefactory/sandbox/kubernetes.py`) makes four objects per task,
 all named `cf-<task>-<random>` in `CF_K8S_NAMESPACE`:
 
-1. a **NetworkPolicy**: ingress only from worker Pods on 8000 and from the live gateway on 9000. Egress to DNS and the worker's model proxy (8790), plus
-   either the internet without private and link-local ranges (`open`; this also blocks the cloud metadata endpoint and
-   other in-cluster services) or only the egress proxy (`allowlist`);
+1. a **NetworkPolicy**: ingress only from worker Pods on 8000 and from the live gateway on 9000. Egress to DNS and the
+   worker's model proxy (8790), plus either the internet without private and link-local ranges (`open`; this also blocks
+   the cloud metadata endpoint and other in-cluster services) or only the egress proxy (`allowlist`);
 2. a **Secret** with `SESSION_API_KEY`;
 3. the **Pod**: UID 10001, `runAsNonRoot`, `allowPrivilegeEscalation: false`, all capabilities dropped, seccomp
-   `RuntimeDefault`, no service-account token, no service links, no volumes, CPU and memory limits from the task's
-   `SandboxSpec` (memory request = limit; CPU request = half the limit), `CF_SANDBOX_DISK_MB` (20 GiB) of ephemeral storage, optional
-   `runtimeClassName`, and `activeDeadlineSeconds` = TTL + 10 minutes (+ `CF_LIVE_MAX_S` for a live app) as a backstop
+   `RuntimeDefault`, no service-account token, no service links, no volumes, `CF_SANDBOX_CPUS` (2, half of it
+   requested), `CF_SANDBOX_MEMORY_MB` (4 GiB, all of it requested), `CF_SANDBOX_DISK_MB` (20 GiB) of ephemeral storage,
+   optional `runtimeClassName`, and `activeDeadlineSeconds` = TTL + 10 minutes (+ `CF_LIVE_MAX_S` for a live app) as a backstop
    for the reaper;
 4. a ClusterIP **Service**. The runner reaches the agent-server at `http://<name>.<namespace>.svc:8000`, so the worker
    must run inside the cluster.
@@ -158,6 +159,9 @@ kubectl -n codefactory-sandboxes delete pod <name>          # owner references r
   (e.g. 1024) on the sandbox nodes. Likewise, the `nofile` ulimit comes from the container runtime's default.
 - **A ReadWriteMany storage class** for the worker's artifacts (`worker.yaml`). Delivery bundles are pushed after
   approval, possibly from another worker (D-15).
+- **`singleProcessOOMKill: true`** in the kubelet configuration of the sandbox nodes (Kubernetes 1.32 or newer, cgroup
+  v2). Without it one command over `CF_SANDBOX_MEMORY_MB`, a large build for example, ends the whole sandbox and the task
+  fails with `sandbox_memory_limit`. With it only that command is killed, as on Docker, and the agent tries another way.
 - Sandbox nodes big enough for a sandbox (default 2 CPU, 4 GiB) plus overhead. A dedicated node pool with a taint
   works with `KubernetesOptions(node_selector=..., tolerations=...)`.
 
@@ -196,6 +200,7 @@ Users' own computers connect to it, so it is the one part that faces the interne
 - Publish it only over TLS (`k8s/optional/machine-gateway-ingress.yaml`; WebSockets with long read timeouts) and set
   `CF_MACHINE_PUBLIC_URL` to exactly that `https://` address: machines sign every connection to it and refuse others.
   Set `CF_MACHINE_TRUST_FORWARDED=true` only behind a proxy that replaces `X-Forwarded-For`.
+- With Compose it is off until it has that address: set it in `deploy/.env` and start with `--profile machines`.
 - It needs what a worker needs for a task (database, `CF_SUPERFILL_URL` + `CF_INTERNAL_SERVICE_TOKEN` for GitHub
   tokens, the profiles' model settings for its model proxy, `CF_VAULT_KEY` for check secrets), but no Docker or
   Kubernetes access.
@@ -205,6 +210,7 @@ Users' own computers connect to it, so it is the one part that faces the interne
 
 ## Status
 
-The Kubernetes driver and manifests are **not yet verified on a real cluster**. They were tested against a fake API
-server and by parsing the manifests. Run a smoke task on a staging cluster before relying on them. See
-`docs/handoffs/ws-k.md`.
+Both deployments are proven on throwaway hosts by `evals/deployments/` (D-49, D-50): Compose on a Linux server with a
+Docker of its own, Kubernetes on a k3s cluster. Each harness follows this file's steps, runs tasks with a scripted model
+and attacks the deployment from inside and outside; run them after changing anything here. Not proven yet: a managed
+cluster with several nodes and a ReadWriteMany volume, gVisor or Kata, KEDA, and the TLS proxies in front.
