@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from codefactory.contracts import (
+    CheckResult,
     Delivery,
     DeliveryResult,
     ErrorInfo,
@@ -821,3 +822,39 @@ async def test_recovery_never_runs_a_finished_task_again(store: TaskStore, statu
     record = await store.get_task(task_id)
     assert record is not None and record.status is status
     assert await store.claim_job(worker_id="new", lease_s=60, per_user_running=5, machine_id=machine.id) is None
+
+
+async def test_text_and_numbers_a_database_cannot_hold_never_lose_the_work(store: TaskStore) -> None:
+    """A check that prints a zero byte once lost a finished change: Postgres refused the whole result."""
+    spec = gh_spec().model_copy(update={"prompt": "Fix \x00 this"})
+    task = await store.create_task(spec, owner="user-a", title="Fix \x00 this")
+    assert task.title == "Fix \ufffd this"
+    odd = event(task.id, 1, "read \x00 bytes", out="\x7fELF\x00\x01", half="\ud800", n=float("nan"))
+    await store.append_events(task.id, [odd])
+    [stored] = await store.list_events(task.id)
+    assert (stored.summary, stored.data) == (
+        "read \ufffd bytes",
+        {"out": "\x7fELF\ufffd\x01", "half": "\ufffd", "n": None},
+    )
+    result = run_result(task.id).model_copy(
+        update={
+            "summary": "Done\x00",
+            "checks": [CheckResult(command="cat x", exit_code=0, duration_s=1, output_tail="\x00\x00")],
+        }
+    )
+    await store.update_task(task.id, status=TaskStatus.succeeded, result=result)
+    record = await store.get_task(task.id)
+    assert record is not None and record.result is not None
+    assert (record.spec.prompt, record.result.summary) == ("Fix \ufffd this", "Done\ufffd")
+    assert record.result.checks[0].output_tail == "\ufffd\ufffd"
+    assert [t.id for t in await store.list_tasks(owner="user-a")] == [task.id]
+
+
+async def test_asking_for_what_cannot_exist_finds_nothing(store: TaskStore) -> None:
+    task = await store.create_task(gh_spec(), owner="user-a", title="t")
+    assert await store.get_task("\x00") is None
+    assert await store.list_tasks(owner="user-a", repository="a\x00/b") == []
+    assert await store.list_tasks(owner="\ud800") == []
+    assert await store.list_events(task.id, after_seq=2**62) == []
+    with pytest.raises(KeyError):
+        await store.request_cancel("\x00")

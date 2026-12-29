@@ -46,7 +46,12 @@ class _Input(BaseModel):
 
 
 class _Value(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
+    # allow_inf_nan: JSON has no such numbers, so a record holding one could be written but never read again.
+    model_config = ConfigDict(frozen=True, extra="ignore", allow_inf_nan=False)
+
+
+Count = Annotated[int, Field(ge=0, le=2**53 - 1)]
+"""A number of things, as every JSON reader can hold it."""
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -500,9 +505,9 @@ class RunMetrics(_Value):
 
     duration_s: float = Field(ge=0, description="Whole run, provisioning to cleanup, in seconds.")
     agent_duration_s: float = Field(ge=0, description="Time the agent ran, in seconds.")
-    iterations: int | None = Field(description="Agent steps taken.")
-    prompt_tokens: int | None = Field(description="Input tokens across all model calls.")
-    completion_tokens: int | None = Field(description="Output tokens across all model calls.")
+    iterations: Count | None = Field(description="Agent steps taken.")
+    prompt_tokens: Count | None = Field(description="Input tokens across all model calls.")
+    completion_tokens: Count | None = Field(description="Output tokens across all model calls.")
     cost_usd: float | None = Field(description="Model cost in USD as reported by the agent-server.")
     model: str = Field(description="The model the run used, as Vizhi names it.")
 

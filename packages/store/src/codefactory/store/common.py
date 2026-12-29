@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
+from pydantic import BaseModel
+
 from codefactory.contracts import ErrorInfo, TaskSpec, TaskStatus
+from codefactory.core import storable_json
+
+LAST_SEQ = 2_147_483_647
+"""The largest event number the column holds: asking for the events after a larger one gives none."""
 
 CANCELLED_BY_USER = ErrorInfo(code="cancelled", message="The task was cancelled.")
 """The error a task carries when ``request_cancel`` cancels it directly (queued or awaiting approval)."""
@@ -25,6 +31,11 @@ CANCEL_AT_ONCE: frozenset[TaskStatus] = frozenset({TaskStatus.queued, TaskStatus
 def repository_of(spec: TaskSpec) -> str | None:
     """``owner/name`` for a GitHub task, else None. Stored next to the task so ``list_tasks`` can filter on it."""
     return spec.repo.repository if spec.repo.kind == "github" else None
+
+
+def storable[M: BaseModel](model: M) -> M:
+    """``model`` as it comes back from Postgres (the memory store keeps this, so both behave the same)."""
+    return type(model).model_validate(storable_json(model.model_dump(mode="json")))
 
 
 @runtime_checkable

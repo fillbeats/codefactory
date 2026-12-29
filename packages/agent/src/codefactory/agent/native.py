@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from codefactory.agent.mapping import OUTPUT_TAIL_CHARS, Mapped
-from codefactory.agent.types import AgentEvent, AgentOutcome, AgentWorkspace, OutcomeKind
+from codefactory.agent.types import AgentEvent, AgentOutcome, AgentWorkspace, OutcomeKind, as_count
 from codefactory.contracts import ErrorInfo, Limits, TaskEventKind
 from codefactory.core import AgentError, ConfigError, get_logger, redact_text
 from codefactory.core.event_limits import MAX_EVENTS_PER_RUN
@@ -520,8 +520,8 @@ class NativeCodexSession:
             usage = event.get("usage")
             if isinstance(usage, dict):
                 usage = cast(dict[str, Any], usage)
-                run.prompt_tokens += int(usage.get("input_tokens") or 0)
-                run.completion_tokens += int(usage.get("output_tokens") or 0)
+                run.prompt_tokens += as_count(usage.get("input_tokens")) or 0
+                run.completion_tokens += as_count(usage.get("output_tokens")) or 0
         if kind in ("turn.failed", "error"):
             error = event.get("error")
             message = cast(dict[str, Any], error).get("message") if isinstance(error, dict) else event.get("message")

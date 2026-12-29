@@ -333,4 +333,4 @@ class TasksList(_Msg):
 
 class TaskGet(_Msg):
     task_id: str = Field(pattern=TASK_ID_PATTERN)
-    after_seq: int = Field(default=0, ge=0)
+    after_seq: int = Field(default=0, ge=0, le=2_147_483_647)

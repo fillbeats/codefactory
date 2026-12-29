@@ -53,6 +53,7 @@ from codefactory.store.base import RUN_STATUSES, RUNNING_STATUSES, Job, JobKind,
 from codefactory.store.common import (
     CANCEL_AT_ONCE,
     CANCELLED_BY_USER,
+    LAST_SEQ,
     MACHINE_REVOKED,
     TAKE_NOT_QUEUED,
     TAKE_OTHER_MACHINE,
@@ -401,7 +402,7 @@ class PostgresTaskStore:
     async def list_events(self, task_id: str, *, after_seq: int = 0, limit: int = 500) -> list[TaskEvent]:
         query = (
             select(task_events)
-            .where(task_events.c.task_id == task_id, task_events.c.seq > after_seq)
+            .where(task_events.c.task_id == task_id, task_events.c.seq > min(after_seq, LAST_SEQ))
             .order_by(task_events.c.seq)
             .limit(max(limit, 0))
         )

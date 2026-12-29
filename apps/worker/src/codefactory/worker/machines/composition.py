@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import re
+import time
 from collections.abc import AsyncGenerator
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
 from codefactory.contracts.machines import GIT_URL_PATTERN
-from codefactory.core import ConfigError, Settings, SystemClock
+from codefactory.core import ConfigError, Settings, SystemClock, get_logger
 from codefactory.modelproxy.app import ModelProxyApp
 from codefactory.modelproxy.grants import ModelGrants
 from codefactory.repo import SuperfillBroker
@@ -18,7 +20,24 @@ from codefactory.store.vault import Vault
 from codefactory.worker.machines.app import Gateway
 from codefactory.worker.machines.deps import GatewayDeps
 
+log = get_logger(__name__)
+
 UPLOADS_DIRNAME = ".machine-uploads"
+ABANDONED_AFTER_S = 3600.0
+"""An unfinished upload nothing was added to for this long belongs to a gateway that is gone (they end with their
+connection otherwise). Another gateway may be uploading into the same folder right now."""
+
+
+def drop_abandoned_uploads(folder: Path, *, now: float | None = None) -> int:
+    """Remove what a gateway that was killed left of its unfinished uploads. Returns how many."""
+    moment = time.time() if now is None else now
+    dropped = 0
+    for path in folder.glob("*.part"):
+        with contextlib.suppress(OSError):
+            if moment - path.lstat().st_mtime > ABANDONED_AFTER_S:
+                path.unlink()
+                dropped += 1
+    return dropped
 
 
 def server_version() -> str:
@@ -56,6 +75,8 @@ async def build_gateway(settings: Settings, *, store: TaskStore | None = None) -
         public_url=public_url,
         server_version=server_version(),
     )
+    if dropped := drop_abandoned_uploads(deps.uploads_dir):
+        log.info("machine_uploads_dropped", count=dropped)
     try:
         yield Gateway(deps, model_app=ModelProxyApp(grants))
     finally:

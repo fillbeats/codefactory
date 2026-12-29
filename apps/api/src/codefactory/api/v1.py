@@ -53,9 +53,8 @@ def _sse(*, data: str, event: str | None = None, event_id: int | None = None) ->
 
 
 def _resume_from(last_event_id: str | None, after: int) -> int:
-    if last_event_id and last_event_id.strip().isdigit():
-        return int(last_event_id.strip())
-    return after
+    text = (last_event_id or "").strip()
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 10 else after
 
 
 def v1_router(*, store: TaskStore, secret: str, clock: Clock, stream: StreamSettings) -> APIRouter:
@@ -101,7 +100,7 @@ def v1_router(*, store: TaskStore, secret: str, clock: Clock, stream: StreamSett
     async def list_events(  # pyright: ignore[reportUnusedFunction]
         task_id: str,
         user_id: Annotated[str, Depends(signed_user)],
-        after: Annotated[int, Query(ge=0)] = 0,
+        after: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
         limit: Annotated[int, Query(ge=1, le=500)] = 500,
     ) -> dict[str, Any]:
         record = await own_task(task_id, user_id)
@@ -118,7 +117,7 @@ def v1_router(*, store: TaskStore, secret: str, clock: Clock, stream: StreamSett
         task_id: str,
         request: Request,
         user_id: Annotated[str, Depends(signed_user)],
-        after: Annotated[int, Query(ge=0)] = 0,
+        after: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
     ) -> StreamingResponse:
         await own_task(task_id, user_id)
         cursor = _resume_from(request.headers.get("last-event-id"), after)

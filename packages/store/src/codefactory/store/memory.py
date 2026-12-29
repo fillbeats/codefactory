@@ -24,7 +24,7 @@ from codefactory.contracts import (
     TaskStatus,
 )
 from codefactory.contracts.machines import Machine
-from codefactory.core import Clock, SystemClock, new_id
+from codefactory.core import Clock, SystemClock, new_id, storable_text
 from codefactory.store.base import RUN_STATUSES, RUNNING_STATUSES, Job, JobKind, LiveLink
 from codefactory.store.common import (
     CANCEL_AT_ONCE,
@@ -34,6 +34,7 @@ from codefactory.store.common import (
     TAKE_OTHER_MACHINE,
     TAKE_STARTING,
     repository_of,
+    storable,
 )
 
 
@@ -101,9 +102,9 @@ class MemoryTaskStore:
             record = TaskRecord(
                 id=spec.id,
                 owner=owner,
-                title=title,
+                title=storable_text(title),
                 status=TaskStatus.queued,
-                spec=spec,
+                spec=storable(spec),
                 created_at=now,
                 updated_at=now,
                 machine_id=spec.runs_on,
@@ -153,20 +154,20 @@ class MemoryTaskStore:
                 if status.is_terminal and old.finished_at is None:
                     changes["finished_at"] = now
             if result is not None:
-                changes["result"] = result
+                changes["result"] = storable(result)
             if delivery is not None:
-                changes["delivery"] = delivery
+                changes["delivery"] = storable(delivery)
             if clear_error:
                 changes["error"] = None
             if error is not None:
-                changes["error"] = error
+                changes["error"] = storable(error)
             row.record = old.model_copy(update=changes)
             return row.record
 
     async def set_live(self, task_id: str, live: LiveState) -> TaskRecord:
         async with self._lock:
             row = self._row(task_id)
-            row.record = row.record.model_copy(update={"live": live})
+            row.record = row.record.model_copy(update={"live": storable(live)})
             return row.record
 
     async def live_link(self, token: str) -> LiveLink | None:
@@ -240,7 +241,7 @@ class MemoryTaskStore:
             for event in events:
                 if event.task_id != task_id:
                     raise ValueError("event belongs to another task")
-                stored.setdefault(event.seq, event)
+                stored.setdefault(event.seq, storable(event))
             if events:
                 highest = max(max(event.seq for event in events), row.record.last_event_seq)
                 row.record = row.record.model_copy(update={"last_event_seq": highest})

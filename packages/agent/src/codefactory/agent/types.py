@@ -155,3 +155,10 @@ class AgentEngine(Protocol):
     ) -> OpenedAgent:
         """``model_endpoint``, when given, replaces the profile's model URL and key (the model proxy)."""
         ...
+
+
+def as_count(value: object) -> int | None:
+    """A count the sandbox reported, or None when it is none (what runs in a sandbox can report anything)."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**53:
+        return None
+    return value

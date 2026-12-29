@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -35,7 +36,15 @@ from openhands.sdk.workspace.remote.base import RemoteWorkspace
 from codefactory.agent.bounded import bound_client, cut_off, run_command
 from codefactory.agent.llm import build_agent, build_llm
 from codefactory.agent.mapping import agent_reply, finish_message, is_agent_step, map_record, slim_raw
-from codefactory.agent.types import AgentEvent, AgentOutcome, CommandResult, ModelEndpoint, OpenedAgent, OutcomeKind
+from codefactory.agent.types import (
+    AgentEvent,
+    AgentOutcome,
+    CommandResult,
+    ModelEndpoint,
+    OpenedAgent,
+    OutcomeKind,
+    as_count,
+)
 from codefactory.contracts import AgentProfile, ErrorInfo, Limits, SandboxHandle
 from codefactory.core import (
     AgentError,
@@ -648,10 +657,11 @@ class OpenHandsSession:
         try:
             m = self._conv.conversation_stats.get_combined_metrics()
             usage = m.accumulated_token_usage
+            cost = float(m.accumulated_cost)
             return {
-                "prompt_tokens": int(usage.prompt_tokens) if usage is not None else None,
-                "completion_tokens": int(usage.completion_tokens) if usage is not None else None,
-                "cost_usd": float(m.accumulated_cost),
+                "prompt_tokens": as_count(usage.prompt_tokens) if usage is not None else None,
+                "completion_tokens": as_count(usage.completion_tokens) if usage is not None else None,
+                "cost_usd": cost if math.isfinite(cost) and cost >= 0 else None,
             }
         except Exception:
             return {"prompt_tokens": None, "completion_tokens": None, "cost_usd": None}

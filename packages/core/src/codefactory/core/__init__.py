@@ -22,7 +22,7 @@ from codefactory.core.logging import (
     redact_value,
 )
 from codefactory.core.settings import Settings, lookup_env, lookup_secret
-from codefactory.core.text import printable
+from codefactory.core.text import printable, storable_json, storable_text
 from codefactory.core.urls import SANDBOX_HOST_ALIAS, host_side_url
 
 __all__ = [
@@ -50,4 +50,6 @@ __all__ = [
     "redact_text",
     "redact_tokens",
     "redact_value",
+    "storable_json",
+    "storable_text",
 ]

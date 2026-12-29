@@ -5,9 +5,13 @@ same lifecycle as on Code Factory's own workers (approval, cancel, disconnect, r
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
+import os
 import socket
+import time
+import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -24,6 +28,7 @@ from codefactory.contracts import TaskEvent, TaskEventKind, TaskStatus
 from codefactory.contracts.machines import (
     CONNECT_PATH,
     Auth,
+    Call,
     CancelJob,
     Events,
     Finished,
@@ -44,7 +49,7 @@ from codefactory.repo import GitToken
 from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import MemoryTaskStore
 from codefactory.worker.machines import Gateway, GatewayDeps, HandshakeGate
-from codefactory.worker.machines.composition import build_gateway
+from codefactory.worker.machines.composition import build_gateway, drop_abandoned_uploads
 
 from .fakes import delivery_for, github_spec, run_result
 
@@ -989,3 +994,68 @@ async def test_a_task_sent_into_a_breaking_connection_goes_back_to_the_queue(
     await asyncio.sleep(0.5)
     assert await status_of(env, task_id) is TaskStatus.queued
     await connection.close()
+
+
+async def test_chunks_sent_at_once_never_mix_or_leave_files_behind(env: Env) -> None:
+    """Every call is answered on its own: two chunks for the same place both once passed the check, the artifact held
+    both, and one written after its upload had ended made a file nobody removed."""
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    codes: list[str] = []
+    holder: dict[str, GatewayConnection] = {}
+
+    async def on_run(job: RunJob) -> None:
+        c = holder["c"]
+
+        async def put(offset: int, text: bytes, *, final: bool = False, name: str = "diff.patch") -> str:
+            data = {"task_id": job.task_id, "name": name, "offset": offset, "data": base64.b64encode(text).decode()}
+            try:
+                await c.call("artifact_put", data | {"final": final})
+            except CallFailed as error:
+                return error.code
+            return "ok"
+
+        await put(0, b"a" * 1000)
+        codes.extend(await asyncio.gather(*(put(1000, b"b" * 1000, final=i % 2 == 1) for i in range(12))))
+        for _ in range(5):  # started again and again, and left unfinished when the run ends
+            await asyncio.gather(put(0, b"x"), put(0, b"y"), put(1, b"z"), put(0, b"q", name="previews/a.png"))
+        await c.send(
+            Finished(task_id=job.task_id, run_id=job.run_id, result=run_result(job.task_id, TaskStatus.failed))
+        )
+
+    connection = runner(config, key, on_run)
+    holder["c"] = connection
+    async with connection:
+        await eventually(lambda: _is(env, task_id, TaskStatus.failed))
+    assert codes.count("ok") <= 2 and set(codes) <= {"ok", "bad_offset"}, codes  # one, or one and the one after it
+    stored = env.deps.artifacts.location(task_id)
+    patch = Path(stored) / "diff.patch"
+    if patch.exists():
+        assert patch.read_bytes() in (b"a" * 1000 + b"b" * 1000, b"a" * 1000 + b"b" * 1000 + b"z")
+    assert list(env.deps.uploads_dir.glob("*")) == []
+
+
+def test_unfinished_uploads_of_a_killed_gateway_are_removed(tmp_path: Path) -> None:
+    old, fresh, other = tmp_path / "a.part", tmp_path / "b.part", tmp_path / "keep.txt"
+    for path in (old, fresh, other):
+        path.write_text("x")
+    long_ago = time.time() - 2 * 3600
+    os.utime(old, (long_ago, long_ago))
+    os.utime(other, (long_ago, long_ago))
+    assert drop_abandoned_uploads(tmp_path) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["b.part", "keep.txt"]
+    assert drop_abandoned_uploads(tmp_path / "missing") == 0
+
+
+async def test_requests_of_a_connection_that_just_closed_are_dropped_quietly(env: Env) -> None:
+    config, key, _ = await env.machine()
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        for _ in range(5):
+            connection = client(config, key)
+            await connection.open()
+            for i in range(40):
+                await connection.send(Call(id=i, method="tasks_list"))
+            await connection.close()
+        await asyncio.sleep(0.2)
+    assert not [str(w.message) for w in seen if "never awaited" in str(w.message)]

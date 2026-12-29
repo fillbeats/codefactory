@@ -21,6 +21,7 @@ import secrets
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -153,6 +154,8 @@ class _Job:
 class _Upload:
     path: str
     size: int = 0
+    writing: bool = False
+    """A chunk is being written: the next one may only come once it has been answered."""
 
 
 @dataclass(slots=True, eq=False)  # one per connection: compared and hashed by identity
@@ -325,7 +328,7 @@ class MachineSession:
                         )
                     )
             else:
-                self._spawn(self._call(message))
+                self._spawn(partial(self._call, message))
 
     async def _bad_message(self, reason: str) -> bool:
         self._bad += 1
@@ -335,10 +338,10 @@ class MachineSession:
             return True
         return False
 
-    def _spawn(self, work: Awaitable[None]) -> None:
+    def _spawn(self, work: Callable[[], Awaitable[None]]) -> None:
         async def guarded() -> None:
             async with self._calls:
-                await work
+                await work()
 
         task = asyncio.create_task(guarded())
         self._tasks.add(task)
@@ -479,8 +482,9 @@ class MachineSession:
                 raise CallError("too_many_uploads", "Finish an upload before starting another.")
             self.deps.uploads_dir.mkdir(parents=True, exist_ok=True)
             upload = _Upload(path=str(self.deps.uploads_dir / f"{secrets.token_hex(12)}.part"))
+            _create(upload.path)
             self._uploads[key] = upload
-        if upload is None or put.offset != upload.size:
+        if upload is None or upload.writing or put.offset != upload.size:
             raise CallError("bad_offset", "The chunk does not continue the upload.")
         if (
             len(chunk) > ARTIFACT_CHUNK_BYTES
@@ -490,9 +494,17 @@ class MachineSession:
             _unlink(upload.path)
             self._uploads.pop(key, None)
             raise CallError("too_large", "The artifact is too large.")
-        await asyncio.to_thread(_append, upload.path, chunk)
-        upload.size += len(chunk)
+        upload.writing = True
         job.uploaded += len(chunk)
+        try:
+            await asyncio.to_thread(_append, upload.path, chunk)
+        except FileNotFoundError:  # the run ended, or the upload was started again, at this very moment
+            raise CallError("bad_offset", "The upload was dropped.") from None
+        finally:
+            upload.writing = False
+        upload.size += len(chunk)
+        if self._uploads.get(key) is not upload:
+            raise CallError("bad_offset", "The upload was dropped.")
         if put.final:
             self._uploads.pop(key, None)
             await self.deps.artifacts.move_in(job.record.id, put.name, Path(upload.path))
@@ -566,7 +578,7 @@ class MachineSession:
     async def _revoke_self(self, _params: Mapping[str, Any]) -> dict[str, Any]:
         await self.deps.store.revoke_machine(self.machine.id, owner=self.machine.owner)
         log.info("machine_logged_out")
-        self._spawn(self.close("revoked", "Logged out."))
+        self._spawn(partial(self.close, "revoked", "Logged out."))
         return {}
 
     # ------------------------------------------------------------------------------------------------ jobs
@@ -824,8 +836,13 @@ class _RunOnly:
             await self._deps.artifacts.delete(record.id, record.delivery.bundle_artifact)
 
 
+def _create(path: str) -> None:
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+
+
 def _append(path: str, chunk: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    """Never creates the file: a chunk written after its upload was dropped would leave one nobody removes."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND)
     try:
         os.write(fd, chunk)
     finally:
