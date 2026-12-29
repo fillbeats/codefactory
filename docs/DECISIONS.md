@@ -1041,8 +1041,7 @@ security, and gave it no way to find out.
   end the session, `?next=` to elsewhere, markup in every field and where it comes up later, uploads that are pages,
   formulas in a CSV, a sign-in that tells who exists. `--other` is a second account: what works for it too is listed.
   `--once` sends twenty at the same moment. A request that does not work as given is named, since nothing is known then.
-  Of 26 holes put into the reference site it finds 21, the first version 1; the other five only the app's author or its
-  own tests can know. It finds nothing wrong in the reference.
+  It finds nothing wrong in the reference site.
 - The prompt says what a service on the internet needs, and to run it before finishing.
 - It knows nothing about what the app is for. Who may see what stays the business of the app's own tests, which the
   prompt also asks for.
@@ -1053,11 +1052,11 @@ agent has and the runner does not.
 Tests: a small server and a small site with one switch per hole must be found out for each, and be clean without
 (`packages/sandbox/tests/test_attack_tool.py`).
 
-**Added after a fourth project (N4, a booking site), 2026-12-29.** The tool sent JSON only and found 1 of the 26 holes
-of a site made of HTML forms. It now fills in forms (hidden fields, uploads), keeps cookies, compares what a second
-account may do (`--other`), sends what may work once twenty times at the same moment (`--once`), and knows `$ID`, the
-thing the first account has just made: without it nobody can ask for someone else's note by its id, the most common hole
-of all. It looks at how passwords are kept, whether a field like `role=admin` makes an administrator, whether a second
+**Measured, and extended again (the same day).** Of the 26 holes of the booking site the first version found 1, the one
+for websites 18 (an earlier count of 21 was wrong). Most of the rest were no matter of what the app is for. The owner
+had cancelled the booking before the second account tried to, so nothing showed that it could: the second account asks
+first now. `$ID` is the thing the first account has just made: without it nobody can ask for someone else's note by its
+id, the most common hole of all. The tool also looks at how passwords are kept, whether a field like `role=admin` makes an administrator, whether a second
 sign-up takes an account over, and whether what was saved survives a crash. It signs in again when an attack signed it
 out: before that, everything after the app's own `POST /logout` was refused and proved nothing.
 Of the 38 holes of the two web projects it finds 35 (N4: 24 of 26, N1: 11 of 12), with no false alarm on the safe
