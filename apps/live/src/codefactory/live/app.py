@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -39,6 +41,7 @@ from websockets.typing import Origin, Subprotocol
 
 from codefactory.contracts import LIVE_TOKEN_PATTERN, LiveState
 from codefactory.core import Clock, Settings, SystemClock, get_logger, user_settings
+from codefactory.core.websockets import LimitedClientConnection, LimitedServerWebSocket
 from codefactory.store import LiveLink, TaskStore
 
 _log = get_logger("codefactory.live")
@@ -53,6 +56,8 @@ WAITING_PER_APP = 400
 WEBSOCKETS_PER_APP = 100
 # The largest WebSocket message from an app: the gateway holds it whole (uvicorn has the same limit for visitors).
 WS_MESSAGE_MAX = 16 << 20
+PUMP_TURN = 50
+"""Messages of an app relayed before everybody else has a turn."""
 
 _TOKEN = re.compile(LIVE_TOKEN_PATTERN)
 # RFC 9110 §7.6.1, plus the proxy headers: never forwarded in either direction.
@@ -81,7 +86,9 @@ def _names_the_visit(name: str) -> bool:
     return low in _REPLACED or low.startswith("x-forwarded-")
 
 
-_LOOPBACK_URL = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::(\d+))?(/[^\s]*)?$", re.I)
+_LOOPBACK_URL = re.compile(
+    r"^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::([0-9]{1,5}))?(/[^\s]*)?$", re.I
+)
 _TIMEOUT = httpx.Timeout(connect=5.0, read=None, write=None, pool=5.0)
 # No common ceiling: with one, an app that never answers would use up every other app's connections. See _Share.
 _LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=100)
@@ -132,6 +139,7 @@ STOPPED = _page(
     "This live app has stopped. Ask Code Factory in Superfill to run the task again to get a new one.",
 )
 BAD_REQUEST = _page("This request cannot be read", "The address of this request is not a page of the app.")
+BAD_METHOD = _page("This request is not possible", "A live app does not take requests of this kind.")
 BUSY = _page("This app is busy", "Too many requests are waiting for this app. Try again in a moment.")
 UNAVAILABLE = _page("Not available right now", "This link cannot be opened right now. Try again in a moment.")
 NOT_ANSWERING = _page(
@@ -164,9 +172,12 @@ def _text(headers: Iterable[tuple[bytes, bytes]]) -> list[tuple[str, str]]:
 
 
 def _dropped(headers: Iterable[tuple[str, str]]) -> set[str]:
-    """Hop-by-hop headers, including any the ``Connection`` header names."""
+    """Hop-by-hop headers, including any the ``Connection`` header names, and a length that does not count: a message
+    in chunks is as long as its chunks say, and passing on both lets the next server read it another way."""
     names = set(_HOP_BY_HOP)
     for name, value in headers:
+        if name.lower() == "transfer-encoding":
+            names.add("content-length")
         if name.lower() == "connection":
             names.update(part.strip().lower() for part in value.split(",") if part.strip())
     return names
@@ -283,6 +294,12 @@ class _Share:
     turns: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(REQUESTS_PER_APP))
     requests: int = 0  # answered now, or waiting for their turn
     websockets: int = 0
+
+
+class VisitorWebSocket(LimitedServerWebSocket):
+    """A visitor's WebSocket: an app may be a game, which sends more often than a machine does."""
+
+    data_frames = 10_000
 
 
 class LiveGateway:
@@ -435,6 +452,11 @@ class LiveGateway:
                 return
             await _send_page(send, status, STOPPED if status == 410 else NOT_FOUND)
             return
+        # CONNECT asks for a tunnel through the server. TRACE makes the app repeat the request, with the cookies that
+        # its own pages are not allowed to read. No page needs them, and browsers refuse to send them.
+        if request.method in ("CONNECT", "TRACE"):
+            await _send_page(send, 405, BAD_METHOD)
+            return
         url = upstream_url(target.live.app.upstream_url, request.scope)
         if url is None:
             _log.warning("live.bad_target", task_id=target.link.task_id)
@@ -508,10 +530,10 @@ class LiveGateway:
                         if chunk:
                             await send({"type": "http.response.body", "body": chunk, "more_body": True})
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
-            except httpx.HTTPError as error:  # the app went away mid-response: end it; the browser sees a cut body
+            except httpx.HTTPError as error:
+                # The app went away in the middle of its answer. Never say the answer is complete: a browser would run,
+                # and keep, half a script. Left unfinished, the server ends the visitor's connection.
                 _log.info("live.upstream_broke", task_id=target.link.task_id, error=type(error).__name__)
-                with contextlib.suppress(Exception):
-                    await send({"type": "http.response.body", "body": b"", "more_body": False})
             finally:
                 await response.aclose()
 
@@ -575,6 +597,10 @@ class LiveGateway:
                 max_size=WS_MESSAGE_MAX,
                 compression=None,
                 proxy=None,
+                create_connection=partial(  # pyright: ignore[reportArgumentType] - it is only called
+                    LimitedClientConnection, group=(ws.headers.get("host") or "").lower()
+                ),
+                logger=_QUIET,
             )
         # ValueError: an app that answers with a redirect to another server, which is not followed.
         # ConnectionClosed: one that hangs up in the middle of the handshake.
@@ -595,6 +621,11 @@ async def _visitor_gone(request: Request, body_read: asyncio.Event) -> None:
     while (await request.receive())["type"] != "http.disconnect":
         pass
 
+
+# The websockets library logs an exception with its trace for a peer that just goes away: here, any app could fill the
+# log with them. What matters is logged by the gateway itself.
+_QUIET = logging.getLogger("codefactory.live.app-websockets")
+_QUIET.setLevel(logging.CRITICAL)
 
 # What the websockets library takes in a header.
 _WS_VALUE = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
@@ -632,8 +663,12 @@ async def _pump(ws: WebSocket, conn: ClientConnection) -> None:
                 await conn.send(bytes(data))
 
     async def from_app() -> None:
+        relayed = 0
         try:
             async for message in conn:
+                relayed += 1
+                if relayed % PUMP_TURN == 0:  # thousands may wait here, and nothing below waits by itself
+                    await asyncio.sleep(0)
                 if isinstance(message, str):
                     await ws.send_text(message)
                 else:

@@ -30,6 +30,9 @@ BUSY_RETRY_S = 30.0
 CANCEL_WAIT_S = 90.0
 """After a cancel, how long the gateway waits for the machine's own result before giving up on it."""
 
+CALLS_WAIT_S = 5.0
+"""After the connection ended, how long the requests being answered may take to finish."""
+
 SHUTDOWN_WAIT_S = 30.0
 """After the connection dropped, how long a task waits for its worker to stop (which puts it back in the queue)."""
 

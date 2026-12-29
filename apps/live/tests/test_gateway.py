@@ -11,7 +11,7 @@ import socket
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -25,13 +25,16 @@ from starlette.websockets import WebSocket
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from websockets.typing import Origin, Subprotocol
+from websockets.utils import accept_key
 
 from codefactory.contracts import LiveApp, LiveState, LocalRepoSource, TaskSpec
 from codefactory.core import Settings, new_id
 from codefactory.core.testing import FakeClock
+from codefactory.core.websockets import LEDGER
 from codefactory.live import create_app, parse_live_host
 from codefactory.live.app import (
     TOUCH_EVERY_S,
+    VisitorWebSocket,
     _for_websockets,  # pyright: ignore[reportPrivateUsage]
 )
 from codefactory.store import MemoryTaskStore
@@ -116,7 +119,7 @@ fake_app = Starlette(
 
 @contextlib.asynccontextmanager
 async def serve(app: ASGIApp) -> AsyncGenerator[int]:
-    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", ws="websockets-sansio")
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", ws=VisitorWebSocket)
     server = uvicorn.Server(config)
     task = asyncio.create_task(server.serve())
     for _ in range(500):
@@ -321,6 +324,23 @@ async def test_redirects_to_the_app_itself_point_at_the_public_link(live: Live) 
     assert own.status_code == 302
     assert own.headers["location"] == f"http://{live.host}/next?x=1"
     assert other.headers["location"] == "https://example.com/login"
+
+
+@pytest.mark.parametrize("method", ["CONNECT", "TRACE"])
+async def test_no_tunnel_and_no_echo_of_the_cookies(live: Live, method: str) -> None:
+    """A CONNECT the app said yes to broke the server's connection. TRACE shows a page the cookies it may not read."""
+    status, answer = await raw_request(live.gateway_port, "/echo", live.host, method)
+    assert status == 405 and b"does not take requests of this kind" in answer
+
+
+async def test_a_redirect_to_a_port_that_is_none_stays_as_it_is(live: Live) -> None:
+    for port in ("9" * 5_000, "99999", "123456"):
+        there = f"http://localhost:{port}/next"
+        async with _saying(f"HTTP/1.1 302 Found\r\nLocation: {there}\r\nContent-Length: 0\r\n\r\n".encode()) as app:
+            upstream = f"http://127.0.0.1:{app}"
+            await live.change(app=(await live.state()).app.model_copy(update={"upstream_url": upstream}))
+            status, answer = await raw_request(live.gateway_port, "/", live.host)
+        assert status == 302 and f"location: {there}\r\n".encode() in answer.lower()
 
 
 async def test_healthz_on_a_host_without_a_live_app(live: Live) -> None:
@@ -597,3 +617,162 @@ def test_what_a_websocket_header_can_carry() -> None:
     assert _for_websockets("cookie", sent) == "a=1; b=caf\u00e9"
     assert _for_websockets("x-name", "\U0001f389".encode().decode("latin-1")) is None
     assert _for_websockets("x-name", "plain") == "plain"
+
+
+FLOODS = {"pings": b"\x89\x00", "pongs": b"\x8a\x00", "empty texts": b"\x81\x00", "empty pieces": b"\x00\x00"}
+
+
+@pytest.mark.parametrize("kind", FLOODS)
+async def test_an_app_that_floods_its_websocket_holds_up_no_other_link(live: Live, kind: str) -> None:
+    async def flooding(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(Exception):
+            head = (await reader.readuntil(b"\r\n\r\n")).decode()
+            key = next(x.split(": ")[1] for x in head.split("\r\n") if x.lower().startswith("sec-websocket-key"))
+            writer.write(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept_key(key)}\r\n\r\n".encode()
+            )
+            writer.write(b"\x01\x01x" if kind == "empty pieces" else b"")
+            while True:
+                writer.write(FLOODS[kind] * 50_000)
+                await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(flooding, "127.0.0.1", 0)
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        await live.change(app=(await live.state()).app.model_copy(update={"upstream_url": url}))
+        async with connect(f"ws://{live.host}/", host="127.0.0.1", port=live.gateway_port) as ws:
+            began = asyncio.get_running_loop().time()
+            async with live.client("healthz.invalid") as other:
+                assert (await other.get("/healthz")).status_code == 200
+            assert asyncio.get_running_loop().time() - began < 1.0
+            with contextlib.suppress(ConnectionClosed):
+                async with asyncio.timeout(10):
+                    async for _ in ws:
+                        pass
+            assert ws.close_code is not None  # ended by the gateway, not by the clock
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhalf a script",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n64\r\nhalf a script",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nd\r\nhalf a script\r\nnot a size\r\n",
+    ],
+)
+async def test_an_answer_that_breaks_off_is_never_shown_as_complete(live: Live, answer: bytes) -> None:
+    """The visitor's browser must see that the rest is missing, at once: it waited for it without end, or took half a
+    script for all of it."""
+    async with _saying(answer) as port:
+        await live.change(app=(await live.state()).app.model_copy(update={"upstream_url": f"http://127.0.0.1:{port}"}))
+        async with live.client() as visitor:
+            with pytest.raises(httpx.RemoteProtocolError):
+                await asyncio.wait_for(visitor.get("/"), 3)
+
+
+async def test_nothing_is_written_to_a_visitor_who_has_left(live: Live, caplog: pytest.LogCaptureFixture) -> None:
+    """An app may have thousands of messages waiting when its visitor leaves: each was still written to the dead
+    connection, with a line in the log for each, and nobody else had a turn meanwhile."""
+    visitor: list[asyncio.StreamWriter] = []
+
+    async def talkative(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(Exception):
+            head = (await reader.readuntil(b"\r\n\r\n")).decode()
+            key = next(x.split(": ")[1] for x in head.split("\r\n") if x.lower().startswith("sec-websocket-key"))
+            writer.write(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept_key(key)}\r\n\r\n".encode()
+            )
+            await asyncio.sleep(0.2)
+            visitor[0].transport.abort()
+            for _ in range(20):
+                writer.write(b"\x81\x01x" * 400)
+                await writer.drain()
+                await asyncio.sleep(0)
+            await reader.read()
+        writer.close()
+
+    server = await asyncio.start_server(talkative, "127.0.0.1", 0)
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        await live.change(app=(await live.state()).app.model_copy(update={"upstream_url": url}))
+        reader, writer = await asyncio.open_connection("127.0.0.1", live.gateway_port)
+        visitor.append(writer)
+        writer.write(
+            f"GET / HTTP/1.1\r\nHost: {live.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
+        )
+        await reader.readuntil(b"\r\n\r\n")
+        await asyncio.sleep(1.0)
+    assert [r.message for r in caplog.records if "socket.send" in r.getMessage()] == []
+
+
+async def test_a_message_in_chunks_never_carries_a_length_as_well(live: Live) -> None:
+    """Two servers that believe different ones of the two read different messages (request smuggling)."""
+    answer = b"HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    async with _saying(answer) as port:
+        await live.change(app=(await live.state()).app.model_copy(update={"upstream_url": f"http://127.0.0.1:{port}"}))
+        async with live.client() as visitor:
+            got = await asyncio.wait_for(visitor.get("/"), 3)
+    assert (got.status_code, got.text, "content-length" in got.headers) == (200, "hello", False)
+
+
+async def test_a_request_in_chunks_reaches_the_app_without_a_length(live: Live) -> None:
+    reader, writer = await asyncio.open_connection("127.0.0.1", live.gateway_port)
+    writer.write(
+        f"POST /echo HTTP/1.1\r\nHost: {live.host}\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n"
+        "Connection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n".encode()
+    )
+    answer = await asyncio.wait_for(reader.read(), 5)
+    writer.close()
+    seen = json.loads(answer.split(b"\r\n\r\n", 1)[1].split(b"\r\n")[0 if answer.count(b"content-length") else 1])
+    assert seen["body"] == "hello"
+    assert "content-length" not in [name for name, _ in seen["headers"]]
+
+
+async def test_an_app_cannot_make_the_gateway_hold_its_messages_without_end(
+    live: Live, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Large messages for visitors who do not read: each connection kept up to 16 of them, of up to 16 MB."""
+    monkeypatch.setattr(LEDGER, "limit", 4 << 20)
+    sent = [0]
+
+    async def hoarding(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(Exception):
+            head = (await reader.readuntil(b"\r\n\r\n")).decode()
+            key = next(x.split(": ")[1] for x in head.split("\r\n") if x.lower().startswith("sec-websocket-key"))
+            writer.write(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept_key(key)}\r\n\r\n".encode()
+            )
+            for _ in range(40):
+                writer.write(b"\x82\x7f" + (1 << 20).to_bytes(8, "big") + bytes(1 << 20))
+                await writer.drain()
+                sent[0] += 1
+        writer.close()
+
+    async def visitor(host: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        reader, writer = await asyncio.open_connection("127.0.0.1", live.gateway_port)
+        writer.write(
+            f"GET /hmr HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
+        )
+        await reader.readuntil(b"\r\n\r\n")
+        return reader, writer
+
+    server = await asyncio.start_server(hoarding, "127.0.0.1", 0, limit=1 << 20)
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        await live.change(app=(await live.state()).app.model_copy(update={"upstream_url": url}))
+        visitors = [await visitor(live.host) for _ in range(6)]
+        for _, writer in visitors:
+            cast(asyncio.Transport, writer.transport).pause_reading()
+        await asyncio.sleep(1.5)
+        assert LEDGER.total <= 4 << 20
+        assert sent[0] < 60  # of 240
+        for _, writer in visitors:
+            writer.close()
+        await asyncio.sleep(0.3)
+    assert LEDGER.total == 0

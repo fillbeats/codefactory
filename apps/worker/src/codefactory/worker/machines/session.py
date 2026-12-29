@@ -67,6 +67,7 @@ from codefactory.repo.delivery import default_branch
 from codefactory.runner import EventSink
 from codefactory.worker.machines.deps import (
     BUSY_RETRY_S,
+    CALLS_WAIT_S,
     CANCEL_WAIT_S,
     MAX_BAD_MESSAGES,
     MAX_PENDING_CALLS,
@@ -211,8 +212,7 @@ class MachineSession:
                 if worker_task is not None:
                     with contextlib.suppress(Exception):
                         await worker_task
-                for task in list(self._tasks):
-                    task.cancel()
+                await self._finish_calls()
                 self._drop_uploads()
                 self.on_close(self)
                 log.info("machine_disconnected", revoked=self.revoked)
@@ -330,6 +330,14 @@ class MachineSession:
             else:
                 self._spawn(partial(self._call, message))
 
+    async def _finish_calls(self) -> None:
+        """The connection is over: what is being answered may finish (an approval, a query), what waits is dropped.
+        Cancelling them all stopped database queries halfway, and each one cost its database connection."""
+        if self._tasks:
+            await asyncio.wait(self._tasks, timeout=CALLS_WAIT_S)
+        for task in list(self._tasks):
+            task.cancel()
+
     async def _bad_message(self, reason: str) -> bool:
         self._bad += 1
         log.warning("machine_bad_message", reason=reason, count=self._bad)
@@ -341,7 +349,8 @@ class MachineSession:
     def _spawn(self, work: Callable[[], Awaitable[None]]) -> None:
         async def guarded() -> None:
             async with self._calls:
-                await work()
+                if not self.closed.is_set():
+                    await work()
 
         task = asyncio.create_task(guarded())
         self._tasks.add(task)

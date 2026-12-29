@@ -17,7 +17,7 @@ import sys
 import uvicorn
 
 from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_logging, get_logger
-from codefactory.live.app import create_app, live_domain
+from codefactory.live.app import WS_MESSAGE_MAX, VisitorWebSocket, create_app, live_domain
 from codefactory.store import MemoryTaskStore, PostgresTaskStore, TaskStore
 
 _log = get_logger("codefactory.live.main")
@@ -47,7 +47,15 @@ async def serve(settings: Settings, *, host: str, port: int, memory: bool) -> No
         app = create_app(settings, store)
         # proxy_headers=False: X-Forwarded-* from the client is never trusted; the gateway sets its own.
         config = uvicorn.Config(
-            app, host=host, port=port, log_config=None, access_log=False, proxy_headers=False, ws="websockets-sansio"
+            app,
+            host=host,
+            port=port,
+            log_config=None,
+            access_log=False,
+            proxy_headers=False,
+            ws=VisitorWebSocket,
+            ws_max_size=WS_MESSAGE_MAX,
+            ws_per_message_deflate=False,  # a few KB could unpack to WS_MESSAGE_MAX, thousands of times
         )
         _log.info("live.listening", host=host, port=port, domain=live_domain(settings.live_url_template))
         await uvicorn.Server(config).serve()

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ from codefactory.contracts.machines import (
 )
 from codefactory.core import ConfigError, Settings, SystemClock, new_id
 from codefactory.core.machine_keys import MachineKey
+from codefactory.core.websockets import LimitedServerWebSocket
 from codefactory.machine.config import MachineConfig
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.remote import upload
@@ -162,7 +164,9 @@ async def env(tmp_path: Path) -> AsyncIterator[Env]:
     )
     gateway = Gateway(deps, model_app=ModelProxyApp(grants))
     server = uvicorn.Server(
-        uvicorn.Config(gateway.app, host="127.0.0.1", port=port, ws="websockets-sansio", log_config=None, lifespan="on")
+        uvicorn.Config(
+            gateway.app, host="127.0.0.1", port=port, ws=LimitedServerWebSocket, log_config=None, lifespan="on"
+        )
     )
     serving = asyncio.create_task(server.serve())
     for _ in range(200):
@@ -1059,3 +1063,33 @@ async def test_requests_of_a_connection_that_just_closed_are_dropped_quietly(env
             await connection.close()
         await asyncio.sleep(0.2)
     assert not [str(w.message) for w in seen if "never awaited" in str(w.message)]
+
+
+@pytest.mark.parametrize("piece", [b"\x89\x80\0\0\0\0", b"\x8a\x80\0\0\0\0", b"\x00\x80\0\0\0\0", b"\x81\x80\0\0\0\0"])
+async def test_a_flood_of_frames_ends_the_connection_and_holds_nobody_up(env: Env, piece: bytes) -> None:
+    """Pings, pongs and empty pieces are no messages: the limit on messages never saw them."""
+    connections = [await asyncio.open_connection("127.0.0.1", int(env.url.rsplit(":", 1)[1])) for _ in range(4)]
+    for reader, writer in connections:
+        writer.write(
+            b"GET /v1/machines/connect HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n"
+        )
+        await asyncio.wait_for(reader.readuntil(b"server_url"), 5)
+        writer.write((b"\x01\x80\0\0\0\0" if piece[0] == 0 else b"") + piece * 100_000)
+    began = asyncio.get_running_loop().time()
+    async with httpx.AsyncClient(base_url=env.url, timeout=10) as http:
+        assert (await http.get("/healthz")).status_code == 200
+    assert asyncio.get_running_loop().time() - began < 1.0
+    for reader, writer in connections:  # ended long before the five seconds a stranger has
+        with contextlib.suppress(ConnectionError):
+            await asyncio.wait_for(reader.read(), 3)
+        writer.close()
+
+
+async def test_a_machine_may_send_all_the_messages_it_has(env: Env) -> None:
+    """What a busy machine sends (many small messages at once) stays below the limit on frames."""
+    config, key, _ = await env.machine()
+    async with client(config, key) as connection:
+        for _ in range(20):
+            await asyncio.gather(*(connection.call("whoami", {}) for _ in range(50)))
+        assert (await connection.call("whoami", {}))["machine"]["name"] == "laptop"
