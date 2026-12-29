@@ -183,3 +183,48 @@ def test_a_task_nobody_waited_for_is_logged_redacted(root: logging.Logger, capsy
 def test_how_postgres_keeps_a_password_is_redacted() -> None:
     text = redact_text("[SQL: ALTER ROLE live PASSWORD 'SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy' ]")
     assert text == f"[SQL: ALTER ROLE live PASSWORD '{REDACTED}' ]"
+
+
+def test_the_same_line_a_thousand_times_is_written_ten_times_and_counted(
+    root: logging.Logger, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr("codefactory.core.logging.time.monotonic", lambda: now[0])
+    configure_logging(Settings(log_format="json", _env_file=None))  # type: ignore[call-arg]
+    library = logging.getLogger("some.library")
+    for i in range(1000):
+        library.warning("bad request %d", i)
+    library.warning("something else")
+    now[0] += 61
+    library.warning("bad request %d", 1000)
+    library.warning("bad request %d", 1001)
+    lines = lines_of(capsys)
+    assert [line["message"] for line in lines] == [
+        *(f"bad request {i}" for i in range(10)),
+        "something else",
+        "bad request 1000",
+        "bad request 1001",
+    ]
+    assert [line.get("left_out") for line in lines[-2:]] == [990, None]
+
+
+def test_different_errors_under_one_line_are_all_written(
+    root: logging.Logger, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_logging(Settings(log_format="json", _env_file=None))  # type: ignore[call-arg]
+    for _ in range(50):
+        for number in ("0", "x"):
+            try:
+                _ = 1 // int(number)
+            except Exception:
+                logging.getLogger("uvicorn.error").exception("Exception in ASGI application")
+    written = [str(line["exception"]).splitlines()[-1].split(":")[0] for line in lines_of(capsys)]
+    assert written == ["ZeroDivisionError", "ValueError"] * 10
+
+
+def test_a_library_that_never_says_the_same_does_not_fill_the_memory(root: logging.Logger) -> None:
+    configure_logging(Settings(log_format="json", log_level="ERROR", _env_file=None))  # type: ignore[call-arg]
+    ours = next(handler for handler in root.handlers if isinstance(handler, LibraryLogs))
+    for i in range(5000):
+        ours.handle(logging.LogRecord("x", logging.WARNING, "x.py", 1, f"line {i}", (), None))
+    assert len(ours._seen) <= 1000  # pyright: ignore[reportPrivateUsage]

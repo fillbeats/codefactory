@@ -16,6 +16,7 @@ import uvicorn
 
 from codefactory.contracts.machines import MAX_MESSAGE_BYTES
 from codefactory.core import CodeFactoryError, Settings, configure_logging, get_logger
+from codefactory.core.servers import limited_http
 from codefactory.core.websockets import LimitedServerWebSocket
 from codefactory.modelproxy.server import parse_bind
 from codefactory.worker.machines.app import Gateway
@@ -48,6 +49,7 @@ async def _main() -> int:
             gateway.app,
             host=host,
             port=port,
+            http=limited_http(),
             ws=LimitedServerWebSocket,
             ws_max_size=MAX_MESSAGE_BYTES,
             ws_per_message_deflate=False,  # a machine sends none; a small message could unpack to a large one

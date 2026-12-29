@@ -1210,3 +1210,22 @@ the raw records of a run could keep such a token; Superfill, which searches the 
 model. The patterns now know where a word can begin (`_begins`): after an escape, a terminal colour, or an encoded
 character of an address. The value of a `name=value` ends before the backslashes of its closing quote, so JSON inside a
 text stays JSON. New shapes: Google sign-ins, GitLab, npm.
+
+The same line of a library is written ten times a minute and then counted: uvicorn has one for every request it cannot
+read, and anyone can send a thousand a second.
+
+## D-56. Connections that ask for nothing are ended (2026-12-29)
+
+**What was found.** uvicorn has no time limit for a request's headers or body, and none on the number of connections.
+With the usual limit of 1,024 open files, 1,000 connections that sent half a request ended the API for everybody, for as
+long as they were held. The proxy in front catches this for the public ports; a sandbox reaches its worker's model
+proxy directly.
+
+**Decision** (`core/servers.py`, for every server we run). Headers have 20 s, a body 30 s and then at least 512 bytes a
+second, an answer may lie unread for 2 minutes. The time an application takes to answer has no limit. When the server is
+full, the connection that has asked for nothing the longest makes room for a new one; one that is being served never
+does. The model proxy also limits each address (256). The process raises its own limit on open files to what it is
+allowed, at most 65,536.
+
+**How it is checked.** `idle-connections` in the fuzzer: 2,048 connections of six kinds against each service, started
+with a limit of 1,024 files. Without the change every service stops answering.

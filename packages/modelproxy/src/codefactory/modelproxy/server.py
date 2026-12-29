@@ -18,6 +18,7 @@ from pydantic import SecretStr
 
 from codefactory.contracts import ModelRef
 from codefactory.core import ConfigError, Settings, get_logger
+from codefactory.core.servers import limited_http
 from codefactory.modelproxy.app import DEFAULT_MAX_REQUEST_BYTES, ModelProxyApp
 from codefactory.modelproxy.grants import Grant, ModelGrants, UpstreamResolver
 from codefactory.modelproxy.upstream import upstream_from_env
@@ -26,6 +27,8 @@ log = get_logger(__name__)
 
 START_TIMEOUT_S = 10.0
 STOP_TIMEOUT_S = 10.0
+CONNECTIONS_PER_SANDBOX = 256
+"""From one address. An agent needs a few; sandboxes can share an address (Docker Desktop, the allow-list's proxy)."""
 
 
 def parse_bind(bind: str) -> tuple[str, int]:
@@ -75,6 +78,7 @@ class ModelProxyServer:
             self._app.asgi,
             host=self._host,
             port=self._port,
+            http=limited_http(each=CONNECTIONS_PER_SANDBOX),
             log_config=None,  # our structlog setup; uvicorn's access log would not add anything safe to keep
             access_log=False,
             lifespan="off",  # the upstream client belongs to ModelProxyApp, which outlives restarts

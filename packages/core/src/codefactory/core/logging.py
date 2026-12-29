@@ -12,6 +12,7 @@ those lines carry tracebacks and answers of other servers, which nobody checked 
 import logging
 import re
 import sys
+import time
 from collections.abc import Generator, Mapping, MutableMapping
 from contextlib import contextmanager
 from typing import Any, cast
@@ -102,6 +103,9 @@ _SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
         rf"\1\2\3{REDACTED}",
     ),
 )
+SAME_LINES = 10
+SAME_S = 60.0
+SAME_KEPT = 1000
 _LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
 
 
@@ -211,12 +215,45 @@ def _writes_to_console(handler: logging.Handler) -> bool:
 class LibraryLogs(logging.StreamHandler[Any]):
     """Writes what libraries log through ``logging`` the way our own lines are written: same format, redacted.
 
-    A ``StreamHandler`` because the agent SDK, imported later, adds its own handler unless it finds one of these."""
+    A ``StreamHandler`` because the agent SDK, imported later, adds its own handler unless it finds one of these.
+
+    The same line is written ``SAME_LINES`` times in ``SAME_S`` and then counted: uvicorn has one for every request it
+    cannot read, and anyone can send a thousand a second."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._seen: dict[tuple[object, ...], tuple[float, int]] = {}  # line -> when it was first written, how often
+
+    def _repeated(self, record: logging.LogRecord) -> int | None:
+        """How often this line was left out since it was last written; None when it is left out now."""
+        error, trace = (record.exc_info[0], record.exc_info[2]) if record.exc_info else (None, None)
+        while trace is not None and trace.tb_next is not None:
+            trace = trace.tb_next
+        line = (record.name, record.levelno, str(record.msg)[:500], error, trace and trace.tb_lineno)
+        now = time.monotonic()
+        since, times = self._seen.get(line, (now, 0))
+        if now - since < SAME_S and times >= SAME_LINES:
+            self._seen[line] = (since, times + 1)
+            return None
+        if now - since >= SAME_S:
+            left_out, since, times = max(times - SAME_LINES, 0), now, 0
+        else:
+            left_out = 0
+        if line not in self._seen and len(self._seen) >= SAME_KEPT:
+            self._seen.clear()  # a library that writes changing text into the line itself
+        self._seen[line] = (since, times + 1)
+        return left_out
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
+            left_out = self._repeated(record)
+            if left_out is None:
+                return
+            more = {"left_out": left_out} if left_out else {}
             log = structlog.get_logger().bind(logger=record.name)
-            log.log(_level(record.levelno), "library_log", message=record.getMessage(), exc_info=record.exc_info)
+            log.log(
+                _level(record.levelno), "library_log", message=record.getMessage(), exc_info=record.exc_info, **more
+            )
         except Exception as error:
             # logging's own way would print the message and its values as they are.
             sys.stderr.write(f"a log line of {record.name} could not be written: {type(error).__name__}\n")

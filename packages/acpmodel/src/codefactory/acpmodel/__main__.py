@@ -23,6 +23,7 @@ import uvicorn
 from codefactory.acpmodel.app import create_app
 from codefactory.acpmodel.bridge import COMPACT_AT_TOKENS, Bridge
 from codefactory.acpmodel.client import AcpClient
+from codefactory.core.servers import limited_http
 
 DEFAULT_AGENT = "npx -y @agentclientprotocol/claude-agent-acp@0.119.0"
 
@@ -60,7 +61,9 @@ def main(argv: list[str] | None = None) -> int:
 
     async def serve() -> None:
         await client.start()
-        server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning"))
+        server = uvicorn.Server(
+            uvicorn.Config(app, host=args.host, port=args.port, http=limited_http(), log_level="warning")
+        )
         try:
             await server.serve()
         finally:

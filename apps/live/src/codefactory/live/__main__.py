@@ -17,6 +17,7 @@ import sys
 import uvicorn
 
 from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_logging, get_logger
+from codefactory.core.servers import limited_http
 from codefactory.live.app import WS_MESSAGE_MAX, VisitorWebSocket, create_app, live_domain
 from codefactory.store import MemoryTaskStore, PostgresTaskStore, TaskStore
 
@@ -50,6 +51,8 @@ async def serve(settings: Settings, *, host: str, port: int, memory: bool) -> No
             app,
             host=host,
             port=port,
+            # An app's answer that breaks off must break off for the visitor too: the gateway returns without ending it.
+            http=limited_http(expected=["ASGI callable returned without completing response."]),
             log_config=None,
             access_log=False,
             proxy_headers=False,

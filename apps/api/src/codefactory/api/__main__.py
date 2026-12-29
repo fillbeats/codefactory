@@ -16,6 +16,7 @@ import uvicorn
 
 from codefactory.api.app import create_app
 from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_logging, get_logger
+from codefactory.core.servers import limited_http
 from codefactory.store import MemoryTaskStore, PostgresTaskStore, TaskStore
 
 _log = get_logger("codefactory.api.main")
@@ -42,7 +43,15 @@ async def serve(settings: Settings, *, host: str, port: int, memory: bool) -> No
     store = _store(settings, memory=memory)
     try:
         app = create_app(settings, store)
-        config = uvicorn.Config(app, host=host, port=port, log_config=None, access_log=False, proxy_headers=False)
+        config = uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            http=limited_http(),
+            log_config=None,
+            access_log=False,
+            proxy_headers=False,
+        )
         _log.info("api.listening", host=host, port=port)
         await uvicorn.Server(config).serve()
     finally:

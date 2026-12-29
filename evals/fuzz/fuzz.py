@@ -33,6 +33,7 @@ import re
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -69,6 +70,7 @@ from codefactory.contracts import (
 from codefactory.contracts.machines import MAX_MESSAGE_BYTES, Auth, Machine, auth_message, fingerprint
 from codefactory.core import new_id
 from codefactory.core.machine_keys import MachineKey
+from codefactory.core.servers import open_files
 from codefactory.store import PostgresTaskStore
 from codefactory.store.migrate import upgrade
 
@@ -82,6 +84,7 @@ SECRETS = {
 }
 BLOCKED_S = 2.0
 GROWTH_MB = 400
+FILES_MAX = 2048
 TERMINAL = {s for s in TaskStatus if s.is_terminal} | {TaskStatus.awaiting_approval}
 
 
@@ -115,8 +118,10 @@ class Service:
     first_mb: float = 0.0
 
     def start(self, cwd: Path) -> None:
+        # As a Linux service starts: 1,024 open files, and few more to be had.
+        limited = ["sh", "-c", f'ulimit -Sn 1024; ulimit -Hn {FILES_MAX}; exec "$@"', "sh", *self.command]
         with self.log.open("wb") as out:
-            self.process = subprocess.Popen(self.command, cwd=cwd, env=self.env, stdout=out, stderr=out)
+            self.process = subprocess.Popen(limited, cwd=cwd, env=self.env, stdout=out, stderr=out)
 
     def healthy(self, within: float = 10.0) -> bool:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=within)
@@ -175,6 +180,8 @@ class Watch(threading.Thread):
             if not up and self.service.process is not None and self.service.process.poll() is not None:
                 self.findings.add(f"{self.service.name} ended with exit code {self.service.process.returncode}", doing)
                 return
+            if not up and took < 60:
+                self.findings.add(f"{self.service.name} turned a question away", doing)
             if took > self.service.slowest:
                 self.service.slowest, self.service.slow_after = took, doing
             self.service.grown_mb = max(self.service.grown_mb, self.service.memory_mb() - self.service.first_mb)
@@ -659,6 +666,47 @@ async def gateway_floods(world: World) -> None:
         world.findings.done[name] += 1
 
 
+def hold(held: list[socket.socket], port: int, piece: bytes) -> None:
+    for _ in range(FILES_MAX):
+        held.append(socket.create_connection(("127.0.0.1", port), 10))
+        # Closed without the usual wait afterwards: this computer has 16,000 ports for connections, macOS at least.
+        held[-1].setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        with contextlib.suppress(OSError):  # turned away at once: that is an answer
+            held[-1].sendall(piece)
+
+
+async def idle_connections(world: World) -> None:
+    """More connections than a server may have open, none of which asks for anything it could answer and be rid of."""
+    name = "idle-connections"
+    odd = world.odd(name)
+    post = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n"
+    upgrade = b"GET /v1/machines/connect HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    kinds = {
+        "nothing": b"", "one letter": b"G", "half the headers": b"GET / HTTP/1.1\r\nHost: x\r\nX-Half: " + b"a" * 2000,
+        "half a body": post + b"{", "an answer and a half": b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\nGET /he",
+        "half a WebSocket": upgrade,
+    }  # fmt: skip
+    ports = {"api": world.api, "gateway": world.gateway, "live": world.live}
+    while world.on():
+        service, kind = odd.rnd.choice(list(ports)), odd.rnd.choice(list(kinds))
+        world.findings.last[name] = f"{kind}, {FILES_MAX} times, to {service}"
+        held: list[socket.socket] = []
+        try:
+            await asyncio.to_thread(hold, held, ports[service], kinds[kind])
+            began = time.monotonic()
+            if not await asyncio.to_thread(Service(service, ports[service], [], {}, world.folder).healthy, 5):
+                world.findings.add(f"{service} answers nobody while others hold connections", world.findings.last[name])
+            world.findings.answers[f"{name}: answered in ms"] += round((time.monotonic() - began) * 1000)
+            await asyncio.sleep(1)
+        except OSError as error:
+            world.findings.add(f"{service} took no more connections: {error}", world.findings.last[name])
+        finally:
+            for sock in held:
+                sock.close()
+        world.findings.done[name] += 1
+        await asyncio.sleep(3)
+
+
 TOOLS: dict[str, dict[str, Any]] = {
     "create_task": {
         "repository": "attacker/web", "task": "Add dark mode", "base_branch": "main", "deliver": "pull_request",
@@ -937,6 +985,7 @@ TARGETS: dict[str, tuple[Callable[[World], Awaitable[None]], int]] = {
     "gateway-runs": (gateway_runs, 2),
     "gateway-strangers": (gateway_strangers, 1),
     "gateway-floods": (gateway_floods, 1),
+    "idle-connections": (idle_connections, 1),
     "api-tools": (api_tools, 2),
     "api-reads": (api_reads, 1),
     "live-links": (live_links, 6),
@@ -987,14 +1036,8 @@ BAD_LINE = re.compile(
 )
 
 
-KNOWN = [
-    # uvicorn logs the exception, and ends the connection as it should (1007).
-    r"Invalid UTF-8 sequence received from client\.\nTraceback.*?\nUnicodeDecodeError: [^\n]*",
-]
-
-
 def read_log(service: Service, findings: Findings) -> None:
-    lines = re.sub("|".join(KNOWN), "", service.log.read_text(errors="replace"), flags=re.DOTALL).splitlines()
+    lines = service.log.read_text(errors="replace").splitlines()
     kinds: Counter[str] = Counter()
     for i, line in enumerate(lines):
         for name, value in SECRETS.items():
@@ -1005,7 +1048,7 @@ def read_log(service: Service, findings: Findings) -> None:
             with contextlib.suppress(ValueError):
                 entry = json.loads(line)
                 trace = str(entry.get("exception") or "").strip().splitlines()
-                what = f"{entry.get('event')}: {trace[-1] if trace else ''} {[t.strip() for t in trace if 'codefactory' in t][-1:]}"
+                what = f"{entry.get('event')} {entry.get('message', '')}: {trace[-1] if trace else ''} {[t.strip() for t in trace if 'codefactory' in t][-1:]}"
             if what.startswith("Traceback"):
                 what = next((x for x in lines[i + 1 :] if x and not x.startswith((" ", "\t"))), what)
             what = re.sub(r"0x[0-9a-f]+|[0-9a-f]{8}-[0-9a-f-]{27}|\d{3,}", "…", what)[:400]
@@ -1072,6 +1115,7 @@ async def main() -> int:
     args = parser.parse_args()
     wanted = [t for t in args.only.split(",") if t] or list(TARGETS)
     print(f"seed {args.seed}, {args.seconds:.0f} s, {', '.join(wanted)}", flush=True)
+    open_files()  # for the connections it holds itself
 
     folder = Path(tempfile.mkdtemp(prefix="cf-fuzz-"))
     name = f"cf-fuzz-pg-{secrets.token_hex(4)}"
