@@ -11,11 +11,13 @@ import asyncio
 import contextlib
 import json
 import os
+import select
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from dataclasses import dataclass, field
@@ -69,6 +71,7 @@ class Command:
     gateway: str
     log: Path = field(init=False)
     process: subprocess.Popen[bytes] | None = None
+    terminal: int | None = None  # our end of its terminal, when it has one
 
     def __post_init__(self) -> None:
         self.log = self.home / "up.log"
@@ -81,6 +84,33 @@ class Command:
                  "--gateway", self.gateway],
                 cwd=self.home, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
             )  # fmt: skip
+
+    def start_in_a_terminal(self) -> None:
+        """The same, in a terminal window of its own, which can be closed."""
+        self.terminal, theirs = os.openpty()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CF_")} | {"CODEFACTORY_HOME": str(self.home)}
+        code = f"import os; os.login_tty({theirs}); from codefactory.machine.cli import main; main()"
+        self.process = subprocess.Popen(  # noqa: S603
+            [sys.executable, "-c", code, "up", "--mode", "docker", "--gateway", self.gateway],
+            cwd=self.home, env=env, pass_fds=(theirs,),
+        )  # fmt: skip
+        os.close(theirs)
+        threading.Thread(target=self._shown, args=(self.terminal,), daemon=True).start()
+
+    def _shown(self, terminal: int) -> None:
+        with contextlib.suppress(OSError), self.log.open("ab", buffering=0) as out:
+            while self.terminal == terminal:
+                if select.select([terminal], [], [], 0.2)[0]:
+                    out.write(os.read(terminal, 65536))
+        os.close(terminal)  # the system hangs up on whoever still runs in it
+
+    async def close_the_terminal(self) -> None:
+        """What closing its window does: a hang-up, and nowhere left to write to."""
+        check(self.terminal is not None, "it has no terminal")
+        self.terminal = None
+        if self.process is not None:
+            await asyncio.to_thread(self.process.wait, 60)
+        self.process = None
 
     def said(self) -> str:
         return self.log.read_text(errors="replace") if self.log.exists() else ""
@@ -213,7 +243,13 @@ async def an_app_opens_on_this_computer_only(
         await up.says("Removed what an earlier run left behind")
         check(not sandboxes(config.machine_id), "the next start left the old sandbox")
         await up.end(signal.SIGTERM)
+
+        # Its window closed, it has nowhere to write to and must clean up all the same.
+        up.start_in_a_terminal()
+        await up.says("Connected to Code Factory", times=5)
+        await shared(up, 3)
+        await up.close_the_terminal()
+        check(not sandboxes(config.machine_id), "a sandbox outlived the closed terminal")
     seen = ", not on its network address" if lan else ""
-    return (
-        f"open {took:.0f} s after the task was asked for, on 127.0.0.1 only{seen}; gone with Ctrl-C and after kill -9"
-    )
+    how = f"open {took:.0f} s after the task was asked for, on 127.0.0.1 only{seen}"
+    return f"{how}; gone with Ctrl-C, with its window and after kill -9"
