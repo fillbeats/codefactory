@@ -119,6 +119,8 @@ KEY_HOLES = {
     "an order by its id for anyone": ("LOOK AT  These also work with the key of --other-header", "GET /orders/$ID"),
     "below zero": ("LOOK AT  A number below zero", "POST /orders with amount = -1"),
     "true is one": ("LOOK AT  A number below zero", "POST /orders with amount = true"),
+    "no amount is all of it": ("LOOK AT  A number or an address that is left out", "POST /orders without amount"),
+    "no address is none any more": ("LOOK AT  A number or an address that is left out", "PUT /told without url"),
     "calls any address": (
         "PROBLEM  The app calls addresses that only it can reach",
         "PUT /told with url = http://127.0.0.1:",

@@ -1075,8 +1075,12 @@ with an old key stops a whole shop. The tool could not have told it: it knew onl
 project's 34 holes. Now `--header 'Authorization: Bearer …'` is who asks and `--other-header` a second customer's key,
 and it also tries: the right key after fifty wrong ones; everything without a key and with the other's; a number below
 zero, a part of one, or `true` where a whole number was given (LOOK AT); an address the app is told to call, in ten
-spellings of "this computer" (PROBLEM when it calls, SSRF); keys kept as they are, or written to the log. It finds 14 of
-the 34, without a false alarm on the safe version. The other 20 are about money, signatures and callbacks: its own tests.
+spellings of "this computer" (PROBLEM when it calls, SSRF); keys kept as they are, or written to the log.
+The second attempt had neither flaw, and two others: a refund without an amount gave everything back, and a misspelt
+address turned the callbacks off, both invented by the agent. So the tool also names a number or an address that may be
+left out (LOOK AT), and the prompt says to refuse what is missing instead of guessing. The third attempt passes every
+hidden test. It finds 15 of the 35 holes of that project, without a false alarm on the safe version. The other 20 are
+about money, signatures and callbacks: that is what the project's own tests are for.
 
 ## D-49. The Kubernetes manifests are proven on a cluster, and a task says what ended its sandbox (2026-12-29)
 

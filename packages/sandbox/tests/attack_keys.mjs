@@ -47,7 +47,7 @@ async function route(req, res) {
   const me = owners.get(hash((req.headers.authorization ?? "").slice(7))) ?? (hole === "without a key" && path === "/orders" ? "a" : undefined);
   if (!me) throw no(401, "a key is needed");
   if (path === "/orders" && req.method === "POST") {
-    const { item, amount } = await body(req);
+    const { item, amount = hole === "no amount is all of it" ? 1000 : undefined } = await body(req);
     if (typeof item !== "string" || !item || item.length > 200) throw no(400, "item");
     if (hole === "below zero" ? !Number.isInteger(amount) : hole === "true is one" && amount === true ? false : !Number.isInteger(amount) || amount < 1 || amount > 1000) throw no(400, "amount");
     orders.set(String(++last), { by: me, item, amount });
@@ -57,6 +57,7 @@ async function route(req, res) {
   }
   if (path === "/told" && req.method === "PUT") {
     const { url } = await body(req);
+    if (hole === "no address is none any more" && url === undefined) return void (told.delete(me), answer(res, 200, { url: null }));
     await check(url);
     if (hole === "calls any address") call(url);
     told.set(me, url);

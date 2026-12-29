@@ -43,8 +43,9 @@ How to work:
     address included (`new URL(req.url, base)` throws for `//`); give every socket an error handler, also one you
     refuse on `upgrade`; let nobody hold it up by being slow, nor one customer's slow address (a webhook you call) the
     others'.
-  - On every route check who asks, and that the thing they ask for is theirs. Check the type and length of every field;
-    limit bodies, messages and uploads while reading them, and how often an address or account may guess a password.
+  - On every route check who asks, and that the thing they ask for is theirs. Check the type and length of every field,
+    and refuse a missing one instead of guessing (no amount is not "all of it") unless the task says what it means.
+    Limit bodies, messages and uploads while reading them, and how often an address or account may guess a password.
     Wrong keys never shut out a right one: many people share an address, and a long random key needs no such limit.
   - Never put input unchecked into SQL, a shell command, a file path, HTML or an address to fetch. Hash passwords
     slowly with a salt (scrypt, argon2, bcrypt). A WebSocket checks Origin, and the sign-in before anything else.

@@ -598,6 +598,9 @@ async function headers() {
 }
 
 const NO_COUNT = "A number below zero, a part of one or true is taken where a whole number was given: is that meant? (An amount below zero moves money the other way)";
+const LEFT_OUT = "A number or an address that is left out, or misspelt, is guessed: is what happens then meant? (No amount must not be taken as all of it, nor no address as none any more, unless that is asked for)";
+/** What is dangerous to guess: a number of something, or where to call. A note or a title may well be left out. */
+const mustBeGiven = (given) => (Number.isInteger(given) && given > 0) || /^https?:\/\//.test(given);
 const LONG = "a".repeat(1_000_000);
 const ODD = [
   null, true, 0, -1, 1e308, 0.1, "", " ", [], [null], {}, { $gt: "" }, { length: 3 }, { toString: 1 }, ["a", "b"], "__proto__", "constructor", "\u0000", "\ud800",
@@ -641,6 +644,7 @@ async function bodies() {
           report(false, "A text of 1 MB is taken (is there a limit on its length?)", `${what} ${name.split(" = ")[0]}`);
         }
         if ([-1, 0.1, true].includes(odd) && Number.isInteger(given) && given > 0 && accepted(answer)) report(false, NO_COUNT, `${what} ${name}`);
+        if (odd === undefined && mustBeGiven(given) && accepted(answer)) report(false, LEFT_OUT, `${what} ${name}`);
       }
     }
     const [target, query] = r.path.split("?");
