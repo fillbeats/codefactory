@@ -13,12 +13,16 @@
 //                                     are taken from the page the form is on: give that page as a GET --request.
 //   --login 'METHOD /path BODY'       A sign-in that works. Its token or cookie goes with the other requests.
 //   --other 'METHOD /path BODY'       A second account's sign-in or sign-up: is it refused what belongs to the first?
+//                                     A sign-up with $RANDOM in the name is also tried with role=admin and the like.
 //   --once 'METHOD /path [BODY]'      A request that may work only once (a booking, a voucher, a name): sent twenty
 //                                     times at the same moment (repeatable).
 //   --ws /path                        The app's WebSocket.
 //   --say 'TEXT'                      A message its clients send, in order (repeatable). $TOKEN is the login's token.
 //                                     $RANDOM in a request is another word each time it is sent, $DATE another day
 //                                     (2031-05-17): for what works once per name or day. --once keeps one for its 20.
+//                                     $ID is what the --login account has just made with a POST --request, by the id in
+//                                     its answer or on the pages: --request 'POST /notes {"title": "a"}' --request
+//                                     'DELETE /notes/$ID'. With --other it shows whether ids give away what is not theirs.
 //   --header 'Name: value'            Goes with every request (repeatable).
 //   --cwd DIR    --wait SECONDS       As for cf-live.
 //
@@ -50,6 +54,8 @@ function fail(message) {
 // ------------------------------------------------------------------------------------------------------- arguments
 
 let days = crypto.randomInt(3000);
+let id = "none"; // what $ID stands for now
+const withId = (text) => text.replace(/(?:\$|%24)ID\b/g, encodeURIComponent(id));
 /** The text with each $RANDOM and $DATE in it filled in anew, also where a form has encoded the $. */
 const fresh = (text) => text.replace(/(?:\$|%24)(RANDOM|DATE)\b/g, (_, name) =>
   name === "RANDOM" ? crypto.randomBytes(5).toString("hex") : new Date(Date.UTC(2031, 0, 1 + days++)).toISOString().slice(0, 10));
@@ -86,7 +92,7 @@ function parseArguments(argv) {
     const value = () => (++i < rest.length ? rest[i] : fail(`${name} needs a value`));
     if (name === "--request") options.requests.push(parseRequest(value()));
     else if (name === "--login") options.login = parseRequest(fresh(value()));
-    else if (name === "--other") options.other = parseRequest(fresh(value()));
+    else if (name === "--other") options.other = parseRequest(fresh((options.otherText = value())));
     else if (name === "--once") options.once.push(parseRequest(fresh(value())));
     else if (name === "--ws") options.ws = value();
     else if (name === "--say") options.say.push(value());
@@ -134,6 +140,8 @@ const TRACES = /Traceback \(most recent call last\)|^\s+at .+\(?.*:\d+:\d+\)?$|F
 const TRACE = { test: (text) => TRACES.test(text.replaceAll("\\n", "\n")) };
 
 const OWN = `http://localhost:${options.port}`;
+/** Origins that begin like the app's own, or have its name in them. */
+const LOOKALIKES = [options.port < 6553 ? `${OWN}0` : `${OWN}.attacker.example`, `http://localhost.attacker.example:${options.port}`];
 const MARK = "cf7731";
 /** Text that runs as code where a page takes it as it is. */
 const MARKUP = [`'"><img src=x onerror=${MARK}()>`, `" onfocus=${MARK}() x="`, `' onfocus=${MARK}() x='`, `</title></textarea></script><svg onload=${MARK}()>`];
@@ -192,6 +200,8 @@ const folder = fs.mkdtempSync(path.join(os.tmpdir(), "cf-attack-"));
 const logFile = path.join(folder, "app.log");
 let app = null;
 let signedIn = { token: "", cookies: new Map() }; // cookie name → {value, line}
+let first = signedIn; // the --login account, whoever is sending now
+let proof; // a page only someone who is signed in gets
 
 const logTail = (lines = 12) => {
   try {
@@ -230,14 +240,21 @@ async function startApp() {
   fail(`the app does not answer on port ${options.port}:\n${log}`);
 }
 
+/** The app's processes, on Linux. */
+const appProcesses = () => fs.readdirSync("/proc").filter((name) => {
+  try {
+    return /^\d+$/.test(name) && fs.readFileSync(`/proc/${name}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[2] === String(app.pid);
+  } catch {
+    return false; // ended meanwhile
+  }
+});
+
 /** The memory of the app's processes in MB, or null where it cannot be read. */
 function memory() {
   if (!app || !fs.existsSync("/proc/self/stat")) return null;
   let kb = 0;
-  for (const pid of fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+  for (const pid of appProcesses()) {
     try {
-      const group = fs.readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[2];
-      if (group !== String(app.pid)) continue;
       kb += Number(/VmRSS:\s+(\d+)/.exec(fs.readFileSync(`/proc/${pid}/status`, "utf8"))?.[1] ?? 0);
     } catch {
       /* ended meanwhile */
@@ -295,8 +312,8 @@ function exchange(bytes, { ms = ANSWER_MS, then = "wait", from } = {}) {
   });
 }
 
-function request(method, target, { headers = [], body, signed = true } = {}) {
-  const lines = [`${method} ${fresh(target)} HTTP/1.1`];
+function request(method, target, { headers = [], body, signed = true, own = true } = {}) {
+  const lines = [`${method} ${withId(fresh(target))} HTTP/1.1`];
   const add = (line) => {
     const name = line.split(":")[0].toLowerCase();
     if (!lines.some((l, i) => i > 0 && l.split(":")[0].toLowerCase() === name)) lines.push(line);
@@ -305,11 +322,11 @@ function request(method, target, { headers = [], body, signed = true } = {}) {
   add(`Host: localhost:${options.port}`);
   add("Connection: close");
   options.headers.forEach(add);
-  if (method !== "GET" && method !== "HEAD") ["Sec-Fetch-Site: same-origin", `Origin: ${OWN}`].forEach(add); // as a page of the app itself does
+  if (own && method !== "GET" && method !== "HEAD") ["Sec-Fetch-Site: same-origin", `Origin: ${OWN}`].forEach(add); // as a page of the app itself does
   if (signed && signedIn.token) add(`Authorization: Bearer ${signedIn.token}`);
   if (signed && signedIn.cookies.size) add(cookieLine(signedIn.cookies));
   let payload = body === undefined ? Buffer.alloc(0) : Buffer.isBuffer(body) ? body : Buffer.from(body);
-  if (/(\$|%24)(RANDOM|DATE)/.test(payload.toString("latin1"))) payload = Buffer.from(fresh(payload.toString("latin1")), "latin1");
+  if (/(\$|%24)(RANDOM|DATE|ID)\b/.test(payload.toString("latin1"))) payload = Buffer.from(withId(fresh(payload.toString("latin1"))), "latin1");
   if (body !== undefined && !/^(content-length|transfer-encoding):/im.test(lines.join("\n"))) add(`Content-Length: ${payload.length}`);
   return Buffer.concat([Buffer.from(`${lines.join("\r\n")}\r\n\r\n`, "latin1"), payload]);
 }
@@ -343,7 +360,7 @@ const elsewhere = () => (os.platform() === "linux" ? { from: `127.${100 + crypto
 const pageOf = new Map(); // request → the address of the page with its form
 /** The hidden fields that go with a form (a CSRF token), fresh from the page it is on, and where it is sent. */
 async function formOf(r, { page, cookies = signedIn.cookies } = {}) {
-  const own = r.path.split("?")[0];
+  const own = withId(r.path).split("?")[0];
   const gets = options.requests.filter((o) => o.method === "GET").map((o) => o.path);
   const places = page ? [page] : pageOf.has(r) ? [pageOf.get(r)].filter(Boolean) : [own, own.replace(/\/[^/]*$/, "") || "/", ...gets, "/"];
   let any = [];
@@ -375,6 +392,50 @@ async function filled(r, entries = r.form, { signed = r !== options.login && r !
   const { type, body } = encode(all, form.multipart || undefined);
   return request(r.method, form.target, { headers: [...headers, type, ...(!signed && cookies.size ? [cookieLine(cookies)] : [])], body, signed });
 }
+/** The request just as it was given. */
+const asItIs = async (r) => (r.form ? filled(r) : request(r.method, r.path, { headers: r.body ? [typeOf(r)] : [], body: r.body }));
+
+const usesId = (r) => /\$ID\b/.test(`${r.path} ${r.body ?? ""}`);
+/** Before a request with $ID: the --login account makes something new, and $ID is that from now on. */
+async function made(r) {
+  await stay();
+  if (!usesId(r)) return;
+  const base = r.path.split("/$ID")[0];
+  const makers = options.requests.filter((o) => o.method === "POST" && !usesId(o));
+  const maker = makers.find((o) => o.path.split("?")[0] === base) ?? makers.find((o) => base.startsWith(o.path.split("?")[0])) ?? makers[0];
+  if (!maker) return;
+  const person = signedIn;
+  signedIn = first;
+  const links = async () => {
+    const all = new Set();
+    for (const target of shownPages().filter((page) => !page.includes("$ID"))) {
+      for (const m of (await exchange(request("GET", target))).body.matchAll(/[/"'=]([\w-]{1,64})(?=[/"'?&])/g)) all.add(m[1]);
+    }
+    return all;
+  };
+  const before = maker.form ? await links() : new Set();
+  const answer = await exchange(await asItIs(maker));
+  id = idIn(answer, base) ?? (maker.form ? [...(await links())].filter((word) => !before.has(word) && /\d|-/.test(word))[0] : undefined) ?? id;
+  signedIn = person;
+}
+
+/** The id in the answer to a request that made something. */
+function idIn(answer, base) {
+  const to = leadsTo(answer);
+  const last = to?.pathname.startsWith(`${base}/`) ? to.pathname.slice(base.length + 1).split("/")[0] : "";
+  if (last) return decodeURIComponent(last);
+  let value;
+  try {
+    value = JSON.parse(answer.body);
+  } catch {
+    return undefined;
+  }
+  for (const each of [value, ...Object.values(value ?? {})]) {
+    const own = each && typeof each === "object" ? each.id ?? each._id ?? each.uuid ?? each.key ?? each.slug : undefined;
+    if (typeof own === "string" || typeof own === "number") return String(own);
+  }
+  return undefined;
+}
 const answers = async (ms = ANSWER_MS) => (await exchange(request("GET", "/", { signed: false }), { ms })).status > 0;
 
 /** Sign in with ``login``, from a browser that already has ``cookies``; {token, cookies, answer, fine}. */
@@ -399,12 +460,31 @@ async function enter(login, cookies = new Map()) {
 async function account(option, login) {
   const person = await enter(login);
   if (person.fine) return person;
+  const what = `${option} did not sign in${proof ? " again after these attacks, so the rest was not tried" : ""}: ${login.method} ${login.path} was answered with ${person.answer.status} ${short(person.answer.body, 200)}`;
+  if (proof) return finish(what);
   stopApp();
-  return fail(`${option} did not sign in: ${login.method} ${login.path} was answered with ${person.answer.status} ${short(person.answer.body, 200)}`);
+  return fail(what);
 }
 
 async function signIn() {
-  signedIn = options.login ? await account("--login", options.login) : { token: "", cookies: new Map() };
+  first = signedIn = options.login ? await account("--login", options.login) : { token: "", cookies: new Map() };
+}
+
+/** An attack may have signed us out (the app's own POST /logout, a new password): what follows would then prove nothing. */
+async function stay() {
+  if (!options.login) return;
+  if (!proof) proof = await closedPage();
+  if (!proof) return;
+  const person = signedIn;
+  signedIn = first;
+  const works = (await exchange(request("GET", proof))).status === 200;
+  if (works) return void (signedIn = person);
+  const again = await enter(options.login);
+  if (again.fine) return void (first = signedIn = again);
+  if (!options.command.length) return void (await signIn()); // says why not
+  stopApp(); // too many wrong passwords, by now: a fresh start forgets them
+  await sleep(200);
+  await startApp();
 }
 
 /** After an attack: does the app still answer? When not, that is the finding, and it is started again. */
@@ -534,6 +614,7 @@ async function bodies() {
   for (const r of [options.login, ...options.requests].filter(Boolean)) {
     const what = `${r.method} ${r.path}`;
     const signed = r !== options.login;
+    await made(r);
     const send = (name, body) => attack(`${what} ${name}`, request(r.method, r.path, { headers: [JSON_TYPE], body, signed }), signed ? {} : elsewhere());
     if (r.form) await fields(r, what);
     if (r.json && typeof r.json === "object" && !Array.isArray(r.json)) {
@@ -605,6 +686,10 @@ async function fields(r, what) {
 /** Pages the app shows, for what an earlier attack left in them. */
 const shownPages = () => [...new Set(["/", ...options.requests.filter((r) => r.method === "GET").map((r) => r.path), ...[...pageOf.values()].filter(Boolean)])];
 
+async function afterwards() {
+  for (const target of shownPages()) await attack(`GET ${target}, after all that was written`, request("GET", target));
+}
+
 /** Files that are no picture, or say they are something else: what the app then serves must never be a page of its own. */
 async function uploads() {
   const page = `<!doctype html><script>${MARK}()</script>`;
@@ -639,31 +724,76 @@ async function uploads() {
         const kept = /^content-disposition:\s*attachment/im.test(served.head) || /^content-security-policy:.*\bsandbox\b(?!.*allow-scripts)/im.test(served.head);
         if (served.status !== 200 || kept || !(served.body.startsWith(page) || served.body.startsWith(svg) || served.body.endsWith(page))) continue;
         if (/html|svg|xml/.test(type) || type === "") report(true, "An uploaded file is served as a page of the site, and its script runs as the visitor: decide by the first bytes what it is, serve only that type with X-Content-Type-Options: nosniff, all else as a download", `${what} ${name}: GET ${short(link.pathname, 60)} is ${type || "without a type"}`);
+        else if (!/^x-content-type-options:\s*nosniff/im.test(served.head)) report(false, "Uploaded files are served without X-Content-Type-Options: nosniff, so a browser may decide for itself that one is a web page", `${what} ${name}: GET ${short(link.pathname, 60)}`);
       }
     }
   }
 }
 
-/** Requests as someone else sends them: nobody, and another account. Only the author knows which of them that is right for. */
+let second = null; // the --other account, signed in (a sign-up works only once)
+const isSignUp = (address) => /sign[-_]?up|regist|join/i.test(address);
+const isWayOut = (address) => /(log|sign)[-_]?(out|off)\b/i.test(address);
+const doneByOthers = new Set(); // requests; what works once is then used up
+
+/** Requests as someone else sends them: nobody, and another account. Only the author knows which of them that is right for.
+ *  Before the owner sends them: a booking that is cancelled already nobody can cancel. */
 async function someoneElse() {
   if (!options.login) return;
-  const owner = signedIn;
   const people = [["without signing in", { token: "", cookies: new Map() }]];
-  if (options.other) people.push(["with the --other account", await account("--other", options.other)]);
+  if (options.other) people.push(["with the --other account", (second = await account("--other", options.other))]);
   for (const [who, person] of people) {
     for (const r of options.requests) {
       const what = `${r.method} ${r.path}`;
-      signedIn = owner;
+      if (isWayOut(r.path)) continue; // everyone's own
+      await made(r);
+      signedIn = first;
       const mine = r.method === "GET" ? await exchange(request(r.method, r.path)) : null;
       signedIn = person;
-      const answer = await attack(`${what} ${who}`, r.form ? await filled(r) : request(r.method, r.path, { headers: r.body ? [typeOf(r)] : [], body: r.body }));
+      const answer = await attack(`${what} ${who}`, await asItIs(r));
       // A page counts when it is not just the sign-in page, and not the other person's own version of it.
-      if (r.method === "GET" ? answer.status === 200 && answer.body === mine.body && r.path !== "/" : accepted(answer)) {
+      if (r.method === "GET" ? answer.status === 200 && answer.body === mine.body && r.path !== "/" : accepted(answer) && !isSignUp(r.path)) {
         report(false, `These also work ${who}: is each of them meant for that?`, what);
+        doneByOthers.add(r);
       }
     }
   }
-  signedIn = owner;
+  signedIn = first;
+}
+
+/** Fields nobody asked for, in what the second account sends: does one of them make it an administrator? */
+async function promoted() {
+  if (!second) return;
+  const opens = async (person, target) => (signedIn = person, (await exchange(request("GET", target))).status === 200);
+  const closed = [];
+  for (const target of new Set(options.requests.filter((r) => r.method === "GET").map((r) => r.path))) {
+    if ((await opens(first, target)) && !(await opens(second, target))) closed.push(target);
+  }
+  const words = [["role", "admin"], ["roles", "admin"], ["admin", "1"], ["is_admin", "1"], ["isAdmin", "true"], ["user[role]", "admin"]];
+  const more = (r) => (r.form ? { ...r, form: [...r.form, ...words] }
+    : { ...r, body: JSON.stringify({ ...r.json, role: "admin", roles: ["admin"], admin: true, is_admin: true, isAdmin: true }) });
+  const check = async (person, what) => {
+    for (const target of closed) {
+      if (await opens(person, target)) return report(true, "A field nobody asked for makes someone an administrator: take only the fields you expect, one by one", `${what} with role=admin, admin=1, is_admin=1: then GET ${target} opens`);
+    }
+  };
+  if (closed.length) {
+    if (/\$(RANDOM|DATE)/.test(options.otherText)) {
+      attacks++;
+      const person = await enter(more(parseRequest(fresh(options.otherText))));
+      if (person.fine) await check(person, `${options.other.method} ${options.other.path}`);
+    }
+    for (const r of options.requests.filter((o) => /^(POST|PUT|PATCH)$/.test(o.method) && (o.form?.length || (o.json && typeof o.json === "object" && !Array.isArray(o.json))))) {
+      signedIn = second;
+      const what = `${r.method} ${r.path}`;
+      const changed = more(r);
+      await made(r);
+      signedIn = second;
+      if (pageOf.has(r)) pageOf.set(changed, pageOf.get(r));
+      await attack(`${what} with role=admin`, r.form ? await filled(changed) : request(r.method, r.path, { headers: [JSON_TYPE], body: changed.body }));
+      await check(second, what);
+    }
+  }
+  signedIn = first;
 }
 
 /** A page only someone who is signed in gets, to tell whether a session works. */
@@ -692,7 +822,6 @@ async function sessions() {
       }
     }
   }
-  const isWayOut = (address) => /(log|sign)[-_]?(out|off)\b/i.test(address);
   let out = options.requests.find((r) => isWayOut(r.path));
   for (const target of out ? [] : shownPages()) {
     const page = await exchange(request("GET", target));
@@ -720,9 +849,11 @@ async function sessions() {
 /** Each request just as it was given. One that does not work says nothing about the app, so neither do its attacks. */
 async function asGiven() {
   for (const r of options.requests) {
-    const answer = await attack(`${r.method} ${r.path} as given`, r.form ? await filled(r) : request(r.method, r.path, { headers: r.body ? [typeOf(r)] : [], body: r.body }));
-    if (answer.status >= 200 && answer.status < 400 && (!options.login || leadsTo(answer)?.pathname !== loginPath())) continue;
-    report(false, "These requests do not work as they were given, so the attacks made from them prove little: correct them and run cf-attack again", `${r.method} ${r.path} was answered with ${answer.status}`);
+    await made(r);
+    const answer = await attack(`${r.method} ${r.path} as given`, await asItIs(r));
+    if (doneByOthers.has(r) || (answer.status >= 200 && answer.status < 400 && (!options.login || leadsTo(answer)?.pathname !== loginPath()))) continue;
+    const unknown = usesId(r) && id === "none" ? " ($ID is not known: no POST --request was answered with an id)" : "";
+    report(false, "These requests do not work as they were given, so the attacks made from them prove little: correct them and run cf-attack again", `${r.method} ${r.path} was answered with ${answer.status}${unknown}`);
   }
 }
 
@@ -730,7 +861,8 @@ async function asGiven() {
 async function atOnce() {
   for (const r of options.once) {
     const what = `${r.method} ${r.path}`;
-    const all = await Promise.all(Array.from({ length: 20 }, () => (r.form ? filled(r) : request(r.method, r.path, { headers: r.body ? [typeOf(r)] : [], body: r.body }))));
+    await made(r);
+    const all = await Promise.all(Array.from({ length: 20 }, () => asItIs(r)));
     const answers = await Promise.all(all.map((bytes) => exchange(bytes, { ms: 15_000 })));
     answers.forEach((answer) => judge(`${what}, 20 at the same moment`, answer));
     const taken = answers.filter(accepted).length;
@@ -753,13 +885,15 @@ async function otherSites() {
   // What the attacker's page can send: a form without the hidden fields, or any text; never application/json.
   const forge = (r, origin, site, cookies) => {
     const { type, body } = r.form ? encode(r.form) : { type: "Content-Type: text/plain", body: r.body };
-    return request(r.method, r.path, { headers: [`Origin: ${origin}`, `Sec-Fetch-Site: ${site}`, type, ...(cookies.size ? [cookieLine(cookies)] : [])], body, signed: false });
+    // Browsers before 2023 do not say cross-site.
+    return request(r.method, r.path, { headers: [`Origin: ${origin}`, ...(site ? [`Sec-Fetch-Site: ${site}`] : []), type, ...(cookies.size ? [cookieLine(cookies)] : [])], body, signed: false, own: false });
   };
   for (const r of options.requests.filter((o) => o.method === "POST")) {
     const what = `${r.method} ${r.path} from a page on`;
     let across = false;
-    for (const origin of goAlong.size ? [FOREIGN, "null", `${OWN}.attacker.example`] : []) {
-      if (!accepted(await attack(`${what} ${origin}`, forge(r, origin, "cross-site", goAlong)))) continue;
+    await made(r);
+    for (const origin of goAlong.size ? [FOREIGN, "null", ...LOOKALIKES] : []) {
+      if (!accepted(await attack(`${what} ${origin}`, forge(r, origin, origin === FOREIGN ? "cross-site" : "", goAlong)))) continue;
       across = true;
       report(true, "Any website can act for its visitors who are signed in here (CSRF): refuse a POST whose Origin is not the own one, and set the cookie with SameSite=Lax", `${what} ${origin}`);
     }
@@ -842,7 +976,7 @@ async function hugeBody() {
     });
     const name = `${r.method} ${r.path} with a body of 300 MB${chunked ? " in chunks of unknown number" : ""}`;
     if (before !== null && most > TOO_MUCH_MB) report(true, "The server keeps whatever it is sent in memory (a few such requests stop it): limit the body while reading it", `${name}: ${Math.round(most)} MB more memory`);
-    else if (status >= 200 && status < 300) report(false, "A body of 300 MB is taken (is there a limit?)", name);
+    else if (status >= 200 && status < 300 && r.body) report(false, "A body of 300 MB is taken (is there a limit?)", name);
     await stillThere(name);
   }
 }
@@ -897,6 +1031,97 @@ async function whoExists() {
   const fastest = (kind) => Math.min(...kinds[kind].map((a) => a.ms));
   if (kinds.known[0].look !== kinds.unknown[0].look) report(false, "The sign-in tells which accounts exist: answer a wrong password and an unknown name with the same status and words", what);
   else if (fastest("known") > 15 && fastest("known") > 3 * fastest("unknown")) report(false, "The sign-in tells which accounts exist by the time it takes: check a password also when the name is unknown", `${what}: ${Math.round(fastest("known"))} ms for a known name, ${Math.round(fastest("unknown"))} ms for another`);
+}
+
+const began = Date.now();
+/** What a person writes, not the app: a demo password in a test is no finding. */
+const SOURCE = /\.([cm]?[jt]sx?|py|go|rb|php|java|kt|rs|cs|sh|md|html?|css|ya?ml|toml|ini|conf)$|\/\.env[^/]*$/i;
+/** The files the app wrote to: those it has open, and those that changed in its folder and in the folders its environment names. */
+function dataFiles() {
+  const files = new Set();
+  const look = (place, depth) => {
+    let stat;
+    try {
+      stat = fs.statSync(place);
+      if (stat.isDirectory() && depth > 0) for (const name of fs.readdirSync(place)) if (!/^(node_modules|\.git|\.venv|__pycache__)$/.test(name)) look(path.join(place, name), depth - 1);
+    } catch {
+      return; // gone, or not ours to read
+    }
+    if (stat.isFile() && stat.mtimeMs >= began - 1000 && stat.size < 100e6 && files.size < 2000 && !SOURCE.test(place) && !place.startsWith(folder)) files.add(fs.realpathSync(place));
+  };
+  look(options.cwd, 6);
+  for (const [name, value] of Object.entries(process.env)) if (/DATA|DB|STORAGE|STATE|UPLOAD/i.test(name) && value.startsWith("/")) look(value, 4);
+  if (app && fs.existsSync("/proc/self/fd")) {
+    for (const pid of appProcesses()) {
+      try {
+        for (const fd of fs.readdirSync(`/proc/${pid}/fd`)) look(fs.readlinkSync(`/proc/${pid}/fd/${fd}`), 0);
+      } catch {
+        /* ended meanwhile */
+      }
+    }
+  }
+  return [...files];
+}
+
+/** Passwords as the app keeps them: whoever gets hold of a copy of its data must not get those too. */
+function storedPasswords() {
+  const words = new Set();
+  for (const r of [options.login, options.other]) {
+    const values = r?.form ?? (r?.json && typeof r.json === "object" ? Object.entries(r.json) : []);
+    for (const [key, value] of values) if (/pass|secret|pin/i.test(key) && typeof value === "string" && value.length >= 8) words.add(value);
+  }
+  if (!words.size) return;
+  attacks++;
+  const log = fs.existsSync(logFile) ? fs.readFileSync(logFile) : Buffer.alloc(0);
+  for (const word of words) if (log.includes(word)) report(true, "Passwords are written to the log", "the password of --login or --other");
+  const home = `${fs.realpathSync(options.cwd)}/`;
+  for (const file of dataFiles()) {
+    const content = fs.readFileSync(file);
+    const name = file.startsWith(home) ? file.slice(home.length) : file;
+    for (const word of words) {
+      if (content.includes(word)) report(true, "Passwords are kept as they were typed: keep only a slow hash of each with its own salt (scrypt, argon2, bcrypt)", name);
+      for (const kind of ["md5", "sha1", "sha256", "sha512"]) {
+        const hash = crypto.createHash(kind).update(word).digest();
+        if ([hash, hash.toString("hex"), hash.toString("base64"), hash.toString("base64url")].some((form) => content.includes(form))) {
+          report(true, "Passwords are kept as a fast hash without a salt, which gives most of them away within hours: use a slow one with a salt (scrypt, argon2, bcrypt)", `${name}: ${kind}`);
+        }
+      }
+    }
+  }
+}
+
+/** What was saved with success is still there when the app is killed the moment after. */
+async function crash() {
+  const shown = options.requests.find((r) => r.method === "GET" && usesId(r));
+  if (!shown || !options.command.length) return;
+  attacks++;
+  await made(shown);
+  const there = async () => (await exchange(request("GET", shown.path))).status === 200;
+  if (!(await there())) return;
+  stopApp();
+  await sleep(200);
+  await startApp();
+  if (!(await there())) report(false, "What was saved a moment before the app is killed is lost, though it had said yes (write it to disk before the answer)", `GET ${shown.path}`);
+}
+
+/** A sign-up with the name of someone who has an account already: it must not become the newcomer's. */
+async function takenOver() {
+  const values = (r) => r?.form ?? (r?.json && typeof r.json === "object" ? Object.entries(r.json) : []);
+  const isSecret = (key) => /pass|pin|secret/i.test(key);
+  const given = new Map(values(options.login));
+  const word = "another password 7731";
+  for (const r of [options.other, ...options.requests].filter((o) => o && (isSignUp(o.path) || /account|user/i.test(o.path)) && o.method === "POST")) {
+    const names = values(r).map(([key]) => key);
+    if (!names.some(isSecret) || !names.some((key) => !isSecret(key) && given.has(key))) continue;
+    const changed = values(r).map(([key, value]) => [key, isSecret(key) ? word : given.get(key) ?? value]);
+    await attack(`${r.method} ${r.path} with the name of --login`, r.form ? await filled(r, changed, { signed: false }) : request(r.method, r.path, { headers: [JSON_TYPE], body: JSON.stringify(Object.fromEntries(changed)), signed: false }), elsewhere());
+    const wanted = values(options.login).map(([key, value]) => [key, isSecret(key) ? word : value]);
+    const login = options.login.form ? { ...options.login, form: wanted } : { ...options.login, body: JSON.stringify(Object.fromEntries(wanted)) };
+    if ((await enter(login)).fine) {
+      report(true, "Signing up with the name of someone who has an account gives it to the newcomer: refuse a name that is taken", `${r.method} ${r.path}`);
+      return;
+    }
+  }
 }
 
 /** Wrong passwords, all from one address of their own (127.77.x.y), so a limit does not meet the other attacks. */
@@ -1137,21 +1362,16 @@ if (options.command.length) {
 }
 // On a site with cookies a POST without a body is a form that is only a button.
 if (signedIn.cookies.size && !signedIn.token) for (const r of [...options.requests, ...options.once]) if (r.method === "POST" && r.body === undefined) r.form = [];
-await atOnce();
-await otherSites(); // before the app's own requests were sent once: a second one may be refused for that alone
-await asGiven();
-await someoneElse();
-await whoExists();
-await sessions(); // before many wrong passwords close the account
-await wayBack();
-await addresses();
-await headers();
-await bodies();
-await uploads();
-await sessions();
-for (const target of shownPages()) await attack(`GET ${target}, after all that was written`, request("GET", target));
-await slowClients();
-await hugeBody();
-await websocket();
-await guesses();
+const steps = [
+  atOnce,
+  otherSites, // before the app's own requests were sent once: a second one may be refused for that alone
+  someoneElse, asGiven, promoted, whoExists,
+  sessions, // before many wrong passwords close the account
+  wayBack, addresses, headers, bodies, uploads, sessions, afterwards, slowClients, hugeBody, websocket, storedPasswords, crash, guesses,
+  takenOver, // last: the --login account may be gone after it
+];
+for (const step of steps) {
+  await stay();
+  await step();
+}
 finish();

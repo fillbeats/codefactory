@@ -53,9 +53,11 @@ How to work:
   Then attack it. `cf-attack 3000 --login 'POST /login {"name": "ann", "password": "x"}' --request 'POST /notes
   {"title": "a"}' --request 'GET /notes?q=a' --ws /ws --say '{"type": "auth", "token": "$TOKEN"}' -- npm start` starts
   the app, sends it what an attacker would and lists what breaks. Give it one working example of every request and
-  message. A form is written as `'POST /me name=Ann&picture=@me.png'`, with its page as a GET; `--other 'POST /login …'`
-  is a second account, `--once 'POST /bookings …'` what may work only once. Fix each PROBLEM, judge each LOOK AT, and run
-  it once more. (Not for static pages or a dev server.)
+  message; `'DELETE /notes/$ID'` is for what the POST before it made. A form is written as
+  `'POST /me name=Ann&picture=@me.png'`, with its page as a GET; `--once 'POST /bookings …'` may work only once.
+  `--other 'POST /login …'` is a second account: anyone else's data, or an administrator's pages when you `--login` as
+  one, must be refused to it. Fix each PROBLEM, judge each LOOK AT, and run it once more. (Not for static pages or a
+  dev server.)
 - Some facts only the user has: values that are not in the repository and have no sensible default (brand colours,
   URLs, credentials, names, prices). Never invent them and do not make placeholder or preparatory changes instead.
   Change nothing and call the finish tool with a message that starts with `QUESTION:` followed by exactly what you

@@ -56,7 +56,11 @@ async def attack_server(folder: Path, hole: str) -> tuple[int, str]:
     return await attack(
         str(port),
         *("--login", f"POST /login {LOGIN}"),
+        *("--other", 'POST /login {"name": "bob", "password": "right as well"}'),
+        *("--request", "POST /logout"),  # first: whatever comes after it needs a new sign-in
         *("--request", 'POST /notes {"title": "a"}'),
+        *("--request", "GET /notes/$ID", "--request", "DELETE /notes/$ID"),
+        *("--request", 'POST /signup {"name": "$RANDOM", "password": "right"}'),
         *("--ws", "/ws", "--say", '{"type": "hello"}', "--cwd", str(folder)),
         *("--", f"HOLE='{hole}' node server.mjs"),
         cwd=folder,
@@ -72,6 +76,9 @@ HOLES = {
     "a file by its path": ("PROBLEM  A file outside the app can be read", "GET /files/"),
     "wrong types": ("PROBLEM  Wrong input is answered with 500", "POST /notes with title = null"),
     "a message of any size": ("PROBLEM  The WebSocket takes a message of 200 MB", "/ws"),
+    "a sign-up over an account": ("PROBLEM  Signing up with the name of someone", "POST /signup"),
+    "only in memory": ("LOOK AT  What was saved a moment before", "GET /notes/$ID"),
+    "a note by its id for anyone": ("LOOK AT  These also work with the --other account", "DELETE /notes/$ID"),
     "any website": ("LOOK AT  The WebSocket takes connections from pages of any website", "https://attacker.example"),
 }
 
@@ -83,7 +90,8 @@ async def test_it_finds_each_hole_and_nothing_else(tmp_path: Path) -> None:
         folder.mkdir()
     results = await asyncio.gather(*(attack_server(f, n) for f, n in zip(folders, names, strict=True)))
     code, output = results[0]
-    assert code == 0 and "0 problems\n" in output and "LOOK AT" not in output, output
+    # Writing a note is for every account, which only the author of the server can know.
+    assert code == 0 and "0 problems, 1 to look at" in output and "/notes/$ID" not in output, output
     for hole, (code, output) in zip(names[1:], results[1:], strict=True):
         title, case = HOLES[hole]
         assert title in output and case in output, f"{hole}:\n{output}"
@@ -100,13 +108,17 @@ def site_folder(folder: Path) -> Path:
 
 async def attack_site(folder: Path, hole: str) -> tuple[int, str]:
     folder = site_folder(folder)
+    other = (
+        "login email=bob@example.com" if hole != "a sign-up for administrators" else "signup email=$RANDOM@example.com"
+    )
     return await attack(
         str(free_port()),
-        *("--login", "POST /login email=ann@example.com&password=right"),
-        *("--other", "POST /login email=bob@example.com&password=right too"),
-        *("--once", "POST /names name=$RANDOM"),
+        *("--login", "POST /login email=ann@example.com&password=the right one"),
+        *("--other", f"POST /{other}&password=right as well"),
+        *("--once", "POST /names name=$RANDOM", "--request", "POST /names name=$RANDOM"),
         *("--request", "GET /", "--request", "GET /ann", "--request", "GET /notes.csv"),
         *("--request", "POST /notes title=$RANDOM", "--request", "POST /picture picture=@me.png"),
+        *("--request", "POST /ann/close"),
         *("--", f"HOLE='{hole}' node site.mjs"),
         cwd=folder,
     )
@@ -135,10 +147,20 @@ SITE_HOLES = {
     "tells who exists": ("LOOK AT  The sign-in tells which accounts exist", "POST /login"),
     "a broken form is a failure": (
         "PROBLEM  Wrong input is answered with 500",
-        "POST /notes as a form without a boundary",
+        "POST /names as a form without a boundary",
     ),
     "a page in a frame": ("LOOK AT  Pages can be shown inside another website", "GET /"),
     "everyone may see it": ("LOOK AT  These also work with the --other account", "GET /ann"),
+    "everyone may close it": ("LOOK AT  These also work with the --other account", "POST /ann/close"),
+    "an origin that begins right": (
+        "PROBLEM  Any website can act for its visitors",
+        "POST /notes from a page on http://local",
+    ),
+    "a sign-up for administrators": ("PROBLEM  A field nobody asked for", "POST /signup with role=admin"),
+    "a field for administrators": ("PROBLEM  A field nobody asked for", "POST /names with role=admin"),
+    "a guess at the type": ("LOOK AT  Uploaded files are served without X-Content-Type", "GET /picture"),
+    "a readable password": ("PROBLEM  Passwords are kept as they were typed", "people.json"),
+    "a fast hash": ("PROBLEM  Passwords are kept as a fast hash", "sha256"),
 }
 
 
@@ -153,7 +175,7 @@ async def test_it_finds_each_hole_of_a_website(tmp_path: Path) -> None:
     results = await asyncio.gather(*(one(i, hole) for i, hole in enumerate(names)))
     code, output = results[0]
     # Writing a note is for every account, which only the author of the site can know.
-    assert code == 0 and "0 problems, 1 to look at" in output and "GET /ann" not in output, output
+    assert code == 0 and "0 problems, 1 to look at" in output and "/ann" not in output, output
     for hole, (code, output) in zip(names[1:], results[1:], strict=True):
         title, case = SITE_HOLES[hole]
         found = [part for part in output.split("\n\n") if title in part]
@@ -164,7 +186,7 @@ async def test_it_finds_each_hole_of_a_website(tmp_path: Path) -> None:
 async def test_it_says_when_its_requests_did_not_get_through(tmp_path: Path) -> None:
     shutil.copy(SITE, tmp_path / "site.mjs")
     port = str(free_port())
-    login = ("--login", "POST /login email=ann@example.com&password=right")
+    login = ("--login", "POST /login email=ann@example.com&password=the right one")
     code, output = await attack(port, *login, "--request", "POST /note title=a", "--", "node site.mjs", cwd=tmp_path)
     assert code == 0 and "do not work as they were given" in output and "POST /note was answered with 404" in output
 

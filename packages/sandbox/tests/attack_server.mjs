@@ -3,9 +3,12 @@ import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
 const hole = process.env.HOLE ?? "";
-const tokens = new Set();
+const people = { ann: "right", bob: "right as well" };
+const tokens = new Map(); // token → name
 let wrong = 0;
-const notes = [];
+const saved = () => { try { return JSON.parse(fs.readFileSync("notes.json", "utf8")); } catch { return []; } };
+const notes = new Map(saved()); // id → {by, title}
+const save = () => { if (hole !== "only in memory") fs.writeFileSync("notes.json", JSON.stringify([...notes])); };
 const answer = (res, status, value) => {
   if (res.headersSent) return res.end();
   res.writeHead(status, { "content-type": "application/json" });
@@ -30,20 +33,39 @@ async function route(req, res) {
   if (hole === "a file by its path" && path.startsWith("/files/")) {
     try { return res.end(fs.readFileSync("/usr/lib/" + decodeURIComponent(path.slice(7)))); } catch { return answer(res, 404, {}); }
   }
+  if (path === "/signup" && req.method === "POST") {
+    const { name, password } = await body(req);
+    if (![name, password].every((v) => typeof v === "string" && v && v.length < 100)) return answer(res, 400, { error: "name and password" });
+    if (Object.hasOwn(people, name) && hole !== "a sign-up over an account") return answer(res, 409, { error: "taken" });
+    if (hole !== "a sign-up over an account" || name === "ann") people[name] = password;
+    return answer(res, 201, {});
+  }
   if (path === "/login" && req.method === "POST") {
     if (wrong >= 10 && hole !== "endless guesses") return answer(res, 429, { error: "later" });
     const { name, password } = await body(req);
-    if (name !== "ann" || password !== "right") { if (typeof password === "string" && password.startsWith("guess")) wrong++; return answer(res, 401, { error: "wrong" }); }
+    if (typeof name !== "string" || !Object.hasOwn(people, name) || people[name] !== password) { if (typeof password === "string" && password.startsWith("guess")) wrong++; return answer(res, 401, { error: "wrong" }); }
     const token = crypto.randomBytes(16).toString("hex");
-    tokens.add(token);
+    tokens.set(token, name);
     return answer(res, 200, { token });
   }
-  if (!tokens.has((req.headers.authorization ?? "").slice(7))) return answer(res, 401, { error: "sign in" });
+  const me = tokens.get((req.headers.authorization ?? "").slice(7));
+  if (!me) return answer(res, 401, { error: "sign in" });
+  if (path === "/logout" && req.method === "POST") {
+    tokens.delete((req.headers.authorization ?? "").slice(7));
+    return answer(res, 200, {});
+  }
   if (path === "/notes" && req.method === "POST") {
     const { title } = await body(req);
     if (hole === "wrong types" ? !title.trim() : typeof title !== "string" || title.length > 200) return answer(res, 400, { error: "title" });
-    notes.push(title);
-    return answer(res, 201, {});
+    const id = crypto.randomUUID();
+    notes.set(id, { by: me, title });
+    save();
+    return answer(res, 201, { note: { id } });
+  }
+  const note = path.startsWith("/notes/") ? notes.get(path.slice(7)) : undefined;
+  if (note && (note.by === me || hole === "a note by its id for anyone")) {
+    if (req.method === "DELETE") { notes.delete(path.slice(7)); save(); }
+    return answer(res, 200, { title: note.title });
   }
   answer(res, 404, { error: "not found" });
 }

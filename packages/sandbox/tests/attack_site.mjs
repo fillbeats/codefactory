@@ -1,10 +1,23 @@
 // The website test_attack_tool.py attacks: pages with forms, a cookie to sign in, an upload; one switch (HOLE) per hole.
 import http from "node:http";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 const hole = process.env.HOLE ?? "";
 const own = `http://localhost:${process.env.PORT}`;
-const people = { "ann@example.com": "right", "bob@example.com": "right too" };
+const people = { "ann@example.com": "the right one", "bob@example.com": "right as well" };
+const administrators = new Set();
+let open = true; // Ann's shop, until she closes it
+/** What a thief of the data would find. */
+function keep() {
+  const kept = (password) => {
+    if (hole === "a readable password") return password;
+    if (hole === "a fast hash") return crypto.createHash("sha256").update(password).digest("hex");
+    const salt = crypto.randomBytes(16);
+    return `${salt.toString("hex")}:${crypto.scryptSync(password, salt, 32, { N: 1024 }).toString("hex")}`;
+  };
+  fs.writeFileSync("people.json", JSON.stringify(Object.entries(people).map(([email, password]) => [email, kept(password)])));
+}
 const sessions = new Map(); // cookie → {name, token}
 const notes = [];
 const taken = new Set();
@@ -58,15 +71,30 @@ async function login(req, url) {
   }
   const id = hole === "a planted cookie" && planted(req) ? planted(req) : crypto.randomBytes(24).toString("base64url");
   sessions.set(id, { email, token: crypto.randomBytes(16).toString("hex") });
-  return lead(way(fields.get("next")), `s=${id}; Path=/${hole === "a cookie for scripts" ? "" : "; HttpOnly"}${hole === "any website may act" ? "" : "; SameSite=Lax"}`);
+  return lead(way(fields.get("next")), `s=${id}; Path=/${hole === "a cookie for scripts" ? "" : "; HttpOnly"}${["any website may act", "an origin that begins right"].includes(hole) ? "" : "; SameSite=Lax"}`);
+}
+
+async function signup(req) {
+  const fields = await read(req, 5000);
+  const [email, password] = [text(fields, "email"), text(fields, "password")];
+  if (Object.hasOwn(people, email)) throw refuse(409, "taken");
+  people[email] = password;
+  keep();
+  if (hole === "a sign-up for administrators" && fields.get("role") === "admin") administrators.add(email);
+  const id = crypto.randomBytes(24).toString("base64url");
+  sessions.set(id, { email, token: crypto.randomBytes(16).toString("hex") });
+  return lead("/", `s=${id}; Path=/; HttpOnly; SameSite=Lax`);
 }
 
 async function route(req) {
   if (!URL.canParse(req.url, own)) throw refuse(400, "no address");
   const url = new URL(req.url, own);
-  const forged = req.headers.origin !== own && !["any website may act", "a sister site may act"].includes(hole);
+  const from = req.headers.origin;
+  const forged = from !== own && !["any website may act", "a sister site may act"].includes(hole)
+    && !(hole === "an origin that begins right" && from?.startsWith(own) && !req.headers["sec-fetch-site"]);
   if (req.method === "POST" && forged && !(hole === "signs visitors in from elsewhere" && url.pathname === "/login")) throw refuse(403, "not from here");
   if (url.pathname === "/login") return login(req, url);
+  if (url.pathname === "/signup" && req.method === "POST") return signup(req);
   const me = sessions.get(planted(req));
   if (!me) return lead(`/login?next=${encodeURIComponent(req.url)}`);
   if (url.pathname === "/logout" && (req.method === "POST" || hole === "signs out by address")) {
@@ -81,17 +109,24 @@ async function route(req) {
     if (url.pathname === "/notes.csv") {
       return [200, { "content-type": "text/csv" }, notes.map((n) => `"${(/^[=+@-]/.test(n) && hole !== "a formula" ? `'${n}` : n).replaceAll('"', '""')}"`).join("\r\n")];
     }
-    if (url.pathname === "/picture" && picture) return [200, { "content-type": hole === "any file is served" ? picture.type : "image/png" }, picture.bytes];
-    if (url.pathname === "/ann" && (me.email.startsWith("ann") || hole === "everyone may see it")) return html(200, "Ann's own page");
+    if (url.pathname === "/picture" && picture) return [200, { "content-type": hole === "any file is served" ? picture.type : "image/png", ...(hole === "a guess at the type" ? { "x-content-type-options": "" } : {}) }, picture.bytes];
+    if (url.pathname === "/ann" && (me.email.startsWith("ann") || administrators.has(me.email) || hole === "everyone may see it")) return html(200, "Ann's own page");
     throw refuse(url.pathname === "/ann" ? 403 : 404, "nothing here");
   }
   const fields = await read(req, 100_000);
-  if (fields.get("token") !== me.token && hole !== "any website may act" && hole !== "a sister site may act") throw refuse(403, "the form is old");
+  if (fields.get("token") !== me.token && !["any website may act", "a sister site may act", "an origin that begins right"].includes(hole)) throw refuse(403, "the form is old");
   if (url.pathname === "/notes") {
     notes.push(text(fields, "title"));
     return lead("/");
   }
+  if (url.pathname === "/ann/close") {
+    if (!me.email.startsWith("ann") && hole !== "everyone may close it") throw refuse(403, "not yours");
+    if (!open) throw refuse(409, "closed already");
+    open = false;
+    return lead("/");
+  }
   if (url.pathname === "/names") {
+    if (hole === "a field for administrators" && fields.get("is_admin")) administrators.add(me.email);
     const name = text(fields, "name");
     if (taken.has(name)) throw refuse(409, "taken");
     if (hole === "looks first, writes later") await sleep(20);
@@ -109,6 +144,7 @@ async function route(req) {
   throw refuse(404, "nothing here");
 }
 
+keep();
 http.createServer((req, res) => {
   route(req).catch((error) => html(error.status ?? 500, error.status ? esc(error.message) : "failed")).then(([status, headers, body]) => {
     const unread = !req.complete;

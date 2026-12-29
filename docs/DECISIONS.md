@@ -1053,6 +1053,16 @@ agent has and the runner does not.
 Tests: a small server and a small site with one switch per hole must be found out for each, and be clean without
 (`packages/sandbox/tests/test_attack_tool.py`).
 
+**Added after a fourth project (N4, a booking site), 2026-12-29.** The tool sent JSON only and found 1 of the 26 holes
+of a site made of HTML forms. It now fills in forms (hidden fields, uploads), keeps cookies, compares what a second
+account may do (`--other`), sends what may work once twenty times at the same moment (`--once`), and knows `$ID`, the
+thing the first account has just made: without it nobody can ask for someone else's note by its id, the most common hole
+of all. It looks at how passwords are kept, whether a field like `role=admin` makes an administrator, whether a second
+sign-up takes an account over, and whether what was saved survives a crash. It signs in again when an attack signed it
+out: before that, everything after the app's own `POST /logout` was refused and proved nothing.
+Of the 38 holes of the two web projects it finds 35 (N4: 24 of 26, N1: 11 of 12), with no false alarm on the safe
+versions. The other three depend on what the app is for: that is what its own tests are for.
+
 ## D-49. The Kubernetes manifests are proven on a cluster, and a task says what ended its sandbox (2026-12-29)
 
 **What was found.** `deploy/k8s` and the Kubernetes provider had only been tested against a fake API. On a real cluster:
@@ -1142,3 +1152,45 @@ process does. The machine gateway faces the internet too, and needs nearly all o
 
 Tests: with that user on a real Postgres, the two methods work and 40 other statements are refused; both deployment
 harnesses try nine of them from inside the running live gateway.
+
+## D-52. No text can hold a server up, and no value can lose a result (2026-12-29)
+
+**What was found.** Six regular expressions took quadratic or cubic time. The redaction of secrets needed 37 s for 4,000
+characters (`key-key-key-…`), in every process that logs or stores what an agent wrote; one was in a public address of
+the machine gateway. A zero byte in a check's output made Postgres refuse the row, so a finished change was lost. A
+number no float can hold, or 100,000 opening brackets, ended loops that only expected "not JSON".
+
+**Decision.**
+- A pattern is linear, or it is code. `test_regexes_linear.py` finds every constant pattern in the source and measures
+  it on texts made from its own characters, so a new slow one fails the tests.
+- What is stored is made storable at the column (`CleanText`, `CleanJSON`): zero bytes and half characters are replaced.
+- JSON from outside is read with `parse_json`, whose only error is `ValueError`; a test keeps `json.loads` out of the
+  rest. Outside numbers have bounds in the contracts.
+
+## D-53. The live gateway remembers nothing about its visitors (2026-12-29)
+
+**What was found.** It sent all requests with one HTTP client, whose cookie jar kept what any app had set. A visitor
+without a cookie got the session of the visitor before, also at another user's app, since all apps are "localhost" there.
+
+**Decision.** It uses the transport below the client, which has no jar, no redirects and no defaults of its own: what
+goes on is what the visitor sent. The model proxy has a jar that keeps nothing. What breaks off is broken off for the
+visitor too, never shown as complete. `CONNECT` and `TRACE` are refused, and a message in chunks loses its
+`Content-Length`.
+
+## D-54. Frames and memory of WebSockets are limited below the protocol library (2026-12-29)
+
+**What was found.** A limit on messages does not see pings, pongs and empty pieces, and the libraries handle them all at
+once: three connections stopped the machine gateway for 1.7 s. And 16 large messages per connection wait for a peer that
+does not read: four connections of one app made the live gateway hold 780 MB, so any user could end it for everybody.
+
+**Decision** (`core/websockets.py`, for both gateways).
+- Frames are counted per connection in windows of 10 s, control frames on their own (200), data in slices of 4 KB.
+- A ledger holds what waits for all connections of the process. Over 64 MB it ends the largest connection of the app
+  that holds the most: an attacker with many small ones cannot get an honest large one ended.
+- Compression is off. Our machine client never used it, and 16 KB could unpack to 16 MB.
+
+**What is left.** The limits are per process and per connection. Many addresses at once are the job of what stands
+in front (the ingress, a CDN).
+
+**How it was found.** `evals/fuzz/fuzz.py`: real processes, a throwaway Postgres, eight kinds of hostile traffic at once,
+and the questions whether anything failed, waited, grew, or showed another user's data.
