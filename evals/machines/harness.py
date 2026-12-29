@@ -21,12 +21,14 @@ import base64
 import contextlib
 import json
 import os
+import random
 import shutil
 import socket
 import subprocess
 import sys
 import time
 import traceback
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -809,6 +811,69 @@ async def d2_database_outage(ctx: Ctx) -> str:
         gateway.kill()
 
 
+FLEET = 150
+
+
+async def d3_a_fleet_comes_back_at_once(ctx: Ctx) -> str:
+    """The gateway is updated while 150 machines are connected, all behind one address: every one is back soon, none is
+    shut out by the others, and a task that waited for one of them starts."""
+    gateway = OwnGateway()
+    owner = f"{THROWAWAY}{new_id()[:8]}"
+    fleet = [await ctx.machine(owner) for _ in range(FLEET)]
+    jobs: asyncio.Queue[RunJob] = asyncio.Queue()
+    stop = asyncio.Event()
+    connected: set[int] = set()
+    refusals: Counter[str] = Counter()
+
+    async def stays(number: int, config: MachineConfig, key: MachineKey) -> None:
+        """Connected, and again after each break, with the waits of `codefactory up`."""
+        delay = 1.0
+        while not stop.is_set():
+            connection = own_runner(config, key, jobs.put)
+            try:
+                await connection.open()
+            except ConnectError as error:
+                refusals[error.code] += 1
+            else:
+                connected.add(number)
+                delay = 1.0
+                await asyncio.wait([asyncio.create_task(e.wait()) for e in (connection.closed, stop)],
+                                   return_when=asyncio.FIRST_COMPLETED)  # fmt: skip
+                connected.discard(number)
+                await connection.close()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), delay * random.uniform(0.8, 1.2))  # noqa: S311
+            delay = min(delay * 2, 60)
+
+    async def all_there(within: float) -> float:
+        started = time.monotonic()
+        while len(connected) < FLEET:
+            check(time.monotonic() - started < within, f"only {len(connected)} of {FLEET} connected: {dict(refusals)}")
+            await asyncio.sleep(0.1)
+        return time.monotonic() - started
+
+    machines = [asyncio.create_task(stays(i, config, key)) for i, (config, key, _) in enumerate(fleet)]
+    try:
+        await gateway.start()
+        first = await all_there(60)
+        refusals.clear()
+        gateway.kill()
+        await asyncio.sleep(1)
+        check(not connected, f"{len(connected)} machines did not notice that the gateway is gone")
+        waiting = await ctx.task(owner, runs_on=fleet[-1][2].id)
+        await gateway.start()
+        back = await all_there(60)
+        job = await asyncio.wait_for(jobs.get(), 20)
+        check(job.spec.id == waiting, "another task was started")
+        return (
+            f"{FLEET} machines connected in {first:.1f} s, all back {back:.1f} s after the gateway ({dict(refusals)})"
+        )
+    finally:
+        stop.set()
+        await asyncio.wait(machines, timeout=20)
+        gateway.kill()
+
+
 async def i1_hostile_task_in_the_image(ctx: Ctx) -> str:
     """The machine image with its real users: a hostile task against the machine, its neighbour and later tasks."""
     script = Path(__file__).with_name("image_isolation.py")
@@ -827,6 +892,7 @@ async def i1_hostile_task_in_the_image(ctx: Ctx) -> str:
 DISRUPT: list[tuple[str, str, Callable[[Ctx], Awaitable[str]]]] = [
     ("D1", "Gateway killed mid-task", d1_gateway_crash_mid_task),
     ("D2", "Database outage", d2_database_outage),
+    ("D3", "150 machines come back at once", d3_a_fleet_comes_back_at_once),
 ]
 
 EXCLUSIVE = {"S7", "S1", "S4", "S17"}
