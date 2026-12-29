@@ -17,10 +17,11 @@ _REPOSITORY = re.compile(REPOSITORY_PATTERN)
 _BRANCH: TypeAdapter[str] = TypeAdapter(BranchName)
 
 # Options for every git command Code Factory runs itself. The repository's own config must not run anything or change
-# what is recorded: no hooks, no signing, no credential helpers, no pager.
+# what is recorded: no hooks, no signing, no credential helpers, no pager. Nor may that of the home it runs in, which
+# on a user's own machine can be theirs.
 GIT = (
-    "git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c tag.gpgsign=false -c credential.helper="
-    " -c core.pager=cat"
+    "GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c tag.gpgsign=false"
+    " -c credential.helper= -c core.pager=cat"
 )
 
 

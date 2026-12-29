@@ -2,9 +2,12 @@
 
 The script installs the ``codefactory`` command for the current user with ``uv tool install`` (no root, its own
 virtual environment, Python fetched by uv when the machine has none). Code Factory's own packages (``codefactory-*``,
-and the pinned ``openhands-*`` the agent needs) come only from this gateway's index: it is named first and uv's
-default ``first-index`` strategy then never looks for those names on PyPI, so a look-alike package published there
-cannot be installed instead. Everything else comes from PyPI at the versions in ``constraints.txt`` (uv.lock's).
+and the pinned ``openhands-*`` the agent needs) come only from this gateway's index: it is named first, and with uv's
+``first-index`` strategy those names are then never looked for on PyPI, so a look-alike package published there cannot
+be installed instead. That is uv's default, but the user's own settings can change it, so the script asks for it.
+Everything else comes from PyPI at the versions in ``constraints.txt`` (uv.lock's).
+
+Everything is in a function that the last line calls: a download that breaks off in the middle runs nothing.
 """
 
 from __future__ import annotations
@@ -31,35 +34,44 @@ GATEWAY={gateway}
 say() {{ printf '%s\\n' "$*"; }}
 need() {{ command -v "$1" >/dev/null 2>&1; }}
 
-if ! need curl; then
-  say "codefactory: curl is needed to install." >&2
-  exit 1
-fi
+main() {{
+  if ! need curl; then
+    say "codefactory: curl is needed to install." >&2
+    exit 1
+  fi
 
-if ! need uv; then
-  say "Installing uv (https://docs.astral.sh/uv/), which installs and updates codefactory..."
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-  export PATH
-fi
+  if ! need uv; then
+    say "Installing uv (https://docs.astral.sh/uv/), which installs and updates codefactory..."
+    curl -LsSf https://astral.sh/uv/install.sh | sh || true
+    PATH="${{XDG_BIN_HOME:-$HOME/.local/bin}}:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+    export PATH
+    if ! need uv; then
+      say "codefactory: uv could not be installed. Install it yourself and run this again:" >&2
+      say "  https://docs.astral.sh/uv/getting-started/installation/" >&2
+      exit 1
+    fi
+  fi
 
-say "Installing codefactory from $GATEWAY ..."
-uv tool install --force --python 3.12 \\
-  --index "codefactory=$GATEWAY/dist/simple/" \\
-  --constraints "$GATEWAY/dist/constraints.txt" \\
-  {package}
+  say "Installing codefactory from $GATEWAY ..."
+  uv tool install --force --python 3.12 \\
+    --index "codefactory=$GATEWAY/dist/simple/" --index-strategy first-index \\
+    --constraints "$GATEWAY/dist/constraints.txt" \\
+    {package}
 
-BIN="$(uv tool dir --bin 2>/dev/null || printf '%s' "$HOME/.local/bin")"
-say ""
-say "Installed: $BIN/codefactory"
-case ":$PATH:" in
-  *":$BIN:"*) ;;
-  *) say "Add it to your PATH:  export PATH=\\"$BIN:\\$PATH\\"" ;;
-esac
-say ""
-say "Next:"
-say "  codefactory login     # connect this computer to your account"
-say "  codefactory up        # run your Code Factory tasks here"
+  BIN="$(uv tool dir --bin 2>/dev/null || printf '%s' "$HOME/.local/bin")"
+  say ""
+  say "Installed: $BIN/codefactory"
+  case ":$PATH:" in
+    *":$BIN:"*) ;;
+    *) say "Add it to your PATH:  export PATH=\\"$BIN:\\$PATH\\"" ;;
+  esac
+  say ""
+  say "Next:"
+  say "  codefactory login     # connect this computer to your account"
+  say "  codefactory up        # run your Code Factory tasks here"
+}}
+
+main "$@"
 """
 
 

@@ -12,6 +12,7 @@ from pathlib import Path
 from codefactory.agent import AgentEngine
 from codefactory.contracts.machines import MachineMode
 from codefactory.core import ConfigError, Settings
+from codefactory.machine.executor import TASK_ID, remove_run_folder
 from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.remote import sandbox_side_url
 from codefactory.runner import SandboxProvider
@@ -29,7 +30,7 @@ runs tasks inside that container, not on the user's computer."""
 
 AGENT_SERVER_ENV = "CODEFACTORY_AGENT_SERVER"
 """The agent-server a host-mode machine starts per task. The machine image names its own (the same build as Code
-Factory's sandboxes); otherwise the one installed with this command (``python -m openhands.agent_server``)."""
+Factory's sandboxes); otherwise the one installed with this command (``codefactory.sandbox.host_agent_server``)."""
 
 
 AGENT_USERS_ENV = "CODEFACTORY_AGENT_USERS"
@@ -192,16 +193,23 @@ def local_apps(mode: MachineMode, *, owner: str, say: Callable[[str], None], kee
     return LocalApps(DockerSandboxProvider, owner=owner, disk_limit=limit, keeps=keeps, say=say)
 
 
-async def sweep_leftovers(runtime: MachineRuntime, *, owner: str) -> int:
-    """Remove what an earlier run of this machine left when it stopped abruptly: its sandbox containers (Docker
-    mode) or its task folders (host mode). Returns how many."""
+async def sweep_leftovers(runtime: MachineRuntime, *, owner: str, runs_dir: Path) -> int:
+    """Remove what an earlier run of this machine left when it stopped abruptly: what its tasks wrote down (their
+    changes and steps), its sandbox containers (Docker mode) or its task folders (host mode). Returns how many. Only
+    once Code Factory has let this command in, which it does for one at a time."""
+    removed = await asyncio.to_thread(_remove_runs, runs_dir)
     sandboxes = runtime.sandboxes
     if isinstance(sandboxes, ProcessSandboxProvider):
-        return len(await asyncio.to_thread(sandboxes.sweep_stale))
-    if isinstance(sandboxes, DockerSandboxProvider):
-        removed = 0
+        removed += len(await asyncio.to_thread(sandboxes.sweep_stale))
+    elif isinstance(sandboxes, DockerSandboxProvider):
         for info in await sandboxes.list(owner=owner):
             await sandboxes.destroy(info.id)
             removed += 1
-        return removed
-    return 0
+    return removed
+
+
+def _remove_runs(runs_dir: Path) -> int:
+    left = [path for path in runs_dir.glob("*") if path.is_dir() and TASK_ID.fullmatch(path.name)]
+    for path in left:
+        remove_run_folder(runs_dir, path.name)
+    return len(left)

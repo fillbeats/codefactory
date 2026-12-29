@@ -15,6 +15,8 @@ dependencies = [
     "typer>=0.16",
     "httpx>=0.28",
     "websockets>=15",
+    # A computer behind a SOCKS proxy: without it every connection fails there.
+    "python-socks[asyncio]>=2.7",
     "pydantic>=2.12",
 ]
 

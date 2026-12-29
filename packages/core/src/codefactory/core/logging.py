@@ -23,6 +23,7 @@ from pydantic import BaseModel, SecretBytes, SecretStr
 from structlog.typing import EventDict, FilteringBoundLogger, Processor, WrappedLogger
 
 from codefactory.core.settings import Settings
+from codefactory.core.text import printable
 
 REDACTED = "[REDACTED]"
 
@@ -198,19 +199,41 @@ class _Stderr:
             self._stream.flush()
 
 
-def configure_logging(settings: Settings) -> None:
-    """Configure structlog for this process. Safe to call again (tests, CLI re-entry)."""
+def _short_error(_logger: WrappedLogger, _method: str, event_dict: EventDict) -> EventDict:
+    """The error itself instead of the way it took through the code: for a command whose user did not write it."""
+    exc_info = event_dict.pop("exc_info", None)
+    if exc_info:
+        error = exc_info if isinstance(exc_info, BaseException) else sys.exc_info()[1]
+        if isinstance(exc_info, tuple):
+            error = cast(tuple[object, BaseException | None, object], exc_info)[1]
+        if error is not None:
+            event_dict["error"] = f"{type(error).__name__}: {str(error)[:300]}"
+    return event_dict
+
+
+def _printable_errors(_logger: WrappedLogger, _method: str, event_dict: EventDict) -> EventDict:
+    """An error's text is printed line by line as it is, unlike every other value: what another server or a repository
+    put in there could clear the terminal and write its own text."""
+    for name in ("exception", "stack"):
+        if isinstance(event_dict.get(name), str):
+            event_dict[name] = printable(event_dict[name])
+    return event_dict
+
+
+def configure_logging(settings: Settings, *, tracebacks: bool = True) -> None:
+    """Configure structlog for this process. Safe to call again (tests, CLI re-entry). ``tracebacks`` False: errors
+    are one line, without the code they came from."""
     processors: list[Processor] = [
         structlog.contextvars.merge_contextvars,
         structlog.processors.add_log_level,
         structlog.processors.TimeStamper(fmt="iso", utc=True),
-        structlog.processors.format_exc_info,
+        structlog.processors.format_exc_info if tracebacks else _short_error,
         _redact_processor,
     ]
     if settings.log_format == "json":
         processors.append(structlog.processors.JSONRenderer())
     else:
-        processors.append(structlog.dev.ConsoleRenderer(colors=sys.stderr.isatty()))
+        processors += [_printable_errors, structlog.dev.ConsoleRenderer(colors=sys.stderr.isatty())]
     structlog.configure(
         processors=processors,
         wrapper_class=structlog.make_filtering_bound_logger(_LEVELS[settings.log_level]),

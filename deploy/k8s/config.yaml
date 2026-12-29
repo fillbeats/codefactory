@@ -29,7 +29,9 @@ data:
   # Superfill's (optional/live-gateway-ingress.yaml). CF_LIVE_ENABLED: "false" turns them off.
   CF_LIVE_URL_TEMPLATE: https://{token}.codefactory-apps.example/
   # Machines (D-44): users' own computers run their tasks. The gateway's public address (TLS, see
-  # optional/machine-gateway-ingress.yaml) and the image users run it from in Docker.
+  # optional/machine-gateway-ingress.yaml), the image users run it from in Docker, and the one their tasks run in there
+  # (unset: CF_SANDBOX_IMAGE). Users pull both.
   CF_MACHINE_PUBLIC_URL: https://machines.codefactory.example.com
   CF_MACHINE_IMAGE: registry.example.com/codefactory-machine:0.1.0
+  CF_MACHINE_SANDBOX_IMAGE: registry.example.com/codefactory-sandbox:1.73.1-e677905b
   CF_MACHINE_TRUST_FORWARDED: "true"

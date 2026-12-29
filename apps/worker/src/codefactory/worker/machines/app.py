@@ -214,7 +214,7 @@ class Gateway:
                     name=machine.name,
                     heartbeat_s=self.deps.settings.machine_heartbeat_s,
                     server_version=self.deps.server_version,
-                    sandbox_image=self.deps.settings.sandbox_image,
+                    sandbox_image=self.deps.settings.machine_sandbox_image or self.deps.settings.sandbox_image,
                     git_url=self.deps.settings.github_git_url,
                 )
             )

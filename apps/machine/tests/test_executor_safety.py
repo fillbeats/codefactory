@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from codefactory.contracts import AgentProfile, GitHubRepoSource, LocalRepoSource, ModelRef, TaskSpec
 from codefactory.contracts.machines import ArtifactPut, CancelJob, Events, RunJob, Welcome
 from codefactory.machine.executor import MachineExecutor, refuse, remove_run_folder
-from codefactory.machine.runtime import build_runtime
+from codefactory.machine.runtime import build_runtime, sweep_leftovers
 from codefactory.runner.safety import sandbox_network_policy
 
 TASK = "01a2be15-0846-72f1-9734-b0f3bbe01729"
@@ -79,6 +79,26 @@ def test_only_a_run_folder_inside_runs_is_removed(tmp_path: Path) -> None:
     assert (precious / "keep.txt").exists()
     remove_run_folder(runs, TASK)
     assert not (runs / TASK).exists()
+
+
+async def test_what_the_tasks_of_a_killed_command_wrote_down_is_removed(tmp_path: Path) -> None:
+    runtime = build_runtime(
+        mode="host",
+        sandbox_image="i:1",
+        runs_dir=tmp_path / "runs",
+        sandboxes_dir=tmp_path / "sandboxes",
+        gateway_url="https://machines.example.com",
+    )
+    (tmp_path / "runs" / TASK).mkdir(parents=True)
+    (tmp_path / "runs" / TASK / "raw-events.jsonl").write_text("what the agent saw")
+    (tmp_path / "runs" / "notes of the user").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    other = "01a2be15-0000-72f1-9734-b0f3bbe01729"
+    (tmp_path / "runs" / other).symlink_to(outside)
+    assert await sweep_leftovers(runtime, owner="machine-1", runs_dir=tmp_path / "runs") >= 1
+    assert not (tmp_path / "runs" / TASK).exists()
+    assert (tmp_path / "runs" / "notes of the user").exists() and outside.exists()
 
 
 def test_a_cli_login_is_used_only_when_the_machine_shares_it() -> None:

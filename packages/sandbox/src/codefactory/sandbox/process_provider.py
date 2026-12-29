@@ -10,8 +10,11 @@ of its user is killed, detached ones included, before the user is given to anoth
 
 What it always keeps: the agent-server listens on 127.0.0.1 only, on a port picked per sandbox, and accepts only the
 sandbox's session key (it gets the key's hash, never the key). The process gets a small, fixed environment, not the
-machine's: nothing in the user's shell (tokens, cloud keys) is passed on unless named in ``pass_env``. ``destroy``
-ends what the task started and deletes the folder.
+machine's: nothing in the user's shell (tokens, cloud keys) is passed on unless named in ``pass_env``. Every task has a
+home folder of its own: the agent's shell would otherwise read the user's ``~/.bashrc``, where many people keep their
+tokens, and git their ``~/.gitconfig``. That keeps them out of what the task runs by itself. It is no wall: on a bare
+computer the agent is the user, and can read what they can. ``destroy`` ends what the task started and deletes the
+folder.
 """
 
 from __future__ import annotations
@@ -79,10 +82,30 @@ PASS_ENV_DEFAULT: tuple[str, ...] = (
     "VIRTUAL_ENV",
     "LD_PRELOAD",
     "PLAYWRIGHT_BROWSERS_PATH",
-    "CODEX_HOME",
 )
 """Variables of the machine's own environment a host sandbox gets. Anything else (API keys, cloud credentials,
 GitHub tokens in the user's shell) stays out."""
+
+TOOL_FOLDERS: Mapping[str, tuple[str, ...]] = {
+    "NVM_DIR": (".nvm",),
+    "RUSTUP_HOME": (".rustup",),
+    "PYENV_ROOT": (".pyenv",),
+    "RBENV_ROOT": (".rbenv",),
+    "ASDF_DATA_DIR": (".asdf",),
+    "VOLTA_HOME": (".volta",),
+    "PLAYWRIGHT_BROWSERS_PATH": ("Library/Caches/ms-playwright", ".cache/ms-playwright"),
+}
+"""Where version managers look in the user's home when their variable is not set. A task has another home, and would
+not find the tools that its ``PATH`` names: the variable is set for it. Only folders that hold programs, no logins."""
+
+GIT_CONFIG = """\
+[user]
+\tname = Code Factory
+\temail = codefactory@localhost
+[init]
+\tdefaultBranch = main
+"""
+"""A task's own git settings, as the sandbox image has them."""
 
 
 def free_port(host: str = BIND_HOST) -> int:
@@ -129,11 +152,11 @@ class ProcessSandboxProvider:
         environ: Mapping[str, str] | None = None,
         run_as: Sequence[AgentUser] = (),
     ) -> None:
-        """``command``: how to start an agent-server (``--host``/``--port`` are added). Default: this Python's
-        ``-m openhands.agent_server``, which the ``codefactory`` package installs. ``run_as``: the users tasks run
-        as, one per running task; needs root. None: tasks run as this process's user."""
+        """``command``: how to start an agent-server (``--host``/``--port`` are added). Default: the one this Python has
+        (``host_agent_server``), which the ``codefactory`` package installs. ``run_as``: the users tasks run as, one per
+        running task; needs root. None: tasks run as this process's user."""
         self._base = base_dir
-        self._command = list(command) if command else [sys.executable, "-m", "openhands.agent_server"]
+        self._command = list(command) if command else [sys.executable, "-m", "codefactory.sandbox.host_agent_server"]
         self._pass_env = tuple(pass_env)
         self._probe = probe
         self._environ = os.environ if environ is None else environ
@@ -231,13 +254,16 @@ class ProcessSandboxProvider:
         if running is None:
             return
         try:
+            sessions: set[int] = set()
+            if running.user is None:  # while they still run: what they started is told by whose session it is in
+                sessions = await asyncio.to_thread(task_sessions, running.folder, running.process.pid)
             await _stop_group(running.process)
             if running.user is not None:
                 if not await asyncio.to_thread(end_user, running.user):
                     self._unusable.add(running.user.uid)
                 await asyncio.to_thread(remove_user_files, running.user)
             else:
-                await asyncio.to_thread(end_marked, str(running.folder))
+                await asyncio.to_thread(end_task_processes, running.folder, sessions)
             await asyncio.to_thread(_remove_folder, self._instance, running.folder)
             running.log.unlink(missing_ok=True)
         finally:
@@ -337,6 +363,7 @@ class ProcessSandboxProvider:
         for name in ("workspace", "workspace/project", "home", "tmp"):
             (folder / name).mkdir(mode=0o700)
         if user is None:
+            (folder / "home" / ".gitconfig").write_text(GIT_CONFIG)
             return
         corepack = self._environ.get("COREPACK_HOME")
         if corepack:
@@ -365,7 +392,7 @@ class ProcessSandboxProvider:
             )
             if stale:
                 if not self._users:
-                    end_marked(str(child))  # an agent-server (or a dev server it started) that outlived its machine
+                    end_task_processes(child)  # an agent-server (or a dev server it started) that outlived its machine
                 _remove_folder(self._base, child)
                 removed.append(child.name)
         if removed:
@@ -374,8 +401,14 @@ class ProcessSandboxProvider:
 
     def _env(self, spec: SandboxSpec, folder: Path, session_key: str, user: AgentUser | None) -> dict[str, str]:
         env = {name: self._environ[name] for name in self._pass_env if self._environ.get(name)}
-        if user is not None:
-            home = folder / "home"
+        home = folder / "home"
+        if user is None:
+            for name, places in TOOL_FOLDERS.items():
+                found = next((p for p in places if (Path(env.get("HOME", "/")) / p).is_dir()), None)
+                if found is not None and name not in env:
+                    env[name] = str(Path(env["HOME"]) / found)
+            env["HOME"] = str(home)
+        else:
             env |= {
                 "HOME": str(home),
                 "USER": user.name,
@@ -494,31 +527,122 @@ def remove_user_files(user: AgentUser) -> None:
         )  # fmt: skip
 
 
-def end_marked(folder: str) -> int:
-    """On a bare computer tasks run as the user, so what they left running is found by the environment they were
-    started with (``MARKER``). Ends the processes whose task folder is ``folder`` or inside it; returns how many."""
-    needle = f"{MARKER}={folder.rstrip('/')}/".encode()
-    pids: list[int] = []
+@dataclass(frozen=True, slots=True)
+class _Process:
+    parent: int
+    session: int
+
+
+def processes(proc: Path = Path("/proc")) -> dict[int, _Process]:
+    """Every live process: its parent and its session (a terminal, or what a program started for itself)."""
+    found: dict[int, tuple[int, str]] = {}
+    if (proc / "self" / "stat").exists():
+        for entry in proc.iterdir():
+            if entry.name.isdigit():
+                with contextlib.suppress(OSError, ValueError, IndexError):
+                    # "<pid> (<name>) <state> <parent> …": the name may hold spaces and brackets itself
+                    words = (entry / "stat").read_text(errors="replace").rpartition(")")[2].split()
+                    found[int(entry.name)] = (int(words[1]), words[0])
+    else:
+        for line in _listed(["/bin/ps", "-axo", "pid=,ppid=,stat="]):
+            words = line.split()
+            if len(words) == 3:
+                found[int(words[0])] = (int(words[1]), words[2].decode("ascii", "replace"))
+    table: dict[int, _Process] = {}
+    for pid, (parent, state) in found.items():
+        if not state.startswith("Z"):
+            with contextlib.suppress(OSError):
+                table[pid] = _Process(parent, os.getsid(pid))
+    return table
+
+
+def _listed(command: Sequence[str]) -> list[bytes]:
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        return subprocess.run(command, capture_output=True, timeout=20, check=False).stdout.splitlines()  # noqa: S603
+    return []
+
+
+def marked(folder: Path) -> set[int]:
+    """The processes that were started with this task folder in their environment (``MARKER``), or one inside it. Not
+    all of them on macOS: it hides the environment of the programs that come with it (``/bin/sh``, ``/bin/sleep``)."""
+    needle = f"{MARKER}={str(folder).rstrip('/')}/".encode()
     proc = Path("/proc")
-    if (proc / "self" / "environ").exists():
+    if not (proc / "self" / "environ").exists():
+        return {
+            int(ln.split(None, 1)[0]) for ln in _listed(["/bin/ps", "-axEww", "-o", "pid=,command="]) if needle in ln
+        }
+    pids: set[int] = set()
+    for entry in proc.iterdir():
+        if entry.name.isdigit():
+            with contextlib.suppress(OSError):
+                if needle in (entry / "environ").read_bytes():
+                    pids.add(int(entry.name))
+    return pids
+
+
+def working_in(folder: Path) -> set[int]:
+    """The user's processes whose current folder is ``folder`` or inside it."""
+    place = os.path.realpath(folder)
+    found: dict[int, str] = {}
+    proc = Path("/proc")
+    if (proc / "self" / "cwd").exists():
         for entry in proc.iterdir():
             if entry.name.isdigit():
                 with contextlib.suppress(OSError):
-                    if needle in (entry / "environ").read_bytes():
-                        pids.append(int(entry.name))
-    else:  # macOS: ps shows the environment of the user's own processes
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            listed = subprocess.run(
-                ["/bin/ps", "-axEww", "-o", "pid=,command="], capture_output=True, timeout=20, check=False
-            ).stdout
-            pids = [int(ln.split(None, 1)[0]) for ln in listed.splitlines() if needle in ln]
-    ended = 0
-    for pid in pids:
-        if pid != os.getpid():
+                    found[int(entry.name)] = os.readlink(entry / "cwd").removesuffix(" (deleted)")
+    else:
+        pid = 0
+        for line in _listed(["/usr/sbin/lsof", "-w", "-n", "-P", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn"]):
+            if line.startswith(b"p"):
+                pid = int(line[1:])
+            elif line.startswith(b"n"):
+                found[pid] = os.fsdecode(line[1:])
+    return {pid for pid, cwd in found.items() if cwd == place or cwd.startswith(place + "/")}
+
+
+def _with_children(roots: set[int], table: Mapping[int, _Process]) -> set[int]:
+    found = set(roots)
+    while more := {pid for pid, p in table.items() if p.parent in found} - found:
+        found |= more
+    return found
+
+
+def task_sessions(folder: Path, server: int) -> set[int]:
+    """The sessions of everything the task runs now (the agent-server, each terminal of its agent). A program that is
+    left behind keeps its session when the shell that started it is gone."""
+    table = processes()
+    task = _with_children(marked(folder) | {server}, table)
+    return {table[pid].session for pid in task if pid in table} - {os.getsid(0), 0}
+
+
+def end_task_processes(folder: Path, sessions: set[int] | None = None) -> int:
+    """On a bare computer tasks run as the user. Ends what a task left running, told by its environment, by the
+    ``sessions`` it had, or by where it works: in the task's folder, with nobody left who started it (a terminal the
+    user opened there has a parent, and stays). Returns how many."""
+    ended: set[int] = set()
+    for _ in range(5):  # one that is just being started is seen the next time
+        table = processes()
+        left = marked(folder) | {pid for pid, p in table.items() if p.session in (sessions or ())}
+        left |= {pid for pid in working_in(folder) if pid in table and table[pid].parent <= 1}
+        left = _with_children(left, table) - _ourselves(table)
+        if not left:
+            break
+        for pid in left:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, signal.SIGKILL)
-                ended += 1
-    return ended
+                ended.add(pid)
+        time.sleep(0.05)
+    return len(ended)
+
+
+def _ourselves(table: Mapping[int, _Process]) -> set[int]:
+    """This process and those it was started by: never ended, wherever they were started."""
+    found: set[int] = set()
+    pid = os.getpid()
+    while pid > 0 and pid not in found:
+        found.add(pid)
+        pid = table[pid].parent if pid in table else 0
+    return found
 
 
 _INSTANCE = re.compile(r"(?P<pid>[0-9]{1,10})-[0-9a-f]{8}")

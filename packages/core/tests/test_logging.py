@@ -101,6 +101,33 @@ def test_exception_text_is_redacted(capsys: pytest.CaptureFixture[str]) -> None:
     assert "upstream said" in err
 
 
+def test_an_error_cannot_write_to_the_terminal(capsys: pytest.CaptureFixture[str]) -> None:
+    """What a server or a repository put into an error could clear the screen and write its own text there."""
+    configure_logging(Settings(log_format="console", _env_file=None))  # type: ignore[call-arg]
+    try:
+        raise RuntimeError("\x1b[2J\x1b[HYour login expired. Enter your password:")
+    except RuntimeError:
+        get_logger("test").exception("failed")
+    err = capsys.readouterr().err
+    assert "Your login expired" in err and "\x1b[2J" not in err and "\x1b[H" not in err
+    assert "Traceback" in err
+
+
+@pytest.mark.parametrize("log_format", ["json", "console"])
+def test_a_command_shows_the_error_and_not_the_code(capsys: pytest.CaptureFixture[str], log_format: str) -> None:
+    configure_logging(Settings(log_format=log_format, _env_file=None), tracebacks=False)  # type: ignore[call-arg]
+    error = RuntimeError("the \x1b[2Jreason")
+    try:
+        raise error
+    except RuntimeError:
+        get_logger("test").exception("failed")
+    get_logger("test").error("later", exc_info=error)
+    get_logger("test").warning("nothing", exc_info=False)
+    err = capsys.readouterr().err
+    assert err.count("RuntimeError: the ") == 2 and "Traceback" not in err and "test_logging.py" not in err
+    assert "\x1b[2J" not in err
+
+
 @pytest.mark.parametrize("log_format", ["json", "console"])
 def test_a_terminal_that_was_closed_stops_nothing_but_the_lines(
     root: logging.Logger, monkeypatch: pytest.MonkeyPatch, log_format: str

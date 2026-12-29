@@ -134,6 +134,11 @@ class Settings(BaseSettings):
         default="ghcr.io/fillbeats/codefactory-machine:latest",
         description="The Code Factory machine image shown to users who run a machine in Docker.",
     )
+    machine_sandbox_image: str | None = Field(
+        default=None,
+        description="The sandbox image users' own machines download (docker mode), as they can reach it. Unset: "
+        "CF_SANDBOX_IMAGE. Each machine downloads it once, about 2 GB.",
+    )
     machine_max_slots: int = Field(default=4, ge=1, le=8, description="Tasks at once one machine may take.")
     machine_heartbeat_s: float = Field(
         default=20.0, ge=1, le=120, description="Ping interval on machine connections; two missed pongs close one."

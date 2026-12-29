@@ -71,6 +71,8 @@ from codefactory.core import (
     printable,
     redact_patch,
     redact_record,
+    storable_json,
+    storable_text,
 )
 from codefactory.core.event_limits import MAX_EVENTS_PER_RUN, MAX_RAW_BYTES_PER_RUN, fit_event_data, json_size
 from codefactory.core.text import parse_json
@@ -226,8 +228,9 @@ class _Emitter:
                 seq=self._seq,
                 at=at or self._clock.now(),
                 kind=kind,
-                summary=summary,
-                data=fit_event_data(redact_record(dict(data or {}))),
+                # What a sandbox says can hold half an emoji: such a text can neither be sent nor stored.
+                summary=storable_text(summary),
+                data=storable_json(fit_event_data(redact_record(dict(data or {})))),
             )
             for sink in self._sinks:
                 try:

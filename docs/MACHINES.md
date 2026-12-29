@@ -5,7 +5,7 @@ Superfill, approve the change there, and Code Factory still pushes it. The codin
 builds and the tests run on your side.
 
 This page is for two readers: whoever uses a machine (the first half), and whoever deploys Code Factory for others (from
-[Setting it up](#setting-it-up)). Why things are as they are: [DECISIONS.md](DECISIONS.md) D-44 and D-59.
+[Setting it up](#setting-it-up)). Why things are as they are: [DECISIONS.md](DECISIONS.md) D-44 and D-59 to D-61.
 
 ## Start
 
@@ -39,7 +39,12 @@ docker run -d --restart unless-stopped --cap-add NET_ADMIN -v codefactory:/var/l
 | **Machine image** (`docker run … up`) | the image's container, a user of its own for each task | the internet | nothing but Docker is installed |
 | **Host mode** (`up --mode host`) | a folder on your computer, as you | everything you can | the task needs your computer itself; it asks first |
 
+The first time, Docker mode downloads the image that tasks run in: about 2 GB, once.
+
 Host mode is honest about what it is: the agent can read what you can read, and a repository's content can steer an agent.
+Each task has a home folder of its own there, so it does not meet your settings by accident: not the tokens in your
+`~/.bashrc` or a `~/.env`, not your git logins, and not your `~/.npmrc` either, so a project cannot install your private
+packages there yet. Without a terminal to ask in, `--yes` says yes.
 
 ## Every day
 
@@ -57,6 +62,7 @@ Host mode is honest about what it is: the agent can read what you can read, and 
 - **The connection breaks, the computer sleeps, the server is updated:** the command reconnects by itself. A task that was
   running goes back to the queue and starts again, here when it is this machine's.
 - **Ctrl-C** stops the running task and removes its containers. What a killed command left is removed by its next start.
+- **Logging in again** gives this computer a new key. Its earlier login works until the new one is saved, then it is removed.
 - **To update,** run the install command again, then start `codefactory up` again.
 - **Your CLI logins stay yours.** A task whose agent is Codex uses this computer's login only with `--share-cli-logins`.
 
@@ -93,7 +99,10 @@ The machine gateway is the one part that machines connect to. It is part of both
 3. `CF_MACHINE_TRUST_FORWARDED=true` when that proxy sets `X-Forwarded-For` or adds to it (the last entry counts), and
    machines cannot reach port 8782 past it. Without it all machines share the proxy's address, and one stranger's failed
    attempts slow all of them down; the gateway logs `machine_proxy_not_trusted` when it sees such a proxy.
-4. Push the machine image and name it in `CF_MACHINE_IMAGE`.
+4. Push two images where your users can pull them without a login: the machine image, named in `CF_MACHINE_IMAGE`, and the
+   sandbox image, named in `CF_MACHINE_SANDBOX_IMAGE` (unset: `CF_SANDBOX_IMAGE`). Docker mode downloads the second one. An
+   image tagged `:local` is never downloaded, so with one Docker mode works on your own computer only; the gateway
+   says so when it starts (`machine_sandbox_image_not_published`).
 5. Superfill: `CODE_FACTORY_URL` and `CODE_FACTORY_SECRET` as for the plugin. Login is at `<superfill>/cli/activate`.
    The command's default is `https://superfill.fillbeats.com`; another address goes in `codefactory login --server`.
 6. One gateway only (one replica). During an update machines reconnect by themselves.
@@ -121,5 +130,6 @@ Results are in the `results/` folder next to each. Run them after a change here.
 ## Not done yet
 
 - More than one gateway replica.
+- Giving a task in host mode chosen variables of your shell, for example the token for private packages.
 - Creating a task from the command line (`codefactory create`); tasks come from Superfill.
 - Windows: the installer is a shell script, and nobody has tried it under WSL. Checked are macOS and Linux containers.

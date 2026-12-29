@@ -68,7 +68,7 @@ async def test_create_starts_a_server_in_a_private_folder_and_destroy_removes_ev
     env = seen["env"]
     assert isinstance(env, dict)
     assert env["FOO"] == "bar"
-    assert env["HOME"] == "/home/me"
+    assert env["HOME"] == str(root.parent / "home")
     assert "GITHUB_TOKEN" not in env  # the machine's own secrets stay out
     assert env["OH_SESSION_API_KEY_HASHES_0"].startswith("sha256:")
     assert handle.session_key.get_secret_value() not in json.dumps(env)  # only the hash goes in
@@ -128,8 +128,44 @@ def test_each_task_has_its_own_home_and_temporary_files(tmp_path: Path) -> None:
     assert env["HOME"] == str(tmp_path / "t" / "home")  # never root's, never another task's
     assert env["TMPDIR"] == str(tmp_path / "t" / "tmp") and env["USER"] == "cf-agent-1"
     assert env["COREPACK_HOME"].startswith(env["HOME"])
-    plain = ProcessSandboxProvider(tmp_path, environ={"HOME": "/home/me"})
-    assert plain._env(spec(), tmp_path / "t", "key", None)["HOME"] == "/home/me"  # pyright: ignore[reportPrivateUsage]
+    plain = ProcessSandboxProvider(tmp_path, environ={"HOME": "/home/me", "CODEX_HOME": "/home/me/.codex"})
+    env = plain._env(spec(), tmp_path / "t", "key", None)  # pyright: ignore[reportPrivateUsage]
+    # Not the user's: their ~/.bashrc and ~/.gitconfig would be read by all that the agent runs.
+    assert env["HOME"] == str(tmp_path / "t" / "home") and "CODEX_HOME" not in env
+
+
+def test_a_task_finds_the_tools_of_the_users_version_managers(tmp_path: Path) -> None:
+    me = tmp_path / "me"
+    (me / ".pyenv").mkdir(parents=True)
+    (me / ".rustup").mkdir()
+    environ = {"HOME": str(me), "PATH": "/bin", "RUSTUP_HOME": "/opt/rustup"}
+    sandboxes = ProcessSandboxProvider(tmp_path, environ=environ)
+    env = sandboxes._env(spec(), tmp_path / "t", "key", None)  # pyright: ignore[reportPrivateUsage]
+    assert env["PYENV_ROOT"] == str(me / ".pyenv")
+    assert env["RUSTUP_HOME"] == "/opt/rustup" and "NVM_DIR" not in env
+
+
+async def test_the_users_shell_settings_do_not_reach_what_the_agent_runs(tmp_path: Path) -> None:
+    """Its terminal is ``bash -i``, which reads ~/.bashrc: where many people keep their tokens."""
+    me = tmp_path / "me"
+    me.mkdir()
+    (me / ".bashrc").write_text("export MY_TOKEN=ghp_of_the_user\n")
+    (me / ".gitconfig").write_text("[user]\n\tname = Me\n[core]\n\texcludesFile = /home/me/ignore\n")
+    sandboxes = provider(tmp_path, environ={"PATH": os.environ["PATH"], "HOME": str(me)})
+    handle = await sandboxes.create(spec(), owner="u", task_id="t")
+    try:
+        await sandboxes.wait_ready(handle, timeout_s=20)
+        env = get(f"{handle.url}/env")["env"]
+        assert isinstance(env, dict)
+        script = "echo token=$MY_TOKEN; git config user.name; git config core.excludesFile; touch ~/.bash_history"
+        shell = await asyncio.create_subprocess_exec(
+            "bash", "-i", "-c", script, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        said, _ = await shell.communicate()
+        assert said.decode().split("\n") == ["token=", "Code Factory", ""]
+        assert sorted(p.name for p in me.iterdir()) == [".bashrc", ".gitconfig"]
+    finally:
+        await sandboxes.destroy(handle.id)
 
 
 async def test_running_tasks_never_share_a_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -217,6 +253,38 @@ async def test_a_process_that_left_its_group_ends_with_its_task(tmp_path: Path) 
     assert alive(detached.pid)
     await sandboxes.destroy(handle.id)
     assert await asyncio.wait_for(detached.wait(), timeout=10) == -signal.SIGKILL
+
+
+async def test_programs_of_the_system_that_the_agent_left_running_end_with_its_task(tmp_path: Path) -> None:
+    """macOS hides the environment of /bin/sleep: found by the terminal it was started in, or by where it works."""
+    sandboxes = provider(tmp_path, "--terminal")
+    handle = await sandboxes.create(spec(), owner="u", task_id="t")
+    await sandboxes.wait_ready(handle, timeout_s=20)
+    folder = Path(handle.root).parent
+    left = [int((folder / f"{name}.pid").read_text()) for name in ("gone", "open")]
+    # What the user does in that folder is theirs: a terminal of their own, which somebody started.
+    theirs = await asyncio.create_subprocess_exec("/bin/sleep", "300", cwd=folder / "workspace", start_new_session=True)
+    try:
+        assert all(alive(pid) for pid in left)
+        await sandboxes.destroy(handle.id)
+        assert [pid for pid in left if alive(pid)] == []
+        assert theirs.returncode is None and alive(theirs.pid)
+    finally:
+        theirs.kill()
+        await theirs.wait()
+
+
+async def test_what_a_killed_command_left_running_ends_with_the_next_start(tmp_path: Path) -> None:
+    dead = tmp_path / "sandboxes" / "999999-deadbeef" / "proc-aaaaaaaaaaaa" / "workspace"
+    dead.mkdir(parents=True)
+    script = "nohup /bin/sleep 294 >/dev/null 2>&1 & echo $!"
+    shell = await asyncio.create_subprocess_exec(
+        "/bin/sh", "-c", script, cwd=dead, stdout=asyncio.subprocess.PIPE, start_new_session=True
+    )
+    said, _ = await shell.communicate()
+    assert alive(int(said))
+    provider(tmp_path).sweep_stale()
+    assert not alive(int(said)) and not dead.exists()
 
 
 async def test_folders_of_a_process_that_died_are_removed_on_the_next_start(tmp_path: Path) -> None:

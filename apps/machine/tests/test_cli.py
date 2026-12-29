@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 import socket
+import time
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
+import typer
 from typer.testing import CliRunner, Result
+from websockets.asyncio.server import ServerConnection, serve
 
+from codefactory.contracts.machines import Bye, Challenge, Welcome
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine import cli
 from codefactory.machine.config import MachineConfig, MachineHome
+from codefactory.machine.connection import ConnectError, GatewayConnection
 
 
 @pytest.fixture
@@ -109,3 +117,188 @@ def test_an_error_nobody_expected_is_one_sentence(home: MachineHome, monkeypatch
     monkeypatch.setattr(cli, "_status", broken)
     result = codefactory("status")
     assert result.exit_code == 1 and "did not expect" in result.output and "CODEFACTORY_DEBUG=1" in result.output
+
+
+# ------------------------------------------------------------------------------------------------- logging in again
+
+
+@pytest.mark.parametrize("server", ["http://superfill.example.com", "down"])
+def test_a_login_that_fails_leaves_the_earlier_one_as_it_was(
+    home: MachineHome, monkeypatch: pytest.MonkeyPatch, server: str
+) -> None:
+    config = saved(home)
+
+    async def removed(*_: Any) -> None:
+        raise AssertionError("the earlier login still works and stays")
+
+    monkeypatch.setattr(cli, "_remove_from_account", removed)
+    address = f"http://127.0.0.1:{closed_port()}" if server == "down" else server
+    assert codefactory("login", "--server", address, "--no-browser").exit_code in (1, 2)
+    assert home.load()[0] == config
+
+
+def test_the_earlier_login_goes_once_the_new_one_is_saved(home: MachineHome, monkeypatch: pytest.MonkeyPatch) -> None:
+    earlier = saved(home)
+    new = earlier.model_copy(update={"machine_id": "m-2", "machine_name": "laptop-2"})
+    removed: list[str] = []
+
+    class Device:
+        server = "http://localhost:3000"
+
+        def __init__(self, _server: str) -> None: ...
+
+        async def start(self, **_: Any) -> Any:
+            class Code:
+                verification_uri = verification_uri_complete = "http://localhost:3000/activate"
+                user_code, fingerprint = "ABCD-EFGH", "SHA256:x"
+
+            return Code()
+
+        async def wait(self, _code: Any) -> dict[str, Any]:
+            return {}
+
+    async def remove(config: MachineConfig, _key: MachineKey) -> None:
+        assert home.load()[0] == new, "the new login is saved first"
+        removed.append(config.machine_id)
+
+    def approved(*_: Any) -> MachineConfig:
+        return new
+
+    monkeypatch.setattr(cli, "DeviceLogin", Device)
+    monkeypatch.setattr(cli, "config_from_approval", approved)
+    monkeypatch.setattr(cli, "_remove_from_account", remove)
+    result = codefactory("login", "--no-browser")
+    assert result.exit_code == 0 and removed == ["m-1"] and home.load()[0] == new
+    assert 'Its earlier login ("laptop") was removed' in result.output
+
+
+# -------------------------------------------------------------------------------------------------------- questions
+
+
+def test_leaving_at_a_question_is_no_error(home: MachineHome, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved(home)
+
+    def leaves(*_: Any) -> None:
+        raise typer.Abort
+
+    monkeypatch.setattr(cli, "_confirm_host", leaves)
+    result = codefactory("up", "--mode", "host")
+    assert result.exit_code == 130 and "Interrupted." in result.output
+
+
+def test_a_task_runs_directly_here_only_after_a_yes(home: MachineHome, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved(home)
+    ran: list[tuple[str, str]] = []
+
+    async def run_one(task_id: str, *, mode: str, **_: Any) -> int:
+        ran.append((task_id, mode))
+        return 0
+
+    monkeypatch.setattr(cli, "_run_one", run_one)
+    monkeypatch.setattr(cli, "in_isolated_container", lambda: False)
+    result = codefactory("run", "--id", "t1", "--mode", "host")
+    assert result.exit_code == 2 and "--yes" in result.output and ran == []
+    assert codefactory("run", "--id", "t1", "--mode", "host", "--yes").exit_code == 0
+    assert ran == [("t1", "host")]
+
+
+@pytest.mark.parametrize("command", [["run", "--mode", "host", "--yes"], ["logs"], ["approve"], ["cancel"]])
+def test_what_is_no_task_id_is_not_sent(home: MachineHome, command: list[str]) -> None:
+    saved(home)
+    result = codefactory(*command, "--id", "../my task")
+    assert result.exit_code == 2 and "That is no task id" in result.output
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
+def test_a_file_that_cannot_be_read_is_named(home: MachineHome) -> None:
+    saved(home)
+    home.config_path.chmod(0)
+    result = codefactory("status")
+    home.config_path.chmod(0o600)
+    assert result.exit_code in (1, 2) and str(home.config_path) in result.output
+    assert "did not expect" not in result.output
+
+
+# ------------------------------------------------------------------------------------------------ the connection
+
+
+class Turns:
+    """A gateway that answers each login with the next of ``answers``: let in and cut off, or a goodbye."""
+
+    def __init__(self, *answers: str) -> None:
+        self.answers = list(answers)
+        self.url = ""
+
+    async def handle(self, ws: ServerConnection) -> None:
+        await ws.send(Challenge(nonce="n" * 40, server_url=self.url).model_dump_json())
+        await ws.recv()
+        answer = self.answers.pop(0)
+        if answer == "in":
+            welcome = Welcome(machine_id="m", name="laptop", heartbeat_s=5, server_version="1", sandbox_image="i:1")
+            await ws.send(welcome.model_dump_json())
+            await asyncio.sleep(0.1)
+            ws.transport.abort()
+        else:
+            await ws.send(Bye(code=cast(Any, answer), message=f"said {answer}").model_dump_json())
+
+
+async def take_tasks(home: MachineHome, turns: Turns) -> ConnectError:
+    async with serve(turns.handle, "127.0.0.1", 0) as listening:
+        turns.url = f"http://127.0.0.1:{next(iter(listening.sockets)).getsockname()[1]}"
+        config = saved(home, turns.url)
+        key = home.load()[1]
+        with pytest.raises(ConnectError) as ended:
+            await asyncio.wait_for(
+                cli._take_tasks(  # pyright: ignore[reportPrivateUsage]
+                    home, config, key, "host", slots=1, gateway=None, share=False, private=False, apps=None
+                ),
+                20,
+            )
+    return ended.value
+
+
+async def test_a_command_that_was_connected_waits_until_its_broken_connection_is_noticed(
+    home: MachineHome, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The network went away and came back: Code Factory still held the old connection, and the command ended with
+    "already running somewhere else", for good."""
+
+    def soon(*_: float) -> float:
+        return 0.01
+
+    monkeypatch.setattr("codefactory.machine.cli.random.uniform", soon)
+    turns = Turns("in", "already_connected", "shutdown", "already_connected", "in", "revoked")
+    assert (await take_tasks(home, turns)).code == "revoked" and turns.answers == []
+    output = capsys.readouterr()
+    assert output.err.count("has not noticed yet") == 2 and output.out.count("Connected to Code Factory") == 2
+
+
+async def test_a_second_command_of_a_machine_ends_at_once(home: MachineHome) -> None:
+    turns = Turns("already_connected", "in")
+    assert (await take_tasks(home, turns)).code == "already_connected" and turns.answers == ["in"]
+
+
+async def test_a_server_that_says_nothing_does_not_hold_up_a_stop(home: MachineHome) -> None:
+    async def silent(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await asyncio.sleep(30)
+        writer.close()
+
+    server = await asyncio.start_server(silent, "127.0.0.1", 0)
+    config = saved(home, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+    connection = GatewayConnection(config, home.load()[1], role="client", version="1", platform="test")
+    stop = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.05, stop.set)
+    began = time.monotonic()
+    assert await cli._open(connection, stop) is None  # pyright: ignore[reportPrivateUsage]
+    assert time.monotonic() - began < 5
+    server.close()
+
+
+def test_a_socks_proxy_of_the_user_is_used_or_named(home: MachineHome, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without python-socks every command failed with an error about a missing library."""
+    saved(home, "https://machines.example.com")
+    for name in ("ALL_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SOCKS_PROXY", f"socks5://127.0.0.1:{closed_port()}")
+    result = codefactory("status")
+    assert result.exit_code == 1 and "proxy" in result.output and "python-socks" not in result.output

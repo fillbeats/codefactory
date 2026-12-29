@@ -23,9 +23,9 @@ from codefactory.core.machine_keys import MachineKey
 from codefactory.machine import cli
 from codefactory.machine.config import MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
+from codefactory.runner.results import FILES_BYTES, SUMMARY_CHARS, fit_result
 from codefactory.worker.machines import session
 from codefactory.worker.reaper import Reaper
-from codefactory.worker.results import FILES_CHARS, SUMMARY_CHARS, fit_result
 
 from .fakes import delivery_for, run_result
 from .gateway_env import Env, client, event, eventually, has_status, runner, status_of
@@ -302,7 +302,7 @@ def test_a_change_with_more_names_than_can_be_shown_is_refused_not_shortened() -
     """The user approves by that list: one that leaves files out would hide them."""
     result = run_result("t", TaskStatus.succeeded, delivery=delivery_for("t"))
     assert result.diff_stats is not None
-    many = result.diff_stats.model_copy(update={"files": [f"src/{n:040}" for n in range(FILES_CHARS // 40)]})
+    many = result.diff_stats.model_copy(update={"files": [f"src/{n:040}" for n in range(FILES_BYTES // 40)]})
     refused = fit_result(result.model_copy(update={"diff_stats": many}))
     assert refused.status is TaskStatus.failed and refused.delivery is None
     assert refused.error is not None and refused.error.code == "change_too_large"

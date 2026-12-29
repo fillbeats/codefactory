@@ -17,11 +17,11 @@ from datetime import timedelta
 
 from codefactory.contracts import ErrorInfo, LiveApp, LiveState, RunResult, TaskEventKind, TaskRecord, TaskStatus
 from codefactory.core import Clock, CodeFactoryError, SystemClock, get_logger, log_context, user_settings
+from codefactory.runner.results import fit_result
 from codefactory.store import MACHINE_MAX_ATTEMPTS, Job, TaskStore
 from codefactory.store.vault import Vault
 from codefactory.worker.events import StoreEventSink, TaskEvents
 from codefactory.worker.ports import Deliverer, RunnerFactory, TaskNotStarted
-from codefactory.worker.results import fit_result
 
 log = get_logger(__name__)
 

@@ -400,7 +400,7 @@ class DockerSandboxProvider:
             found = client.images.get(image)  # containers.run would otherwise try to pull a missing image
         except docker.errors.ImageNotFound as error:
             raise SandboxError(
-                "image_not_found", f"The sandbox image {image} is not on this machine. Build it: sandbox-image/build.sh"
+                "image_not_found", f"The sandbox image {image} is not here. Build it: sandbox-image/build.sh"
             ) from error
         if kwargs.get("volumes") and (found.labels or {}).get(IMAGE_LABEL_PACKAGE_CACHE) != "1":
             log.warning("package_cache_unsupported", image=image, fix="rebuild the image: sandbox-image/build.sh")
@@ -433,7 +433,7 @@ class DockerSandboxProvider:
             container: Container = client.containers.run(**kwargs)
         except docker.errors.ImageNotFound as error:
             raise SandboxError(
-                "image_not_found", f"The sandbox image {image} is not on this machine. Build it: sandbox-image/build.sh"
+                "image_not_found", f"The sandbox image {image} is not here. Build it: sandbox-image/build.sh"
             ) from error
         except docker.errors.APIError:
             # run = create + start. If start failed, the container exists in "created" state and auto_remove never

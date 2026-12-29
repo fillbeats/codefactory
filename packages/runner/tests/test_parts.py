@@ -193,6 +193,31 @@ async def test_build_output_never_becomes_part_of_the_change(tmp_path: Path) -> 
     assert sorted(diff.stats.files) == ["pkg/m.py", "vendor/node_modules/x/index.js"]
 
 
+async def test_the_users_own_git_settings_change_nothing_about_the_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Directly on a user's computer: their ignore file hid files of the change, and ``diff.noprefix`` or colours made
+    a patch that nothing can apply."""
+    settings = tmp_path / "gitconfig"
+    ignored = tmp_path / "ignore"
+    ignored.write_text("*.sql\n")
+    settings.write_text(
+        f"[core]\n\texcludesFile = {ignored}\n[color]\n\tui = always\n\tdiff = always\n"
+        "[diff]\n\tnoprefix = true\n\texternal = echo\n\tmnemonicPrefix = true\n"
+    )
+    root = tmp_path / "project"
+    root.mkdir()
+    ws, base = await _repo(root)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
+    await ws.execute("echo b >> a.txt && echo 'create table t();' > schema.sql")
+    diff = await collect_diff(ws, base)
+    assert sorted(diff.stats.files) == ["a.txt", "schema.sql"]
+    assert "diff --git a/a.txt b/a.txt\n" in diff.patch and "\x1b" not in diff.patch
+    await ws.execute("git reset -q --hard HEAD && git clean -fdqx")
+    applied = await apply_previous_work(ws, diff.patch)
+    assert applied is not None and sorted(applied.files) == ["a.txt", "schema.sql"]
+
+
 async def test_diff_rejects_a_bad_baseline(tmp_path: Path) -> None:
     ws, _ = await _repo(tmp_path)
     with pytest.raises(RepoError):

@@ -1378,3 +1378,33 @@ one user reach another's data. But one machine could hold up or stop the gateway
 
 **How it is checked.** `apps/worker/tests/test_machine_gateway_limits.py`: each of these against a real gateway, with a
 connection that really stops reading.
+
+## D-61. The `codefactory` command on a computer nobody prepared (2026-12-29)
+
+**Context.** An independent review ran the command as a new user would, with a server and a repository that mean harm. A
+task never got out of its container or folder. But the command was only ever tried on the computer it was written on: a new
+user's first task could not run at all, and in host mode the agent saw more of the user than it needed.
+
+**Decision.**
+- **Docker mode downloads the image tasks run in** (`CF_MACHINE_SANDBOX_IMAGE`), before the machine says that it takes
+  tasks. Every task failed for want of it. An image tagged `:local` is refused and never looked for: on Docker Hub a
+  stranger could own that name.
+- **A task in host mode has its own home.** The agent's shell read the user's `~/.bashrc` and with it their tokens. Libraries
+  of the agent-server also look for a `.env` in every folder above their own, so a `~/.env` reached everything the agent
+  runs; `host_agent_server` turns that off for the agent-server alone, and a project's own `.env` still works. This keeps
+  accidents out, not an attacker: in host mode the agent can read what the user can read, and the command says so and asks.
+- **What a task started ends with it,** also what its terminal left running in a session of its own.
+- **git does not read the user's settings** when it takes, applies or commits a change. A global ignore file hid files of the
+  change from the review; `diff.noprefix` or colours made a patch nobody can apply.
+- **What cannot be sent is said, once.** A result over 2 MB, or half an emoji in an event, ended the connection; the task
+  started again five times, at full cost. Results are cut on the machine as on the server, an event always goes out under
+  its number, and a result that still cannot be sent fails the task.
+- **A broken connection is not a second copy.** After a cut the server still held the old connection, and the command ended
+  with "already running somewhere else". One that was connected before now waits for it.
+- **The new login first, then the old one goes.** A typo in the address removed a login that worked.
+- **What others wrote cannot write to the terminal,** in error messages either; and a user sees an error, not our code.
+- **The installer asks for `first-index`.** A user's own uv settings can turn it off, and then a look-alike on PyPI with a
+  higher version was installed. The script runs only when it arrived whole.
+
+**How it is checked.** `test_images.py`, `test_host_agent_server.py`, `test_process_provider.py`, `test_remote.py`,
+`test_cli.py`, `test_installer.py` (the script in a real shell).

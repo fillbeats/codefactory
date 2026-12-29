@@ -46,6 +46,14 @@ def server_version() -> str:
         return "0+unknown"
 
 
+def unpublished_image(settings: Settings) -> str | None:
+    """The image machines are told to run tasks in, when it can only be on this computer and machines are others
+    (https; plain http is for this one): each of them would download it, and cannot."""
+    image = settings.machine_sandbox_image or settings.sandbox_image
+    elsewhere = (settings.machine_public_url or "").startswith("https://")
+    return image if elsewhere and image.endswith(":local") else None
+
+
 @contextlib.asynccontextmanager
 async def build_gateway(settings: Settings, *, store: TaskStore | None = None) -> AsyncGenerator[Gateway]:
     """The gateway with its store, broker, profiles, artifacts and model proxy; closes the store on exit."""
@@ -59,6 +67,12 @@ async def build_gateway(settings: Settings, *, store: TaskStore | None = None) -
         if settings.database_url is None:
             raise ConfigError("database_not_configured", "Set CF_DATABASE_URL to the Code Factory Postgres database.")
         store = PostgresTaskStore.connect(async_database_url(settings.database_url.get_secret_value()))
+    if (image := unpublished_image(settings)) is not None:
+        log.warning(
+            "machine_sandbox_image_not_published",
+            image=image,
+            hint="Machines in Docker mode cannot download it. Push it and set CF_MACHINE_SANDBOX_IMAGE.",
+        )
     public_url = settings.machine_public_url.rstrip("/")
     grants = ModelGrants(public_base_url=f"{public_url}/model")
     deps = GatewayDeps(

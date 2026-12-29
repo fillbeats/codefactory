@@ -41,6 +41,7 @@ from codefactory.runner import (
     SandboxProvider,
     TaskRunner,
 )
+from codefactory.runner.results import fit_result
 
 log = get_logger(__name__)
 
@@ -185,6 +186,7 @@ class MachineExecutor:
                         )
                 if result.live is not None:
                     result = await self._keep_app(job, result, result.live)
+                result = fit_result(result)  # it is one message, and Code Factory takes none over 2 MB
                 if connection.closed.is_set():
                     log.info("task_stopped_connection_lost")
                     return
@@ -192,7 +194,14 @@ class MachineExecutor:
                     await self._upload(connection, job.task_id, result)
                 except CallFailed as error:  # reported anyway: Code Factory drops a delivery whose bundle is missing
                     log.warning("task_upload_refused", code=error.code, reason=error.message)
-                await connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
+                try:
+                    await connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
+                except ConnectError:
+                    raise
+                except Exception as error:  # it cannot be sent as it is: said so, or the task would never end
+                    log.error("task_result_not_sendable", error=type(error).__name__)
+                    result = failed_result(job.task_id, UNREPORTABLE, self._artifacts.location(job.task_id))
+                    await connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
                 reported = True
                 log.info("task_finished", status=result.status.value)
                 await self.finished.put(result)
@@ -334,6 +343,9 @@ def refuse(job: RunJob, *, share_cli_logins: bool = False) -> ErrorInfo | None:
     return None
 
 
+UNREPORTABLE = ErrorInfo(
+    code="machine_error", message="The task ran, but its result could not be sent to Code Factory."
+)
 OUTDATED = ErrorInfo(
     code="machine_outdated",
     message="The codefactory command on this machine is too old for this task. Update it with the install command on "

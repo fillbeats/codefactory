@@ -211,7 +211,8 @@ Users' own computers connect to it, so it is the one part that faces the interne
   `CF_VAULT_KEY`: users' workspace secrets never go to a machine.
 - One replica (`Recreate`): during a rollout machines reconnect by themselves and their tasks continue.
 - Push `codefactory-machine` (`machine.Dockerfile`) where users can pull it and set `CF_MACHINE_IMAGE`; the plugin
-  page shows the commands with it.
+  page shows the commands with it. The same for the sandbox image and `CF_MACHINE_SANDBOX_IMAGE`: a machine in Docker mode
+  downloads it (about 2 GB, once). Unset, it is `CF_SANDBOX_IMAGE`, which users often cannot reach.
 
 ## Status
 

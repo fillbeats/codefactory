@@ -16,7 +16,7 @@ from pydantic import SecretStr
 
 from codefactory.contracts import AgentProfile, ModelRef, TaskEvent
 from codefactory.contracts.machines import ARTIFACT_CHUNK_BYTES, Events
-from codefactory.core import ConfigError, RepoError, get_logger
+from codefactory.core import ConfigError, RepoError, get_logger, storable_text
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.repo import GitToken
 from codefactory.runner import ArtifactStore, ProfileStore
@@ -24,6 +24,8 @@ from codefactory.runner import ArtifactStore, ProfileStore
 log = get_logger(__name__)
 
 LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
+SAVED_WORK_MAX_BYTES = 8 * 1024 * 1024
+"""An earlier attempt's saved work: the runner saves at most 5 MB of a change."""
 
 
 class RemoteBroker:
@@ -66,9 +68,11 @@ class RemoteModelAccess:
             data = await self._connection.call("model_grant", {"task_id": task_id})
         except (CallFailed, ConnectError) as error:
             raise ConfigError("model_unavailable", f"Code Factory's model is not available: {error}") from None
-        base_url = str(data["base_url"])
-        if self._docker:
-            base_url = sandbox_side_url(base_url)
+        try:
+            base_url = str(data["base_url"])
+            base_url = sandbox_side_url(base_url) if self._docker else base_url
+        except (KeyError, ValueError):
+            raise ConfigError("model_unavailable", "Code Factory gave no usable address for the model.") from None
         return _Endpoint(base_url=base_url, api_key=SecretStr(str(data["api_key"])))
 
     async def revoke(self, task_id: str, *, api_key: SecretStr | None = None) -> None:
@@ -95,7 +99,17 @@ class GatewaySink:
         self._run_id = run_id
 
     async def emit(self, event: TaskEvent) -> None:
-        await self._connection.send(Events(task_id=event.task_id, run_id=self._run_id, events=[event]))
+        """Every event is sent, one that cannot be written as JSON without what is in it: Code Factory takes them only
+        without gaps in their numbers, and would end the connection, with every task on it."""
+        message = Events(task_id=event.task_id, run_id=self._run_id, events=[event])
+        try:
+            message.model_dump_json()
+        except ValueError:
+            shown = event.model_copy(
+                update={"summary": storable_text(event.summary)[:1000], "data": {"truncated": True}}
+            )
+            message = Events(task_id=event.task_id, run_id=self._run_id, events=[shown])
+        await self._connection.send(message)
 
     async def raw(self, task_id: str, record: dict[str, Any]) -> None:
         return None  # raw agent records stay on this machine (runs/<task>/raw-events.jsonl)
@@ -160,6 +174,8 @@ class RemoteReadArtifacts:
             chunk = base64.b64decode(str(data["data"]))
             chunks.append(chunk)
             offset += len(chunk)
+            if offset > SAVED_WORK_MAX_BYTES:
+                raise FileNotFoundError(f"{task_id}/{name}: larger than any that is saved")
             if data.get("eof") or not chunk:
                 return b"".join(chunks)
 

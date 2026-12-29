@@ -52,6 +52,10 @@ HANDSHAKE_TIMEOUT_S = 20.0
 CALL_TIMEOUT_S = 120.0
 
 
+PASSING_BYES = frozenset({"shutdown", "too_many_connections"})
+"""Why the gateway turns a machine away for the moment only."""
+
+
 class ConnectError(Exception):
     """Could not connect, or the gateway refused this machine. ``permanent``: trying again will not help."""
 
@@ -166,6 +170,7 @@ class GatewayConnection:
                 ping_timeout=40,
                 user_agent_header=f"codefactory/{self._version}",
                 compression=None,
+                close_timeout=3,  # how long a server that says nothing any more is waited for when this one leaves
             )
         except (OSError, TimeoutError, websockets.exceptions.WebSocketException) as error:
             where = self._url.replace("ws", "http", 1).removesuffix(CONNECT_PATH)
@@ -210,7 +215,7 @@ class GatewayConnection:
         )
         answer = await self._next()
         if isinstance(answer, Bye):
-            raise ConnectError(answer.message, permanent=True, code=answer.code)
+            raise ConnectError(answer.message, permanent=answer.code not in PASSING_BYES, code=answer.code)
         if not isinstance(answer, Welcome):
             raise ConnectError("Code Factory sent something unexpected.", permanent=True)
         return answer
