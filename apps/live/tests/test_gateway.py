@@ -23,13 +23,17 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.types import ASGIApp
 from starlette.websockets import WebSocket
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from websockets.typing import Origin, Subprotocol
 
 from codefactory.contracts import LiveApp, LiveState, LocalRepoSource, TaskSpec
 from codefactory.core import Settings, new_id
 from codefactory.core.testing import FakeClock
 from codefactory.live import create_app, parse_live_host
-from codefactory.live.app import TOUCH_EVERY_S
+from codefactory.live.app import (
+    TOUCH_EVERY_S,
+    _for_websockets,  # pyright: ignore[reportPrivateUsage]
+)
 from codefactory.store import MemoryTaskStore
 
 APP_PORT = 5173  # the app's port inside the sandbox, as the agent named it
@@ -500,3 +504,96 @@ def test_parse_live_host() -> None:
     assert parse_live_host("live.localhost", "live.localhost") is None
     assert parse_live_host(None, "live.localhost") is None
     assert parse_live_host("[::1]:8781", "live.localhost") is None
+
+
+# ------------------------------------------------------------------------------------------------ one visitor each
+
+
+async def _remember(request: Request) -> Response:
+    answer = JSONResponse({"cookie": request.headers.get("cookie"), "headers": sorted(request.headers.keys())})
+    if request.url.path == "/login":
+        answer.set_cookie("sid", "the-session-of-visitor-a", httponly=True)
+    return answer
+
+
+async def test_no_visitor_ever_gets_the_session_of_another(live: Live) -> None:
+    """The gateway once reached the apps with an HTTP client, which remembers cookies: whoever opened a link after its
+    owner had signed in was the owner, and the session went to every other app at the same address too."""
+    app = Starlette(routes=[Route("/{path:path}", _remember)])
+    async with serve(app) as port:
+        await live.change(app=(await live.state()).app.model_copy(update={"upstream_url": f"http://127.0.0.1:{port}"}))
+        async with live.client() as a:
+            assert (await a.get("/login")).cookies.get("sid") == "the-session-of-visitor-a"
+        async with live.client() as b:
+            assert (await b.get("/")).json()["cookie"] is None
+        async with live.client() as c:
+            assert (await c.get("/", headers={"cookie": "sid=own"})).json()["cookie"] == "sid=own"
+
+
+async def test_the_app_gets_the_headers_the_visitor_sent_and_no_others(live: Live) -> None:
+    """A client library adds its own: an app that is told "gzip" by it compresses for a visitor who cannot read that."""
+    app = Starlette(routes=[Route("/{path:path}", _remember)])
+    async with serve(app) as port:
+        await live.change(app=(await live.state()).app.model_copy(update={"upstream_url": f"http://127.0.0.1:{port}"}))
+        reader, writer = await asyncio.open_connection("127.0.0.1", live.gateway_port)
+        writer.write(f"GET / HTTP/1.1\r\nHost: {live.host}\r\nConnection: close\r\n\r\n".encode())
+        answer = (await asyncio.wait_for(reader.read(), 10)).decode()
+        writer.close()
+    names = json.loads(answer.split("\r\n\r\n")[1])["headers"]
+    assert [n for n in names if not n.startswith("x-forwarded-")] == ["host"]
+
+
+@contextlib.asynccontextmanager
+async def _saying(answer: bytes) -> AsyncGenerator[int]:
+    async def reply(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(Exception):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(answer)
+            await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(reply, "127.0.0.1", 0)
+    async with server:
+        yield int(server.sockets[0].getsockname()[1])
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\nhello",
+        b"HTTP/1.1 999 Odd\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 000 Odd\r\nContent-Length: 0\r\n\r\n",
+        b"not http at all",
+        b"",
+    ],
+)
+async def test_an_app_that_does_not_answer_properly_gets_the_page_that_says_so(live: Live, answer: bytes) -> None:
+    async with _saying(answer) as port:
+        await live.change(app=(await live.state()).app.model_copy(update={"upstream_url": f"http://127.0.0.1:{port}"}))
+        async with live.client() as visitor:
+            got = await visitor.get("/")
+        assert (got.status_code, "not answering" in got.text) == (502, True)
+        with pytest.raises((InvalidHandshake, ConnectionClosed)):
+            async with connect(f"ws://{live.host}/hmr", host="127.0.0.1", port=live.gateway_port):
+                pass
+
+
+async def test_a_cookie_with_an_emoji_does_not_keep_a_visitor_from_the_websocket(live: Live) -> None:
+    reader, writer = await asyncio.open_connection("127.0.0.1", live.gateway_port)
+    writer.write(
+        (
+            f"GET /hmr HTTP/1.1\r\nHost: {live.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n"
+            "Cookie: a=1; mood=\U0001f389; b=caf\u00e9\r\n\r\n"
+        ).encode()
+    )
+    answer = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
+    writer.close()
+    assert answer.startswith(b"HTTP/1.1 101")
+
+
+def test_what_a_websocket_header_can_carry() -> None:
+    sent = "a=1; mood=\U0001f389; b=caf\u00e9".encode().decode("latin-1")
+    assert _for_websockets("cookie", sent) == "a=1; b=caf\u00e9"
+    assert _for_websockets("x-name", "\U0001f389".encode().decode("latin-1")) is None
+    assert _for_websockets("x-name", "plain") == "plain"

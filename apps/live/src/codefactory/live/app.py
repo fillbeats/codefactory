@@ -301,8 +301,8 @@ class LiveGateway:
         self._clock: Clock = clock or SystemClock()
         self._domain = live_domain(settings.live_url_template)
         self._scheme = urlsplit(settings.live_url_template).scheme or "http"
-        self._transport = transport
-        self._client: httpx.AsyncClient | None = None
+        self._given_transport = transport
+        self._transport: httpx.AsyncBaseTransport | None = None
         self._touched: dict[str, float] = {}
         self._shares: dict[str, _Share] = {}
         self._touch_lock = asyncio.Lock()
@@ -329,18 +329,19 @@ class LiveGateway:
                 return
 
     async def aclose(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        if self._transport is not None:
+            await self._transport.aclose()
+            self._transport = None
 
     @property
-    def client(self) -> httpx.AsyncClient:
-        if self._client is None:
+    def transport(self) -> httpx.AsyncBaseTransport:
+        """How requests reach the apps: connections, and nothing else. Never an ``httpx`` client, which remembers
+        cookies and would send what one visitor was given (a session) with the next visitor's requests, to this app
+        and to every other one at the same address."""
+        if self._transport is None:
             # trust_env=False: a proxy in the gateway's environment must never sit between it and a sandbox.
-            self._client = httpx.AsyncClient(
-                transport=self._transport, timeout=_TIMEOUT, limits=_LIMITS, follow_redirects=False, trust_env=False
-            )
-        return self._client
+            self._transport = self._given_transport or httpx.AsyncHTTPTransport(limits=_LIMITS, trust_env=False)
+        return self._transport
 
     # ----------------------------------------------------------------------------------------------- lookup
 
@@ -476,16 +477,22 @@ class LiveGateway:
                 _log.warning("live.too_many_requests", task_id=target.link.task_id)
                 await _send_page(send, 503, BUSY)
                 return
-            upstream_request = self.client.build_request(
+            upstream_request = httpx.Request(
                 request.method,
                 url,
                 headers=[(name.encode("latin-1"), value.encode("latin-1")) for name, value in headers],
                 content=body() if has_body else None,
+                extensions={"timeout": _TIMEOUT.as_dict()},
             )
             try:
-                response = await self.client.send(upstream_request, stream=True)
+                response = await self.transport.handle_async_request(upstream_request)
             except httpx.HTTPError as error:
                 _log.info("live.upstream_unreachable", task_id=target.link.task_id, error=type(error).__name__)
+                await _send_page(send, 502, NOT_ANSWERING)
+                return
+            if not 200 <= response.status_code <= 599:  # 101 (nobody asked to switch), or not a status at all
+                _log.info("live.upstream_odd_status", task_id=target.link.task_id, status=response.status_code)
+                await response.aclose()
                 await _send_page(send, 502, NOT_ANSWERING)
                 return
             try:
@@ -544,11 +551,12 @@ class LiveGateway:
         uri = f"ws://{target.local_host}{path}{'?' + query if query else ''}"
         requested: list[str] = list(ws.scope.get("subprotocols") or [])
         extra = [
-            (name, _utf8(value))
+            (name, carried)
             for name, value in upstream_headers(
                 list(ws.headers.items()), target, client=ws.client.host if ws.client else None
             )
             if name not in ("host", "origin") and not name.startswith("sec-websocket-")
+            if (carried := _for_websockets(name, value)) is not None
         ]
         # The app's own page is at the public link, which the app knows as localhost. Another site's page keeps its
         # name: dev servers and frameworks refuse a foreign origin, and must see that it is one.
@@ -569,7 +577,8 @@ class LiveGateway:
                 proxy=None,
             )
         # ValueError: an app that answers with a redirect to another server, which is not followed.
-        except (OSError, InvalidHandshake, InvalidURI, TimeoutError, ValueError) as error:
+        # ConnectionClosed: one that hangs up in the middle of the handshake.
+        except (OSError, InvalidHandshake, InvalidURI, ConnectionClosed, TimeoutError, ValueError) as error:
             _log.info("live.ws_upstream_unreachable", task_id=target.link.task_id, error=type(error).__name__)
             await ws.close(code=1011)
             return
@@ -587,12 +596,22 @@ async def _visitor_gone(request: Request, body_read: asyncio.Event) -> None:
         pass
 
 
-def _utf8(value: str) -> str:
-    """For websockets, which writes headers as UTF-8: the text whose UTF-8 is what the visitor sent."""
+# What the websockets library takes in a header.
+_WS_VALUE = re.compile(r"[\t\x20-\x7e\x80-\xff]*")
+
+
+def _for_websockets(name: str, value: str) -> str | None:
+    """A header for the websockets library, which writes it as UTF-8: the text whose UTF-8 is what the visitor sent.
+    It refuses characters past Latin-1, and with them the whole connection: such a cookie is left out (the others
+    stay), as is any other header with one."""
     try:
-        return value.encode("latin-1").decode("utf-8")
+        value = value.encode("latin-1").decode("utf-8")
     except UnicodeDecodeError:
         return value
+    if _WS_VALUE.fullmatch(value):
+        return value
+    kept = [part for part in value.split(";") if _WS_VALUE.fullmatch(part)] if name == "cookie" else []
+    return ";".join(kept).strip() or None
 
 
 async def _pump(ws: WebSocket, conn: ClientConnection) -> None:

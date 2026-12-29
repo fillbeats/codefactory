@@ -20,6 +20,7 @@ import json
 import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any, cast
 
 import httpx
@@ -165,9 +166,13 @@ class ModelProxyApp:
     @property
     def _client(self) -> httpx.AsyncClient:
         """The upstream client, made on first use (again after ``aclose``). ``trust_env=False``: the worker's own
-        proxy settings never apply to calls that carry the real key."""
+        proxy settings never apply to calls that carry the real key. It remembers no cookies: all tasks share it, and
+        nothing a provider sets for one of them may go out with another's calls."""
         if self._http is None:
-            self._http = httpx.AsyncClient(transport=self._transport, timeout=UPSTREAM_TIMEOUT, trust_env=False)
+            forgetful = CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
+            self._http = httpx.AsyncClient(
+                transport=self._transport, timeout=UPSTREAM_TIMEOUT, trust_env=False, cookies=forgetful
+            )
         return self._http
 
     # ---------------------------------------------------------------------------------------------- helpers
