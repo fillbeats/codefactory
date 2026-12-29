@@ -1,6 +1,13 @@
 from __future__ import annotations
 
+import json
+import re
+from pathlib import Path
+
+import pytest
+
 from codefactory.core import printable, storable_json, storable_text
+from codefactory.core.text import MAX_JSON_DEPTH, parse_json
 
 
 def test_printable_drops_terminal_escapes_and_bidi_overrides() -> None:
@@ -18,3 +25,34 @@ def test_what_postgres_cannot_hold_is_replaced() -> None:
     assert storable_text("half \ud83c of a pair") == "half \ufffd of a pair"
     odd = {"k\x00": ["\x00", {"n": float("nan"), "i": float("-inf"), "f": 1.5, "b": True, "z": None}], "n": 3}
     assert storable_json(odd) == {"k\ufffd": ["\ufffd", {"n": None, "i": None, "f": 1.5, "b": True, "z": None}], "n": 3}
+
+
+@pytest.mark.parametrize("depth", [MAX_JSON_DEPTH + 1, 5_000, 200_000])
+@pytest.mark.parametrize("text", ["[", '{"a":'])
+def test_json_that_is_nested_too_deep_is_only_a_value_error(text: str, depth: int) -> None:
+    with pytest.raises(ValueError):
+        parse_json(text * depth)
+    with pytest.raises(ValueError, match="too deep"):
+        parse_json(text * depth + "1" + ("]" if text == "[" else "}") * depth)
+
+
+def test_json_is_read_as_json_loads_reads_it() -> None:
+    for value in (None, 1, "x", [], {}, {"a": [{"b": [1, 2.5, None, True, "é"]}]}, [[["deep"] * 3] * 3] * 3):
+        assert parse_json(json.dumps(value)) == value
+        assert parse_json(json.dumps(value).encode()) == value
+    fine = "[" * MAX_JSON_DEPTH + "]" * MAX_JSON_DEPTH
+    assert parse_json(fine) == json.loads(fine)
+    with pytest.raises(ValueError):
+        parse_json('{"a": %s}' % ("9" * 5000))  # more digits than Python turns into a number
+
+
+# Files Code Factory wrote itself, the answers of a cluster's API server, and tools for tests.
+_TRUSTED = {"text.py", "toolcheck.py", "mock_model.py", "kubernetes.py", "kubernetes_config.py", "testing.py"}
+
+
+def test_nothing_else_reads_json_with_the_second_error() -> None:
+    root = Path(__file__).parents[3]
+    sources = [p for top in ("packages", "apps") for p in root.glob(f"{top}/*/src/**/*.py") if p.name not in _TRUSTED]
+    assert len(sources) > 100
+    found = [str(p.relative_to(root)) for p in sources if re.search(r"json\.loads?\(", p.read_text())]
+    assert found == [], "use codefactory.core.text.parse_json"

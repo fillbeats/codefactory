@@ -24,6 +24,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import shlex
 import time
 import uuid
@@ -38,6 +39,7 @@ from codefactory.agent.types import AgentEvent, AgentOutcome, AgentWorkspace, Ou
 from codefactory.contracts import ErrorInfo, Limits, TaskEventKind
 from codefactory.core import AgentError, ConfigError, get_logger, redact_text
 from codefactory.core.event_limits import MAX_EVENTS_PER_RUN
+from codefactory.core.text import parse_json
 
 log = get_logger(__name__)
 
@@ -129,7 +131,7 @@ class HostCliLogins:
     def _codex(self, needed_s: float) -> StagedLogin:
         path = self._codex_home / "auth.json"
         try:
-            auth = json.loads(path.read_text(encoding="utf-8"))
+            auth = parse_json(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise AgentError(
                 "native_not_logged_in", "The Codex CLI is not signed in on the Code Factory server (no auth.json)."
@@ -173,11 +175,11 @@ def jwt_expiry(token: str) -> float | None:
     if len(parts) != 3:
         return None
     try:
-        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        payload = parse_json(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
     except (ValueError, TypeError):
         return None
     exp = payload.get("exp") if isinstance(payload, dict) else None
-    return float(exp) if isinstance(exp, int | float) else None
+    return float(exp) if isinstance(exp, int | float) and abs(exp) < 1e12 else None
 
 
 class Scrubber:
@@ -481,7 +483,7 @@ class NativeCodexSession:
                 await self._take(line)
         if status.startswith("DONE"):
             code = status.removeprefix("DONE").strip()
-            self._run.exit_code = int(code) if code.lstrip("-").isdigit() else None
+            self._run.exit_code = int(code) if re.fullmatch(r"-?[0-9]{1,9}", code) else None
             if body and not complete and not body.endswith("\n"):
                 await self._take(body)  # a last line without a newline
             return True
@@ -492,7 +494,7 @@ class NativeCodexSession:
         if not line:
             return
         try:
-            event = json.loads(line)
+            event = parse_json(line)
         except ValueError:
             return
         if not isinstance(event, dict):

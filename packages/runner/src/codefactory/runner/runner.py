@@ -16,7 +16,6 @@ import contextlib
 import dataclasses
 import hashlib
 import itertools
-import json
 import posixpath
 import re
 import shlex
@@ -74,6 +73,7 @@ from codefactory.core import (
     redact_record,
 )
 from codefactory.core.event_limits import MAX_EVENTS_PER_RUN, MAX_RAW_BYTES_PER_RUN, fit_event_data, json_size
+from codefactory.core.text import parse_json
 from codefactory.repo import (
     RepoBaseline,
     bundle_change,
@@ -626,7 +626,7 @@ class TaskRunner:
                 timeout_s=LIVE_ENSURE_TIMEOUT_S,
             )
             line = next((ln for ln in reversed(out.stdout.splitlines()) if ln.startswith("{")), "")
-            report = cast(dict[str, Any], json.loads(line)) if line else {}
+            report = cast(dict[str, Any], parse_json(line)) if line else {}
             port = report.get("port")
             if report.get("ok") is not True or not isinstance(port, int) or not 0 < port < 65536:
                 return False
@@ -655,7 +655,7 @@ class TaskRunner:
                 "command -v cf-live >/dev/null 2>&1 && cf-live --ensure --json", timeout_s=LIVE_ENSURE_TIMEOUT_S
             )
             line = next((ln for ln in reversed(out.stdout.splitlines()) if ln.startswith("{")), "")
-            report = cast(dict[str, Any], json.loads(line)) if line else {}
+            report = cast(dict[str, Any], parse_json(line)) if line else {}
             if report.get("ok") is not True:
                 reason = str(report.get("reason") or "")
                 if reason and reason != "nothing shared":

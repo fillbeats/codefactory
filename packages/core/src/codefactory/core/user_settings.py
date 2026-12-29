@@ -7,7 +7,6 @@ The fields depend on this server: the profiles it has, the default profile's bud
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -192,6 +191,10 @@ def settings_fields(
     return fields
 
 
+MAX_NUMBER = 1e15
+"""Whole numbers up to here are exact as a float; a longer one from outside may not even fit in one."""
+
+
 def _number(value: float) -> int | float:
     return int(value) if float(value).is_integer() else value
 
@@ -207,8 +210,8 @@ def check_value(field: SettingsField, value: Any) -> SettingsValue:
             raise bad("must be on or off")
         return value
     if field.type == "number":
-        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
-            raise bad("must be a number")
+        if isinstance(value, bool) or not isinstance(value, int | float) or not -MAX_NUMBER <= value <= MAX_NUMBER:
+            raise bad("must be a number")  # (NaN is not between them either)
         if field.min is not None and value < field.min:
             raise bad(f"must be at least {_number(field.min)}")
         if field.max is not None and value > field.max:

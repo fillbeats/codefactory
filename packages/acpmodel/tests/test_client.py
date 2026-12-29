@@ -78,6 +78,16 @@ async def test_permission_requests_are_refused(tmp_path: Path) -> None:
     assert json.loads(outcome.text) == {"outcome": {"outcome": "cancelled"}}
 
 
+async def test_lines_that_are_no_messages_do_not_end_the_conversation(tmp_path: Path) -> None:
+    client = AcpClient([sys.executable, str(FAKE)])
+    try:
+        session = await client.new_session(cwd=str(tmp_path), system_prompt="x", model=None)
+        outcome = await client.prompt(session, "ODD_LINES here", timeout_s=20)
+        assert outcome.text
+    finally:
+        await client.aclose()
+
+
 async def test_a_crashed_agent_fails_the_prompt_and_restarts_on_the_next_session(tmp_path: Path) -> None:
     client = AcpClient([sys.executable, str(FAKE)], env={"PATH": "/usr/bin:/bin"})
     try:

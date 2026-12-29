@@ -20,6 +20,7 @@ from starlette.routing import Route
 
 from codefactory.acpmodel.bridge import MODEL_ALIASES, Bridge, BridgeError
 from codefactory.core import get_logger
+from codefactory.core.text import parse_json
 
 log = get_logger(__name__)
 
@@ -67,7 +68,7 @@ def create_app(bridge: Bridge, *, api_key: str) -> Starlette:
         if len(raw) > MAX_REQUEST_BYTES:
             return _error(413, "too_large", "The request is too large.")
         try:
-            body = json.loads(raw)
+            body = parse_json(raw)
         except ValueError:
             return _error(400, "invalid_json", "The body is not JSON.")
         if not isinstance(body, dict):

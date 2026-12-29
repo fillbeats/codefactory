@@ -82,7 +82,7 @@ def split_entry(raw: str) -> tuple[str, int | None] | None:
     else:
         name, port_text = text, None
     if port_text is not None:
-        if not port_text.isdecimal() or not 0 < int(port_text) < 65536:
+        if not re.fullmatch(r"[0-9]{1,5}", port_text) or not 0 < int(port_text) < 65536:
             return None
         port = int(port_text)
     name = normalize_host(name)

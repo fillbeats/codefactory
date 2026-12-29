@@ -30,6 +30,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response, Strea
 from starlette.routing import Route
 
 from codefactory.core import get_logger
+from codefactory.core.text import parse_json
 from codefactory.modelproxy.grants import GrantState, ModelGrants
 
 log = get_logger(__name__)
@@ -120,7 +121,7 @@ class _SseUsage:
         if not data or data == b"[DONE]":
             return
         try:
-            found = _usage(json.loads(data))
+            found = _usage(parse_json(data))
         except ValueError:
             return
         if found is not None:
@@ -194,7 +195,7 @@ class ModelProxyApp:
 
     async def _read_body(self, request: Request) -> bytes:
         declared = request.headers.get("content-length")
-        if declared is not None and declared.isdigit() and int(declared) > self.max_request_bytes:
+        if declared is not None and declared.isdecimal() and int(declared) > self.max_request_bytes:
             raise _TooLarge
         body = bytearray()
         async for chunk in request.stream():
@@ -260,7 +261,7 @@ class ModelProxyApp:
         except ClientDisconnect:
             return Response(status_code=499)
         try:
-            parsed: object = json.loads(raw)
+            parsed: object = parse_json(raw)
         except ValueError:
             return _error(400, "invalid_json", "The request body is not valid JSON.")
         if not isinstance(parsed, dict):
@@ -315,7 +316,7 @@ class ModelProxyApp:
             if upstream.status_code < 400:
                 usage: Usage | None = None
                 with contextlib.suppress(ValueError):
-                    usage = _usage(json.loads(data))
+                    usage = _usage(parse_json(data))
                 self._charge(state, usage, sent=len(content), received=len(data))
             else:
                 log.warning("model_proxy_upstream_status", task_id=state.task_id, status=upstream.status_code)

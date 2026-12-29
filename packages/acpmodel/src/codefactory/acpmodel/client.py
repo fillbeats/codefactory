@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from codefactory.core import get_logger
+from codefactory.core.text import parse_json
 
 log = get_logger(__name__)
 
@@ -461,7 +462,7 @@ class AcpClient:
         try:
             while line := await proc.stdout.readline():
                 try:
-                    message = json.loads(line)
+                    message = parse_json(line)
                 except ValueError:
                     log.warning("acp agent wrote a line that is not JSON")
                     continue

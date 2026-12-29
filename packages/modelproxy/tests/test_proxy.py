@@ -253,7 +253,8 @@ async def test_request_size_cap(make_rig: Callable[..., Rig]) -> None:
 async def test_invalid_json_is_400(make_rig: Callable[..., Rig]) -> None:
     rig = make_rig()
     token = rig.grant()
-    for content in (b"{not json", b"[1, 2]"):
+    deep = b'{"model": "x", "messages": ' + b"[" * 300_000
+    for content in (b"{not json", b"[1, 2]", deep, b"[" * 5_000 + b"]" * 5_000, b"9" * 5_000):
         response = await rig.client.post(
             "/v1/chat/completions", content=content, headers={"Authorization": f"Bearer {token}"}
         )

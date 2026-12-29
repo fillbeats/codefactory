@@ -219,6 +219,13 @@ async def test_events_without_end_stop_codex(tmp_path: Path, monkeypatch: pytest
     assert list(rig.shm.iterdir()) == []
 
 
+async def test_a_line_no_parser_can_read_does_not_end_the_run(tmp_path: Path) -> None:
+    """Anything in the sandbox can write to the event file: a line of brackets was an internal error."""
+    rig = Rig(tmp_path, "ok")
+    for line in ("[" * 300_000, '{"type": "x", "a": ' * 3_000, '{"type": %s}' % ("9" * 5_000)):
+        await rig.session._take(line)  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_cancel_stops_codex_and_removes_the_login(tmp_path: Path) -> None:
     rig = Rig(tmp_path, "hang")
     await rig.session.start(prompt="Wait")

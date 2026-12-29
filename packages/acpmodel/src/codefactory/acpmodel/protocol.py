@@ -18,6 +18,8 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from codefactory.core.text import parse_json
+
 # Blocks are found with ``blocks_of``: an opening and the next closing, never a pattern that spans the whole block (it
 # would look for the end again from every opening).
 TOOL_CALL = (re.compile(r"<tool_call>"), "</tool_call>")
@@ -150,7 +152,7 @@ def _call_parts(call: object) -> tuple[str, str, str]:
     function = cast(dict[str, Any], item.get("function") or {})
     raw = function.get("arguments", "")
     try:
-        args = json.dumps(json.loads(raw) if isinstance(raw, str) else raw, sort_keys=True, ensure_ascii=False)
+        args = json.dumps(parse_json(raw) if isinstance(raw, str) else raw, sort_keys=True, ensure_ascii=False)
     except ValueError:
         args = str(raw)
     return str(item.get("id", "")), str(function.get("name", "")), args
@@ -331,7 +333,7 @@ def _load_call(raw: str) -> dict[str, Any]:
         body = body[len(_FENCE) : -len(_FENCE)].removeprefix("json").strip()
     # strict=False: control characters (raw newlines, tabs) inside strings are allowed. Models write multi-line
     # shell commands that way; the intent is unambiguous, so asking again would only cost a turn.
-    value = json.loads(body, strict=False)
+    value = parse_json(body, strict=False)
     if not isinstance(value, dict):
         raise ValueError("a tool call must be a JSON object")
     return cast(dict[str, Any], value)
@@ -343,7 +345,7 @@ def _typed(value: str, schema: dict[str, Any] | None) -> object:
     if kind in (None, "string") or (isinstance(kind, list) and "string" in kind):
         return value
     try:
-        return json.loads(value, strict=False)
+        return parse_json(value, strict=False)
     except ValueError:
         return value
 
@@ -423,7 +425,7 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
         args = call.get("arguments", {})
         if isinstance(args, str):
             try:
-                args = json.loads(args, strict=False)
+                args = parse_json(args, strict=False)
             except ValueError:
                 errors.append(f"arguments of {name!r} are not a JSON object")
                 continue
@@ -510,7 +512,7 @@ def _describe(call: dict[str, Any]) -> str:
     """A short name for a call in a note: the tool and its first argument."""
     name = str(call["function"]["name"])
     try:
-        args: object = json.loads(call["function"]["arguments"])
+        args: object = parse_json(call["function"]["arguments"])
     except ValueError:
         return name
     values = list(cast(dict[str, object], args).values()) if isinstance(args, dict) else []

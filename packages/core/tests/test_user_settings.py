@@ -160,3 +160,13 @@ def test_the_profile_choice_shows_each_profiles_label(settings: Settings) -> Non
     labels = {o.value: o.label for o in field.options}
     assert labels["codex-acp"] == "GPT-6 Luna · Codex CLI"
     assert labels["claude-acp"] == "claude-acp"  # no label: the name
+
+
+@pytest.mark.parametrize("value", [10**400, -(10**400), 1e300, float("nan"), float("inf"), float("-inf"), True, "5"])
+def test_a_number_no_setting_can_have_is_refused(settings: Settings, value: object) -> None:
+    """10**400 fits in no float: converting it was an internal error."""
+    numbers = [f for f in settings_fields(settings, profile_facts(settings)) if f.type == "number"]
+    assert numbers
+    for field in numbers:
+        with pytest.raises(SettingsError):
+            check_value(field, value)

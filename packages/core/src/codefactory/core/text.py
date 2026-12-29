@@ -1,5 +1,6 @@
-"""Making untrusted text safe to print on a terminal, and to store."""
+"""Making untrusted text safe to print on a terminal, to store, and to read as JSON."""
 
+import json
 import math
 import unicodedata
 from collections.abc import Mapping
@@ -14,6 +15,37 @@ def printable(text: str) -> str:
     that disguise text. Apply this to anything the agent produced before it reaches a terminal.
     """
     return "".join(ch for ch in text if ch in "\n\t" or not unicodedata.category(ch).startswith("C"))
+
+
+MAX_JSON_DEPTH = 200
+"""Lists and objects inside each other: more than any real message, and what pydantic allows."""
+
+
+def parse_json(text: str | bytes, *, strict: bool = True) -> Any:
+    """``json.loads`` for text from outside, whose only error is ``ValueError``.
+
+    ``json.loads`` has a second one: a line of 100,000 brackets is a ``RecursionError``, which ended loops that only
+    expected text that is no JSON. What is nested less deep than that, but too deep for the code that walks the value
+    later, is refused here too."""
+    try:
+        value = json.loads(text, strict=strict)
+    except RecursionError:
+        raise ValueError("nested too deep") from None
+    level: list[Any] = [value]
+    for _ in range(MAX_JSON_DEPTH):
+        level = [child for item in level for child in _containers(item)]
+        if not level:
+            return value
+    raise ValueError("nested too deep")
+
+
+def _containers(value: Any) -> list[Any]:
+    """The lists and objects directly inside a list or an object."""
+    if isinstance(value, dict):
+        value = list(cast(dict[str, Any], value).values())
+    if not isinstance(value, list):
+        return []
+    return [item for item in cast(list[Any], value) if isinstance(item, dict | list)]
 
 
 def storable_text(text: str) -> str:
