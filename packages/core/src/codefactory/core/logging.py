@@ -25,19 +25,49 @@ from codefactory.core.settings import Settings
 REDACTED = "[REDACTED]"
 
 _SECRET_KEY = re.compile(r"key|token|secret|password|authorization", re.IGNORECASE)
-# Values that are tokens by their shape alone: safe to replace anywhere, source code included. They may follow any
-# letter that is not ASCII (`\b` would miss a token right after Chinese or Japanese text, which has no spaces).
+# Where a word can begin although a letter or digit stands right before it: an escape in JSON or in Python's repr
+# ("TOKEN:\\nghp_..."), a colour of the terminal ("\\x1b[32msk-..."), an encoded address ("token%3Dghp_..."). A letter
+# that is not ASCII is no obstacle either (`\b` would be one: Chinese and Japanese text has no spaces).
+_BEFORE = (
+    r"\\[abefnrtv]",
+    r"\\x[0-9A-Fa-f]{2}",
+    r"\\u[0-9A-Fa-f]{4}",
+    r"%[0-9A-Fa-f]{2}",
+    r"\[m",
+    r"\[[0-9;]{1}m",
+    r"[\[;][0-9]{2}m",
+)
+
+
+def _begins(word: str = "") -> str:
+    """Here a word begins; or began, when its first letters ``word`` are matched already. The second is the faster one:
+    the regex engine can search for those letters."""
+    return rf"(?:(?<![A-Za-z0-9_]{word})|" + "|".join(f"(?<={before}{word})" for before in _BEFORE) + ")"
+
+
+def _token(word: str, rest: str) -> re.Pattern[str]:
+    return re.compile(f"{word}{_begins(word)}{rest}")
+
+
+# Values that are tokens by their shape alone: safe to replace anywhere, source code included.
 _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_\-]{16,}"), REDACTED),
-    (re.compile(r"(?<![A-Za-z0-9_])[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"), REDACTED),
-    (re.compile(r"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}"), REDACTED),
-    (re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}"), REDACTED),
-    (re.compile(r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])"), REDACTED),
-    (re.compile(r"(?<![A-Za-z0-9_])xox[abposr]-[A-Za-z0-9\-]{10,}"), REDACTED),
+    (_token("sk-", r"[A-Za-z0-9_\-]{16,}"), REDACTED),
+    (_token("[sr]k_(?:live|test)_", r"[A-Za-z0-9]{16,}"), REDACTED),
+    (_token("gh[pousr]_", r"[A-Za-z0-9]{20,}"), REDACTED),
+    (_token("github_pat_", r"[A-Za-z0-9_]{20,}"), REDACTED),
+    (_token("glpat-", r"[A-Za-z0-9_\-]{20,}"), REDACTED),
+    (_token("npm_", r"[A-Za-z0-9]{36}(?![A-Za-z0-9_])"), REDACTED),
+    (_token("(?:AKIA|ASIA)", r"[0-9A-Z]{16}(?![A-Za-z0-9_])"), REDACTED),
+    (_token("xox[abposr]-", r"[A-Za-z0-9\-]{10,}"), REDACTED),
+    # Google: what a sign-in gives (short-lived, and the one that renews it), and an application's own secret.
+    (_token("ya29\\.", r"[A-Za-z0-9_\-]{20,}"), REDACTED),
+    (_token("1//0", r"[A-Za-z0-9_\-]{40,}"), REDACTED),
+    (_token("GOCSPX-", r"[A-Za-z0-9_\-]{20,}"), REDACTED),
     # Each run of these characters is looked at once, from its start to its first "eyJ" (see _SECRET_SHAPES).
     (
         re.compile(
-            r"(?<![A-Za-z0-9_\-])((?:(?!(?<![A-Za-z0-9_])eyJ)[A-Za-z0-9_\-])*+)eyJ[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]{8,}+"
+            rf"(?<![A-Za-z0-9_\-])((?:(?!eyJ{_begins('eyJ')})[A-Za-z0-9_\-])*+)eyJ"
+            r"[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]{8,}+"
         ),
         rf"\1{REDACTED}",
     ),
@@ -47,22 +77,27 @@ _PRIVATE_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 _SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     # The word before the value says it is a credential. In free text only: in code the next word is often just
     # code ("token returned by", "var token interface{}").
-    (re.compile(r"(?i)(?<![A-Za-z0-9_])(bearer|token|basic)(\s+)[A-Za-z0-9\-._~+/]{8,}=*"), rf"\1\2{REDACTED}"),
+    (re.compile(rf"(?i){_begins()}(bearer|token|basic)(\s+|%20)[A-Za-z0-9\-._~+/]{{8,}}=*"), rf"\1\2{REDACTED}"),
     (
         re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
         REDACTED,
     ),
     *_TOKEN_SHAPES,
+    # Not in code: a web page's Google key is public, and the page does not work without it.
+    (_token("AIza", r"[A-Za-z0-9_\-]{35}"), REDACTED),
     # How Postgres keeps a password: enough to try passwords against. It stands in the statement that sets one.
     (re.compile(r"SCRAM-SHA-256\$[0-9]{1,9}:[A-Za-z0-9+/=$:]+"), REDACTED),
-    # name=value / name: value where the name looks secret (WS-2 R-6), e.g. SESSION_API_KEY=..., "api_key": "...".
-    # The value needs 8+ characters and at least one letter, so "max_tokens=4096" or "tokens: 400" stay readable.
+    # name=value / name: value where the name looks secret (WS-2 R-6), e.g. SESSION_API_KEY=..., "api_key": "...", and
+    # the same inside JSON that is itself a text: \\"api_key\\": \\"...\\".
+    # The value needs 8+ characters and at least one letter, so "max_tokens=4096" or "tokens: 400" stay readable. The
+    # backslashes before its closing quote are not part of it: without them the JSON around it would be broken.
     # A name is matched once, from its first character and never given back (`++`): trying every start and every split
     # of "key-key-key-..." took 37 seconds for 4,000 characters, in the event loop all tasks share.
     (
         re.compile(
-            r"(?i)(?<![\w\-])(?=[\w\-]*(?:key|token|secret|password|passwd))([\w\-]++[\"']?+)(\s*+[:=]\s*+)([\"']?+)"
-            r"(?=[^\s\"',;]*[A-Za-z])[^\s\"',;]{8,}+"
+            r"(?i)(?<![\w\-])(?=[\w\-]*(?:key|token|secret|password|passwd))"
+            r"([\w\-]++(?:\\{0,8}[\"'])?+)(\s*+[:=]\s*+)((?:\\{0,8}[\"'])?+)"
+            r"(?=[^\s\"',;]*[A-Za-z])(?:[^\s\"',;\\]|\\(?!\\{0,8}[\"'])){8,}+"
         ),
         rf"\1\2\3{REDACTED}",
     ),

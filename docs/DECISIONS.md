@@ -1203,3 +1203,10 @@ such an answer stood in the worker's log in plain text, and the lines were not J
 **Decision** (`core/logging.py`). `configure_logging` takes the root logger over. A library's line becomes a
 `library_log` line of ours: same format, same redaction, with the task's id. Handlers a library installs at import are
 removed. The database engines hide statement values in their errors, which hold what users wrote.
+
+**Also found: a token at the start of a line was not seen inside JSON.** There a new line is a backslash and the letter
+n, and a pattern that wants no letter before `ghp_` took that n for one. A tool call's arguments are JSON in a text, so
+the raw records of a run could keep such a token; Superfill, which searches the JSON of a tool's result, gave it to the
+model. The patterns now know where a word can begin (`_begins`): after an escape, a terminal colour, or an encoded
+character of an address. The value of a `name=value` ends before the backslashes of its closing quote, so JSON inside a
+text stays JSON. New shapes: Google sign-ins, GitLab, npm.
