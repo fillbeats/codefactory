@@ -10,7 +10,7 @@
 # If github.com/fillbeats/beats is private, pass a read-only token as a build secret (never a build argument):
 #   docker build --secret id=github_token,env=GITHUB_TOKEN -f deploy/worker.Dockerfile -t codefactory-worker:local .
 
-ARG PYTHON_IMAGE=python:3.12-slim-bookworm
+ARG PYTHON_IMAGE=python:3.12-slim-trixie
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13
 
 FROM ${UV_IMAGE} AS uv
@@ -43,7 +43,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # -------------------------------------------------------------------------------------------------------------- runtime
 FROM ${PYTHON_IMAGE}
+# The base image is rebuilt less often than its packages are fixed.
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 codefactory \

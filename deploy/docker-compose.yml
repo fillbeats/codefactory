@@ -18,10 +18,14 @@ x-hardening: &hardening
   security_opt: [no-new-privileges:true]
   tmpfs:
     - /tmp:size=512m
+  logging: &logging
+    driver: local # Docker's default keeps everything a container ever said, until the disk is full
+    options: { max-size: 20m, max-file: "5" }
 
 services:
   postgres:
     image: postgres:16-alpine
+    logging: *logging
     environment:
       POSTGRES_DB: codefactory
       POSTGRES_USER: codefactory
@@ -187,6 +191,9 @@ services:
     networks:
       - default
       - sandboxes
+    mem_limit: 512m # what its limit on connections needs at worst
+    pids_limit: 64
+    ulimits: { nofile: 4096 }
     restart: unless-stopped
     <<: *hardening
 

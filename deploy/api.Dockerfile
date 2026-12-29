@@ -7,7 +7,7 @@
 #   docker build -f deploy/api.Dockerfile -t codefactory-api:local .
 # The build context is filtered by deploy/api.Dockerfile.dockerignore.
 
-ARG PYTHON_IMAGE=python:3.12-slim-bookworm
+ARG PYTHON_IMAGE=python:3.12-slim-trixie
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13
 
 FROM ${UV_IMAGE} AS uv
@@ -28,7 +28,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # -------------------------------------------------------------------------------------------------------------- runtime
 FROM ${PYTHON_IMAGE}
-RUN groupadd --system --gid 10001 codefactory \
+# The base image is rebuilt less often than its packages are fixed.
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 codefactory \
     && useradd --system --uid 10001 --gid 10001 --home-dir /home/codefactory --create-home codefactory
 # Root-owned and read-only for the service user.
 COPY --from=build /app/.venv /app/.venv

@@ -1254,3 +1254,28 @@ internal errors before.
 
 **How it is checked.** `model-proxy` in the fuzzer: a hostile sandbox in front, a provider behind that keeps the bill and
 looks at what came through. The tasks must be charged what was billed.
+
+## D-58. The egress proxy looks at the name, not only at the address (2026-12-29)
+
+**What was found.** In the allow-list mode a sandbox could reach anybody who shares an address with an allowed name, as
+half of the internet does at a CDN: a tunnel to `www.cloudflare.com:443` and a TLS handshake for another site, or a plain
+request with another `Host`. And as all sandboxes with the same list share one proxy, one of them could end the network of
+all: 3,600 tunnels or 2,400 half requests were more than its memory. Refused requests wrote 100 MB of log in 10 s, with no
+limit on the disk; some of them wrote lines that looked like ours.
+
+**Decision** (`sandbox-image/egress-proxy/proxy.py`, version 3).
+- Through a bare name, port 443 carries only TLS whose handshake asks for an allowed name, and port 80 only HTTP, for the
+  host that was checked. An entry with a port (`ssh.github.com:443`) promises nothing about what is spoken there, so it is
+  not looked into: that is the way to allow SSH, or TLS without a name.
+- A request that two parsers could read differently is refused (bare line ends, folded lines, two lengths).
+- Each address has at most 100 connections, 8 name lookups and 200 log lines a minute; memory per connection is bounded,
+  in the kernel too. A removed sandbox's connections end within seconds, before the next one gets its address.
+- A connection is idle when neither direction moves. Before, a download of more than ten minutes was cut in half.
+- Logs of the proxy and of every Compose service have a limit (`local` driver).
+
+**What stays open.** A name inside TLS that only the server can read: the `Host` of a request, which CDNs compare with the
+handshake's name, and Encrypted Client Hello. Browsers send a fake one with every handshake, so refusing it would refuse
+browsers.
+
+**How it is checked.** `egress-proxy` in the fuzzer: what goes out is read by OpenSSL and h11, and a name that they see must
+be on the list. The version before had 586 findings in 25 s.

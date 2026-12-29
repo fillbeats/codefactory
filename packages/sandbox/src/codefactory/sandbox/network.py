@@ -32,7 +32,7 @@ from typing import Any
 
 import docker
 import docker.errors
-from docker.types import Ulimit
+from docker.types import LogConfig, Ulimit
 
 from codefactory.core import SandboxError, get_logger
 
@@ -49,10 +49,12 @@ COMPONENT_EGRESS = "egress-proxy"
 COMPONENT_NETWORK = "sandbox-network"
 NO_PROXY = "localhost,127.0.0.1,::1"
 SANDBOX_PORT = 8000
-EGRESS_VERSION = "v2"  # v2: ports in the allow-list, no private addresses behind a bare name
-READY_MARKER = b"egress proxy v2 on"  # what sandbox-image/egress-proxy/proxy.py logs once it listens
-OLD_MARKER = b"egress proxy on"  # what an image from before EGRESS_VERSION logs: it does not know ports
+EGRESS_VERSION = "v3"  # v2: ports, no private addresses behind a bare name; v3: names in TLS, limits per sandbox
+READY_MARKER = b"egress proxy v3 on"  # what sandbox-image/egress-proxy/proxy.py logs once it listens
+OLD_MARKER = b"egress proxy "  # what an image from before EGRESS_VERSION logs
 WEB_PORTS = (80, 443)
+EGRESS_MEMORY = "512m"  # what CONNECTIONS_MAX of the proxy needs at worst
+LOG_LIMIT = {"max-size": "10m", "max-file": "2"}
 
 _HOST_NAME = re.compile(r"^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 
@@ -195,8 +197,8 @@ class EgressManager:
             "network": self.outside_network,
             "environment": {"ALLOW_HOSTS": ",".join(allow), "PORT": str(EGRESS_PORT)},
             "labels": {**self.labels, LABEL_COMPONENT: COMPONENT_EGRESS, LABEL_ALLOW_HASH: allow_hash(allow)},
-            "mem_limit": "64m",
-            "memswap_limit": "64m",
+            "mem_limit": EGRESS_MEMORY,
+            "memswap_limit": EGRESS_MEMORY,
             "nano_cpus": 500_000_000,
             "pids_limit": 64,
             "ulimits": [Ulimit(name="nofile", soft=4096, hard=4096)],
@@ -204,6 +206,7 @@ class EgressManager:
             "security_opt": ["no-new-privileges"],
             "cap_drop": ["ALL"],
             "restart_policy": {"Name": "unless-stopped"},
+            "log_config": LogConfig(type="local", config=dict(LOG_LIMIT)),
         }
         if self.extra_hosts:
             kwargs["extra_hosts"] = dict(self.extra_hosts)

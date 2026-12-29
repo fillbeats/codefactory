@@ -40,7 +40,14 @@ from codefactory.sandbox.base import (
 )
 from codefactory.sandbox.connection import connect
 from codefactory.sandbox.firewall import firewall_args, own_addresses
-from codefactory.sandbox.network import LABEL_COMPONENT, SANDBOX_NETWORK, EgressManager, network_url, proxy_env
+from codefactory.sandbox.network import (
+    LABEL_COMPONENT,
+    LOG_LIMIT,
+    SANDBOX_NETWORK,
+    EgressManager,
+    network_url,
+    proxy_env,
+)
 
 log = get_logger(__name__)
 
@@ -67,7 +74,6 @@ NOFILE_LIMIT = 65536
 MIB = 1024 * 1024
 # What a sandbox prints is kept by Docker on the host's disk, without a limit unless one is set. Its processes run as
 # the agent-server's user and can write there (/proc/1/fd/1), so the last 20 MB are kept, whatever the daemon's default.
-LOG_LIMIT = {"max-size": "10m", "max-file": "2"}
 CACHE_MEASURE_S = 60
 CACHE_MAX_AGE = timedelta(days=30)
 """A package cache is made anew after this long: caches of repositories nobody works on any more do not pile up, and

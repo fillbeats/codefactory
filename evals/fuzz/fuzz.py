@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import egress
 import httpx
 import proxy
 import websockets
@@ -994,6 +995,7 @@ TARGETS: dict[str, tuple[Callable[[World], Awaitable[None]], int]] = {
     "live-links": (live_links, 6),
     "live-sockets": (live_sockets, 1),
     "model-proxy": (proxy.sandbox, 4),
+    "egress-proxy": (egress.sandbox, 1),
 }
 
 

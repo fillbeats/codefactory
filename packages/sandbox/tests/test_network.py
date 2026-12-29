@@ -240,8 +240,7 @@ def test_missing_egress_image_is_reported() -> None:
 def test_an_egress_image_from_before_ports_is_reported_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
     """It would read "host:8790" as a name nothing has: every model call refused, with no reason to see."""
     client, docker_client = fake()
-    monkeypatch.setattr("codefactory.sandbox.network.READY_MARKER", b"egress proxy v3 on")
-    monkeypatch.setattr("codefactory.sandbox.network.OLD_MARKER", b"egress proxy v2 on")
+    monkeypatch.setattr("codefactory.sandbox.network.READY_MARKER", b"egress proxy v4 on")
     with pytest.raises(SandboxError) as info:
         EgressManager().ensure(docker_client, ["pypi.org"])
     assert info.value.code == "egress_proxy_old" and "egress-proxy/build.sh" in info.value.message
