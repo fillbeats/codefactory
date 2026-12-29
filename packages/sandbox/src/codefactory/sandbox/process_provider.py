@@ -99,6 +99,9 @@ TOOL_FOLDERS: Mapping[str, tuple[str, ...]] = {
 """Where version managers look in the user's home when their variable is not set. A task has another home, and would
 not find the tools that its ``PATH`` names: the variable is set for it. Only folders that hold programs, no logins."""
 
+TOOLS = Path(__file__).parent / "tools"
+"""The same files as in ``sandbox-image/`` (``tests/test_process_provider.py`` compares them)."""
+
 GIT_CONFIG = """\
 [user]
 \tname = Code Factory
@@ -373,6 +376,7 @@ class ProcessSandboxProvider:
             (folder / name).mkdir(mode=0o700)
         if user is None:
             (folder / "home" / ".gitconfig").write_text(GIT_CONFIG)
+            add_tools(folder / "tools", self._environ.get("PATH"))
             return
         corepack = self._environ.get("COREPACK_HOME")
         if corepack:
@@ -420,6 +424,8 @@ class ProcessSandboxProvider:
                     env[name] = str(Path(env["HOME"]) / found)
             env["HOME"] = str(home)
             env |= _own_home(home)
+            if (folder / "tools").is_dir():
+                env["PATH"] = f"{folder / 'tools'}{os.pathsep}{env['PATH']}"
         else:
             env |= {
                 "HOME": str(home),
@@ -495,6 +501,17 @@ def read_tail(path: Path) -> str:
             return ""
         f.seek(max(0, info.st_size - LOG_TAIL_BYTES))
         return f.read(LOG_TAIL_BYTES).decode("utf-8", "replace")
+
+
+def add_tools(folder: Path, path: str | None) -> None:
+    """Code Factory's own commands that need nothing but Node, for a computer that has not our image: cf-attack (D-48),
+    so that a server built here is attacked before it is done, as one built in a container is."""
+    if shutil.which("cf-attack", path=path) is not None or shutil.which("node", path=path) is None:
+        return
+    folder.mkdir(mode=0o700)
+    command = folder / "cf-attack"
+    command.write_text(f'#!/bin/sh\nexec node {shlex.quote(str(TOOLS / "cf-attack.mjs"))} "$@"\n')
+    command.chmod(0o700)
 
 
 def link_tools(source: Path, target: Path) -> None:

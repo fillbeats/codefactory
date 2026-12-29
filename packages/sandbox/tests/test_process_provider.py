@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,8 +18,10 @@ import pytest
 from codefactory.contracts import SandboxSpec
 from codefactory.core import SandboxError
 from codefactory.sandbox.process_provider import (
+    TOOLS,
     AgentUser,
     ProcessSandboxProvider,
+    add_tools,
     link_tools,
     processes,
     read_tail,
@@ -176,6 +179,44 @@ async def test_the_users_shell_settings_do_not_reach_what_the_agent_runs(tmp_pat
         assert f"userknownhostsfile {own}/.ssh/known_hosts" in asked
     finally:
         await sandboxes.destroy(handle.id)
+
+
+async def test_a_server_built_on_a_users_computer_can_be_attacked_too(tmp_path: Path) -> None:
+    """The prompt tells the agent to run cf-attack on what it built: in host mode the command was not there."""
+    if shutil.which("node") is None:
+        pytest.skip("needs node")
+    sandboxes = provider(tmp_path)
+    handle = await sandboxes.create(spec(), owner="u", task_id="t")
+    try:
+        await sandboxes.wait_ready(handle, timeout_s=20)
+        env = get(f"{handle.url}/env")["env"]
+        assert isinstance(env, dict)
+        run = await asyncio.create_subprocess_exec(
+            "bash", "-c", "command -v cf-attack && cf-attack --help", env=env, stdout=asyncio.subprocess.PIPE
+        )
+        said, _ = await run.communicate()
+        assert run.returncode == 0
+        where, usage = said.decode().split("\n", 1)
+        assert where.startswith(str(tmp_path)) and "--request" in usage
+    finally:
+        await sandboxes.destroy(handle.id)
+
+
+def test_nothing_is_added_where_it_is_already_there_or_cannot_run(tmp_path: Path) -> None:
+    programs = tmp_path / "programs"
+    programs.mkdir()
+    add_tools(tmp_path / "no-node", str(programs))
+    assert not (tmp_path / "no-node").exists()
+    for name in ("node", "cf-attack"):
+        (programs / name).write_text("#!/bin/sh\n")
+        (programs / name).chmod(0o755)
+        add_tools(tmp_path / f"with-{name}", str(programs))
+        assert (tmp_path / f"with-{name}").exists() == (name == "node")
+
+
+def test_the_tools_are_those_of_the_image() -> None:
+    image = Path(__file__).parents[3] / "sandbox-image" / "attack" / "cf-attack.mjs"
+    assert (TOOLS / "cf-attack.mjs").read_bytes() == image.read_bytes(), f"cp {image} {TOOLS}/"
 
 
 async def test_running_tasks_never_share_a_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

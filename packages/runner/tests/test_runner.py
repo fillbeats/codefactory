@@ -483,6 +483,29 @@ async def test_the_agent_is_told_the_checks_but_not_the_hidden_ones(tmp_path: Pa
     assert ".cf-hidden" not in prompt
 
 
+async def test_the_agent_is_told_only_of_commands_that_are_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In host mode the prompt named cf-live and cf-preview, which only Code Factory's image has."""
+    programs = tmp_path / "programs"
+    programs.mkdir()
+    for folder in ("without", "with"):
+        (tmp_path / folder).mkdir()
+    monkeypatch.setenv("PATH", f"{programs}:/usr/bin:/bin")
+    rig = make_rig(tmp_path / "without", Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
+    await rig.runner.run(spec(checks=[]))
+    prompt = rig.engine.sessions[0].prompts[0]
+    assert "cf-live" not in prompt and "what you start ends with the task" in prompt
+
+    for name in ("cf-live", "cf-preview"):
+        (programs / name).write_text("#!/bin/sh\nexit 1\n")
+        (programs / name).chmod(0o755)
+    rig = make_rig(tmp_path / "with", Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
+    await rig.runner.run(spec(checks=[]))
+    prompt = rig.engine.sessions[0].prompts[0]
+    assert "`cf-live 3000" in prompt and "Here it ends with the task" in prompt and "`cf-attack" not in prompt
+
+
 async def test_a_question_is_not_told_about_checks(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary="## Overview"))
     await rig.runner.run(spec(checks=["npm test"]).model_copy(update={"expect": "answer"}))
@@ -566,7 +589,6 @@ async def test_the_agents_last_screenshots_are_kept_with_the_task(tmp_path: Path
     assert result.previews == ["home-desktop.jpg", "home-mobile.png"]  # only real images, by name
     assert (rig.artifacts_root / s.id / "previews" / "home-desktop.jpg").read_bytes() == b"\xff\xd8\xff\xe0desktop"
     assert result.diff_stats is not None and result.diff_stats.files == ["HELLO.md"]  # outside the repository
-    assert "cf-preview http://localhost:3000" in rig.engine.sessions[0].prompts[0]
 
 
 async def write_hello_and_awkward_previews(ws: AgentWorkspace) -> None:

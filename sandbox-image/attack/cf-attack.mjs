@@ -57,6 +57,8 @@ function fail(message) {
   process.exit(2);
 }
 
+if (Number(process.versions.node.split(".")[0]) < 18) fail(`needs Node 18 or newer (this is ${process.version})`);
+
 // ------------------------------------------------------------------------------------------------------- arguments
 
 let days = crypto.randomInt(3000);

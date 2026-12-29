@@ -27,6 +27,9 @@ from typing import Any, TypeVar, cast
 from codefactory.agent import (
     ANSWER_WRAP_UP,
     CHANGE_WRAP_UP,
+    KEPT,
+    PROGRAMS,
+    TOOLS,
     AgentEngine,
     AgentEvent,
     AgentOutcome,
@@ -778,12 +781,14 @@ class TaskRunner:
             raise RuntimeError("agent not opened")
         session = state.opened.session
         checks = checks_note(spec.checks) if spec.expect != "answer" else ""
+        commands = None if spec.expect == "answer" else await self._commands(state.opened.workspace)
         prompt = render_task_prompt(
             prompt=spec.prompt,
             workdir=state.opened.workspace.workdir,
             prompt_additions="\n\n".join(p for p in (profile.prompt_additions.strip(), checks, state.resume_note) if p),
             expect=spec.expect,
             max_steps=limits.max_iterations,
+            commands=commands,
         )
         if cancel.is_set():
             raise _Cancelled
@@ -840,6 +845,21 @@ class TaskRunner:
                 pump.cancel()
         if state.stopped is not None:
             raise SandboxError(state.stopped.code, state.stopped.message)  # it is gone: nothing to collect
+
+    async def _commands(self, ws: AgentWorkspace) -> set[str]:
+        """What the prompt may tell the agent to use: an image of the user's own, or their computer (a machine in host
+        mode), has not all that Code Factory's image has."""
+        names = {*TOOLS, *PROGRAMS}
+        try:
+            found = await ws.execute(
+                f'for c in {" ".join(sorted(names))}; do command -v "$c" >/dev/null 2>&1 && echo "$c"; done; true',
+                timeout_s=30,
+            )
+            there = names & set(found.stdout.split()) if found.exit_code == 0 else names
+        except Exception as e:  # not worth a task: as in the image
+            log.warning("commands_not_listed", error=type(e).__name__)
+            there = names
+        return there | {KEPT} if self._keep_live else there
 
     async def _pump(self, session: AgentSession, emitter: _Emitter) -> None:
         try:

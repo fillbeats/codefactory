@@ -56,8 +56,8 @@ You are running as the Codex CLI with your own tools, inside Code Factory's sand
 - "view each screenshot with the file editor": open the .jpg with your image viewer tool (view_image);
 - "call the finish tool": end your turn with your final message, starting it with `QUESTION:` or `INCOMPLETE:` when
   those apply.
-Your shell, cf-live, cf-preview and cf-attack are available; use them. Do not look for, print or copy any credentials
-or login files: there are none for you to use."""
+Your shell and the commands these instructions name (cf-...) are available; use them. Do not look for, print or copy
+any credentials or login files: there are none for you to use."""
 
 # Codex's config for the run: its own login file, no approvals (the container is the sandbox), and nothing linked to
 # the user's account.

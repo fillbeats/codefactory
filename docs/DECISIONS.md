@@ -1494,6 +1494,10 @@ git identity and without an init, found the rest.
   given back, which does not count as one of its attempts.
 - **Host mode:** Maven, Gradle and git over ssh ask the system for the user's home, not `HOME`; they are told. After `kill -9`
   everything the task started ends with the next start, also what had left its folder.
+- **The task prompt names only what is there.** An agent working directly on a user's computer was told to run `cf-live`,
+  `cf-preview` and `cf-attack`, which only our image has, and to leave an app running that ends with its task. The runner now
+  looks which commands the sandbox has (`task.md` has the words for both cases). `cf-attack` needs only Node, so host mode gets
+  it: a server built there is attacked too before it is done.
 - **A broken request is not an error of ours** (`servers.py`). A body that ends early, or bytes that are no HTTP after our answer,
   wrote a traceback each into the log of all four services.
 
@@ -1502,4 +1506,4 @@ search, as it runs in the same sandbox. A password that is an ordinary word is m
 
 **How it is checked.** The reviewer's cases are tests now: `test_keys.py`, `test_keys_in_change.py` (with real git and grep),
 `test_mapping.py`, `test_passed_env.py`, `test_installer.py`, `test_cli.py`, `test_executor_safety.py`, `test_process_provider.py`,
-`test_servers.py`; `broken-requests` in `evals/fuzz`.
+`test_servers.py`, `test_prompt_llm_toolcheck.py`; `broken-requests` in `evals/fuzz`.
