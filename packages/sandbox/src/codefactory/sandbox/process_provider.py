@@ -12,7 +12,8 @@ What it always keeps: the agent-server listens on 127.0.0.1 only, on a port pick
 sandbox's session key (it gets the key's hash, never the key). The process gets a small, fixed environment, not the
 machine's: nothing in the user's shell (tokens, cloud keys) is passed on unless named in ``pass_env``. Every task has a
 home folder of its own: the agent's shell would otherwise read the user's ``~/.bashrc``, where many people keep their
-tokens, and git their ``~/.gitconfig``. That keeps them out of what the task runs by itself. It is no wall: on a bare
+tokens, and git their ``~/.gitconfig`` (``_own_home`` for programs that look elsewhere). That keeps them out of what the
+task runs by itself. It is no wall: on a bare
 computer the agent is the user, and can read what they can. ``destroy`` ends what the task started and deletes the
 folder.
 """
@@ -25,6 +26,7 @@ import contextlib
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -76,7 +78,6 @@ PASS_ENV_DEFAULT: tuple[str, ...] = (
     "ANDROID_SDK_ROOT",
     "GOPATH",
     "GOROOT",
-    "CARGO_HOME",
     "RUSTUP_HOME",
     "PYENV_ROOT",
     "VIRTUAL_ENV",
@@ -400,7 +401,9 @@ class ProcessSandboxProvider:
             )
             if stale:
                 if not self._users:
-                    end_task_processes(child)  # an agent-server (or a dev server it started) that outlived its machine
+                    # An agent-server, or a dev server it started, that outlived its machine: with everything in the
+                    # sessions of those that can still be told, while they can.
+                    end_task_processes(child, task_sessions(child))
                 _remove_folder(self._base, child)
                 removed.append(child.name)
         if removed:
@@ -416,6 +419,7 @@ class ProcessSandboxProvider:
                 if found is not None and name not in env:
                     env[name] = str(Path(env["HOME"]) / found)
             env["HOME"] = str(home)
+            env |= _own_home(home)
         else:
             env |= {
                 "HOME": str(home),
@@ -445,6 +449,21 @@ class ProcessSandboxProvider:
         await self.destroy(handle.id)
         detail = f" Last output:\n{tail}" if tail.strip() else ""
         raise SandboxError("sandbox_not_ready", f"{reason}{detail}")
+
+
+def _own_home(home: Path) -> dict[str, str]:
+    """For programs that ask the system where the user's home is, and not ``HOME``: Java's build tools would read the
+    passwords in ``~/.m2/settings.xml`` and ``~/.gradle/gradle.properties``, and git over ssh would log in with the
+    user's own keys."""
+    env = {
+        "GRADLE_USER_HOME": str(home / ".gradle"),
+        "MAVEN_USER_HOME": str(home / ".m2"),
+        "GIT_SSH_COMMAND": "ssh -F /dev/null -o IdentityFile=none -o IdentityAgent=none"
+        f" -o UserKnownHostsFile={shlex.quote(str(home / '.ssh' / 'known_hosts'))}",
+    }
+    if not re.search(r"\s", str(home)):  # Maven splits it at spaces, whatever the quotes
+        env["MAVEN_OPTS"] = f"-Duser.home={home}"
+    return env
 
 
 async def _stop_group(process: asyncio.subprocess.Process) -> None:
@@ -615,11 +634,11 @@ def _with_children(roots: set[int], table: Mapping[int, _Process]) -> set[int]:
     return found
 
 
-def task_sessions(folder: Path, server: int) -> set[int]:
+def task_sessions(folder: Path, server: int | None = None) -> set[int]:
     """The sessions of everything the task runs now (the agent-server, each terminal of its agent). A program that is
     left behind keeps its session when the shell that started it is gone."""
     table = processes()
-    task = _with_children(marked(folder) | {server}, table)
+    task = _with_children(marked(folder) | ({server} if server is not None else set()), table)
     return {table[pid].session for pid in task if pid in table} - {os.getsid(0), 0}
 
 

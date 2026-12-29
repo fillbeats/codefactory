@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import signal
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -166,6 +168,12 @@ async def test_the_users_shell_settings_do_not_reach_what_the_agent_runs(tmp_pat
         said, _ = await shell.communicate()
         assert said.decode().split("\n") == ["token=", "Code Factory", ""]
         assert sorted(p.name for p in me.iterdir()) == [".bashrc", ".gitconfig"]
+        own = Path(env["HOME"])
+        assert env["GRADLE_USER_HOME"] == f"{own}/.gradle" and f"-Duser.home={own}" in env["MAVEN_OPTS"]
+        ssh = [*shlex.split(env["GIT_SSH_COMMAND"]), "-G", "github.com"]  # -G: it only prints its settings
+        asked = subprocess.run(ssh, env=env, capture_output=True, text=True, check=True).stdout.splitlines()  # noqa: S603, ASYNC221
+        assert "identityfile none" in asked and "identityagent none" in asked
+        assert f"userknownhostsfile {own}/.ssh/known_hosts" in asked
     finally:
         await sandboxes.destroy(handle.id)
 
@@ -287,6 +295,26 @@ async def test_what_a_killed_command_left_running_ends_with_the_next_start(tmp_p
     assert alive(int(said))
     provider(tmp_path).sweep_stale()
     assert not alive(int(said)) and not dead.exists()
+
+
+async def test_what_left_the_folder_of_a_killed_command_ends_too(tmp_path: Path) -> None:
+    """``(cd / && nohup sleep 295 &)``: macOS does not show the environment of its own programs, and it no longer works
+    in the task's folder. Only its session still tells, as long as the one who started it is there."""
+    work = tmp_path / "sandboxes" / "999999-deadbeef" / "proc-aaaaaaaaaaaa" / "workspace"
+    work.mkdir(parents=True)
+    script = (
+        "import subprocess as s, time; print(s.Popen(['/bin/sleep', '295'], cwd='/').pid, flush=True); time.sleep(99)"
+    )
+    server = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, cwd="/", env={"CF_SANDBOX_ROOT": str(work)},
+        stdout=asyncio.subprocess.PIPE, start_new_session=True,
+    )  # fmt: skip
+    assert server.stdout is not None
+    left = int(await server.stdout.readline())
+    assert alive(left)
+    provider(tmp_path).sweep_stale()
+    assert not alive(left)
+    assert await asyncio.wait_for(server.wait(), 5) == -signal.SIGKILL
 
 
 async def test_folders_of_a_process_that_died_are_removed_on_the_next_start(tmp_path: Path) -> None:
