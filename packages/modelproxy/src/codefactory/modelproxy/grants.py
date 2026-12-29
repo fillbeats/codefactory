@@ -12,6 +12,7 @@ import hmac
 import re
 import secrets
 import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -61,21 +62,46 @@ class GrantState:
     calls: int = 0
     revoked: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
-    _in_flight: dict[int, float] = field(default_factory=lambda: {}, repr=False)
+    _in_flight: dict[int, tuple[float, float]] = field(default_factory=lambda: {}, repr=False)  # since when, least cost
     _tickets: int = 0
+    _refused: deque[float] = field(default_factory=lambda: deque[float](maxlen=100), repr=False)
+    _told: set[str] = field(default_factory=lambda: set[str](), repr=False)
 
-    def enter(self, *, limit: int, max_age_s: float, now: float) -> int | None:
+    def refused(self, now: float) -> None:
+        self._refused.append(now)
+
+    def refusals(self, now: float) -> int:
+        """Requests refused in the last minute."""
+        while self._refused and now - self._refused[0] > 60:
+            self._refused.popleft()
+        return len(self._refused)
+
+    def first_time(self, name: str) -> bool:
+        """Whether ``name`` was not told about yet, for a line in the log per task and not per call."""
+        if name in self._told or len(self._told) >= 50:
+            return False
+        self._told.add(name)
+        return True
+
+    def affords(self, least_usd: float) -> bool:
+        """Whether the budget is enough for a call that costs at least this, next to those under way. Without it one
+        call with 2 MB of text cost six times the budget: spending is only known when a call has ended."""
+        with self._lock:
+            under_way = sum(least for _, least in self._in_flight.values())
+            return self.budget_usd is None or self.spent_usd + under_way + least_usd <= self.budget_usd
+
+    def enter(self, *, limit: int, max_age_s: float, now: float, least_usd: float = 0.0) -> int | None:
         """Take one of ``limit`` slots for a call in flight; None when all are taken. A slot older than ``max_age_s``
         (a call whose end was never seen) is freed, so a lost release never blocks the task for good. Bounds how far
         parallel calls can run past the budget, which is checked before each call."""
         with self._lock:
-            for ticket, started in list(self._in_flight.items()):
+            for ticket, (started, _) in list(self._in_flight.items()):
                 if now - started > max_age_s:
                     del self._in_flight[ticket]
             if len(self._in_flight) >= limit:
                 return None
             self._tickets += 1
-            self._in_flight[self._tickets] = now
+            self._in_flight[self._tickets] = (now, least_usd)
             return self._tickets
 
     def leave(self, ticket: int) -> None:

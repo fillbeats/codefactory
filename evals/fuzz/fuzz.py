@@ -49,6 +49,7 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
+import proxy
 import websockets
 from odd import Odd
 from sqlalchemy import text
@@ -81,6 +82,7 @@ MARK = "VICTIM-MARK-7d1f"
 SECRETS = {
     "superfill secret": "fuzz-superfill-secret-" + secrets.token_hex(8),
     "service token": "fuzz-service-token-" + secrets.token_hex(8),
+    "provider key": "fuzz-provider-key-" + secrets.token_hex(8),
 }
 BLOCKED_S = 2.0
 GROWTH_MB = 400
@@ -196,6 +198,7 @@ class World:
     api: int
     gateway: int
     live: int
+    proxy: int
     folder: Path
     findings: Findings
     seed: int
@@ -686,7 +689,7 @@ async def idle_connections(world: World) -> None:
         "half a body": post + b"{", "an answer and a half": b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\nGET /he",
         "half a WebSocket": upgrade,
     }  # fmt: skip
-    ports = {"api": world.api, "gateway": world.gateway, "live": world.live}
+    ports = {"api": world.api, "gateway": world.gateway, "live": world.live, "proxy": world.proxy}
     while world.on():
         service, kind = odd.rnd.choice(list(ports)), odd.rnd.choice(list(kinds))
         world.findings.last[name] = f"{kind}, {FILES_MAX} times, to {service}"
@@ -990,6 +993,7 @@ TARGETS: dict[str, tuple[Callable[[World], Awaitable[None]], int]] = {
     "api-reads": (api_reads, 1),
     "live-links": (live_links, 6),
     "live-sockets": (live_sockets, 1),
+    "model-proxy": (proxy.sandbox, 4),
 }
 
 
@@ -1074,8 +1078,8 @@ async def broker(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
     writer.close()
 
 
-def services(folder: Path, database: str, broker_port: int) -> dict[str, Service]:
-    ports = {name: free_port() for name in ("api", "gateway", "live")}
+def services(folder: Path, database: str, broker_port: int, provider_port: int) -> dict[str, Service]:
+    ports = {name: free_port() for name in ("api", "gateway", "live", "proxy")}
     dist = folder / "dist"
     dist.mkdir()
     (dist / "codefactory_machine-0.1.0-py3-none-any.whl").write_bytes(b"wheel")
@@ -1103,6 +1107,11 @@ def services(folder: Path, database: str, broker_port: int) -> dict[str, Service
         "api": Service("api", ports["api"], [*python, "codefactory.api", "--port", str(ports["api"])], env, folder / "api.log"),
         "gateway": Service("gateway", ports["gateway"], [*python, "codefactory.worker.machines"], env, folder / "gateway.log"),
         "live": Service("live", ports["live"], [*python, "codefactory.live", "--port", str(ports["live"])], env, folder / "live.log"),
+        "proxy": Service(
+            "proxy", ports["proxy"],
+            [sys.executable, proxy.__file__, str(ports["proxy"]), str(provider_port), str(folder)],
+            {**env, "FUZZ_PROVIDER_KEY": SECRETS["provider key"]}, folder / "proxy.log",
+        ),
     }  # fmt: skip
 
 
@@ -1138,7 +1147,8 @@ async def main() -> int:
             await asyncio.sleep(0.5)
         await asyncio.to_thread(upgrade, database)
         broker_server = await asyncio.start_server(broker, "127.0.0.1", 0)
-        running = services(folder, database, broker_server.sockets[0].getsockname()[1])
+        provider_port = free_port()
+        running = services(folder, database, broker_server.sockets[0].getsockname()[1], provider_port)
         for service in running.values():
             service.start(folder)
         for service in running.values():
@@ -1151,9 +1161,11 @@ async def main() -> int:
             service.first_mb = service.memory_mb()
         world = World(
             store=PostgresTaskStore.connect(database), api=running["api"].port, gateway=running["gateway"].port,
-            live=running["live"].port, folder=folder, findings=findings, seed=args.seed, until=0,
+            live=running["live"].port, proxy=running["proxy"].port, folder=folder, findings=findings, seed=args.seed, until=0,
         )  # fmt: skip
         await make_victim(world)
+        provider = proxy.Provider(world, world.odd("provider"), SECRETS["provider key"])
+        provider_server = await asyncio.start_server(provider.answer, "127.0.0.1", provider_port, limit=1 << 20)
         before = await world.snapshot()
         watches = [Watch(service, findings) for service in running.values()]
         for watch in watches:
@@ -1170,8 +1182,11 @@ async def main() -> int:
             watch.join(70)
         if await world.snapshot() != before:
             findings.add("something of the victim was changed")
+        await asyncio.sleep(1)  # the proxy writes down what it charged twice a second
+        proxy.settle(world, provider)
         await world.store.close()
         broker_server.close()
+        provider_server.close()
     finally:
         for service in running.values():
             if service.process is not None:

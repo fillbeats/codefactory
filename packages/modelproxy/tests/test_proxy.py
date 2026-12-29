@@ -334,7 +334,7 @@ async def test_streaming_passes_through_and_charges_usage(make_rig: Callable[...
         assert response.headers["content-type"].startswith("text/event-stream")
         received = b"".join([chunk async for chunk in response.aiter_bytes()])
     assert received == b"".join(SSE_CHUNKS)  # byte for byte
-    assert rig.upstream.body()["stream_options"] == {"foo": 1, "include_usage": True}
+    assert rig.upstream.body()["stream_options"] == {"include_usage": True}
     state = rig.grants.get("task-1")
     assert state is not None
     assert state.spent_usd == pytest.approx(2000 * 1.0 / 1e6 + 1000 * 2.0 / 1e6)

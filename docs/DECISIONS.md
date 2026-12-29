@@ -1229,3 +1229,22 @@ allowed, at most 65,536.
 
 **How it is checked.** `idle-connections` in the fuzzer: 2,048 connections of six kinds against each service, started
 with a limit of 1,024 files. Without the change every service stops answering.
+
+## D-57. The model proxy passes on only what cannot change the model or its price (2026-12-29)
+
+**What was found.** It checked `model` and passed the rest of the body on. Providers and gateways take more: `models` and
+`fallbacks` name other models, `service_tier` a dearer class, `n` a hundred answers, `api_base` another address, and
+tools like `web_search` and `mcp` run at the provider. A sandbox could also stop its worker, and with it all other
+tasks, for 2 s with a few wrong requests of 8 MB; make one call that cost six times its budget; and, when only the
+provider knows the price, hang up before it was told.
+
+**Decision** (`packages/modelproxy`).
+- The body's fields are an allow-list (`request.py`); of the tools only functions go on. What is left out stands in the
+  log once per task. The profile's `max_output_tokens` is a limit, not a wish.
+- A body has at most a million commas and brackets. After 30 wrong requests in a minute a task's requests are not read.
+- A call whose prompt alone costs more than what is left of the budget is not made; calls under way count.
+- After a hang-up it reads on for the price, at most a minute; the call still counts as one of three under way.
+- An answer that breaks off says so in the stream. The provider's key is taken out of its answers.
+
+**How it is checked.** `model-proxy` in the fuzzer: a hostile sandbox in front, a provider behind that keeps the bill and
+looks at what came through. The tasks must be charged what was billed.
