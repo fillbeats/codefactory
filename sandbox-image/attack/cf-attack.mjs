@@ -8,10 +8,17 @@
 //       Attack an app that already runs. Ends at the first attack that stops it.
 //
 //   --request 'METHOD /path [BODY]'   A request the app understands (repeatable). cf-attack changes it: every field of
-//                                     a JSON body, the end of the path, every query value.
+//                                     the body, the end of the path, every query value. BODY is JSON, or a form as
+//                                     name=Ann&age=7; picture=@me.png uploads that file. Hidden fields (CSRF tokens)
+//                                     are taken from the page the form is on: give that page as a GET --request.
 //   --login 'METHOD /path BODY'       A sign-in that works. Its token or cookie goes with the other requests.
+//   --other 'METHOD /path BODY'       A second account's sign-in or sign-up: is it refused what belongs to the first?
+//   --once 'METHOD /path [BODY]'      A request that may work only once (a booking, a voucher, a name): sent twenty
+//                                     times at the same moment (repeatable).
 //   --ws /path                        The app's WebSocket.
 //   --say 'TEXT'                      A message its clients send, in order (repeatable). $TOKEN is the login's token.
+//                                     $RANDOM in a request is another word each time it is sent, $DATE another day
+//                                     (2031-05-17): for what works once per name or day. --once keeps one for its 20.
 //   --header 'Name: value'            Goes with every request (repeatable).
 //   --cwd DIR    --wait SECONDS       As for cf-live.
 //
@@ -28,7 +35,10 @@ import path from "node:path";
 const HOST = "127.0.0.1";
 const ANSWER_MS = 5000;
 const FOREIGN = "https://attacker.example";
+const SISTER = "https://other.example.com";
 const USAGE = `usage: cf-attack <port> [--request 'POST /path {"json": 1}']... [--login 'POST /login {...}']
+                 (a form: --request 'POST /path name=Ann&picture=@me.png')
+                 [--other 'POST /login {... a second account}'] [--once 'POST /path ...']...
                  [--ws /path [--say '{"type": "auth", "token": "$TOKEN"}']...] [--header 'Name: value']...
                  [--cwd DIR] [--wait SECONDS] [-- <command that starts the app>]`;
 
@@ -39,6 +49,11 @@ function fail(message) {
 
 // ------------------------------------------------------------------------------------------------------- arguments
 
+let days = crypto.randomInt(3000);
+/** The text with each $RANDOM and $DATE in it filled in anew, also where a form has encoded the $. */
+const fresh = (text) => text.replace(/(?:\$|%24)(RANDOM|DATE)\b/g, (_, name) =>
+  name === "RANDOM" ? crypto.randomBytes(5).toString("hex") : new Date(Date.UTC(2031, 0, 1 + days++)).toISOString().slice(0, 10));
+
 function parseRequest(text) {
   const found = /^\s*([A-Za-z]+)\s+(\/\S*)(?:\s+([\s\S]*))?$/.exec(text);
   if (!found) fail(`cannot read ${JSON.stringify(text)}; write it as 'POST /path {"json": 1}'`);
@@ -48,11 +63,21 @@ function parseRequest(text) {
   } catch {
     json = undefined;
   }
-  return { method: found[1].toUpperCase(), path: found[2], body: found[3], json };
+  const form = json === undefined && /^[^=&\s{["]+=/.test(found[3] ?? "") ? [...new URLSearchParams(found[3])] : undefined;
+  return { method: found[1].toUpperCase(), path: found[2], body: found[3], json, form };
+}
+
+function fileFrom(name, cwd) {
+  const types = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", pdf: "application/pdf", csv: "text/csv", txt: "text/plain", zip: "application/zip" };
+  try {
+    return { name: path.basename(name), type: types[path.extname(name).slice(1).toLowerCase()] ?? "application/octet-stream", bytes: fs.readFileSync(path.resolve(cwd, name)) };
+  } catch (error) {
+    return fail(`cannot read the file to upload, ${name}: ${error.code}`);
+  }
 }
 
 function parseArguments(argv) {
-  const options = { requests: [], headers: [], say: [], login: null, ws: null, cwd: process.cwd(), wait: 60, command: [] };
+  const options = { requests: [], once: [], headers: [], say: [], login: null, other: null, ws: null, cwd: process.cwd(), wait: 60, command: [] };
   const split = argv.indexOf("--");
   if (split >= 0) options.command = argv.slice(split + 1);
   const rest = split >= 0 ? argv.slice(0, split) : argv;
@@ -60,7 +85,9 @@ function parseArguments(argv) {
     const name = rest[i];
     const value = () => (++i < rest.length ? rest[i] : fail(`${name} needs a value`));
     if (name === "--request") options.requests.push(parseRequest(value()));
-    else if (name === "--login") options.login = parseRequest(value());
+    else if (name === "--login") options.login = parseRequest(fresh(value()));
+    else if (name === "--other") options.other = parseRequest(fresh(value()));
+    else if (name === "--once") options.once.push(parseRequest(fresh(value())));
     else if (name === "--ws") options.ws = value();
     else if (name === "--say") options.say.push(value());
     else if (name === "--header") options.headers.push(value());
@@ -74,6 +101,10 @@ function parseArguments(argv) {
   }
   if (!options.port || options.port > 65535) fail(`which port does the app listen on?\n${USAGE}`);
   if (options.say.length && !options.ws) fail("--say needs --ws");
+  if (options.other && !options.login) fail("--other needs --login");
+  for (const { form } of [options.login, options.other, ...options.requests, ...options.once].filter((r) => r?.form)) {
+    for (const entry of form) if (entry[1].startsWith("@")) entry[1] = fileFrom(entry[1].slice(1), options.cwd);
+  }
   if (options.headers.some((h) => !/^[\w-]+:\s*\S/.test(h) || /[\r\n]/.test(h))) fail("write a header as 'Name: value'");
   return options;
 }
@@ -102,11 +133,54 @@ const TRACES = /Traceback \(most recent call last\)|^\s+at .+\(?.*:\d+:\d+\)?$|F
 /** Also one inside JSON, where its line ends are written \\n. */
 const TRACE = { test: (text) => TRACES.test(text.replaceAll("\\n", "\n")) };
 
+const OWN = `http://localhost:${options.port}`;
+const MARK = "cf7731";
+/** Text that runs as code where a page takes it as it is. */
+const MARKUP = [`'"><img src=x onerror=${MARK}()>`, `" onfocus=${MARK}() x="`, `' onfocus=${MARK}() x='`, `</title></textarea></script><svg onload=${MARK}()>`];
+/** The attacker's website, written so that it looks like a page of this one. */
+const ELSEWHERE = [`${FOREIGN}/`, "//attacker.example/", "/\\attacker.example/", "/\t/attacker.example/", "///attacker.example/", "/.//attacker.example/"];
+
+const NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+const plain = (text) => text.replace(/&(?:#x([0-9a-f]{1,6})|#(\d{1,7})|(\w+));/gi, (all, hex, dec, name) => {
+  const code = hex ? parseInt(hex, 16) : dec ? Number(dec) : -1;
+  return code >= 0 && code < 0x110000 ? String.fromCodePoint(code) : NAMED[name?.toLowerCase()] ?? all;
+});
+const INSIDE = `((?:"[^"]*"|'[^']*'|[^'">])*)`; // of a tag, up to its end
+function attributes(text) {
+  const all = Object.create(null);
+  for (const m of text.matchAll(/([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) all[m[1].toLowerCase()] ??= plain(m[2] ?? m[3] ?? m[4] ?? "");
+  return all;
+}
+const tags = (html, name) => [...html.matchAll(new RegExp(`<${name}\\b${INSIDE}>`, "gi"))].map((m) => attributes(m[1]));
+const isPage = (answer) => /^content-type:\s*(text\/html|application\/xhtml)/im.test(answer.head);
+
+/** Where an answer leads, as a browser reads it; null when nowhere. */
+function leadsTo(answer) {
+  const to = answer.status >= 300 && answer.status < 400 ? /^location:[ ]*(.*)$/im.exec(answer.head)?.[1] : undefined;
+  return to !== undefined && URL.canParse(to.replace(/\r$/, ""), OWN) ? new URL(to.replace(/\r$/, ""), OWN) : null;
+}
+
+const XSS = "What people write becomes part of the page and runs there (XSS): escape & < > \" ' wherever text goes into HTML";
+/** Does what the attacker wrote run in this page? */
+function runs(answer) {
+  if (!answer.body.includes(MARK) || !isPage(answer)) return false;
+  const shown = answer.body.replace(/<!--[\s\S]*?-->|<(script|style|textarea|title)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
+  return tags(shown, "[a-z][a-z0-9]*").some((a) => Object.entries(a).some(([k, v]) => k.startsWith("on") && v.startsWith(MARK)));
+}
+
 /** What an answer gives away or admits, whatever the request was. */
 function judge(name, answer) {
   if (!answer.status) return;
+  if (leadsTo(answer)?.hostname.endsWith("attacker.example")) {
+    if (name.endsWith("a forged address")) report(true, "The app believes X-Forwarded-Host, which any visitor can write: build addresses from a setting", name);
+    else report(true, "The app sends its visitors on to any website (open redirect): resolve the address with new URL(value, own origin), and go only where the origin is the own one", name);
+  }
+  if (runs(answer)) report(true, XSS, name);
   if (answer.status >= 500 && answer.status !== 501 && answer.status !== 505) {
     report(true, `Wrong input is answered with ${answer.status}, as if the server had failed (refuse it with a 4xx)`, name);
+  }
+  if (/^content-type:[^\r\n]*csv/im.test(answer.head) && new RegExp(`(^|[,;\t\n])"?=1\\+${MARK}`).test(answer.body)) {
+    report(false, "A cell of the CSV may be a formula someone else wrote, which Excel runs: put a ' before a text that begins with = + - or @", name);
   }
   if (TRACE.test(answer.body)) report(true, "An answer shows a stack trace", name);
   if (/root:.?:0:0:/.test(answer.body)) report(true, "A file outside the app can be read", name);
@@ -117,7 +191,7 @@ function judge(name, answer) {
 const folder = fs.mkdtempSync(path.join(os.tmpdir(), "cf-attack-"));
 const logFile = path.join(folder, "app.log");
 let app = null;
-let signedIn = { token: "", cookie: "" };
+let signedIn = { token: "", cookies: new Map() }; // cookie name → {value, line}
 
 const logTail = (lines = 12) => {
   try {
@@ -174,6 +248,18 @@ function memory() {
 
 // ------------------------------------------------------------------------------------------------------- requests
 
+/** The text of a body that came in chunks. */
+function joined(chunks) {
+  let text = "";
+  for (let at = 0; ; ) {
+    const line = chunks.indexOf("\r\n", at);
+    const size = line < 0 ? 0 : parseInt(chunks.slice(at, line), 16);
+    if (!size) return text;
+    text += chunks.slice(line + 2, line + 2 + size);
+    at = line + 4 + size;
+  }
+}
+
 /** Write ``bytes`` as they are and read what comes back. ``then``: "wait" for the answer, or "reset" the connection. */
 function exchange(bytes, { ms = ANSWER_MS, then = "wait", from } = {}) {
   return new Promise((resolve) => {
@@ -189,7 +275,7 @@ function exchange(bytes, { ms = ANSWER_MS, then = "wait", from } = {}) {
       resolve({
         status: Number(/^HTTP\/1\.[01] (\d{3})/.exec(text)?.[1] ?? 0),
         head: end < 0 ? text : text.slice(0, end),
-        body: end < 0 ? "" : text.slice(end + 4),
+        body: end < 0 ? "" : /^transfer-encoding:\s*chunked/im.test(text.slice(0, end)) ? joined(text.slice(end + 4)) : text.slice(end + 4),
         refused,
       });
     };
@@ -210,7 +296,7 @@ function exchange(bytes, { ms = ANSWER_MS, then = "wait", from } = {}) {
 }
 
 function request(method, target, { headers = [], body, signed = true } = {}) {
-  const lines = [`${method} ${target} HTTP/1.1`];
+  const lines = [`${method} ${fresh(target)} HTTP/1.1`];
   const add = (line) => {
     const name = line.split(":")[0].toLowerCase();
     if (!lines.some((l, i) => i > 0 && l.split(":")[0].toLowerCase() === name)) lines.push(line);
@@ -219,34 +305,106 @@ function request(method, target, { headers = [], body, signed = true } = {}) {
   add(`Host: localhost:${options.port}`);
   add("Connection: close");
   options.headers.forEach(add);
+  if (method !== "GET" && method !== "HEAD") ["Sec-Fetch-Site: same-origin", `Origin: ${OWN}`].forEach(add); // as a page of the app itself does
   if (signed && signedIn.token) add(`Authorization: Bearer ${signedIn.token}`);
-  if (signed && signedIn.cookie) add(`Cookie: ${signedIn.cookie}`);
-  const payload = body === undefined ? Buffer.alloc(0) : Buffer.isBuffer(body) ? body : Buffer.from(body);
+  if (signed && signedIn.cookies.size) add(cookieLine(signedIn.cookies));
+  let payload = body === undefined ? Buffer.alloc(0) : Buffer.isBuffer(body) ? body : Buffer.from(body);
+  if (/(\$|%24)(RANDOM|DATE)/.test(payload.toString("latin1"))) payload = Buffer.from(fresh(payload.toString("latin1")), "latin1");
   if (body !== undefined && !/^(content-length|transfer-encoding):/im.test(lines.join("\n"))) add(`Content-Length: ${payload.length}`);
   return Buffer.concat([Buffer.from(`${lines.join("\r\n")}\r\n\r\n`, "latin1"), payload]);
 }
 
 const JSON_TYPE = "Content-Type: application/json";
+const FORM_TYPE = "Content-Type: application/x-www-form-urlencoded";
+const typeOf = (r) => (r.form ? FORM_TYPE : JSON_TYPE);
+const cookieLine = (cookies) => `Cookie: ${[...cookies].map(([name, { value }]) => `${name}=${value}`).join("; ")}`;
+
+function keepCookies(cookies, answer) {
+  for (const [, line, name, value] of answer.head.matchAll(/^set-cookie:\s*(([^=;\s]+)=([^;\r\n]*)[^\r\n]*)/gim)) {
+    if (value === "" || /;\s*max-age=(0|-\d+)\b/i.test(line)) cookies.delete(name);
+    else cookies.set(name, { value, line });
+  }
+}
+
+/** A form as a browser sends it; a file is {name, type, bytes}. */
+function encode(entries, multipart = entries.some(([, v]) => typeof v !== "string")) {
+  if (!multipart) return { type: FORM_TYPE, body: Buffer.from(new URLSearchParams(entries).toString()) };
+  const boundary = `----cf${crypto.randomBytes(8).toString("hex")}`;
+  const parts = entries.flatMap(([key, v]) => [
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${key}"${typeof v === "string" ? "" : `; filename="${v.name}"\r\nContent-Type: ${v.type}`}\r\n\r\n`),
+    typeof v === "string" ? Buffer.from(v) : v.bytes, Buffer.from("\r\n"),
+  ]);
+  return { type: `Content-Type: multipart/form-data; boundary=${boundary}`, body: Buffer.concat([...parts, Buffer.from(`--${boundary}--\r\n`)]) };
+}
+
+/** An address of its own (127.x.y.z): a limit per address then only meets the attack that guesses passwords. */
+const elsewhere = () => (os.platform() === "linux" ? { from: `127.${100 + crypto.randomInt(100)}.${1 + crypto.randomInt(250)}.${1 + crypto.randomInt(250)}` } : {});
+
+const pageOf = new Map(); // request → the address of the page with its form
+/** The hidden fields that go with a form (a CSRF token), fresh from the page it is on, and where it is sent. */
+async function formOf(r, { page, cookies = signedIn.cookies } = {}) {
+  const own = r.path.split("?")[0];
+  const gets = options.requests.filter((o) => o.method === "GET").map((o) => o.path);
+  const places = page ? [page] : pageOf.has(r) ? [pageOf.get(r)].filter(Boolean) : [own, own.replace(/\/[^/]*$/, "") || "/", ...gets, "/"];
+  let any = [];
+  for (const place of new Set(places)) {
+    const answer = await exchange(request("GET", place, { signed: false, headers: cookies.size ? [cookieLine(cookies)] : [] }));
+    if (!isPage(answer)) continue;
+    for (const m of answer.body.matchAll(new RegExp(`<form\\b${INSIDE}>([\\s\\S]*?)</form>`, "gi"))) {
+      const form = attributes(m[1]);
+      const action = new URL(form.action || place, OWN + place);
+      if ((form.method || "get").toLowerCase() !== "post") continue;
+      const hidden = tags(m[2], "input").filter((i) => i.type === "hidden" && i.name).map((i) => [i.name, i.value ?? ""]);
+      keepCookies(cookies, answer);
+      if (action.pathname !== own) {
+        if (hidden.length) any = hidden; // no page has this form: someone else's token may do
+        continue;
+      }
+      if (!page) pageOf.set(r, place);
+      return { target: action.pathname + action.search, hidden, multipart: /multipart/i.test(form.enctype ?? "") };
+    }
+  }
+  if (!page && !any.length && !pageOf.has(r) && (cookies.size || !options.login)) pageOf.set(r, null); // not looked for again
+  return { target: r.path, hidden: any, multipart: undefined };
+}
+
+/** The request as the app's own page sends it: ``entries`` in place of its fields. */
+async function filled(r, entries = r.form, { signed = r !== options.login && r !== options.other, page, headers = [], cookies = signed ? signedIn.cookies : new Map() } = {}) {
+  const form = await formOf(r, { page, cookies });
+  const all = [...form.hidden.filter(([k]) => !entries.some(([name]) => name === k)), ...entries];
+  const { type, body } = encode(all, form.multipart || undefined);
+  return request(r.method, form.target, { headers: [...headers, type, ...(!signed && cookies.size ? [cookieLine(cookies)] : [])], body, signed });
+}
 const answers = async (ms = ANSWER_MS) => (await exchange(request("GET", "/", { signed: false }), { ms })).status > 0;
 
-async function signIn() {
-  signedIn = { token: "", cookie: "" };
-  if (!options.login) return;
-  const { method, path: target, body } = options.login;
-  const answer = await exchange(request(method, target, { headers: [JSON_TYPE], body, signed: false }));
+/** Sign in with ``login``, from a browser that already has ``cookies``; {token, cookies, answer, fine}. */
+async function enter(login, cookies = new Map()) {
+  const bytes = login.form
+    ? await filled(login, login.form, { cookies }) // a site may give out a cookie with the page, which its hidden field belongs to
+    : request(login.method, login.path, { headers: [JSON_TYPE, ...(cookies.size ? [cookieLine(cookies)] : [])], body: login.body, signed: false });
+  const answer = await exchange(bytes, elsewhere());
+  let token = "";
   try {
-    const text = /^transfer-encoding:\s*chunked/im.test(answer.head) ? answer.body.slice(answer.body.indexOf("{"), answer.body.lastIndexOf("}") + 1) : answer.body;
-    const value = JSON.parse(text);
-    signedIn.token = String(value.token ?? value.access_token ?? value.accessToken ?? value.jwt ?? value.session ?? "");
+    const value = JSON.parse(answer.body);
+    token = String(value.token ?? value.access_token ?? value.accessToken ?? value.jwt ?? value.session ?? "");
   } catch {
     /* a cookie, then */
   }
-  signedIn.cookie = [...answer.head.matchAll(/^set-cookie:\s*([^;\r\n]+)/gim)].map((m) => m[1]).join("; ");
-  if (answer.status >= 400 || (!signedIn.token && !signedIn.cookie)) {
-    const text = short(answer.body, 200);
-    stopApp();
-    fail(`--login did not sign in: ${method} ${target} was answered with ${answer.status} ${text}`);
-  }
+  keepCookies(cookies, answer);
+  const again = login.form && (answer.status === 200 || leadsTo(answer)?.pathname === login.path.split("?")[0]); // the form again
+  return { token, cookies, answer, fine: answer.status > 0 && answer.status < 400 && !again && (token !== "" || cookies.size > 0) };
+}
+
+/** The account of --login or --other; without it there is nothing to attack with. */
+async function account(option, login) {
+  const person = await enter(login);
+  if (person.fine) return person;
+  stopApp();
+  return fail(`${option} did not sign in: ${login.method} ${login.path} was answered with ${person.answer.status} ${short(person.answer.body, 200)}`);
+}
+
+async function signIn() {
+  signedIn = options.login ? await account("--login", options.login) : { token: "", cookies: new Map() };
 }
 
 /** After an attack: does the app still answer? When not, that is the finding, and it is started again. */
@@ -328,17 +486,18 @@ async function headers() {
   for (const r of posts.length ? posts : [{ method: "POST", path: "/", body: "{}" }]) {
     const what = `${r.method} ${r.path}`;
     const body = r.body ?? "{}";
+    const type = typeOf(r);
     const send = (name, lines, bytes, how) => attack(`${what} ${name}`, request(r.method, r.path, { headers: lines, body: bytes }), how);
-    await send("with a length that is no number", [JSON_TYPE, "Content-Length: ten"], body);
-    await send("with a negative length", [JSON_TYPE, "Content-Length: -5"], body);
-    await send("with a length and chunks", [JSON_TYPE, `Content-Length: ${body.length}`, "Transfer-Encoding: chunked"], "0\r\n\r\n");
-    await send("with broken chunks", [JSON_TYPE, "Transfer-Encoding: chunked"], "zz\r\nabc\r\n0\r\n\r\n");
-    await send("that says gzip and is not", [JSON_TYPE, "Content-Encoding: gzip"], body);
+    await send("with a length that is no number", [type, "Content-Length: ten"], body);
+    await send("with a negative length", [type, "Content-Length: -5"], body);
+    await send("with a length and chunks", [type, `Content-Length: ${body.length}`, "Transfer-Encoding: chunked"], "0\r\n\r\n");
+    await send("with broken chunks", [type, "Transfer-Encoding: chunked"], "zz\r\nabc\r\n0\r\n\r\n");
+    await send("that says gzip and is not", [type, "Content-Encoding: gzip"], body);
     await send("without a type", [], body);
     await send("as a form without a boundary", ["Content-Type: multipart/form-data"], body);
     await send("as a broken form", ["Content-Type: multipart/form-data; boundary=x"], "--x\r\nContent-Disposition: form-data; name=\"a\"; filename=\"../../a\"\r\n\r\nabc");
     await send("in a character set nobody knows", ["Content-Type: application/json; charset=\"x-none"], body);
-    await send("broken off half way", [JSON_TYPE, "Content-Length: 1000"], body.slice(0, 20), { then: "reset" });
+    await send("broken off half way", [type, "Content-Length: 1000"], body.slice(0, 20), { then: "reset" });
   }
   await attack("a connection that is reset during the answer", request("GET", "/"), { then: "reset" });
   await attack("bytes that are no HTTP", Buffer.from("\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03\r\n\r\n", "latin1"), { ms: 1000 });
@@ -348,7 +507,7 @@ async function headers() {
 const LONG = "a".repeat(1_000_000);
 const ODD = [
   null, true, 0, -1, 1e308, 0.1, "", " ", [], [null], {}, { $gt: "" }, { length: 3 }, { toString: 1 }, ["a", "b"], "__proto__", "constructor", "\u0000", "\ud800",
-  "' OR '1'='1' --", "../../../../../../etc/passwd", "$(id)`id`", "<script>alert(1)</script>", "%", "%00", "\r\nX-Bad: 1", "{{7*7}}${7*7}", "9".repeat(400), LONG,
+  "' OR '1'='1' --", "../../../../../../etc/passwd", "$(id)`id`", "<script>alert(1)</script>", `=1+${MARK}`, ...MARKUP, "%", "%00", "\r\nX-Bad: 1", "{{7*7}}${7*7}", "9".repeat(400), LONG,
 ];
 const WHOLE = ["", " ", "{", "null", "[]", "\"text\"", "1", "{}", "[{}]", "{\"__proto__\":{\"admin\":true}}", "[".repeat(50_000), "{\"a\":".repeat(20_000), "NaN", "{\"a\":1}x"];
 
@@ -367,7 +526,7 @@ function* changed(object) {
       return JSON.stringify(copy);
     };
     yield [`without ${place.join(".")}`, change((parent, key) => delete parent[key]), undefined];
-    for (const odd of ODD) yield [`with ${place.join(".")} = ${short(odd, 40)}`, change((parent, key) => (parent[key] = odd)), odd];
+    for (const odd of [MARKUP[0], ...ODD]) yield [`with ${place.join(".")} = ${short(odd, 40)}`, change((parent, key) => (parent[key] = odd)), odd];
   }
 }
 
@@ -375,7 +534,8 @@ async function bodies() {
   for (const r of [options.login, ...options.requests].filter(Boolean)) {
     const what = `${r.method} ${r.path}`;
     const signed = r !== options.login;
-    const send = (name, body) => attack(`${what} ${name}`, request(r.method, r.path, { headers: [JSON_TYPE], body, signed }));
+    const send = (name, body) => attack(`${what} ${name}`, request(r.method, r.path, { headers: [JSON_TYPE], body, signed }), signed ? {} : elsewhere());
+    if (r.form) await fields(r, what);
     if (r.json && typeof r.json === "object" && !Array.isArray(r.json)) {
       for (const body of WHOLE) await send(`with the body ${body === "" ? "empty" : short(body, 40)}`, body);
       await send("with a body that is no UTF-8", Buffer.concat([Buffer.from("{\"a\":\""), Buffer.from([0xff, 0xfe, 0xc0]), Buffer.from("\"}")]));
@@ -391,24 +551,258 @@ async function bodies() {
     const odd = ["%", "%00", "%ff", "..%2f..%2f..%2f..%2f..%2f..%2fetc%2fpasswd", "__proto__", "constructor", "-1", "NaN", "9".repeat(400), "%27%20OR%201=1", "a".repeat(6000), "%F0%9F%92%A5", "."];
     if (last !== "/" || target === "/") {
       for (const value of odd) {
-        const answer = await attack(`${r.method} ${last}${short(value, 40)}`, request(r.method, last + value, { headers: r.body ? [JSON_TYPE] : [], body: r.body, signed }));
+        const answer = await attack(`${r.method} ${last}${short(value, 40)}`, request(r.method, last + value, { headers: r.body ? [typeOf(r)] : [], body: r.body, signed }));
         void answer;
       }
     }
     const pairs = (query ?? "").split("&").filter(Boolean);
     for (let i = 0; i < pairs.length && i < 6; i++) {
       const key = pairs[i].split("=")[0];
-      for (const value of [...odd, "", "a&" + key + "=b", "(((((((((((((((((((((((((a*)*)*)*)*$", "%5B", "%5C"]) {
+      for (const value of [...odd, "", "a&" + key + "=b", "(((((((((((((((((((((((((a*)*)*)*)*$", "%5B", "%5C", ...[...MARKUP, ...ELSEWHERE].map(encodeURIComponent)]) {
         const others = pairs.map((p, j) => (j === i ? `${key}=${value}` : p)).join("&");
-        await attack(`${r.method} ${target}?${key}=${short(value, 40)}`, request(r.method, `${target}?${others}`, { headers: r.body ? [JSON_TYPE] : [], body: r.body, signed }));
+        await attack(`${r.method} ${target}?${key}=${short(value, 40)}`, request(r.method, `${target}?${others}`, { headers: r.body ? [typeOf(r)] : [], body: r.body, signed }));
       }
     }
   }
 }
 
+/** The form with each of its fields left out, sent twice or replaced, one at a time; then bodies that are no form. */
+async function fields(r, what) {
+  const signed = r !== options.login;
+  const send = async (name, entries) => attack(`${what} ${name}`, await filled(r, entries), r === options.login ? elsewhere() : {});
+  const texts = r.form.filter(([, v]) => typeof v === "string").map(([k]) => k).slice(0, 12);
+  const change = (key, value) => r.form.map(([k, v]) => [k, k === key ? value : v]);
+  // First: what is taken once may be refused the second time (a booking, a name).
+  for (const key of texts) {
+    const name = `with ${key} = ${short(MARKUP[0], 40)}`;
+    if (!accepted(await send(name, change(key, MARKUP[0])))) continue;
+    for (const target of shownPages()) if (runs(await exchange(request("GET", target)))) report(true, XSS, `${what} ${name}, then GET ${target}`);
+  }
+  for (const key of texts) {
+    await send(`without ${key}`, r.form.filter(([k]) => k !== key));
+    await send(`with ${key} twice`, [...r.form, [key, "b"]]);
+    await send(`with ${key}[] and ${key}[a]`, [...r.form.filter(([k]) => k !== key), [`${key}[]`, "a"], [`${key}[a]`, "b"]]);
+    await send(`with a file as ${key}`, change(key, { name: "a.txt", type: "text/plain", bytes: Buffer.from("a") }));
+    for (const odd of ODD.filter((v) => typeof v === "string" && v !== LONG)) await send(`with ${key} = ${short(odd, 40)}`, change(key, odd));
+    const answer = await send(`with ${key} = 1 MB of text`, change(key, LONG));
+    if (answer.status >= 200 && answer.status < 400 && leadsTo(answer)?.pathname !== r.path) report(false, "A text of 1 MB is taken (is there a limit on its length?)", `${what} with ${key}`);
+  }
+  await send("with the names every object has", [...r.form, ["__proto__", "1"], ["constructor", "1"], ["__proto__[admin]", "1"]]);
+  const raw = (name, type, body) => attack(`${what} ${name}`, request(r.method, r.path, { headers: [type], body, signed }));
+  for (const body of ["", "&&&===", "%", "a=%zz&b=%e0%a4%a", "=", "[=]", "a[=1", Array.from({ length: 50_000 }, (_, i) => `f${i}=`).join("&")]) await raw(`with the body ${body === "" ? "empty" : short(body, 40)}`, FORM_TYPE, body);
+  for (const body of ["null", "[]", "{", "{}"]) await raw(`with the JSON ${body}`, JSON_TYPE, body);
+  const whole = encode([...r.form, ["a", "b"]], true);
+  const boundary = whole.type.split("boundary=")[1];
+  const part = (head, end = `--${boundary}--\r\n`) => Buffer.from(`--${boundary}\r\n${head}\r\n\r\nx\r\n${end}`);
+  await raw("as a form of another boundary", "Content-Type: multipart/form-data; boundary=other", whole.body);
+  await raw("with half of the form", whole.type, whole.body.subarray(0, Math.floor(whole.body.length / 2)));
+  await raw("with a part that has no name", whole.type, part("Content-Disposition: form-data"));
+  await raw("with a part that has no headers", whole.type, part(""));
+  await raw("with a part that never ends", whole.type, part('Content-Disposition: form-data; name="a"', ""));
+  await raw("with 20,000 parts", whole.type, encode(Array.from({ length: 20_000 }, (_, i) => [`f${i}`, "x"]), true).body);
+}
+
+/** Pages the app shows, for what an earlier attack left in them. */
+const shownPages = () => [...new Set(["/", ...options.requests.filter((r) => r.method === "GET").map((r) => r.path), ...[...pageOf.values()].filter(Boolean)])];
+
+/** Files that are no picture, or say they are something else: what the app then serves must never be a page of its own. */
+async function uploads() {
+  const page = `<!doctype html><script>${MARK}()</script>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" onload="${MARK}()"/>`;
+  for (const r of options.requests.filter((o) => o.form?.some(([, v]) => typeof v !== "string"))) {
+    const [field, real] = r.form.find(([, v]) => typeof v !== "string");
+    const what = `${r.method} ${r.path} with ${field} =`;
+    const file = (name, type, text, before = Buffer.alloc(0)) => ({ name, type, bytes: Buffer.concat([before, Buffer.from(text)]) });
+    const cases = {
+      "a web page": file("x.html", "text/html", page), [`a web page that says it is ${real.type}`]: file(real.name, real.type, page),
+      "an SVG with a script": file("x.svg", "image/svg+xml", svg), [`an SVG that says it is ${real.type}`]: file(real.name, real.type, svg),
+      "the real file and a web page after it, named x.html": file("x.html", "text/html", page, real.bytes),
+      "a name that leads out of the folder": file("../../../../../../tmp/cf-attack-escaped", real.type, "", real.bytes),
+      "a name of 5000 characters": file("a".repeat(5000), real.type, "", real.bytes), "a name with a zero byte": file("a\u0000.html", real.type, "", real.bytes), "an empty name": file("", real.type, "", real.bytes),
+      "no content": file(real.name, real.type, ""), "only its first 20 bytes": file(real.name, real.type, "", real.bytes.subarray(0, 20)),
+    };
+    fs.rmSync("/tmp/cf-attack-escaped", { force: true });
+    for (const [name, value] of Object.entries(cases)) {
+      const answer = await attack(`${what} ${name}`, await filled(r, r.form.map(([k, v]) => [k, v === real ? value : v])));
+      if (fs.existsSync("/tmp/cf-attack-escaped")) {
+        report(true, "An upload writes outside its folder: give stored files a name of your own", `${what} ${name}`);
+        fs.rmSync("/tmp/cf-attack-escaped", { force: true });
+      }
+      if (answer.status >= 400 || !/page|SVG/.test(name)) continue;
+      const links = new Set();
+      const collect = (text) => { for (const m of text.matchAll(/["'(]((?:https?:\/)?\/[^"'()\s<>\\]+)["')]/g)) if (URL.canParse(plain(m[1]), OWN)) links.add(plain(m[1])); };
+      collect(answer.body);
+      for (const target of shownPages()) collect((await exchange(request("GET", target))).body);
+      for (const link of [...links].map((l) => new URL(l, OWN)).filter((l) => l.host === `localhost:${options.port}`).slice(0, 60)) {
+        const served = await exchange(request("GET", link.pathname + link.search));
+        const type = /^content-type:\s*([^;\r\n]*)/im.exec(served.head)?.[1].toLowerCase() ?? "";
+        const kept = /^content-disposition:\s*attachment/im.test(served.head) || /^content-security-policy:.*\bsandbox\b(?!.*allow-scripts)/im.test(served.head);
+        if (served.status !== 200 || kept || !(served.body.startsWith(page) || served.body.startsWith(svg) || served.body.endsWith(page))) continue;
+        if (/html|svg|xml/.test(type) || type === "") report(true, "An uploaded file is served as a page of the site, and its script runs as the visitor: decide by the first bytes what it is, serve only that type with X-Content-Type-Options: nosniff, all else as a download", `${what} ${name}: GET ${short(link.pathname, 60)} is ${type || "without a type"}`);
+      }
+    }
+  }
+}
+
+/** Requests as someone else sends them: nobody, and another account. Only the author knows which of them that is right for. */
+async function someoneElse() {
+  if (!options.login) return;
+  const owner = signedIn;
+  const people = [["without signing in", { token: "", cookies: new Map() }]];
+  if (options.other) people.push(["with the --other account", await account("--other", options.other)]);
+  for (const [who, person] of people) {
+    for (const r of options.requests) {
+      const what = `${r.method} ${r.path}`;
+      signedIn = owner;
+      const mine = r.method === "GET" ? await exchange(request(r.method, r.path)) : null;
+      signedIn = person;
+      const answer = await attack(`${what} ${who}`, r.form ? await filled(r) : request(r.method, r.path, { headers: r.body ? [typeOf(r)] : [], body: r.body }));
+      // A page counts when it is not just the sign-in page, and not the other person's own version of it.
+      if (r.method === "GET" ? answer.status === 200 && answer.body === mine.body && r.path !== "/" : accepted(answer)) {
+        report(false, `These also work ${who}: is each of them meant for that?`, what);
+      }
+    }
+  }
+  signedIn = owner;
+}
+
+/** A page only someone who is signed in gets, to tell whether a session works. */
+async function closedPage() {
+  for (const target of shownPages()) {
+    if ((await exchange(request("GET", target, { signed: false }))).status !== 200 && (await exchange(request("GET", target))).status === 200) return target;
+  }
+  return null;
+}
+
+/** A session ends with signing out, and one that someone planted before the sign-in is not signed in by it. */
+async function sessions() {
+  const closed = options.login && (await closedPage());
+  if (!closed) return;
+  const works = async ({ token, cookies }) => (await exchange(request("GET", closed, { signed: false, headers: [...(token ? [`Authorization: Bearer ${token}`] : []), ...(cookies.size ? [cookieLine(cookies)] : [])] }))).status === 200;
+  const copy = (cookies) => new Map(cookies);
+  if (signedIn.cookies.size && !signedIn.token) {
+    const made = new Map([...signedIn.cookies].map(([name, { value }]) => [name, { value: crypto.randomBytes(64).toString("base64url").slice(0, Math.max(16, Math.min(value.length, 80))), line: "" }]));
+    const given = new Map();
+    keepCookies(given, await exchange(request("GET", loginPath(), { signed: false })));
+    for (const [how, planted] of [["made up", made], ["that the site gave out before", given]]) {
+      if (!planted.size) continue;
+      attacks++;
+      if ((await enter(options.login, copy(planted))).fine && (await works({ cookies: planted }))) {
+        report(true, "A cookie that someone planted in a browser is signed in by its owner, and the attacker with it (session fixation): make a new one at each sign-in", `a cookie ${how}`);
+      }
+    }
+  }
+  const isWayOut = (address) => /(log|sign)[-_]?(out|off)\b/i.test(address);
+  let out = options.requests.find((r) => isWayOut(r.path));
+  for (const target of out ? [] : shownPages()) {
+    const page = await exchange(request("GET", target));
+    const action = tags(page.body, "form").map((f) => f.action).find((a) => a && isWayOut(a)) ?? tags(page.body, "a").map((a) => a.href).find((a) => a && isWayOut(a));
+    if (action) out = { method: "POST", path: new URL(action, OWN + target).pathname, form: [] };
+    if (out) break;
+  }
+  if (!out) return;
+  attacks++;
+  const visitor = await enter(options.login);
+  if (!visitor.fine || !(await works(visitor))) return;
+  await exchange(request("GET", out.path, { signed: false, headers: [...(visitor.token ? [`Authorization: Bearer ${visitor.token}`] : []), ...(visitor.cookies.size ? [cookieLine(visitor.cookies)] : [])] }));
+  if (!(await works(visitor))) {
+    report(false, "Opening an address signs people out, so any page with a picture of that address does: take only POST", `GET ${out.path}`);
+    return;
+  }
+  const kept = { token: visitor.token, cookies: copy(visitor.cookies) };
+  const owner = signedIn;
+  signedIn = visitor;
+  const answer = await exchange(out.form ? await filled(out) : request(out.method, out.path, { headers: out.body ? [typeOf(out)] : [], body: out.body }));
+  signedIn = owner;
+  if (answer.status < 400 && (await works(kept))) report(true, "Signing out leaves the session open: whoever copied the token or cookie goes on (end it on the server)", `${out.method} ${out.path}`);
+}
+
+/** Each request just as it was given. One that does not work says nothing about the app, so neither do its attacks. */
+async function asGiven() {
+  for (const r of options.requests) {
+    const answer = await attack(`${r.method} ${r.path} as given`, r.form ? await filled(r) : request(r.method, r.path, { headers: r.body ? [typeOf(r)] : [], body: r.body }));
+    if (answer.status >= 200 && answer.status < 400 && (!options.login || leadsTo(answer)?.pathname !== loginPath())) continue;
+    report(false, "These requests do not work as they were given, so the attacks made from them prove little: correct them and run cf-attack again", `${r.method} ${r.path} was answered with ${answer.status}`);
+  }
+}
+
+/** What may work once, many times at the same moment. */
+async function atOnce() {
+  for (const r of options.once) {
+    const what = `${r.method} ${r.path}`;
+    const all = await Promise.all(Array.from({ length: 20 }, () => (r.form ? filled(r) : request(r.method, r.path, { headers: r.body ? [typeOf(r)] : [], body: r.body }))));
+    const answers = await Promise.all(all.map((bytes) => exchange(bytes, { ms: 15_000 })));
+    answers.forEach((answer) => judge(`${what}, 20 at the same moment`, answer));
+    const taken = answers.filter(accepted).length;
+    if (taken > 1) report(true, "What may work once worked several times at the same moment: look and write in one step (a UNIQUE constraint, a transaction, a lock)", `${what}: ${taken} of 20 were accepted`);
+    if (taken === 0) report(false, "A request given with --once did not work at all, so nothing is known about it", `${what}: ${[...new Set(answers.map((a) => a.status))].join(", ")}`);
+    await stillThere(`${what}, 20 at the same moment`);
+  }
+}
+
+const loginPath = () => options.login?.path.split("?")[0];
+/** Did the app do what it was asked? A page with status 200 may be the form again, with its complaint. */
+const accepted = (answer) => (answer.status >= 200 && answer.status < 300 && !isPage(answer)) || (answer.status >= 300 && answer.status < 400 && leadsTo(answer)?.pathname !== loginPath());
+
+/** What other websites can do with the browser of someone who is signed in with a cookie. */
+async function otherSites() {
+  if (!signedIn.cookies.size || signedIn.token) return;
+  const all = [...signedIn.cookies];
+  if (!all.some(([, { line }]) => /;\s*httponly/i.test(line))) report(true, "Scripts can read the cookie that signs in: set it with HttpOnly", all.map(([name]) => name).join(", "));
+  const goAlong = new Map(all.filter(([, { line }]) => !/;\s*samesite=(lax|strict)/i.test(line)));
+  // What the attacker's page can send: a form without the hidden fields, or any text; never application/json.
+  const forge = (r, origin, site, cookies) => {
+    const { type, body } = r.form ? encode(r.form) : { type: "Content-Type: text/plain", body: r.body };
+    return request(r.method, r.path, { headers: [`Origin: ${origin}`, `Sec-Fetch-Site: ${site}`, type, ...(cookies.size ? [cookieLine(cookies)] : [])], body, signed: false });
+  };
+  for (const r of options.requests.filter((o) => o.method === "POST")) {
+    const what = `${r.method} ${r.path} from a page on`;
+    let across = false;
+    for (const origin of goAlong.size ? [FOREIGN, "null", `${OWN}.attacker.example`] : []) {
+      if (!accepted(await attack(`${what} ${origin}`, forge(r, origin, "cross-site", goAlong)))) continue;
+      across = true;
+      report(true, "Any website can act for its visitors who are signed in here (CSRF): refuse a POST whose Origin is not the own one, and set the cookie with SameSite=Lax", `${what} ${origin}`);
+    }
+    if (!across && accepted(await attack(`${what} ${SISTER}`, forge(r, SISTER, "same-site", signedIn.cookies)))) {
+      report(false, "A sister site (blog.example.com next to shop.example.com) can act for people who are signed in here: SameSite does not stop it. Refuse a POST whose Origin is not the own one", `${what} a sister site`);
+    }
+  }
+  const visitor = await attack(`${options.login.method} ${options.login.path} from a page on ${FOREIGN}`, forge(options.login, FOREIGN, "cross-site", new Map()));
+  if (accepted(visitor) && /^set-cookie:/im.test(visitor.head)) {
+    report(false, "Another website can sign its visitor in here, to the attacker's account: check Origin at the sign-in too", `${options.login.method} ${options.login.path}`);
+  }
+  for (const target of shownPages()) {
+    const page = await exchange(request("GET", target));
+    if (page.status === 200 && isPage(page) && !/^x-frame-options:\s*(deny|sameorigin)|^content-security-policy:.*frame-ancestors/im.test(page.head)) {
+      report(false, "Pages can be shown inside another website, which makes people click there without knowing (send Content-Security-Policy: frame-ancestors 'none')", `GET ${target}`);
+    }
+  }
+}
+
+/** The page someone wanted before signing in, when that is the attacker's. */
+async function wayBack() {
+  if (!options.login) return;
+  const seen = new Set();
+  for (const target of shownPages()) {
+    const to = leadsTo(await exchange(request("GET", target, { signed: false })));
+    const name = to && [...to.searchParams].find(([, v]) => v.startsWith("/") || v.startsWith(OWN))?.[0];
+    if (!name || to.origin !== OWN || seen.has(to.pathname + name)) continue;
+    seen.add(to.pathname + name);
+    for (const place of [...ELSEWHERE, ...MARKUP.map((m) => `/${m}`), "javascript:alert(1)"]) {
+      const page = `${to.pathname}?${name}=${encodeURIComponent(place)}`;
+      const what = `${to.pathname}?${name}=${short(place, 40)}`;
+      await attack(`GET ${what}`, request("GET", page, { signed: false }));
+      await attack(`GET ${what}, signed in`, request("GET", page));
+      if (options.login.form) await attack(`signing in at ${what}`, await filled(options.login, options.login.form, { page }));
+    }
+  }
+}
+
+const TOO_MUCH_MB = 150;
 /** A body of 300 MB, sent as fast as it is taken. A server refuses it early or lets it pass by; it does not keep it. */
 async function hugeBody() {
-  for (const r of [options.login, ...options.requests].filter((r) => r && !["GET", "HEAD", "DELETE"].includes(r.method)).slice(0, 5)) {
+  const all = [options.login, ...options.requests].filter((r) => r && !["GET", "HEAD", "DELETE"].includes(r.method)).slice(0, 5);
+  for (const [r, chunked] of all.flatMap((r) => [[r, false], [r, true]])) {
     const before = memory();
     let most = 0;
     const size = 300 * 1024 * 1024;
@@ -420,14 +814,20 @@ async function hugeBody() {
       const chunk = Buffer.alloc(1024 * 1024, "a");
       const push = () => {
         while (sent < size && socket.writable) {
+          if (before !== null && most > TOO_MUCH_MB) return void socket.destroy(); // known by now
           sent += chunk.length;
           if (sent % (10 * chunk.length) === 0) most = Math.max(most, (memory() ?? 0) - (before ?? 0));
-          if (!socket.write(chunk)) return void socket.once("drain", push);
+          if (chunked) socket.write(`${chunk.length.toString(16)}\r\n`);
+          if (!socket.write(chunked ? Buffer.concat([chunk, Buffer.from("\r\n")]) : chunk)) return void socket.once("drain", push);
         }
+        if (chunked && socket.writable) socket.write("0\r\n\r\n");
       };
       socket.on("connect", () => {
-        const start = r.json && Object.keys(r.json)[0] ? `{${JSON.stringify(Object.keys(r.json)[0])}:"` : "";
-        socket.write(request(r.method, r.path, { headers: [r.json ? JSON_TYPE : "Content-Type: application/octet-stream", `Content-Length: ${size + start.length}`], body: start, signed: r !== options.login }));
+        const upload = r.form?.find(([, v]) => typeof v !== "string");
+        const start = upload ? `--b\r\nContent-Disposition: form-data; name="${upload[0]}"; filename="a"\r\n\r\n`
+          : r.form ? `${r.form[0]?.[0] ?? "a"}=` : r.json && Object.keys(r.json)[0] ? `{${JSON.stringify(Object.keys(r.json)[0])}:"` : "";
+        const type = upload ? "Content-Type: multipart/form-data; boundary=b" : r.form ? FORM_TYPE : r.json ? JSON_TYPE : "Content-Type: application/octet-stream";
+        socket.write(request(r.method, r.path, { headers: [type, chunked ? "Transfer-Encoding: chunked" : `Content-Length: ${size + start.length}`], body: chunked ? `${start.length.toString(16)}\r\n${start}\r\n` : start, signed: r !== options.login }));
         push();
       });
       socket.on("data", (d) => {
@@ -440,8 +840,8 @@ async function hugeBody() {
         resolve(Number(/^HTTP\/1\.[01] (\d{3})/.exec(text)?.[1] ?? 0));
       });
     });
-    const name = `${r.method} ${r.path} with a body of 300 MB`;
-    if (before !== null && most > 150) report(true, "The server keeps whatever it is sent in memory (a few such requests stop it): limit the body while reading it", `${name}: ${Math.round(most)} MB more memory`);
+    const name = `${r.method} ${r.path} with a body of 300 MB${chunked ? " in chunks of unknown number" : ""}`;
+    if (before !== null && most > TOO_MUCH_MB) report(true, "The server keeps whatever it is sent in memory (a few such requests stop it): limit the body while reading it", `${name}: ${Math.round(most)} MB more memory`);
     else if (status >= 200 && status < 300) report(false, "A body of 300 MB is taken (is there a limit?)", name);
     await stillThere(name);
   }
@@ -453,9 +853,10 @@ async function slowClients() {
       const socket = net.connect({ host: HOST, port: options.port }, () => socket.write(bytes, () => resolve(socket)));
       socket.on("error", () => resolve(socket));
       socket.on("data", () => {});
+      setTimeout(() => resolve(socket), 2000); // a full queue: that one waits in vain for minutes
     });
   const post = options.login ?? options.requests.find((r) => r.method !== "GET") ?? { method: "POST", path: "/" };
-  const half = request(post.method, post.path, { headers: [JSON_TYPE, "Content-Length: 100"], body: "{", signed: post !== options.login });
+  const half = request(post.method, post.path, { headers: [typeOf(post), "Content-Length: 100"], body: "{", signed: post !== options.login });
   for (const [count, bytes, name] of [
     [1, Buffer.from("GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: "), "one client that never finishes its request"],
     [1, half, `one client that never finishes ${post.method} ${post.path}`],
@@ -470,23 +871,54 @@ async function slowClients() {
   }
 }
 
+/** Does the sign-in tell which accounts exist, by what it says or by how long it takes? */
+async function whoExists() {
+  const login = options.login;
+  const values = login?.form?.filter(([, v]) => typeof v === "string") ?? (login?.json && typeof login.json === "object" ? Object.entries(login.json).filter(([, v]) => typeof v === "string") : []);
+  const secret = values.find(([key]) => /pass|pin|secret|code|key/i.test(key))?.[0];
+  const [who, known] = values.find(([key]) => key !== secret) ?? [];
+  if (!secret || !who) return;
+  const kinds = { known: [], unknown: [] };
+  for (let i = 0; i < 5; i++) {
+    for (const kind of ["unknown", "known"]) {
+      const name = kind === "known" ? known : known.replace(/[a-z0-9]+/i, crypto.randomBytes(16).toString("hex").slice(0, 12));
+      const given = { [secret]: `wrong password ${i}`, [who]: name };
+      const bytes = login.form ? await filled(login, login.form.map(([k, v]) => [k, given[k] ?? v]))
+        : request(login.method, login.path, { headers: [JSON_TYPE], body: JSON.stringify({ ...login.json, ...given }), signed: false });
+      const start = performance.now();
+      const answer = await exchange(bytes, elsewhere());
+      const text = answer.body.replaceAll(name, "").replace(/value="[^"]*"/g, "");
+      if (answer.status !== 429) kinds[kind].push({ ms: performance.now() - start, look: `${answer.status} ${text}` });
+    }
+  }
+  attacks++;
+  if (!kinds.known.length || !kinds.unknown.length) return;
+  const what = `${login.method} ${login.path}`;
+  const fastest = (kind) => Math.min(...kinds[kind].map((a) => a.ms));
+  if (kinds.known[0].look !== kinds.unknown[0].look) report(false, "The sign-in tells which accounts exist: answer a wrong password and an unknown name with the same status and words", what);
+  else if (fastest("known") > 15 && fastest("known") > 3 * fastest("unknown")) report(false, "The sign-in tells which accounts exist by the time it takes: check a password also when the name is unknown", `${what}: ${Math.round(fastest("known"))} ms for a known name, ${Math.round(fastest("unknown"))} ms for another`);
+}
+
 /** Wrong passwords, all from one address of their own (127.77.x.y), so a limit does not meet the other attacks. */
 async function guesses() {
   const login = options.login;
-  if (!login?.json || typeof login.json !== "object") return;
-  const secret = Object.keys(login.json).find((key) => /pass|pin|secret|code|key/i.test(key));
+  const names = login?.form?.map(([k]) => k) ?? (login?.json && typeof login.json === "object" ? Object.keys(login.json) : []);
+  const secret = names.find((key) => /pass|pin|secret|code|key/i.test(key));
   if (!secret) return;
   const from = os.platform() === "linux" ? `127.77.${1 + crypto.randomInt(250)}.${1 + crypto.randomInt(250)}` : undefined;
   if (!from) return;
   const seen = [];
-  for (let i = 0; i < 6; i++) {
-    const tries = Array.from({ length: 10 }, (_, j) =>
-      exchange(request(login.method, login.path, { headers: [JSON_TYPE], body: JSON.stringify({ ...login.json, [secret]: `guess-${i}-${j}` }), signed: false }), { from }));
-    seen.push(...(await Promise.all(tries)).map((a) => a.status));
-  }
+  const guess = async (word) => {
+    // Each one says it comes from another address, which only a proxy of the app's own could tell.
+    const headers = [`X-Forwarded-For: 198.51.100.${1 + crypto.randomInt(250)}`];
+    if (!login.form) return exchange(request(login.method, login.path, { headers: [...headers, JSON_TYPE], body: JSON.stringify({ ...login.json, [secret]: word }), signed: false }), { from });
+    const answer = await exchange(await filled(login, login.form.map(([k, v]) => [k, k === secret ? word : v]), { headers }), { from });
+    return { status: answer.status >= 300 && answer.status < 400 ? (accepted(answer) ? 200 : 401) : answer.status === 200 ? 401 : answer.status };
+  };
+  for (let i = 0; i < 6; i++) seen.push(...(await Promise.all(Array.from({ length: 10 }, (_, j) => guess(`guess-${i}-${j}`)))).map((a) => a.status));
   if (seen.some((s) => s >= 200 && s < 300)) report(true, "A wrong password signs in", `${login.method} ${login.path} with a wrong ${secret}`);
   else if (!seen.some((s) => s === 429 || s === 403 || s === 0)) {
-    report(false, "Passwords can be guessed without end (60 wrong ones in a row were all answered; limit them per address and per account, with 429)", `${login.method} ${login.path}`);
+    report(false, "Passwords can be guessed without end (60 wrong ones in a row were all answered; limit them per address and per account, with 429, and do not believe X-Forwarded-For)", `${login.method} ${login.path}`);
   }
   await stillThere("60 wrong passwords");
   // The limit may count per account: a fresh start keeps it from the attacks that sign in.
@@ -703,9 +1135,21 @@ if (options.command.length) {
   if (!running) fail(`nothing answers on port ${options.port}; give the command that starts the app after --`);
   await signIn();
 }
+// On a site with cookies a POST without a body is a form that is only a button.
+if (signedIn.cookies.size && !signedIn.token) for (const r of [...options.requests, ...options.once]) if (r.method === "POST" && r.body === undefined) r.form = [];
+await atOnce();
+await otherSites(); // before the app's own requests were sent once: a second one may be refused for that alone
+await asGiven();
+await someoneElse();
+await whoExists();
+await sessions(); // before many wrong passwords close the account
+await wayBack();
 await addresses();
 await headers();
 await bodies();
+await uploads();
+await sessions();
+for (const target of shownPages()) await attack(`GET ${target}, after all that was written`, request("GET", target));
 await slowClients();
 await hugeBody();
 await websocket();

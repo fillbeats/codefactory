@@ -48,7 +48,7 @@ about 5 s, idle at about 420 MB of memory and 35 processes.
 |---|---|
 | `cf-preview <url>` | Screenshots (desktop and mobile) and what is wrong with the page (D-24) |
 | `cf-live <port> -- <command>` | Keeps the app running for the user, at a link (D-36) |
-| `cf-attack <port> --request '…' -- <command>` | Sends the server it built what an attacker would, and says what breaks (D-48) |
+| `cf-attack <port> --request '…' -- <command>` | Sends the server or website it built what an attacker would, and says what breaks (D-48) |
 
 ## Rules
 

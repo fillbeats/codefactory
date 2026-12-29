@@ -4,6 +4,7 @@ does it, and find nothing in a server that holds up. Small servers of our own on
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import shutil
 import socket
@@ -18,6 +19,10 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="cf-attack 
 LOGIN = json.dumps({"name": "ann", "password": "right"})
 
 SERVER = Path(__file__).with_name("attack_server.mjs")
+SITE = Path(__file__).with_name("attack_site.mjs")
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
 
 # One thread, one client at a time, as Python's HTTPServer is.
 ONE_AT_A_TIME = """
@@ -86,16 +91,99 @@ async def test_it_finds_each_hole_and_nothing_else(tmp_path: Path) -> None:
     assert "An answer shows a stack trace" in results[names.index("wrong types")][1]
 
 
+def site_folder(folder: Path) -> Path:
+    folder.mkdir()
+    shutil.copy(SITE, folder / "site.mjs")
+    (folder / "me.png").write_bytes(PNG)
+    return folder
+
+
+async def attack_site(folder: Path, hole: str) -> tuple[int, str]:
+    folder = site_folder(folder)
+    return await attack(
+        str(free_port()),
+        *("--login", "POST /login email=ann@example.com&password=right"),
+        *("--other", "POST /login email=bob@example.com&password=right too"),
+        *("--once", "POST /names name=$RANDOM"),
+        *("--request", "GET /", "--request", "GET /ann", "--request", "GET /notes.csv"),
+        *("--request", "POST /notes title=$RANDOM", "--request", "POST /picture picture=@me.png"),
+        *("--", f"HOLE='{hole}' node site.mjs"),
+        cwd=folder,
+    )
+
+
+# hole in a website → what the report says, and the attack it names
+SITE_HOLES = {
+    "markup in a note": ("PROBLEM  What people write becomes part of the page", "onerror=cf7731()>, then GET /"),
+    "a way back to anywhere": (
+        "PROBLEM  The app sends its visitors on to any website",
+        "/login?next=/\\attacker.example/",
+    ),
+    "a cookie for scripts": ("PROBLEM  Scripts can read the cookie", "- s"),
+    "any website may act": ("PROBLEM  Any website can act for its visitors", "POST /notes from a page on null"),
+    "a sister site may act": ("LOOK AT  A sister site", "POST /notes"),
+    "signs visitors in from elsewhere": ("LOOK AT  Another website can sign its visitor in", "POST /login"),
+    "signs out by address": ("LOOK AT  Opening an address signs people out", "GET /logout"),
+    "a session after signing out": ("PROBLEM  Signing out leaves the session open", "POST /logout"),
+    "a planted cookie": ("PROBLEM  A cookie that someone planted", "a cookie made up"),
+    "looks first, writes later": ("PROBLEM  What may work once worked several times", "POST /names: 20 of 20"),
+    "any file is served": (
+        "PROBLEM  An uploaded file is served as a page",
+        "picture = a web page: GET /picture is text/html",
+    ),
+    "a formula": ("LOOK AT  A cell of the CSV may be a formula", "GET /notes.csv"),
+    "tells who exists": ("LOOK AT  The sign-in tells which accounts exist", "POST /login"),
+    "a broken form is a failure": (
+        "PROBLEM  Wrong input is answered with 500",
+        "POST /notes as a form without a boundary",
+    ),
+    "a page in a frame": ("LOOK AT  Pages can be shown inside another website", "GET /"),
+    "everyone may see it": ("LOOK AT  These also work with the --other account", "GET /ann"),
+}
+
+
+async def test_it_finds_each_hole_of_a_website(tmp_path: Path) -> None:
+    names = ["", *SITE_HOLES]
+    few = asyncio.Semaphore(6)
+
+    async def one(number: int, hole: str) -> tuple[int, str]:
+        async with few:
+            return await attack_site(tmp_path / str(number), hole)
+
+    results = await asyncio.gather(*(one(i, hole) for i, hole in enumerate(names)))
+    code, output = results[0]
+    # Writing a note is for every account, which only the author of the site can know.
+    assert code == 0 and "0 problems, 1 to look at" in output and "GET /ann" not in output, output
+    for hole, (code, output) in zip(names[1:], results[1:], strict=True):
+        title, case = SITE_HOLES[hole]
+        found = [part for part in output.split("\n\n") if title in part]
+        assert found and case in found[0], f"{hole}:\n{output}"
+        assert code == (1 if title.startswith("PROBLEM") else 0), f"{hole}: exit {code}\n{output}"
+
+
+async def test_it_says_when_its_requests_did_not_get_through(tmp_path: Path) -> None:
+    shutil.copy(SITE, tmp_path / "site.mjs")
+    port = str(free_port())
+    login = ("--login", "POST /login email=ann@example.com&password=right")
+    code, output = await attack(port, *login, "--request", "POST /note title=a", "--", "node site.mjs", cwd=tmp_path)
+    assert code == 0 and "do not work as they were given" in output and "POST /note was answered with 404" in output
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="reads memory from /proc and uses addresses of 127.0.0.0/8")
 async def test_on_linux_it_also_sees_memory_and_guesses(tmp_path: Path) -> None:
     folders = [tmp_path / name for name in ("size", "guesses")]
     for folder in folders:
         folder.mkdir()
-    size, guesses = await asyncio.gather(
-        attack_server(folders[0], "any size"), attack_server(folders[1], "endless guesses")
+    size, guesses, form, believes = await asyncio.gather(
+        attack_server(folders[0], "any size"),
+        attack_server(folders[1], "endless guesses"),
+        attack_site(tmp_path / "form", "a form of any size"),
+        attack_site(tmp_path / "believes", "believes X-Forwarded-For"),
     )
-    assert "keeps whatever it is sent in memory" in size[1], size[1]
-    assert "Passwords can be guessed without end" in guesses[1], guesses[1]
+    for _, output in (size, form):
+        assert "keeps whatever it is sent in memory" in output, output
+    for _, output in (guesses, believes):
+        assert "Passwords can be guessed without end" in output, output
 
 
 async def test_one_slow_client_is_enough_for_a_server_that_serves_one_at_a_time(tmp_path: Path) -> None:
@@ -121,6 +209,8 @@ async def test_wrong_use_says_what_to_do(tmp_path: Path) -> None:
         ([port], "give the command that starts the app"),
         ([port, "--", "node -e 'console.log(\"no such file\"); process.exit(1)'"], "no such file"),
         ([port, "--request", "notes", "--", "true"], "cannot read"),
+        ([port, "--request", "POST /a b=@no.png", "--", "true"], "cannot read the file to upload, no.png"),
+        ([port, "--other", "POST /login a=b", "--", "true"], "--other needs --login"),
         (
             [port, "--login", 'POST /login {"name": "ann", "password": "no"}', "--", "node server.mjs"],
             "did not sign in",

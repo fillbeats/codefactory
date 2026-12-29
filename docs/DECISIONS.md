@@ -1035,6 +1035,14 @@ security, and gave it no way to find out.
   attack whether the app still answers, starts it again when not, and names the attack, the cause and the line. About
   500 attacks in 2 to 35 s. **PROBLEM** (exit code 1): it stops, leaks a file or a stack trace, answers 500, keeps
   whatever it is sent. **LOOK AT**: open to any website, no limit on guesses, for the agent to judge.
+- **Websites** (the same day; testfactory N4, a booking site). The first version sent JSON to everything, so a site with
+  forms and a cookie was hardly attacked. It now fills in a form as a browser does, with the hidden fields of its page,
+  and also tries: a form on another website or a sister site, another sign-in, a planted cookie, a sign-out that does not
+  end the session, `?next=` to elsewhere, markup in every field and where it comes up later, uploads that are pages,
+  formulas in a CSV, a sign-in that tells who exists. `--other` is a second account: what works for it too is listed.
+  `--once` sends twenty at the same moment. A request that does not work as given is named, since nothing is known then.
+  Of 26 holes put into the reference site it finds 21, the first version 1; the other five only the app's author or its
+  own tests can know. It finds nothing wrong in the reference.
 - The prompt says what a service on the internet needs, and to run it before finishing.
 - It knows nothing about what the app is for. Who may see what stays the business of the app's own tests, which the
   prompt also asks for.
@@ -1042,7 +1050,7 @@ security, and gave it no way to find out.
 It attacks only `127.0.0.1`. It is not run by Code Factory itself: it needs a working example of each request, which the
 agent has and the runner does not.
 
-Tests: a small server with one switch per hole must be found out for each, and be clean without
+Tests: a small server and a small site with one switch per hole must be found out for each, and be clean without
 (`packages/sandbox/tests/test_attack_tool.py`).
 
 ## D-49. The Kubernetes manifests are proven on a cluster, and a task says what ended its sandbox (2026-12-29)
