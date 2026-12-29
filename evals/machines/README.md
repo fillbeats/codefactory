@@ -11,9 +11,11 @@ stack. Every gap found in review or in use gets a scenario here, so it stays clo
 | Live (L) | `--live` | a machine container runs real tasks: question, project with a check, cancel, kill mid-task; what the agent can reach; one task on Code Factory's own worker | about $1 |
 | App on this computer (W) | `--live` | `codefactory up` as a user starts it, a real sandbox and a scripted model: the app a task shares opens on 127.0.0.1 only, and ends with the command, also after `kill -9` | none |
 | Directly on this computer (W2) | `--live` | `codefactory up --mode host` for a user with tokens in their shell files, a `~/.env` and unusual git settings: none of it reaches the agent, no file is left out of the change, nothing stays behind; a variable of `--pass-env` reaches the task and nobody else | none |
+| In the browser (B) | `--browser` | the commands as Superfill's page prints them, on a clean Linux and in Docker: install, log in, approve on the page, online, a refused one, revoke; what the page must not show or allow. Superfill at localhost:3000; `--shots DIR` keeps the pictures | none |
 
 ```bash
 uv run python evals/machines/harness.py                 # about 35 s
+uv run python evals/machines/harness.py --browser --only B1,B2   # about 70 s
 uv run python evals/machines/harness.py --disrupt       # about 45 s; pauses the local Postgres briefly
 CF_EVAL_USER=… CF_EVAL_CONNECTION=… CF_EVAL_REPO=owner/name uv run python evals/machines/harness.py --live  # 4 min
 ```

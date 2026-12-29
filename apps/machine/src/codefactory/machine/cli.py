@@ -18,6 +18,7 @@ import os
 import random
 import signal
 import sys
+import time
 import webbrowser
 from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
@@ -54,6 +55,9 @@ from codefactory.sandbox.images import has_image, pull_image
 EXIT_FAILED = 1
 EXIT_CONFIG = 2
 EXIT_INTERRUPTED = 130
+NO_LOGIN = {"machine_not_logged_in", "machine_config_invalid", "machine_key_exposed", "machine_key_invalid"}
+LOGIN_POLL_S = 2.0
+LOOK_AGAIN_S = 3600.0
 DEBUG_ENV = "CODEFACTORY_DEBUG"
 RECONNECT_MAX_S = 60.0
 TURNED_AWAY_MAX = 8
@@ -330,7 +334,8 @@ def up(
             passed=passed,
         )
 
-    _execute(_ask_first(_mode(mode), yes, work))
+    chosen = _mode(mode)
+    _execute(_up_and_stay(chosen, work) if in_isolated_container() else _ask_first(chosen, yes, work))
 
 
 @app.command()
@@ -412,6 +417,47 @@ def _confirm_host(mode: MachineMode, yes: bool) -> None:
     warn("in containers. Run tasks directly on this computer anyway?")
     if not sys.stdin.isatty() or not typer.confirm("Continue", default=False):
         raise ConfigError("host_not_confirmed", "Not confirmed. Pass --yes to run in host mode without asking.")
+
+
+async def _up_and_stay(requested: MachineMode | None, work: Callable[[MachineMode], Work]) -> int:
+    """``up`` in the machine image. Docker is told to start that container again whenever it ends (``--restart
+    unless-stopped``), so one that nobody is logged in to would start and knock on Code Factory for ever. It stays
+    instead, and goes on when ``codefactory login`` puts a login into its volume."""
+    home = MachineHome.default()
+    while True:
+        login = home.mark()
+        try:
+            home.load()
+            code = await work(await pick_mode(requested))
+            if code != EXIT_CONFIG:
+                return code
+        except ConfigError as error:
+            if error.code not in NO_LOGIN:
+                raise
+            warn(error.message)
+        except ConnectError as error:
+            if error.code not in ("revoked", "auth_failed"):
+                raise
+            warn(error.message)
+        say(
+            "Waiting for a login: run this container's image with `login` and the same volume. Or remove the container."
+        )
+        if not await _another_login(home, login):
+            return 0
+
+
+async def _another_login(home: MachineHome, before: bytes) -> bool:
+    """Wait until there is a login other than this one, or for an hour. False: told to stop."""
+    stop = asyncio.Event()
+    _on_signals(stop)
+    until = time.monotonic() + LOOK_AGAIN_S
+    while not stop.is_set():
+        now = home.mark()
+        if (now and now != before) or time.monotonic() > until:
+            return True
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=LOGIN_POLL_S)
+    return False
 
 
 async def _up(

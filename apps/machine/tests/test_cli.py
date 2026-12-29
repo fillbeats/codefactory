@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import socket
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ from codefactory.core.machine_keys import MachineKey
 from codefactory.machine import cli
 from codefactory.machine.config import MachineConfig, MachineHome
 from codefactory.machine.connection import ConnectError, GatewayConnection
+from codefactory.machine.runtime import ISOLATED_ENV
 
 
 @pytest.fixture
@@ -35,11 +37,11 @@ def closed_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def saved(home: MachineHome, gateway: str | None = None) -> MachineConfig:
+def saved(home: MachineHome, gateway: str | None = None, *, machine_id: str = "m-1") -> MachineConfig:
     config = MachineConfig(
         server="http://localhost:3000",
         gateway_url=gateway or f"http://127.0.0.1:{closed_port()}",
-        machine_id="m-1",
+        machine_id=machine_id,
         machine_name="laptop",
         fingerprint="SHA256:x",
     )
@@ -276,6 +278,66 @@ async def test_a_command_that_was_connected_waits_until_its_broken_connection_is
 async def test_a_second_command_of_a_machine_ends_at_once(home: MachineHome) -> None:
     turns = Turns("already_connected", "in")
     assert (await take_tasks(home, turns)).code == "already_connected" and turns.answers == ["in"]
+
+
+async def test_in_the_machine_image_up_waits_for_a_login_instead_of_ending(
+    home: MachineHome, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Docker starts that container again whenever it ends: without a login it did so for ever, up to once a second,
+    and one whose machine was removed knocked on Code Factory each time."""
+    monkeypatch.setenv(ISOLATED_ENV, "1")
+    monkeypatch.setattr(cli, "LOGIN_POLL_S", 0.01)
+    ends: list[int | Exception] = [
+        cli.EXIT_CONFIG,  # told in the middle of it: this machine was removed
+        ConnectError("removed", permanent=True, code="revoked"),
+        ConnectError("another version", permanent=True, code="auth_failed"),
+        0,  # stopped by the user
+    ]
+    seen: list[str] = []
+
+    async def work(mode: str) -> int:
+        assert mode == "host"
+        seen.append(home.load()[0].machine_id)
+        end = ends.pop(0)
+        if isinstance(end, Exception):
+            raise end
+        return end
+
+    async def log_in(machine_id: str) -> None:
+        waiting = capsys.readouterr().out.count("Waiting for a login")
+        while not waiting:
+            await asyncio.sleep(0.01)
+            waiting = capsys.readouterr().out.count("Waiting for a login")
+        await asyncio.sleep(0.1)
+        saved(home, machine_id=machine_id)
+
+    up = asyncio.create_task(cli._up_and_stay(None, work))  # pyright: ignore[reportPrivateUsage]
+    for number in range(4):
+        await asyncio.wait_for(log_in(f"m-{number}"), 5)
+        assert len(seen) <= number + 1, "the login that was refused was tried again"
+    assert await asyncio.wait_for(up, 5) == 0
+    assert seen == ["m-0", "m-1", "m-2", "m-3"]
+
+
+async def test_what_docker_should_start_again_still_ends(home: MachineHome, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(ISOLATED_ENV, "1")
+    saved(home)
+
+    async def work(_mode: str) -> int:
+        raise ConnectError("already running somewhere else", permanent=True, code="already_connected")
+
+    with pytest.raises(ConnectError):
+        await asyncio.wait_for(cli._up_and_stay(None, work), 5)  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_container_without_a_login_can_be_stopped(home: MachineHome, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(ISOLATED_ENV, "1")
+
+    async def work(_mode: str) -> int:
+        raise AssertionError("there is no login")
+
+    asyncio.get_running_loop().call_later(0.2, os.kill, os.getpid(), signal.SIGTERM)
+    assert await asyncio.wait_for(cli._up_and_stay(None, work), 5) == 0  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_a_server_that_says_nothing_does_not_hold_up_a_stop(home: MachineHome) -> None:

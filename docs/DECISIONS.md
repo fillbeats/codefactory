@@ -1450,3 +1450,19 @@ while it works.
 
 **How it is checked.** `test_keys.py`, `test_keys_in_change.py`, `test_passed_env.py`, and with the real agent `A4` and `W2` in
 `evals/machines/harness.py`.
+
+## D-63. The first minute with a machine is tested as a person meets it (2026-12-29)
+
+**Context.** Every part of the login had tests, and nobody had typed what Superfill's page says. The page's Docker
+command ends in `--restart unless-stopped`, and `codefactory up` ended when nobody was logged in or when the machine was
+removed. Docker then started it again and again (8 times in 20 seconds, later once a minute, for ever), and a removed
+machine knocked on Code Factory each time.
+
+**Decision.**
+- **In the machine image, `up` stays when there is no login:** it says why, waits for one in its volume, and goes on with
+  it by itself. So the two commands work in either order. It asks Code Factory again after an hour. It still ends when it
+  is already running somewhere else, and on a user's own computer it ends as before.
+- **`evals/machines/harness.py --browser`** copies the commands from the page and runs them: B1 on a clean Linux without
+  Docker, B2 with the machine image. A Chromium approves, looks, denies and revokes. It also checks what a page must not
+  do: show a request to somebody who is not signed in, let a sign-in of half an hour ago add a machine (by the page or by
+  the API), run a machine's name as markup, put an error in the console, be wider than a phone.

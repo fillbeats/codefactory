@@ -5,7 +5,7 @@ Superfill, approve the change there, and Code Factory still pushes it. The codin
 builds and the tests run on your side.
 
 This page is for two readers: whoever uses a machine (the first half), and whoever deploys Code Factory for others (from
-[Setting it up](#setting-it-up)). Why things are as they are: [DECISIONS.md](DECISIONS.md) D-44 and D-59 to D-61.
+[Setting it up](#setting-it-up)). Why things are as they are: [DECISIONS.md](DECISIONS.md) D-44 and D-59 to D-63.
 
 ## Start
 
@@ -29,7 +29,9 @@ docker run -it --rm -v codefactory:/var/lib/codefactory <machine image> login
 docker run -d --restart unless-stopped --cap-add NET_ADMIN -v codefactory:/var/lib/codefactory <machine image> up
 ```
 
-`NET_ADMIN` is for the firewall that keeps tasks away from your network. Tasks never get it.
+`NET_ADMIN` is for the firewall that keeps tasks away from your network. Tasks never get it. The second command waits as
+long as nobody is logged in, and again when you remove this machine: run the first one again and it goes on, or remove the
+container.
 
 ## The three ways to run tasks
 
@@ -73,7 +75,8 @@ it, and what a task reports has it masked.
   running goes back to the queue and starts again, here when it is this machine's.
 - **Ctrl-C** stops the running task and removes its containers. What a killed command left is removed by its next start.
 - **Logging in again** gives this computer a new key. Its earlier login works until the new one is saved, then it is removed.
-- **To update,** run the install command again, then start `codefactory up` again.
+- **To update,** run the install command again, then start `codefactory up` again. With the machine image: `docker pull`
+  it, remove the container and run the second command again; the login is in the volume and stays.
 - **Your CLI logins stay yours.** A task whose agent is Codex uses this computer's login only with `--share-cli-logins`.
 
 ## How it is kept safe

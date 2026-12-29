@@ -80,6 +80,13 @@ class MachineHome:
     def logged_in(self) -> bool:
         return self.config_path.is_file() and self.key_path.is_file()
 
+    def mark(self) -> bytes:
+        """Another one for each login; empty without one."""
+        try:
+            return self.config_path.read_bytes() if self.logged_in() else b""
+        except OSError:
+            return b""
+
     def load(self) -> tuple[MachineConfig, MachineKey]:
         if not self.logged_in():
             raise ConfigError("machine_not_logged_in", "This computer is not logged in: run codefactory login.")

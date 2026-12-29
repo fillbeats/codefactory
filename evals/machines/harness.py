@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import browser
 import httpx
 import websockets
 from attacks import ATTACKS
@@ -1193,10 +1194,25 @@ ON_THIS_COMPUTER: list[tuple[str, str, Callable[[Ctx, Live], Awaitable[str]]]] =
 """Need --live's settings, but no model cost and not its machine container."""
 
 
+Browser = Callable[[str, Callable[[str], None], Path | None], Awaitable[str]]
+BROWSER: list[tuple[str, str, Browser]] = [
+    ("B1", "A person installs the command, logs in on the page, and revokes", browser.install_login_revoke),
+    ("B2", "The page's Docker commands, as printed", browser.in_docker),
+]
+
+
 # --------------------------------------------------------------------------------------------------------- main
 
 
-async def run(selected: set[str] | None, live_on: bool, disrupt_on: bool, attack_on: bool) -> list[Outcome]:
+async def run(
+    selected: set[str] | None,
+    *,
+    live_on: bool,
+    disrupt_on: bool,
+    attack_on: bool,
+    browser_on: bool,
+    shots: Path | None,
+) -> list[Outcome]:
     settings = Settings()
     database_url = need(settings.database_url, "CF_DATABASE_URL is not set")
     public_url = need(settings.machine_public_url, "CF_MACHINE_PUBLIC_URL is not set")
@@ -1229,6 +1245,10 @@ async def run(selected: set[str] | None, live_on: bool, disrupt_on: bool, attack
             for sid, title, scenario in DISRUPT:
                 if selected is None or sid in selected:
                     await one(sid, title, scenario(ctx))
+        if browser_on:
+            url = need(database_url, "CF_DATABASE_URL is not set").get_secret_value()
+            wanted_pages = [item for item in BROWSER if selected is None or item[0] in selected]
+            await asyncio.gather(*(one(s, t, work(url, ctx.machines.append, shots)) for s, t, work in wanted_pages))
         if attack_on:
             wanted_attacks = [item for item in ATTACKS if selected is None or item[0] in selected]
             await asyncio.gather(*(one(s, t, work(settings)) for s, t, work in wanted_attacks))
@@ -1294,10 +1314,21 @@ def main() -> int:
     parser.add_argument("--live", action="store_true", help="also run real tasks on a machine container")
     parser.add_argument("--attack", action="store_true", help="also the real agent on malicious repositories")
     parser.add_argument("--disrupt", action="store_true", help="also crash a gateway of its own and pause Postgres")
+    parser.add_argument("--browser", action="store_true", help="also the login on Superfill's pages (localhost:3000)")
+    parser.add_argument("--shots", type=Path, help="keep the pictures of --browser in this folder")
     parser.add_argument("--only", default="", help="comma-separated scenario ids")
     args = parser.parse_args()
     selected = {s.strip() for s in args.only.split(",") if s.strip()} or None
-    outcomes = asyncio.run(run(selected, args.live, args.disrupt, args.attack))
+    outcomes = asyncio.run(
+        run(
+            selected,
+            live_on=args.live,
+            disrupt_on=args.disrupt,
+            attack_on=args.attack,
+            browser_on=args.browser,
+            shots=args.shots,
+        )
+    )
     path = report(outcomes, args.live)
     print(f"\n{sum(o.passed for o in outcomes)}/{len(outcomes)} passed. Report: {path}")
     return 0 if all(o.passed for o in outcomes) else 1
