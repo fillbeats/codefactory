@@ -9,7 +9,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from codefactory.contracts import DeliveryResult, GitHubRepoSource, TaskEventKind, TaskRecord
+from codefactory.contracts import DeliveryResult, DiffStats, GitHubRepoSource, TaskEventKind, TaskRecord
 from codefactory.core import RepoError, get_logger, mask_keys
 from codefactory.repo import GitTokenProvider
 from codefactory.repo.delivery import push_bundle
@@ -41,6 +41,27 @@ def asked(record: TaskRecord) -> list[str]:
     return [f"> {line}" for line in mask_keys(record.spec.prompt).strip().splitlines()[:40]]
 
 
+def keys(stats: DiffStats) -> list[str]:
+    lines: list[str] = []
+    if stats.keys:
+        places = ", ".join(f"`{place.replace('`', '')}`" for place in stats.keys)
+        lines += [f"⚠️ **Seems to contain a key or password:** {places}. If it is real, replace it."]
+    if stats.keys_unsearched:
+        lines += ["⚠️ Not all of the change could be searched for keys and passwords."]
+    return lines
+
+
+def checks(record: TaskRecord) -> list[str]:
+    """The checks with their commands, which may hold a key from the request too (``STRIPE_KEY=... npm test``)."""
+    results = record.result.checks if record.result is not None else []
+    if not results:
+        return []
+    said = record.spec.prompt
+    commands = [" ".join(mask_keys(c.command, said_in=said).replace("`", "'").split()) for c in results]
+    shown = [f"- {'✅' if c.passed else '❌'} `{command}`" for c, command in zip(results, commands, strict=True)]
+    return ["### Checks", "", *shown]
+
+
 def pull_request_body(record: TaskRecord) -> str:
     """Plain Markdown from what the run recorded. Agent text is quoted, never interpreted as instructions."""
     lines = ["### Task", "", *asked(record), ""]
@@ -50,13 +71,8 @@ def pull_request_body(record: TaskRecord) -> str:
     if result is not None and result.diff_stats is not None:
         stats = result.diff_stats
         lines += [f"**Changes:** {stats.files_changed} file(s), +{stats.insertions} -{stats.deletions}", ""]
-        if stats.keys:
-            places = ", ".join(f"`{place.replace('`', '')}`" for place in stats.keys)
-            lines += [f"⚠️ **Seems to contain a key or password:** {places}. If it is real, replace it.", ""]
-    if result is not None and result.checks:
-        lines += ["### Checks", ""]
-        lines += [f"- {'✅' if c.passed else '❌'} `{c.command}`" for c in result.checks]
-        lines.append("")
+        lines += [*keys(stats), ""]
+    lines += [*checks(record), ""]
     lines += ["---", f"{PR_FOOTER} Task `{record.id}`."]
     return "\n".join(lines)
 
@@ -68,9 +84,9 @@ def update_comment(record: TaskRecord, delivery: DeliveryResult) -> str:
     result = record.result
     if result is not None and result.summary:
         lines += ["", "### What changed", "", *quoted(mask_keys(result.summary, said_in=record.spec.prompt))]
-    if result is not None and result.checks:
-        lines += ["", "### Checks", ""]
-        lines += [f"- {'✅' if c.passed else '❌'} `{c.command}`" for c in result.checks]
+    if result is not None and result.diff_stats is not None:
+        lines += ["", *keys(result.diff_stats)]
+    lines += ["", *checks(record)]
     if delivery.rebased_onto:
         lines += ["", f"The branch had new commits; the change was added on top of {delivery.rebased_onto[:10]}."]
     lines += ["", "---", f"{PR_FOOTER} Task `{record.id}`."]

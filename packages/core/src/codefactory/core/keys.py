@@ -1,52 +1,229 @@
 """Keys and passwords in what a user asks for ("our key for the mail service is ..."). The agent needs them; the commit
 message, the branch's name and the pull request, which repeat the request, must not have them: everyone who can read the
-repository reads those, for ever."""
+repository reads those, for ever.
+
+A key is told by what stands before it and by how it looks. Both matter: "the key is `checkout.step2.title`" is about a
+translation, and "log in with admin / Tr0ub4dor-3" says neither key nor password.
+"""
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 from codefactory.core.logging import PRIVATE_KEY, REDACTED, redact_tokens
 
 MIN_CHARS = 8
-MAX_CHARS = 200
-# A name and its value: "API_KEY=...", "the password is ...", "token: ...", "use the key `...`". The value is told from
-# an ordinary word ("the token is expired", "key: value") by the digit in it.
-_NAMED = re.compile(
-    r"(?i)(?:key|token|secret|password|passwd|passphrase|credentials?)\b[\"'`]{0,2}"
-    r"(?:\s{0,3}[:=]|\s{1,3}(?:is|was|are|will be)\b\s{0,3}:?|(?=\s{1,3}[\"'`]))\s{0,3}"
-    rf"[\"'`]{{0,2}}(?P<value>[^\s\"'`,;<>()]{{{MIN_CHARS},{MAX_CHARS}}})"
+MIN_PASSWORD_CHARS = 6
+MAX_CHARS = 4_000
+MAX_LISTED = 10
+MAX_IN_ONE_RUN = 20
+"""How many times "key" and "password" are looked at in one run of text without a space (``a=key&key=...``)."""
+
+_WORD = re.compile(
+    r"(?i)(?<!mon)(?<!hot)(?<!tur)(?<!don)"
+    r"(?:(?P<password>passwords?|passwd|pwd|passphrases?|passwort|passcode)|(?P<short>(?<![a-z])(?:pass|pw))"
+    r"|(?:keys?|tokens?|secrets?|credentials?))(?![a-z0-9])(?:[_\-]\w{1,40})?"
 )
-_IN_ADDRESS = re.compile(rf"[A-Za-z][A-Za-z0-9+.\-]{{1,20}}://[^\s/:@]{{0,100}}:(?P<value>[^\s/@]{{3,{MAX_CHARS}}})@")
-# Any other long run of letters and digits. Not a commit or a checksum: people name those, and they belong into code.
-_LONG = re.compile(rf"(?<![A-Za-z0-9])[A-Za-z0-9]{{20,{MAX_CHARS}}}(?![A-Za-z0-9])")
+_SAYS = re.compile(
+    r"[\"'`]{0,2}(?:\s{0,3}[:=]{1,2}|\s{1,3}(?:is|was|are|were|will be|ist|sind|lautet|lauten)\b\s{0,3}:?)"
+)
+_SAYS_LATER = re.compile(r"\s(?:is|are|was|were|ist|lautet)\b\s{0,3}:?|[:=]")
+_NEAR = 100
+"""How far a key may stand from the word: "the password for the admin user of the staging server is ..."."""
+_SENTENCE_ENDS = re.compile(r"[.!?](?=\s|$)|\n")
+_QUOTES = "\"'`"
+_SPACE = re.compile(r"\s")
+_RUN = re.compile(rf"\S{{1,{MAX_CHARS}}}")
+_AND = re.compile(r"\s{0,3}(?:,|/|&|\b(?:and|or|und|oder)\b)\s{0,3}")
+_SIGNS_IN = re.compile(
+    r"(?i)\b(?:log(?:ged|s)?[ -]?in|sign(?:ed|s)?[ -]?in|login|credentials?|passwords?|pwd|zugang|anmelde\w*)\b"
+)
+_CURL_USER = re.compile(r"(?:^|\s)(?:-u|--user)[\s=]{1,3}[\"']?[^\s:\"']{1,100}:(?P<value>[^\s\"']{3,200})")
+_ADDRESS = re.compile(
+    r"(?P<before>[A-Za-z][A-Za-z0-9+.\-]{1,20}://)(?P<user>[^\s/:@\"'`]{0,300})(?::(?P<password>[^\s/@\"'`]{0,300}))?@"
+)
+_LINK = re.compile(r"[a-z]{2,10}://\S*")
+_LONG = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{20,200}(?![A-Za-z0-9])")
+_UUID = re.compile(r"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _DIGEST = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-# "the token is base64url-encoded", "key = process.env.KEY_2": words with a digit in them that people say of keys.
-_ABOUT_KEYS = re.compile(
-    r"(?i)(?:base\d|sha-?\d|md5|utf-?\d|aes|[rhep]s\d{3}|ed25519|argon2|bcrypt|pbkdf2|scrypt|x\.?509|oauth|https?:"
-    r"|\$|\{|process\.|import\.|os\.|env\.|env\[|config\.|settings\.|secrets\.)"
+"""A commit or a checksum: people name those, and they belong into code."""
+_PUBLIC_LINK = re.compile(
+    r"https?://(?:[\w-]{1,60}\.)?(?:figma\.com|docs\.google\.com|drive\.google\.com|notion\.so|github\.com|youtube\.com)/\S*"
 )
+"""The long word in it is the thing's name. Without it the link leads nowhere."""
+# "the token is base64url-encoded", "password: varchar255", "key = process.env.KEY_2": what people say about keys.
+_ABOUT = re.compile(
+    r"(?i)(?:(?:base\d\d|sha-?\d{1,3}|md5|utf-?\d{1,2}|aes|[rhep]s\d{3}|ed25519|argon2\w{0,2}|bcrypt|pbkdf2|scrypt|x\.?509"
+    r"|oauth\d?|(?:var)?char|string|text|int|uuid)(?:[-_()]{0,2}(?:[a-z]+|\d{1,4}))*\)?"
+    r"|(?:https?:|process\.|import\.|os\.|env\.|env\[|config\.|settings\.|secrets\.|ENV\[).*)"
+)
+_NAME_PART = re.compile(r"[A-Za-z]+|[A-Za-z]{3,}\d{1,2}|[A-Za-z]{1,2}\d|v\d{1,3}|\d{1,8}")
+_SEPARATORS = re.compile(r"[._:/\\\-+#@()\[\]]+")
+_ODD = re.compile(r"[!#$%^&*+=~?@]")
+_MAIL = re.compile(r"[\w.+\-]{1,64}@[\w\-]{1,63}(?:\.[\w\-]{1,63}){1,5}")
 
 
 def keys_said(request: str) -> list[str]:
     """What looks like a key or a password in the user's words, the longest first."""
     found: set[str] = set()
-    for match in _NAMED.finditer(request):
-        value = match["value"].rstrip(".:!?")
-        mixed = any(c.isdigit() for c in value) and any(c.isalpha() for c in value)
-        if len(value) >= MIN_CHARS and mixed and not _ABOUT_KEYS.match(value):
-            found.add(value)
-    found.update(match["value"] for match in _IN_ADDRESS.finditer(request))
-    for word in _LONG.findall(request):
-        digits = sum(c.isdigit() for c in word)
-        if digits >= 4 and len(word) - digits >= 4 and not _DIGEST.fullmatch(word):
+    run_ends = looked = 0
+    for word in _WORD.finditer(request):
+        if word.start() >= run_ends:
+            space = _SPACE.search(request, word.end())
+            run_ends, looked = space.start() if space else len(request), 0
+        looked += 1
+        if looked <= MAX_IN_ONE_RUN:
+            found.update(_after(request, word))
+    for given in _CURL_USER.finditer(request):
+        found.add(given["value"])
+    for address in _ADDRESS.finditer(request):
+        found.update(_strong_in(address))
+    start = 0
+    for end in [*(e.end() for e in _SENTENCE_ENDS.finditer(request)), len(request)]:
+        sentence, start = request[start:end], end
+        if _SIGNS_IN.search(sentence):  # "log in with admin / Tr0ub4dor-3"
+            found.update(w for w in map(_bare, sentence.split()) if looks_random(w) and not _UUID.fullmatch(w))
+    for word in _LONG.findall(_PUBLIC_LINK.sub(" ", request)):
+        if looks_random(word) and sum(c.isdigit() for c in word) >= 4:
             found.add(word)
-    return sorted(found, key=lambda value: (-len(value), value))
+    return sorted((v for v in found if v), key=lambda value: (-len(value), value))
 
 
 def mask_keys(text: str, *, said_in: str = "") -> str:
     """The user's request, or what the agent wrote about it (``said_in``: the request), as others may read it."""
     text = PRIVATE_KEY.sub(REDACTED, text)
-    for value in dict.fromkeys([*keys_said(text), *keys_said(said_in)]):
+    said = dict.fromkeys([*keys_said(text), *keys_said(said_in)])
+    text = redact_tokens(text)  # first: a part of a token may be a long word of its own
+    for value in said:
         text = text.replace(value, REDACTED)
-    return redact_tokens(text)
+    # "postgres" in postgres://postgres:postgres@db is a password there, and an ordinary word everywhere else.
+    return _ADDRESS.sub(lambda m: f"{m['before']}{m['user']}:{REDACTED}@" if m["password"] else m[0], text)
+
+
+def strong(value: str) -> bool:
+    """Not an ordinary word or name that also stands elsewhere ("postgres", "dev", "password")."""
+    return len(value) >= MIN_PASSWORD_CHARS and any(c.isdigit() or _ODD.match(c) for c in value)
+
+
+def _strong_in(address: re.Match[str]) -> Iterator[str]:
+    user, password = address["user"], address["password"] or ""
+    if password != user and strong(password):
+        yield password
+    if not password and looks_random(user):  # https://TOKEN@host, https://TOKEN:@host
+        yield user
+
+
+def _after(text: str, word: re.Match[str]) -> Iterator[str]:
+    """The keys that this word ("key", "password") speaks of."""
+    password, short = bool(word["password"]), bool(word["short"])
+
+    def fits_word(value: str) -> bool:
+        return _is_password(value) and not (short and _is_name(value)) if password or short else looks_like_key(value)
+
+    said = _SAYS.match(text, word.end())
+    if said is not None and not (short and said[0].strip(_QUOTES + " ")[:1] not in (":", "=")):
+        at = said.end()
+        for _ in range(MAX_LISTED):
+            value, at = _value(text, at)
+            fits = [v for v in _pieces(value) if fits_word(v)]
+            yield from fits
+            more = _AND.match(text, at)
+            if not fits or more is None:
+                return
+            at = more.end()
+        return
+    if short or text[word.end() : word.end() + 1] not in tuple(_QUOTES + " \n\t"):
+        return
+    value, _ = _value(text, word.end())  # "the key wJalr...", "use the token `q1w2...`"
+    quoted = text[word.end() : word.end() + 4].strip()[:1] in tuple(_QUOTES)
+    if looks_random(value) or _UUID.fullmatch(value) or (quoted and looks_like_key(value)):
+        yield value
+        return
+    near = text[word.end() : word.end() + _NEAR]
+    end = _SENTENCE_ENDS.search(near)
+    near = _LINK.sub(lambda m: "x" * len(m[0]), near[: end.start()] if end else near)  # its ":" and "=" say nothing
+    for says in _SAYS_LATER.finditer(near):  # "our key for the mail service is ..."
+        value, _ = _value(text, word.end() + says.end())
+        if looks_random(value) or _UUID.fullmatch(value) or (password and looks_like_key(value)):
+            yield from _pieces(value)
+            return
+
+
+def _value(text: str, at: int) -> tuple[str, int]:
+    """The next word, or what stands in quotes; and where it ends."""
+    while at < len(text) and text[at].isspace():
+        at += 1
+    if text[at : at + 1] in tuple(_QUOTES):
+        end = text.find(text[at], at + 1, at + 1 + MAX_CHARS)
+        if end > at + 1 and not _SPACE.search(text, at + 1, end):
+            return text[at + 1 : end], end + 1
+    run = _RUN.match(text, at)
+    value = _bare(run[0]) if run else ""
+    return value, at + (run[0].index(value) + len(value) if run and value else 0)
+
+
+def _bare(word: str) -> str:
+    """Without the quotes, brackets and full stops that belong to the sentence."""
+    before = ""
+    while word != before:
+        before = word
+        word = word.strip("\"'`\\").rstrip(".,;:!?")
+        for opens, closes in ("()", "[]", "{}", "<>"):
+            if word.endswith(closes) and opens not in word:
+                word = word[:-1]
+            if word.startswith(opens) and word.endswith(closes) and word.count(opens) == 1:
+                word = word[1:-1] if opens in "([" else ""  # {name} and <your password> stand for a value
+    return word
+
+
+def _pieces(value: str) -> list[str]:
+    """``value``, and its parts where it may be more than one thing: ``Password=abc123xyz;Database=app``."""
+    parts = [_bare(part) for part in re.split(r"[,;&|]", value)] if re.search(r"[,;&|]", value) else []
+    return [value, *(part for part in parts if "=" not in part)]
+
+
+def _is_password(value: str) -> bool:
+    if len(value) < MIN_PASSWORD_CHARS or _ABOUT.fullmatch(value) or _is_variable(value) or _MAIL.fullmatch(value):
+        return False
+    if re.match(r"\A[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+\Z", value) and _is_name(value):  # user2.password
+        return False
+    return strong(value)
+
+
+def looks_like_key(value: str) -> bool:
+    """Letters and digits, and not a name that a person gave something."""
+    return (
+        len(value) >= MIN_CHARS
+        and any(c.isdigit() for c in value)
+        and any(c.isalpha() for c in value)
+        and not _ABOUT.fullmatch(value)
+        and not _is_variable(value)
+        and not _is_name(value)
+    )
+
+
+def looks_random(value: str) -> bool:
+    """Letters and digits mixed as nobody names a thing: at least three times from one to the other."""
+    if len(value) < MIN_CHARS or "://" in value or value.startswith("#") or _DIGEST.fullmatch(value):
+        return False
+    if "/" in value and re.search(r"\.[a-z]{2,5}$", value):  # a file
+        return False
+    turns = len(re.findall(r"(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])", value))
+    return turns >= 3 and looks_like_key(value)
+
+
+def _is_name(value: str) -> bool:
+    """``checkout.step2.title``, ``user:profile:v2``, ``order_id_2026``: words and small numbers."""
+    parts = [part for part in _SEPARATORS.split(value) if part]
+    return bool(parts) and all(_NAME_PART.fullmatch(part) for part in parts)
+
+
+def _is_variable(value: str) -> bool:
+    """``$TOKEN_2``, ``${key2}``, ``hash2(password``: code that stands for a value."""
+    if value.startswith("{{") or re.search(r"\$[({]|<[a-z][\w-]*>", value):
+        return True
+    if value.startswith("$"):
+        return re.fullmatch(r"\$[A-Z_][A-Z0-9_]*", value) is not None or _is_name(value[1:])
+    call = re.match(r"\A([a-z_]{3}[\w.]*)\((?=[A-Za-z_]|\)|$)", value)
+    return call is not None and _is_name(call[1])

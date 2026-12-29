@@ -10,12 +10,15 @@ from codefactory.core.errors import (
     SandboxError,
 )
 from codefactory.core.ids import new_id
-from codefactory.core.keys import keys_said, mask_keys
+from codefactory.core.keys import keys_said, looks_like_key, looks_random, mask_keys, strong
 from codefactory.core.logging import (
+    KEY_WORDS,
     REDACTED,
     configure_logging,
     get_logger,
+    hidden_values,
     hide_values,
+    is_key_line,
     log_context,
     redact_patch,
     redact_record,
@@ -23,12 +26,13 @@ from codefactory.core.logging import (
     redact_tokens,
     redact_value,
 )
-from codefactory.core.patches import AddedLine, added_lines
+from codefactory.core.patches import AddedLine, added_lines, diff_path
 from codefactory.core.settings import Settings, lookup_env, lookup_secret
 from codefactory.core.text import printable, storable_json, storable_text
 from codefactory.core.urls import SANDBOX_HOST_ALIAS, host_side_url
 
 __all__ = [
+    "KEY_WORDS",
     "REDACTED",
     "SANDBOX_HOST_ALIAS",
     "AddedLine",
@@ -43,11 +47,16 @@ __all__ = [
     "SystemClock",
     "added_lines",
     "configure_logging",
+    "diff_path",
     "get_logger",
+    "hidden_values",
     "hide_values",
     "host_side_url",
+    "is_key_line",
     "keys_said",
     "log_context",
+    "looks_like_key",
+    "looks_random",
     "lookup_env",
     "lookup_secret",
     "mask_keys",
@@ -60,4 +69,5 @@ __all__ = [
     "redact_value",
     "storable_json",
     "storable_text",
+    "strong",
 ]

@@ -164,12 +164,19 @@ def _review_note(record: TaskRecord) -> str:
 def keys_note(record: TaskRecord) -> str:
     """Where the change seems to hold a key: in the diff it is masked, and once pushed it is no secret any more."""
     result = record.result
-    places = result.diff_stats.keys if result is not None and result.diff_stats is not None else []
-    if not places:
+    stats = result.diff_stats if result is not None else None
+    if stats is None:
         return ""
+    places = stats.keys
+    unsearched = " ⚠ Not all of it could be searched for keys and passwords." if stats.keys_unsearched else ""
+    if not places:
+        return unsearched
     names = ", ".join(shown_path(place) for place in places[:FILES_SHOWN])
     more = f" and {len(places) - FILES_SHOWN} more" if len(places) > FILES_SHOWN else ""
-    return f" ⚠ Seems to contain a key or password: {names}{more}. Everyone who can read the repository will see it."
+    return (
+        f" ⚠ Seems to contain a key or password: {names}{more}. Everyone who can read the repository will see it."
+        + unsearched
+    )
 
 
 def _push_plan(record: TaskRecord) -> str:

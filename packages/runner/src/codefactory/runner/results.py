@@ -13,6 +13,7 @@ CHECKS_MAX = 100
 CHECK_COMMAND_CHARS = 2_000
 CHECK_TAIL_CHARS = 2_000
 ERROR_CHARS = 2_000
+PLACE_CHARS = 320
 FILES_BYTES = 400_000
 """All names of changed files together: about 6,000 files. The user reviews that list, so it is never cut: a change
 with more is refused, as the runner refuses one it cannot list."""
@@ -32,6 +33,9 @@ def fit_result(result: RunResult) -> RunResult:
         "metrics": result.metrics.model_copy(update={"model": _cut(result.metrics.model, 200)}),
     }
     stats = result.diff_stats
+    if stats is not None and any(len(place) > PLACE_CHARS for place in stats.keys):
+        stats = stats.model_copy(update={"keys": [_cut(place, PLACE_CHARS) for place in stats.keys]})
+        changes["diff_stats"] = stats
     if stats is not None and len(json_bytes(stats.files)) > FILES_BYTES:
         changes |= {
             "diff_stats": stats.model_copy(update={"files": []}),

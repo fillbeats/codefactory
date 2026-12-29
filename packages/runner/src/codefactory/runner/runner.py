@@ -86,7 +86,7 @@ from codefactory.repo import (
     merged_parent,
 )
 from codefactory.runner.artifacts import ArtifactStore
-from codefactory.runner.keys_in_change import keys_in_change
+from codefactory.runner.keys_in_change import find_keys
 from codefactory.runner.ports import ModelAccess, ModelEndpoint, RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
 from codefactory.runner.safety import keeps_package_caches, sandbox_spec_for
@@ -461,10 +461,11 @@ class TaskRunner:
             diff = await collect_diff(ws, baseline.baseline_sha)
             # The agent's code, stored so it can be applied again (resume): only token-shaped values in added lines
             # are replaced, so the patch still applies.
-            masked = redact_patch(diff.patch)
+            masked = await asyncio.to_thread(redact_patch, diff.patch)
             await self._artifacts.write_bytes(spec.id, DIFF_ARTIFACT, masked.encode("utf-8"))
-            keys = keys_in_change(diff.patch, masked, diff.stats.files, request=spec.prompt)
-            state.diff_stats = diff.stats.model_copy(update={"keys": keys})
+            found = await find_keys(ws, baseline.baseline_sha, diff.tree, diff.stats.files, request=spec.prompt)
+            keys = found.places
+            state.diff_stats = diff.stats.model_copy(update={"keys": keys, "keys_unsearched": not found.complete})
             await emitter.emit(
                 TaskEventKind.metric,
                 _diff_summary(diff.stats, diff.truncated),
@@ -480,6 +481,12 @@ class TaskRunner:
                     TaskEventKind.status,
                     f"The change seems to contain a key or password: {', '.join(keys[:5])}",
                     {"stage": "keys_in_change", "places": keys},
+                )
+            if not found.complete:
+                await emitter.emit(
+                    TaskEventKind.status,
+                    "Not all of the change could be searched for keys and passwords",
+                    {"stage": "keys_unsearched"},
                 )
 
             # A question for the user (QUESTION:) is not a finished change: nothing is committed or checked.

@@ -351,6 +351,11 @@ async def test_a_key_in_the_change_is_named_before_it_is_approved(superfill: Sup
     assert "⚠ Seems to contain a key or password: a.ts:3, .env." in response["card"]["detail"]
     assert response["card"]["detail"].endswith("Say 'approve' to push.")
     assert "Tell the user before they approve" in response["summary"]
+    for keys in ([], ["a.ts:3"]):
+        done = done.model_copy(update={"diff_stats": stats.model_copy(update={"keys": keys, "keys_unsearched": True})})
+        await store.update_task(task_id, result=done)
+        response = await superfill.ok("get_task", {"task_id": task_id})
+        assert "Not all of it could be searched for keys and passwords." in response["card"]["detail"]
 
 
 async def test_a_key_in_the_request_is_not_in_the_title(superfill: Superfill) -> None:

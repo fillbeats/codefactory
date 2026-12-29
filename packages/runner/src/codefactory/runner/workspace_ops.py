@@ -24,7 +24,7 @@ _SHA = re.compile(r"^[0-9a-f]{7,64}$")
 _GIT = "GIT_CONFIG_GLOBAL=/dev/null git -c core.quotepath=off"
 # As it is, whatever the repository's own settings say: no program that shows it differently (diff.external, a text
 # converter), nothing left out, and the form ``git apply`` reads.
-_DIFF = (
+DIFF = (
     f"{_GIT} diff --no-renames --no-ext-diff --no-textconv --no-color --no-relative --submodule=short"
     " --ignore-submodules=none --src-prefix=a/ --dst-prefix=b/"
 )
@@ -52,7 +52,7 @@ async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
     tree = staged.stdout.strip().splitlines()[-1].strip() if staged.stdout.strip() else ""
     if staged.exit_code != 0 or not _SHA.match(tree):
         raise RepoError("diff_failed", "Could not stage the agent's changes for the diff.")
-    numstat = await ws.execute(f"{_DIFF} --numstat {baseline_sha} {tree}", timeout_s=120)
+    numstat = await ws.execute(f"{DIFF} --numstat {baseline_sha} {tree}", timeout_s=120)
     if numstat.exit_code != 0:
         raise RepoError("diff_failed", "Could not compute the diff.")
     if numstat.cut:  # the list of files is what the user reviews: never a part of it
@@ -69,7 +69,7 @@ async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
         deletions += int(removed) if removed.isdigit() else 0
     # --binary: the bytes of binary files too, so the saved work can be applied again on resume (a plain diff only
     # says "Binary files differ", and then the whole patch is refused).
-    patch_r = await ws.execute(f"{_DIFF} --binary {baseline_sha} {tree}", timeout_s=300)
+    patch_r = await ws.execute(f"{DIFF} --binary {baseline_sha} {tree}", timeout_s=300)
     if patch_r.exit_code != 0:
         raise RepoError("diff_failed", "Could not produce the patch.")
     patch, truncated = _cap(patch_r.stdout, DIFF_MAX_BYTES)
@@ -257,6 +257,13 @@ async def run_check(
         timed_out=r.timed_out,
     )
     return result, output
+
+
+PATH_CHARS = 300
+
+
+def short_path(path: str) -> str:
+    return path if len(path) <= PATH_CHARS else "…" + path[1 - PATH_CHARS :]
 
 
 def _join(stdout: str, stderr: str) -> str:

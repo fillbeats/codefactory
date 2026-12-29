@@ -304,6 +304,8 @@ def test_a_change_with_more_names_than_can_be_shown_is_refused_not_shortened() -
     assert result.diff_stats is not None
     many = result.diff_stats.model_copy(update={"files": [f"src/{n:040}" for n in range(FILES_BYTES // 40)]})
     refused = fit_result(result.model_copy(update={"diff_stats": many}))
+    keys = many.model_copy(update={"files": ["a"], "keys": ["x" * 100_000] * 20})
+    assert len(fit_result(result.model_copy(update={"diff_stats": keys})).model_dump_json()) < 20_000
     assert refused.status is TaskStatus.failed and refused.delivery is None
     assert refused.error is not None and refused.error.code == "change_too_large"
     assert type(refused).model_validate(refused.model_dump()) == refused

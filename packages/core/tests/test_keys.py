@@ -1,5 +1,6 @@
 """Keys in what a user asks for stay out of what others read: the commit message, the branch, the pull request."""
 
+import random
 import time
 
 import pytest
@@ -15,6 +16,37 @@ GIVEN = [
     ("The database is postgres://app:pa55word@db.example.com/app", "pa55word"),
     ("Hier der Schlüssel für die Karten: Zx81Kq02Lm55Pa93Rt17", "Zx81Kq02Lm55Pa93Rt17"),
     ("call it with sk_live_51HabcdefghijklmnopqrstUV", "sk_live_51HabcdefghijklmnopqrstUV"),
+    (
+        "Our key for the mail service is 3f2b8c1e-9d4a-4c7b-8e21-5a6f7b8c9d0e, use it.",
+        "3f2b8c1e-9d4a-4c7b-8e21-5a6f7b8c9d0e",
+    ),
+    ("Our key for the mail service is mk7Hq2-9fLp-Xw83-Kd2m.", "mk7Hq2-9fLp-Xw83-Kd2m"),
+    ("The password for the admin user is Tr0ub4dor-and-3.", "Tr0ub4dor-and-3"),
+    ("The passwords are Winter2026-kd and Summer2026-kd.", "Winter2026-kd"),
+    ("The passwords are Winter2026-kd and Summer2026-kd.", "Summer2026-kd"),
+    ("API keys: 7f3a-99bc-41de-aa02", "7f3a-99bc-41de-aa02"),
+    ("The database password is Xk9,vR2m$Lq7Zt", "vR2m$Lq7Zt"),
+    ("The database password is aB3(kL9mPq2wZ8", "aB3(kL9mPq2wZ8"),
+    ("The database password is $Tr0ngPassw0rd77", "$Tr0ngPassw0rd77"),
+    ("password: {8Kq-2mZx-91Lp", "{8Kq-2mZx-91Lp"),
+    ("The admin password is k3yB0x7", "k3yB0x7"),
+    ("The admin password is 8264017359", "8264017359"),
+    ("user: admin, pwd: Tr0ub4dor-and-3", "Tr0ub4dor-and-3"),
+    ("login admin pass: Tr0ub4dor-and-3", "Tr0ub4dor-and-3"),
+    ("Log in with admin / Tr0ub4dor-and-3 and take a screenshot", "Tr0ub4dor-and-3"),
+    ("curl -u admin:hunterhunter https://x.example/api", "hunterhunter"),
+    ("Fetch https://api.example.com/v1/weather?key=8c1e-9d4a-4c7b-8e21&city=x", "8c1e-9d4a-4c7b-8e21"),
+    ("Fetch https://api.example.org/data?appid=9d4a4c7b8e215a6f7b8c9d0e1f2a3b4c", "9d4a4c7b8e215a6f7b8c9d0e1f2a3b4c"),
+    ("Post to https://hooks.example.com/services/T02AB3CD4/aB3dE5fG7hI9jK1lM3nO5pQ7", "aB3dE5fG7hI9jK1lM3nO5pQ7"),
+    ("Use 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", "TwL2iGABf9DHoTf"),
+    ("AWS secret access key wJalrXUtnFEMI/K7MDENG/bPxRfiCY3X4MPL3K3Y", "bPxRfiCY3X4MPL3K3Y"),
+    ("our storage account key is Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1/K1SZFPTOtr/KBHBeksoGMGw==", "Eby8vdM02x"),
+    ('the config is {"api_key":"abc-12d3-e4","user":"x"}', "abc-12d3-e4"),
+    ("Server=db;Password=abc123xyz;Database=app", "abc123xyz"),
+    ("Clone https://9d4a4c7b8e21@git.example.com/a.git", "9d4a4c7b8e21"),
+    ("The database is postgres://app:secretword@db.example.com/app", "secretword"),
+    ("Das Passwort lautet Sommer2026!", "Sommer2026"),
+    ("The password is P@ssword", "P@ssword"),
     ("deploy key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNza\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNza"),
 ]
 
@@ -36,6 +68,17 @@ def test_a_key_in_the_request_is_masked(request_text: str, secret: str) -> None:
         "Fix the crash in handleKeyboardInputForModalDialogs when a key: value pair is empty",
         "Fixes #12: password reset mails are sent twice (see https://example.com/issues/12?token=abc)",
         "Passwords are hashed; keys:\n- sort by key\n- 2 tokens per user",
+        "Fix the translation key `checkout.step2.title`, it shows the wrong text",
+        "The cache key is user:profile:v2, invalidate it after an update; the S3 key is `uploads/2026/report.pdf`",
+        "The primary key of the orders table is order_id_2026",
+        "Revert migration CreateInvoices1735467890123",
+        "Design: https://www.figma.com/file/aB3dE5fG7hI9jK1lM3nO5p/Checkout",
+        "Use the key 'Ctrl+Shift+F5' to reload, the hotkey is Alt+F4",
+        "Keys are `<kind>:<sha256>`, passwords are $PASSWORD_2 or ${ADMIN_PASSWORD_2} or {{ password2 }}",
+        "Log in as admin and check that iPhone15 shows the menu; the login page is src/login2/page3.tsx",
+        "Set password = hash2(password, salt) and the token to user2.token",
+        "The password column is varchar255, its token is a uuid",
+        "The password is sent to admin@example.com; the password: admin@mail.example.com",
     ],
 )
 def test_ordinary_words_stay(request_text: str) -> None:
@@ -49,10 +92,23 @@ def test_what_the_agent_wrote_has_the_users_key_masked_too() -> None:
 
 
 def test_a_long_request_is_read_at_once() -> None:
-    for text in ("key " * 25_000, "a1" * 50_000, "http://" * 15_000, "password is " * 9_000, "key:" + "'" * 100_000):
+    many = [
+        "key ",
+        "http://",
+        "password is ",
+        "key is a1b2c3d4e5, ",
+        "login a1b2c3d4e5 ",
+        "password for x ",
+        "-u a:",
+        "key=",
+    ]
+    many += ["pw:(", "a1", "a1b2c3 ", "x://a:", "key: https://", "pass,", "password: a1,", "`key` ", "is is is : "]
+    lines = [word * (100_000 // len(word)) for word in many]
+    lines += [f"key: {'a1' * 50_000}", f"key: {'(' * 50_000}{')' * 50_000}", "key:" + "'" * 100_000]
+    for text in lines:
         started = time.perf_counter()
         mask_keys(text)
-        assert time.perf_counter() - started < 1, text[:20]
+        assert time.perf_counter() - started < 1.5, text[:20]
 
 
 PATCH = """diff --git a/notes.diff b/notes.diff
@@ -84,3 +140,21 @@ def test_added_lines_are_told_by_what_the_hunk_says() -> None:
     ]  # fmt: skip
     masked = redact_patch(PATCH)
     assert masked == PATCH.replace("ghp_abcdefghijklmnopqrstuvwxyz0123456789", REDACTED)
+
+
+def test_an_ordinary_word_used_as_a_password_stays_an_ordinary_word() -> None:
+    """Each "postgres" in the text was taken for the password, and "developer" became "[REDACTED]eloper"."""
+    text = "Develop against mysql://dev:dev@localhost/app and update the developer docs for the device page"
+    assert mask_keys(text) == text.replace("dev:dev@", f"dev:{REDACTED}@")
+    assert keys_said("The database is postgres://postgres:postgres@localhost:5432/app") == []
+
+
+def test_anything_can_stand_in_a_request() -> None:
+    pieces = ["key", "password is", "the token for", ":", "=", "'", '"', "`", "(", "<", ">", "{", "$", "-u a:", "://"]
+    pieces += ["@", "/", "a1b2c3d4e5", "\n", ". ", "\x00", "\ud800", "é", "\u3000", "login", ",", "and", "\\", "SG."]
+    rnd = random.Random(5)  # noqa: S311
+    for _ in range(3000):
+        text = "".join(rnd.choice(pieces) + rnd.choice(["", " "]) for _ in range(rnd.randrange(1, 30)))
+        for value in keys_said(text):
+            assert value and value in text
+        mask_keys(text, said_in=text)

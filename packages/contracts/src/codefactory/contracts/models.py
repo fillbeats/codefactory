@@ -508,6 +508,11 @@ class DiffStats(_Value):
         description="Where the change seems to hold a key or a password (1.11.0): a path, mostly with a line, like "
         "src/mail.ts:12. The value itself is nowhere in the task.",
     )
+    keys_unsearched: bool = Field(
+        default=False,
+        description="True when the change, or a part of it, could not be searched for keys (1.11.0): ``keys`` may not "
+        "be all of them.",
+    )
 
 
 class RunMetrics(_Value):

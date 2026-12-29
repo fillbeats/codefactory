@@ -25,7 +25,7 @@ def added_lines(lines: Sequence[str]) -> Iterator[AddedLine]:
     for index, line in enumerate(lines):
         if old <= 0 and new <= 0:
             if line.startswith("+++ "):
-                path = _path(line[4:])
+                path = diff_path(line[4:])
             elif found := _HUNK.match(line):
                 old, number, new = (1 if n is None else int(n) for n in found.groups())
             elif line.startswith("+"):  # more than its hunk said: not from git, and an added line all the same
@@ -39,7 +39,8 @@ def added_lines(lines: Sequence[str]) -> Iterator[AddedLine]:
             number, old, new = number + 1, old - 1, new - 1
 
 
-def _path(text: str) -> str:
+def diff_path(text: str) -> str:
+    """The file that ``+++ b/src/x.ts`` names; quotes of git's own around it are taken off."""
     text = text.rstrip("\t\r")
     if len(text) > 1 and text[0] == text[-1] == '"':
         text = text[1:-1]

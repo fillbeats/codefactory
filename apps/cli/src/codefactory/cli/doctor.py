@@ -267,7 +267,7 @@ async def _answers(client: httpx.AsyncClient, model: str) -> tuple[CheckLine, bo
     except httpx.HTTPError as error:
         return CheckLine(name, Status.failed, f"request failed ({type(error).__name__})"), False
     if response.status_code != 200:
-        detail = redact_text(response.text[:160]).replace("\n", " ")
+        detail = redact_text(response.text[:4000])[:160].replace("\n", " ")
         return CheckLine(name, Status.failed, f"HTTP {response.status_code}: {detail}", _answer_hint(response)), False
     try:
         payload = response.json()

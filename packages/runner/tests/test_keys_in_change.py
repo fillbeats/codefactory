@@ -1,45 +1,163 @@
-"""A key in the agent's change is named, so that nobody approves it unseen."""
+"""A key in the agent's change is named, so that nobody approves it unseen. With real git and grep."""
 
+import subprocess
+import time
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+
+import pytest
+
+from codefactory.agent.testing import LocalAgentWorkspace
 from codefactory.contracts import KEYS_MAX
-from codefactory.core import redact_patch
-from codefactory.runner.keys_in_change import keys_in_change
+from codefactory.core import hide_values
+from codefactory.core.logging import _hidden  # pyright: ignore[reportPrivateUsage]
+from codefactory.runner.keys_in_change import WORDS_NAME, KeysFound, find_keys
+from codefactory.runner.workspace_ops import collect_diff
+
+STRIPE = "sk_live_51HabcdefghijklmnopqrstUV"
+GITHUB = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+
+Files = Mapping[str, str | bytes | None]
 
 
-def patch(path: str, *lines: str, start: int = 1) -> str:
-    body = "".join(f"+{line}\n" for line in lines)
-    return (
-        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -{start - 1},0 +{start},{len(lines)} @@\n{body}"
-    )
+def git(folder: Path, *args: str) -> str:
+    return subprocess.run(  # noqa: S603
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],  # noqa: S607
+        cwd=folder, check=True, capture_output=True, text=True,
+    ).stdout.strip()  # fmt: skip
 
 
-def found(diff: str, *files: str, request: str = "Add a mailer") -> list[str]:
-    return keys_in_change(diff, redact_patch(diff), list(files), request=request)
+def write(folder: Path, files: Files) -> None:
+    for name, content in files.items():
+        path = folder / name
+        if content is None:
+            path.unlink()
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content.encode() if isinstance(content, str) else content)
 
 
-def test_a_token_is_named_by_file_and_line() -> None:
-    diff = patch("src/pay.ts", "import x", 'const k = "sk_live_51HabcdefghijklmnopqrstUV"', "done", start=10)
-    assert found(diff, "src/pay.ts") == ["src/pay.ts:11"]
+async def search(root: Path, after: Files, *, before: Files | None = None, request: str = "Add a mailer") -> KeysFound:
+    project = root / "project"
+    project.mkdir()
+    git(project, "init", "-q")
+    write(project, {"README.md": "x\n", **(before or {})})
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "base")
+    write(project, after)
+    ws = LocalAgentWorkspace(root)
+    base = git(project, "rev-parse", "HEAD")
+    diff = await collect_diff(ws, base)
+    found = await find_keys(ws, base, diff.tree, diff.stats.files, request=request)
+    assert not (project / WORDS_NAME).exists()
+    return found
 
 
-def test_a_key_from_the_request_is_found_though_it_looks_like_nothing() -> None:
-    diff = patch("src/mail.ts", 'const key = process.env.KEY ?? "8f3a9b2c4d5e6f708192a3b4c5d6e7f8";')
-    assert found(diff, "src/mail.ts") == []
-    assert found(diff, "src/mail.ts", request="Our key is 8f3a9b2c4d5e6f708192a3b4c5d6e7f8") == ["src/mail.ts:1"]
+async def test_a_token_is_named_by_file_and_line(tmp_path: Path) -> None:
+    found = await search(tmp_path, {"src/pay.ts": f'import x\n\nconst k = "{STRIPE}"\ndone\n'})
+    assert found == KeysFound(["src/pay.ts:3"], complete=True)
 
 
-def test_files_that_hold_secrets_are_named_themselves() -> None:
-    files = [".env", "app/.env.production", "certs/id_rsa", "store.p12", ".env.example", ".env.local.sample", "env.ts"]
-    diff = patch(".env", "A=1", "STRIPE=sk_live_51HabcdefghijklmnopqrstUV")
-    assert found(diff, *files) == [".env", "app/.env.production", "certs/id_rsa", "store.p12"]
+async def test_the_line_is_the_one_in_the_new_file(tmp_path: Path) -> None:
+    old = "".join(f"line {n}\n" for n in range(100))
+    new = old.replace("line 5\n", "").replace("line 50\n", f"a\nb\nk={GITHUB}\n").replace("line 99\n", f"t={STRIPE}")
+    found = await search(tmp_path, {"a.txt": new}, before={"a.txt": old})
+    lines = new.split("\n")
+    assert found.places == [f"a.txt:{lines.index(f'k={GITHUB}') + 1}", f"a.txt:{len(lines)}"]
 
 
-def test_nothing_is_said_about_lines_that_were_there_or_go() -> None:
-    line = 'k = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"'
-    diff = f"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n {line}\n-{line}\n+k = load()\n"
-    assert found(diff, "a.py") == []
+async def test_a_key_from_the_request_is_found_though_it_looks_like_nothing(tmp_path: Path) -> None:
+    key = "8f3a9b2c4d5e.6f7+08192a(3b4c5"
+    code = {"src/mail.ts": f'const key = process.env.KEY ?? "{key}";\nconst other = "{key.replace(".", "x")}";\n'}
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    assert (await search(tmp_path / "a", code)).places == []
+    assert (await search(tmp_path / "b", code, request=f"Our key is '{key}'")).places == ["src/mail.ts:1"]
 
 
-def test_only_so_many_are_named() -> None:
-    diff = patch("a.py", *(["ghp_abcdefghijklmnopqrstuvwxyz0123456789"] * 100))
-    assert len(found(diff, "a.py")) == KEYS_MAX
-    assert len(found("", *(f"d{n}/.env" for n in range(100)))) == KEYS_MAX
+async def test_a_key_that_begins_like_a_line_number(tmp_path: Path) -> None:
+    key = "4711471147:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+    found = await search(tmp_path, {"bot.py": f"a\nb\n{key}\nT='{key}'\n"}, request=f"The bot's token is {key}")
+    assert found == KeysFound(["bot.py:3", "bot.py:4"], complete=True)
+
+
+async def test_files_that_hold_secrets_are_named_themselves(tmp_path: Path) -> None:
+    names = [".env", "app/.env.production", "certs/id_rsa", "store.p12", ".env.example", ".env.local.sample", "env.ts"]
+    found = await search(tmp_path, {name: f"A=1\nSTRIPE={STRIPE}\n" for name in names})
+    named = [".env", "app/.env.production", "certs/id_rsa", "store.p12"]
+    assert found.places == [*named, ".env.example:2", ".env.local.sample:2", "env.ts:2"]
+
+
+async def test_nothing_is_said_about_what_was_there_or_goes(tmp_path: Path) -> None:
+    line = f'k = "{GITHUB}"\n'
+    before = {"a.py": f"{line}one\n{line}", ".env": f"K={STRIPE}\nB=2\n", "certs/id_rsa": "x\n", "gone.py": line}
+    after = {"a.py": f"{line}two\n", ".env": "B=2\n", "certs/id_rsa": None, "gone.py": None}
+    assert await search(tmp_path, after, before=before) == KeysFound([], complete=True)
+
+
+async def test_what_the_saved_diff_leaves_out_is_searched_too(tmp_path: Path) -> None:
+    source = f'export const stripe = new Stripe("{STRIPE}");\n'
+    attributes = {".gitattributes": "dist/** -diff\n*.min.js binary\n"}
+    after: Files = {
+        "a.jsonl": "".join(f'{{"id": {n}, "name": "some fixture of a data file"}}\n' for n in range(130_000)),
+        "dist/app.js": source,
+        "public/app.min.js": "x();" * 200_000 + source,
+        "deploy.ps1": ("one\r\n" + source).encode("utf-16"),
+        "photo.bin": b"\x00\x01\xff\n\xfe" + source.encode(),
+    }
+    found = await search(tmp_path, after, before=attributes)
+    assert found.complete
+    assert sorted(found.places) == ["deploy.ps1:2", "dist/app.js:1", "photo.bin:2", "public/app.min.js:1"]
+
+
+async def test_odd_names_and_contents(tmp_path: Path) -> None:
+    after: Files = {
+        'd ir/ü "q".ts': f"k={GITHUB}\n",
+        "header.txt": f"++ b/other.ts\n@@ -1 +1 @@\n\\ No newline\nk={GITHUB}\n",
+        "feed.txt": f"a\x0cb\u2028c\rd\nk={GITHUB}",
+        "two.txt": "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n",
+        "empty/.env": "",
+    }
+    found = await search(tmp_path, after)
+    assert found.complete
+    expected = {'d ir/ü \\"q\\".ts:1', "header.txt:4", "feed.txt:2", "two.txt:1"}
+    assert set(found.places) == expected
+
+
+async def test_one_file_does_not_push_the_others_out(tmp_path: Path) -> None:
+    after = {"a.py": f"k={GITHUB}\n" * 100, "z.py": f"k={STRIPE}\n"}
+    found = await search(tmp_path, after, request="The password is Winter2026")
+    assert found.places == ["a.py:1", "a.py:2", "a.py:3", "z.py:1"]
+
+
+async def test_only_so_many_are_named(tmp_path: Path) -> None:
+    after = {f"d{n}/.env": "A=1\n" for n in range(KEYS_MAX + 10)}
+    assert len((await search(tmp_path, after)).places) == KEYS_MAX
+
+
+@pytest.fixture
+def passed_on() -> Iterator[str]:
+    value = "acme-registry-token-4711"
+    hide_values([value])
+    yield value
+    _hidden.clear()
+
+
+async def test_a_variable_of_the_users_shell_is_named(tmp_path: Path, passed_on: str) -> None:
+    assert (await search(tmp_path, {".npmrc": f"a=1\n//r.example/:_x={passed_on}\n"})).places == [".npmrc:2"]
+
+
+async def test_a_search_that_does_not_end_is_said(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("codefactory.runner.keys_in_change.MAX_FOUND_BYTES", 300)
+    after = {"a.py": f"k={GITHUB}\n" * 100, "certs/id_rsa": "x\n"}
+    found = await search(tmp_path, after)
+    assert not found.complete
+    assert found.places[0] == "certs/id_rsa" and "a.py:1" in found.places
+
+
+async def test_a_large_change_is_searched_quickly(tmp_path: Path) -> None:
+    after = {f"d{n}/data.csv": f"{n},some words of a table,eyJust,npm_x,SG.x\n" * 100_000 for n in range(6)}
+    started = time.perf_counter()
+    found = await search(tmp_path, {**after, "z.py": f"k={GITHUB}\n"})
+    assert found == KeysFound(["z.py:1"], complete=True)
+    assert time.perf_counter() - started < 20

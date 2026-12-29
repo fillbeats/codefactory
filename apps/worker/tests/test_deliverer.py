@@ -15,6 +15,7 @@ import pytest
 from pydantic import SecretStr
 
 from codefactory.contracts import (
+    CheckResult,
     Delivery,
     DeliveryResult,
     DiffStats,
@@ -162,18 +163,25 @@ async def test_a_key_the_user_gave_is_not_told_on_github(tmp_path: Path, monkeyp
         task = record(branch="codefactory/mail", updates_existing=updates)
         assert task.result is not None
         stats = DiffStats(files_changed=1, insertions=1, deletions=0, files=["a.ts"], keys=["src/`mail`.ts:3"])
+        stats = stats.model_copy(update={"keys_unsearched": updates})
+        command = f"MAIL_KEY={secret} npm test `x`"
+        check = CheckResult(command=command, exit_code=0, duration_s=1, output_tail="", timed_out=False)
         task = task.model_copy(
             update={
                 "title": f"Our key is {secret}",
                 "spec": task.spec.model_copy(update={"prompt": f"Send mails.\nOur key is {secret}"}),
-                "result": task.result.model_copy(update={"summary": f"Set MAIL={secret} there", "diff_stats": stats}),
+                "result": task.result.model_copy(
+                    update={"summary": f"Set MAIL={secret} there", "diff_stats": stats, "checks": [check]}
+                ),
             }
         )
         outcome = PushOutcome(commit_sha="b" * 40, already_there=False, branch="codefactory/mail")
         await deliver(tmp_path, monkeypatch, github, task, outcome)
         sent = [body for method, _, body in github.requests if method == "POST"]
         assert len(sent) == 1 and secret not in str(sent) and "[REDACTED]" in str(sent)
-        assert ("`src/mail.ts:3`" in str(sent)) is not updates
+        assert "`src/mail.ts:3`" in str(sent), "also in the note on a pull request that is open already"
+        assert ("could be searched" in str(sent)) is updates
+        assert "`MAIL_KEY=[REDACTED] npm test 'x'`" in str(sent[0]["body"])
 
 
 async def test_a_replayed_push_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

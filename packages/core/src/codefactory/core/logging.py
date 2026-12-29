@@ -9,6 +9,7 @@ What libraries say through Python's own ``logging`` (uvicorn, asyncio, SQLAlchem
 those lines carry tracebacks and answers of other servers, which nobody checked for secrets.
 """
 
+import base64
 import contextlib
 import json
 import logging
@@ -18,6 +19,7 @@ import time
 from collections.abc import Generator, Iterable, Mapping, MutableMapping
 from contextlib import contextmanager
 from typing import Any, TextIO, cast
+from urllib.parse import quote
 
 import structlog
 from pydantic import BaseModel, SecretBytes, SecretStr
@@ -50,7 +52,12 @@ def _begins(word: str = "") -> str:
     return rf"(?:(?<![A-Za-z0-9_]{word})|" + "|".join(f"(?<={before}{word})" for before in _BEFORE) + ")"
 
 
+KEY_WORDS: list[str] = []
+"""How the values begin that are tokens by their shape alone: to look for them with something else than Python."""
+
+
 def _token(word: str, rest: str) -> re.Pattern[str]:
+    KEY_WORDS.append(word)
     return re.compile(f"{word}{_begins(word)}{rest}")
 
 
@@ -60,6 +67,7 @@ _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     (_token("[sr]k_(?:live|test)_", r"[A-Za-z0-9]{16,}"), REDACTED),
     (_token("gh[pousr]_", r"[A-Za-z0-9]{20,}"), REDACTED),
     (_token("github_pat_", r"[A-Za-z0-9_]{20,}"), REDACTED),
+    (_token("SG\\.", r"[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"), REDACTED),
     (_token("glpat-", r"[A-Za-z0-9_\-]{20,}"), REDACTED),
     (_token("npm_", r"[A-Za-z0-9]{36}(?![A-Za-z0-9_])"), REDACTED),
     (_token("(?:AKIA|ASIA)", r"[0-9A-Z]{16}(?![A-Za-z0-9_])"), REDACTED),
@@ -77,6 +85,7 @@ _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
         rf"\1{REDACTED}",
     ),
 )
+KEY_WORDS.append("eyJ")
 PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL)
 _PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _PRIVATE_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
@@ -105,6 +114,7 @@ _SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
         rf"\1\2\3{REDACTED}",
     ),
 )
+MIN_BASE64_BYTES = 10
 SAME_LINES = 10
 SAME_S = 60.0
 SAME_KEPT = 1000
@@ -117,13 +127,32 @@ _hidden: dict[str, None] = {}
 
 def hide_values(values: Iterable[str]) -> None:
     """Mask these values from now on wherever text is redacted, whatever they look like. For a process that works for
-    one user only (the ``codefactory`` command). A value is also hidden as it stands inside JSON."""
+    one user only (the ``codefactory`` command). A value is also hidden as it stands inside JSON or an address, and in
+    base64 (``user:token``, as npm keeps it and ``Authorization: Basic`` sends it)."""
     for value in values:
         if value:
-            _hidden.update(dict.fromkeys([value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]]))
+            in_json = [json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]]
+            _hidden.update(dict.fromkeys([value, *in_json, quote(value, safe=""), *_in_base64(value)]))
     longest_first = sorted(_hidden, key=len, reverse=True)
     _hidden.clear()
     _hidden.update(dict.fromkeys(longest_first))
+
+
+def _in_base64(value: str) -> list[str]:
+    """What base64 makes of ``value``, whatever stands before and after it: three forms, for the three places where a
+    group of three bytes can begin. The characters that also hold bits of a neighbour are left out."""
+    data = value.encode("utf-8", "surrogatepass")
+    if len(data) < MIN_BASE64_BYTES:
+        return []
+    found: list[str] = []
+    for before in range(3):
+        text = base64.b64encode(bytes(before) + data).decode()[-(-before * 8 // 6) : (before + len(data)) * 8 // 6]
+        found += [text, text.replace("+", "-").replace("/", "_")]
+    return found
+
+
+def hidden_values() -> list[str]:
+    return list(_hidden)
 
 
 def _hide(text: str) -> str:
@@ -140,6 +169,11 @@ def redact_tokens(text: str) -> str:
     for pattern, replacement in _TOKEN_SHAPES:
         text = pattern.sub(replacement, text)
     return text
+
+
+def is_key_line(line: str) -> bool:
+    """A token by its shape, a hidden value or the first line of a private key stands in it."""
+    return redact_tokens(line) != line or _PRIVATE_KEY_BEGIN.search(line) is not None
 
 
 def redact_patch(patch: str) -> str:

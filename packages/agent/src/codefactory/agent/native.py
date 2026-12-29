@@ -34,7 +34,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from codefactory.agent.mapping import OUTPUT_TAIL_CHARS, Mapped
+from codefactory.agent.mapping import Mapped, output_tail, short_line
 from codefactory.agent.types import AgentEvent, AgentOutcome, AgentWorkspace, OutcomeKind, as_count
 from codefactory.contracts import ErrorInfo, Limits, TaskEventKind
 from codefactory.core import AgentError, ConfigError, get_logger, redact_text
@@ -244,12 +244,12 @@ def map_codex_event(event: Mapping[str, Any]) -> list[Mapped]:
         output = str(item.get("aggregated_output") or "")
         code = item.get("exit_code")
         summary = f"exit {code}" if isinstance(code, int) else str(item.get("status") or "finished")
-        last = next((ln.strip()[:120] for ln in reversed(output.splitlines()) if ln.strip()), "")
+        last = next((short_line(ln.strip()) for ln in reversed(output.splitlines()) if ln.strip()), "")
         return [
             Mapped(
                 TaskEventKind.command_output,
                 _line(f"{summary} · {last}" if last else summary),
-                {**ref, "exit_code": code, "timed_out": False, "output_tail": redact_text(output[-OUTPUT_TAIL_CHARS:])},
+                {**ref, "exit_code": code, "timed_out": False, "output_tail": output_tail(output)},
             )
         ]
     if itype == "file_change":
@@ -261,7 +261,7 @@ def map_codex_event(event: Mapping[str, Any]) -> list[Mapped]:
             change = cast(dict[str, Any], change)
             path = str(change.get("path") or "")
             op = {"add": "created", "delete": "deleted", "update": "edited"}.get(str(change.get("kind")), "edited")
-            out.append(Mapped(TaskEventKind.file_edit, f"{op} {path}", {**ref, "path": path, "op": op}))
+            out.append(Mapped(TaskEventKind.file_edit, _line(f"{op} {path}"), {**ref, "path": path, "op": op}))
         return out
     if itype == "todo_list":
         todos = item.get("items")
