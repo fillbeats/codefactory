@@ -27,7 +27,7 @@ from pydantic import (
     model_validator,
 )
 
-CONTRACT_VERSION = "1.10.0"
+CONTRACT_VERSION = "1.11.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
@@ -557,6 +557,20 @@ class LiveApp(_Value):
     )
 
 
+class LocalApp(_Value):
+    """A web app the agent left running on the user's own machine, for a browser on that computer (1.11.0, D-59). The
+    machine names it, so it can only ever be an address of the computer that opens it: nothing of Code Factory
+    connects to it, and nobody else can."""
+
+    port: int = Field(ge=1, le=65535, description="The app's port inside the sandbox, as the agent named it.")
+    title: str = Field(min_length=1, max_length=80, description="What the agent called it, e.g. 'Portfolio'.")
+    url: str = Field(
+        pattern=r"^http://app-[0-9a-f]{16}\.localhost:[1-9][0-9]{0,4}/$",
+        description="A name of its own below localhost, so its cookies are not those of the user's other local apps.",
+    )
+    ends_at: AwareDatetime = Field(description="When the machine stops it at the latest.")
+
+
 class LiveState(_Value):
     """A task's live app as the worker keeps it (1.9.0): the link's secret token, the app, and how long it lives. It
     lives ``live_idle_s`` after it was last used (``expires_at`` moves forward on use), never past ``ends_at``."""
@@ -596,6 +610,9 @@ class RunResult(_Value):
     live: LiveApp | None = Field(
         default=None,
         description="The web app the agent left running for the user (1.9.0); its sandbox was kept, not destroyed.",
+    )
+    local_app: LocalApp | None = Field(
+        default=None, description="The same on the user's own machine (1.11.0): the machine keeps its sandbox."
     )
 
     @model_validator(mode="after")

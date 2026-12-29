@@ -182,6 +182,12 @@ class RunJob(_Msg):
     first_seq: int = Field(ge=1, description="Number the task's next event must carry.")
     spec: TaskSpec
     profile: AgentProfile = Field(description="The task's agent profile, as the server resolved it.")
+    keep_app_s: int = Field(
+        default=0,
+        ge=0,
+        le=86_400,
+        description="How long to keep a web app the agent left running, for a browser on the machine (1.11.0). 0: not.",
+    )
 
     @model_validator(mode="after")
     def _only_what_a_machine_runs(self) -> RunJob:

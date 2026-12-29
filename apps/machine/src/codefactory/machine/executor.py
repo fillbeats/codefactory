@@ -18,10 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from codefactory.agent import AgentEngine
-from codefactory.contracts import PREVIEWS_ARTIFACT_DIR, ErrorInfo, RunMetrics, RunResult, TaskStatus
+from codefactory.contracts import PREVIEWS_ARTIFACT_DIR, ErrorInfo, LiveApp, RunMetrics, RunResult, TaskStatus
 from codefactory.contracts.machines import TASK_ID_PATTERN, CancelJob, Finished, MachineMode, RunJob
 from codefactory.core import Settings, get_logger, log_context
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
+from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.remote import (
     FixedProfiles,
     GatewaySink,
@@ -72,10 +73,12 @@ class MachineExecutor:
         keep_runs: bool = False,
         share_cli_logins: bool = False,
         slots: int = 1,
+        apps: LocalApps | None = None,
         repo_sources: Callable[[GatewayConnection, str], RepoSourceFactory] | None = None,
     ) -> None:
         """``git_url``: the server's Git host (its welcome message). Only cloned from, never an exception in the
         firewall: a server must not open this computer's own network by naming an address in it.
+        ``apps`` keeps the web apps that tasks leave running (Docker mode only); None: they end with their task.
         ``repo_sources`` (tests): where a task's repository comes from, instead of a GitHub clone with a token
         from the gateway."""
         self._settings = settings
@@ -91,6 +94,7 @@ class MachineExecutor:
         self._repo_sources = repo_sources
         self._share_cli_logins = share_cli_logins
         self._slots = max(1, slots)
+        self._apps = apps if mode == "docker" else None
         self._running: dict[str, _Running] = {}
         self._connection: GatewayConnection | None = None
         self.finished: asyncio.Queue[RunResult] = asyncio.Queue()
@@ -154,6 +158,7 @@ class MachineExecutor:
         with log_context(task_id=job.task_id):
             log.info("task_started", profile=job.profile.name, mode=self._mode)
             watcher = asyncio.create_task(_cancel_when_closed(connection, cancel))
+            reported = False
             try:
                 refusal = refuse(job, share_cli_logins=self._share_cli_logins)
                 if refusal is not None:
@@ -170,6 +175,8 @@ class MachineExecutor:
                             ErrorInfo(code="machine_error", message="The machine hit an error running the task."),
                             self._artifacts.location(job.task_id),
                         )
+                if result.live is not None:
+                    result = await self._keep_app(job, result, result.live)
                 if connection.closed.is_set():
                     log.info("task_stopped_connection_lost")
                     return
@@ -178,12 +185,15 @@ class MachineExecutor:
                 except CallFailed as error:  # reported anyway: Code Factory drops a delivery whose bundle is missing
                     log.warning("task_upload_refused", code=error.code, reason=error.message)
                 await connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
+                reported = True
                 log.info("task_finished", status=result.status.value)
                 await self.finished.put(result)
             except (ConnectError, CallFailed) as error:
                 log.warning("task_not_reported", reason=str(error))
             finally:
                 watcher.cancel()
+                if not reported and self._apps is not None:  # the task runs again; nobody was told of its app
+                    await self._apps.stop(job.task_id)
                 if not self._keep_runs:
                     remove_run_folder(self._runs_dir, job.task_id)
 
@@ -205,8 +215,15 @@ class MachineExecutor:
             settings=self._settings,
             owner=self._owner,
             model_access=RemoteModelAccess(connection, job.task_id, docker_sandbox=self._mode == "docker"),
-            keep_live=False,
+            keep_live=self._apps is not None and job.keep_app_s > 0,
         )
+
+    async def _keep_app(self, job: RunJob, result: RunResult, live: LiveApp) -> RunResult:
+        """The app the agent left running, opened on this computer. Code Factory gets its link and nothing else: the
+        sandbox and its address mean nothing there."""
+        assert self._apps is not None  # noqa: S101 - the runner keeps an app only then
+        app = await self._apps.keep(job.task_id, live, seconds=job.keep_app_s)
+        return result.model_copy(update={"live": None, "local_app": app})
 
     async def _upload(self, connection: GatewayConnection, task_id: str, result: RunResult) -> None:
         """What Code Factory keeps of the run: the bundle (it pushes it after approval), the screenshots and check

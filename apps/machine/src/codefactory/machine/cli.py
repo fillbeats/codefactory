@@ -32,6 +32,7 @@ from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import DEFAULT_SERVER, SERVER_ENV, MachineConfig, MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.executor import ExecutorSlot, MachineExecutor, ensure_runs_dir, sandbox_owner
+from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.login import (
     DeviceLogin,
     LoginError,
@@ -39,7 +40,13 @@ from codefactory.machine.login import (
     default_machine_name,
     machine_platform,
 )
-from codefactory.machine.runtime import build_runtime, in_isolated_container, pick_mode, sweep_leftovers
+from codefactory.machine.runtime import (
+    build_runtime,
+    in_isolated_container,
+    local_apps,
+    pick_mode,
+    sweep_leftovers,
+)
 
 EXIT_FAILED = 1
 EXIT_CONFIG = 2
@@ -65,12 +72,15 @@ def cli_version() -> str:
 
 def say(text: str = "") -> None:
     """Print, without control characters: task titles, summaries and events come from the agent and the repository
-    (a prompt-injected one could put terminal escape sequences there)."""
-    typer.echo(printable(text))
+    (a prompt-injected one could put terminal escape sequences there). A terminal that was closed is no error: what
+    is running still has to be stopped."""
+    with contextlib.suppress(OSError):
+        typer.echo(printable(text))
 
 
 def warn(text: str) -> None:
-    typer.echo(printable(text), err=True)
+    with contextlib.suppress(OSError):
+        typer.echo(printable(text), err=True)
 
 
 def _execute(work: Any) -> None:
@@ -322,6 +332,29 @@ async def _up(
     mode = await pick_mode(requested)
     _confirm_host(mode, yes)
     say(f"codefactory {cli_version()} · {config.machine_name} · {mode} mode · {slots} task(s) at a time")
+    apps = local_apps(mode, say=say)
+    try:
+        return await _take_tasks(
+            home, config, key, mode, slots=slots, gateway=gateway, share=share, private=private, apps=apps
+        )
+    finally:
+        if apps is not None:
+            await apps.stop_all()
+
+
+async def _take_tasks(
+    home: MachineHome,
+    config: MachineConfig,
+    key: MachineKey,
+    mode: MachineMode,
+    *,
+    slots: int,
+    gateway: str | None,
+    share: bool,
+    private: bool,
+    apps: LocalApps | None,
+) -> int:
+    """Connected, and again after each break, until stopped. The apps of finished tasks outlive a connection."""
     stop = asyncio.Event()
     _on_signals(stop)
     slot = ExecutorSlot()
@@ -370,6 +403,7 @@ async def _up(
                 git_url=welcome.git_url,
                 share_cli_logins=share,
                 slots=slots,
+                apps=apps,
             )
             executor.bind(connection)
             slot.set(executor)
@@ -432,6 +466,8 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
     )
     with contextlib.suppress(Exception):
         await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_id))
+    # Somebody who watches can open the task's app and end it with Ctrl-C; a script waits for the task only.
+    apps = local_apps(chosen, say=say) if sys.stdout.isatty() else None
     executor = MachineExecutor(
         settings=runtime.settings,
         sandboxes=runtime.sandboxes,
@@ -443,6 +479,7 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
         console=True,
         share_cli_logins=share,
         slots=1,
+        apps=apps,
     )
     executor.bind(connection)
     slot.set(executor)
@@ -459,6 +496,10 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
             if result.summary:
                 say("")
                 say(result.summary)
+            if apps is not None and apps.running:
+                say("")
+                say("Press Ctrl-C to stop the app.")
+                await _first(apps.none_running, stop)
             return 0 if result.status is TaskStatus.succeeded else EXIT_FAILED
         waiting.cancel()
         if stop.is_set():
@@ -469,6 +510,8 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
     finally:
         await connection.close()
         await executor.stop_all()
+        if apps is not None:
+            await apps.stop_all()
         await _close_sandboxes(runtime.sandboxes)
 
 
@@ -572,7 +615,10 @@ def _client(config: MachineConfig, key: MachineKey) -> GatewayConnection:
 
 def _on_signals(stop: asyncio.Event) -> None:
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:  # the terminal was closed; nohup ignores that
+        signals.append(signal.SIGHUP)
+    for sig in signals:
         with contextlib.suppress(NotImplementedError, RuntimeError):
             loop.add_signal_handler(sig, stop.set)
 

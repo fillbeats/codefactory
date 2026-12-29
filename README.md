@@ -134,6 +134,9 @@ docker run -it --rm -v codefactory:/var/lib/codefactory <machine image> login
 docker run -d --restart unless-stopped --cap-add NET_ADMIN -v codefactory:/var/lib/codefactory <machine image> up
 ```
 
+A web app that a task leaves running opens on this computer (`http://app-….localhost:<port>/`, Docker mode) until its
+time is over or the command ends; nobody else can reach it, and nothing of it goes through Code Factory (D-59).
+
 In Superfill a task goes to a machine when the user says so (`machine: "laptop"`) or chose it under "Run tasks on" on
 the plugin page, where they also see their machines and remove one. How login and the connection are secured:
 docs/DECISIONS.md D-44.

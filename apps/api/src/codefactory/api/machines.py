@@ -40,10 +40,13 @@ def gateway_url(settings: Settings) -> str:
     return (settings.machine_public_url or "").rstrip("/")
 
 
+def is_online(machine: Machine, *, settings: Settings, now: datetime) -> bool:
+    window = timedelta(seconds=settings.machine_heartbeat_s * ONLINE_BEATS)
+    return machine.revoked_at is None and machine.last_seen_at is not None and now - machine.last_seen_at <= window
+
+
 def machine_view(machine: Machine, *, settings: Settings, now: datetime) -> dict[str, Any]:
     """A machine as Superfill shows it (no key, no owner)."""
-    window = timedelta(seconds=settings.machine_heartbeat_s * ONLINE_BEATS)
-    online = machine.revoked_at is None and machine.last_seen_at is not None and now - machine.last_seen_at <= window
     return {
         "id": machine.id,
         "name": machine.name,
@@ -51,7 +54,7 @@ def machine_view(machine: Machine, *, settings: Settings, now: datetime) -> dict
         "fingerprint": machine.fingerprint,
         "created_at": machine.created_at.isoformat(),
         "last_seen_at": machine.last_seen_at.isoformat() if machine.last_seen_at else None,
-        "online": online,
+        "online": is_online(machine, settings=settings, now=now),
         "mode": machine.mode,
         "version": machine.version,
         "slots": machine.slots,

@@ -21,6 +21,7 @@ import secrets
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -60,7 +61,7 @@ from codefactory.contracts.machines import (
     TaskParams,
     TasksList,
 )
-from codefactory.core import CodeFactoryError, get_logger, log_context, redact_record
+from codefactory.core import CodeFactoryError, get_logger, log_context, printable, redact_record, user_settings
 from codefactory.core.event_limits import MAX_EVENTS_PER_RUN, fit_event_data
 from codefactory.repo import GitToken
 from codefactory.repo.delivery import default_branch
@@ -712,6 +713,7 @@ class RemoteRunner:
             return empty_result(spec.id, TaskStatus.failed, error.to_info(), artifacts_path)
         profile = capped_profile(profile, spec, deps.settings)
         deadline = profile.limits.with_overrides(spec.limits).max_wall_seconds + RUN_GRACE_S
+        keep_app_s = await self._keep_app_s(record.owner)
         job = await session.start_job(record, profile, self._sinks, first_seq)
         try:
             try:
@@ -722,6 +724,7 @@ class RemoteRunner:
                         first_seq=first_seq,
                         spec=spec,
                         profile=profile,
+                        keep_app_s=keep_app_s,
                     )
                 )
             except Exception as error:  # the connection went at this very moment: the task goes back to the queue
@@ -760,7 +763,7 @@ class RemoteRunner:
                     # Being turned away is not counted as a start, and each start has a model budget of its own.
                     log.warning("machine_busy_after_it_began", task_id=spec.id)
                     return empty_result(spec.id, TaskStatus.failed, MACHINE_NOT_BUSY, artifacts_path)
-                return await self._accept(spec.id, job.finished.result(), artifacts_path)
+                return await self._accept(spec.id, job.finished.result(), artifacts_path, keep_app_s=keep_app_s)
             if session.revoked:
                 return empty_result(spec.id, TaskStatus.failed, MACHINE_REVOKED, artifacts_path)
             # The connection is gone: the worker is stopping and will put the task back in the queue once it sees
@@ -780,9 +783,23 @@ class RemoteRunner:
         finally:
             session.end_job(job)
 
-    async def _accept(self, task_id: str, result: RunResult, artifacts_path: str) -> RunResult:
+    async def _keep_app_s(self, owner: str) -> int:
+        """How long the machine keeps an app this task leaves running (D-59). Not at all where tasks run without
+        Docker (there the app ends with the task), nor when the user turned live apps off."""
+        if self._session.auth.mode != "docker":
+            return 0
+        try:
+            stored, _ = await self._session.deps.store.get_user_settings(owner)
+            enabled, _ = user_settings.live_choice(stored, default_idle_s=0)
+        except Exception as error:
+            log.warning("user_settings_not_read", error=type(error).__name__)
+            return 0
+        return int(min(self._session.deps.settings.live_max_s, 86_400)) if enabled else 0
+
+    async def _accept(self, task_id: str, result: RunResult, artifacts_path: str, *, keep_app_s: int = 0) -> RunResult:
         """The machine's result, made safe to store: its own paths and live apps mean nothing here, and a delivery
-        counts only when its bundle actually arrived."""
+        counts only when its bundle actually arrived. An app on the machine itself is only a link for the user's own
+        browser there: nothing here ever connects to it."""
         if result.task_id != task_id or not result.status.is_terminal:
             return empty_result(
                 task_id, TaskStatus.failed, ErrorInfo(code="machine_bad_result", message="The machine's result was "
@@ -816,8 +833,19 @@ class RemoteRunner:
         elif delivery is not None:
             delivery = None
         previews = [name for name in result.previews if await self._has(task_id, f"previews/{name}")]
+        local_app = result.local_app if keep_app_s and result.status is TaskStatus.succeeded else None
+        if local_app is not None:
+            latest = self._session.deps.clock.now() + timedelta(seconds=keep_app_s)
+            title = " ".join(printable(local_app.title).split())[:80] or "App"
+            local_app = local_app.model_copy(update={"title": title, "ends_at": min(local_app.ends_at, latest)})
         return result.model_copy(
-            update={"live": None, "artifacts_path": artifacts_path, "delivery": delivery, "previews": previews}
+            update={
+                "live": None,
+                "local_app": local_app,
+                "artifacts_path": artifacts_path,
+                "delivery": delivery,
+                "previews": previews,
+            }
         )
 
     async def _has(self, task_id: str, name: str) -> bool:

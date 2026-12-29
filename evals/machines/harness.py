@@ -36,6 +36,7 @@ import httpx
 import websockets
 from attacks import ATTACKS
 from live_gateway import links_lead_only_to_their_app
+from local_apps import an_app_opens_on_this_computer_only, scripted_model
 from sqlalchemy import text
 
 from codefactory.api.signing import sign, tool_message
@@ -43,6 +44,7 @@ from codefactory.contracts import (
     Delivery,
     GitHubRepoSource,
     LimitOverrides,
+    LocalApp,
     RunMetrics,
     RunResult,
     TaskEvent,
@@ -590,14 +592,16 @@ class OwnGateway:
 
     url = f"http://127.0.0.1:{OWN_PORT}"
 
-    def __init__(self) -> None:
+    def __init__(self, **env: str) -> None:
         self._process: subprocess.Popen[bytes] | None = None
+        self._env = env
 
     async def start(self) -> None:
         env = dict(os.environ) | {
             "CF_MACHINE_BIND": f"127.0.0.1:{OWN_PORT}",
             "CF_MACHINE_PUBLIC_URL": self.url,
             "CF_MACHINE_HEARTBEAT_S": "2",
+            **self._env,
         }
         self._process = subprocess.Popen(  # noqa: ASYNC220
             [sys.executable, "-m", "codefactory.worker.machines"],
@@ -995,6 +999,52 @@ LIVE: list[tuple[str, str, Callable[[Ctx, Live], Awaitable[str]]]] = [
 ]
 
 
+async def w1_an_app_opens_on_this_computer(ctx: Ctx, live: Live) -> str:
+    """`codefactory up` in Docker mode, a scripted model, a real sandbox: the app a task shares, opened and ended."""
+    with scripted_model() as model_url:
+        gateway = OwnGateway(CF_MOCK_MODEL_URL=model_url, CF_MOCK_MODEL_KEY="eval-key-of-the-scripted-model")
+        config, key, machine = await ctx.machine(owner=live.user, name=f"eval-apps-{new_id()[:6]}")
+
+        async def restart() -> None:
+            gateway.kill()
+            await gateway.start()
+
+        async def new_task() -> str:
+            spec = TaskSpec(
+                id=new_id(),
+                prompt="Start the app and share it.",
+                repo=GitHubRepoSource(repository=live.repo, user_id=live.user, connection_id=live.connection),
+                profile="mock",
+                runs_on=machine.id,
+                expect="answer",
+            )
+            ctx.live_tasks.append(spec.id)
+            return (await ctx.store.create_task(spec, owner=live.user, title="Eval: an app on this computer")).id
+
+        async def local_app_of(task_id: str) -> LocalApp | None:
+            record = await ctx.store.get_task(task_id)
+            return record.result.local_app if record is not None and record.result is not None else None
+
+        try:
+            await gateway.start()
+            return await an_app_opens_on_this_computer_only(
+                config=config.model_copy(update={"gateway_url": OwnGateway.url}),
+                key=key,
+                gateway_url=OwnGateway.url,
+                restart_gateway=restart,
+                new_task=new_task,
+                local_app_of=local_app_of,
+            )
+        finally:
+            gateway.kill()
+
+
+ON_THIS_COMPUTER: list[tuple[str, str, Callable[[Ctx, Live], Awaitable[str]]]] = [
+    ("W1", "A task's app opens on this computer only", w1_an_app_opens_on_this_computer),
+]
+"""Need --live's settings, but no model cost and not its machine container."""
+
+
 # --------------------------------------------------------------------------------------------------------- main
 
 
@@ -1041,9 +1091,13 @@ async def run(selected: set[str] | None, live_on: bool, disrupt_on: bool, attack
             )
             missing = "--live needs CF_EVAL_USER, CF_EVAL_CONNECTION, CF_EVAL_REPO"
             check(live.user and live.connection and live.repo, missing)
-            await one("L0", "Live machine container starts", live_setup(ctx, live))
-            if outcomes[-1].passed:
-                wanted = [item for item in LIVE if selected is None or item[0] in selected]
+            for sid, title, scenario in ON_THIS_COMPUTER:
+                if selected is None or sid in selected:
+                    await one(sid, title, scenario(ctx, live))
+            wanted = [item for item in LIVE if selected is None or item[0] in selected]
+            if wanted:
+                await one("L0", "Live machine container starts", live_setup(ctx, live))
+            if wanted and outcomes[-1].passed:
                 # Side by side, except the ones that stop the machine or count its processes.
                 alone = {"L3", "L4"}
                 await asyncio.gather(*(one(s, t, work(ctx, live)) for s, t, work in wanted if s not in alone))

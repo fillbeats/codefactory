@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from codefactory.agent import AgentEngine
 from codefactory.contracts.machines import MachineMode
 from codefactory.core import ConfigError, Settings
+from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.remote import sandbox_side_url
 from codefactory.runner import SandboxProvider
 from codefactory.runner.composition import build_engine
@@ -148,7 +150,7 @@ def build_runtime(
     allow_private_network: bool = False,
 ) -> MachineRuntime:
     """The runner's settings for this machine: its own CLI logins only when the user shares them (--share-cli-logins),
-    no live links (the user opens their app on the machine), the open network (the machine's own)."""
+    no live links (the user opens their app on this computer: ``LocalApps``), the open network (the machine's own)."""
     target = host_port(sandbox_side_url(gateway_url))
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue] - pydantic-settings' constructor option
@@ -179,6 +181,14 @@ def build_runtime(
         work = Path(os.environ[WORK_DIR_ENV]) if os.environ.get(WORK_DIR_ENV) else sandboxes_dir
         sandboxes = ProcessSandboxProvider(work, command=[server] if server else None, run_as=users)
     return MachineRuntime(mode=mode, settings=settings, sandboxes=sandboxes, engine=build_engine(settings))
+
+
+def local_apps(mode: MachineMode, *, say: Callable[[str], None]) -> LocalApps | None:
+    """What keeps the apps that tasks leave running. None in host mode: there an app ends with its task."""
+    if mode != "docker":
+        return None
+    limit = Settings(_env_file=None).sandbox_disk_mb * 1024 * 1024  # pyright: ignore[reportCallIssue]
+    return LocalApps(DockerSandboxProvider, disk_limit=limit, say=say)
 
 
 async def sweep_leftovers(runtime: MachineRuntime, *, owner: str) -> int:

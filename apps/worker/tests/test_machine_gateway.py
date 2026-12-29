@@ -23,9 +23,9 @@ import httpx
 import pytest
 import uvicorn
 import websockets
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
-from codefactory.contracts import TaskEvent, TaskEventKind, TaskStatus
+from codefactory.contracts import LiveApp, LocalApp, TaskEvent, TaskEventKind, TaskStatus
 from codefactory.contracts.machines import (
     CONNECT_PATH,
     Auth,
@@ -490,6 +490,70 @@ async def test_a_result_naming_another_branch_is_never_pushed(env: Env) -> None:
         await eventually(lambda: _is(env, task_id, TaskStatus.failed))
     record = await env.store.get_task(task_id)
     assert record is not None and record.delivery is None
+
+
+@pytest.mark.parametrize("mode", ["docker", "host"])
+@pytest.mark.parametrize("wanted", [True, False])
+async def test_an_app_on_the_machine_is_a_link_and_never_an_address_we_connect_to(
+    env: Env, mode: Literal["docker", "host"], wanted: bool
+) -> None:
+    """The machine says what is stored. As a live app, its address would be one the live gateway sends visitors to,
+    and its sandbox one that the reaper removes."""
+    config, key, machine = await env.machine()
+    if not wanted:
+        await env.store.put_user_settings("u1", {"live_enabled": False})
+    task_id = await env.task(runs_on=machine.id)
+    holder: dict[str, GatewayConnection] = {}
+    jobs: list[RunJob] = []
+
+    async def on_run(job: RunJob) -> None:
+        jobs.append(job)
+        lie = LiveApp(port=80, title="x", sandbox_id="somebody-elses", upstream_url="http://169.254.169.254")
+        app = LocalApp(
+            port=5173,
+            title="Port\x1b[31mfolio\n",
+            url="http://app-0123456789abcdef.localhost:55012/",
+            ends_at=datetime.now(UTC) + timedelta(days=30),
+        )
+        result = run_result(job.task_id, TaskStatus.succeeded).model_copy(update={"live": lie, "local_app": app})
+        await holder["c"].send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
+
+    connection = runner(config, key, on_run, mode=mode)
+    holder["c"] = connection
+
+    async def stored() -> bool:
+        record = await env.store.get_task(task_id)
+        return record is not None and record.result is not None
+
+    async with connection:
+        await eventually(stored)
+    record = await env.store.get_task(task_id)
+    assert record is not None and record.result is not None
+    assert record.live is None and record.result.live is None
+    kept = record.result.local_app
+    if mode == "host" or not wanted:
+        assert jobs[0].keep_app_s == 0 and kept is None
+        return
+    assert jobs[0].keep_app_s == env.deps.settings.live_max_s and kept is not None
+    assert kept.title.startswith("Port") and "\x1b" not in kept.title and "\n" not in kept.title
+    assert kept.ends_at <= datetime.now(UTC) + timedelta(seconds=jobs[0].keep_app_s)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://evil.test/",
+        "javascript:alert(1)",
+        "http://app-0123456789abcdef.localhost.evil.test:80/",
+        "http://app-0123456789abcdef.localhost:80/path",
+        "http://localhost:3000/",
+        "https://app-0123456789abcdef.localhost:80/",
+        "http://app-0123456789abcdef.localhost:80/\n",
+    ],
+)
+def test_a_machine_can_name_only_its_own_kind_of_link(url: str) -> None:
+    with pytest.raises(ValidationError):
+        LocalApp(port=1, title="x", url=url, ends_at=datetime.now(UTC))
 
 
 async def test_a_machine_gets_nothing_for_a_task_it_is_not_running(env: Env) -> None:

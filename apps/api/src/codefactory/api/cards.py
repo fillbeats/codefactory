@@ -287,6 +287,21 @@ def live_card(record: TaskRecord, *, template: str | None, now: datetime) -> Liv
     )
 
 
+def local_app_card(record: TaskRecord, *, machine: str, now: datetime) -> LiveCard | None:
+    """The app the agent left running on the user's own machine (1.11.0): its link opens only on that computer. Only
+    for a machine that is connected: the app ends with the ``codefactory`` command there."""
+    app = record.result.local_app if record.result is not None else None
+    if app is None or now >= app.ends_at or record.status is TaskStatus.cancelled:
+        return None
+    return LiveCard(
+        url=app.url,
+        title=clip(printable(app.title), 80) or "App",
+        port=app.port,
+        expires_at=app.ends_at.isoformat(),
+        machine=machine[:64],
+    )
+
+
 def task_card(record: TaskRecord, *, git_url: str, live: LiveCard | None = None) -> TaskCard:
     return TaskCard(
         title=clip(record.title, 200) or "Coding task",

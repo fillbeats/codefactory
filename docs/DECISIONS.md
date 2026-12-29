@@ -879,8 +879,8 @@ arrived. A machine that disconnects stops its tasks; they go back to the queue a
 machine do not count against the user's cloud limit (`per_user_running`): they use none of Code Factory's capacity.
 
 **Where a task runs.** `create_task` and `explain_code` take `machine` (a name or id, or "cloud"); the plugin page's
-"Run tasks on" setting is the default. A saved choice whose machine is gone falls back to the cloud. `run_app` stays in
-the cloud (live links need it). The task card names the machine and, while waiting, how to start it.
+"Run tasks on" setting is the default. A saved choice whose machine is gone falls back to the cloud. Apps that a task
+leaves running on a machine open there (D-59). The task card names the machine and, while waiting, how to start it.
 
 **Two ways to run tasks on a machine.** *docker* (the default when Docker runs): each task in a sandbox container on
 the machine, the same image as the cloud's. *host*: each task in a folder of its own (0700), with an agent-server
@@ -922,7 +922,7 @@ carries it.
   (LISTEN/NOTIFY). Failed connects slow an address down, they never lock it out.
 
 Not done yet: several gateway replicas (one machine's connection must land on one process; one replica with
-`Recreate` for now), live links for apps a machine runs, creating tasks from the command line.
+`Recreate` for now), creating tasks from the command line.
 
 ## D-45. Sandboxes reach the internet, not the private network they run in (2026-12-29)
 
@@ -1288,3 +1288,33 @@ browsers.
 
 **How it is checked.** `egress-proxy` in the fuzzer: what goes out is read by OpenSSL and h11, and a name that they see must
 be on the list. The version before had 586 findings in 25 s.
+
+## D-59. An app that a task leaves running on the user's own computer opens there (2026-12-29)
+
+**What was missing.** On a machine (D-44), `run_app` always went to the cloud, and an app that a task left running was
+thrown away with its sandbox. Somebody who runs Code Factory on their own computer wants to open the app there.
+
+**Decision** (contracts 1.11.0).
+- Nothing goes through Code Factory: no tunnel, no public link. In Docker mode the machine keeps the task's sandbox, whose
+  app port is published on 127.0.0.1 only, and the link is `http://app-<16 hex>.localhost:<port>/`. Browsers take every
+  name below `localhost` for this computer. Each app has a name of its own, so it never sees the cookies of the user's
+  other local apps. The card says on which computer the link opens, and opens it nowhere else.
+- The link is the only thing the server stores (`RunResult.local_app`), and only when it has exactly that form: a machine
+  cannot put another address on the user's card. The server never connects to it. Sandbox id and address stay on the machine.
+- The command that ran the task owns its apps. They end with it (Ctrl-C), after the time the server allows
+  (`CF_LIVE_MAX_S`; the machine never keeps one longer than 12 hours), when they use too much memory or disk, or when a
+  third one comes: each holds a sandbox. They outlive a lost connection. What a killed command left is removed by its next
+  start. `codefactory run --id` keeps the app until Ctrl-C when somebody watches (a terminal), and not in a script.
+- `run_app` takes `machine`. In host mode there is no sandbox that could stay, so an app ends with its task: asked for by
+  name, such a machine is refused with a reason (`machine_without_docker`); as the user's default, the app runs in the cloud.
+- A user who turned live apps off gets none on their machines either.
+
+**What the user should know.** The app is code from a repository, running in its sandbox but opened in their browser, like
+any dev server they start themselves. Other programs of the same computer can reach the port; the network cannot.
+
+**How it is checked.** `W1` in `evals/machines/harness.py`: a gateway, `codefactory up` as a user starts it, a real sandbox
+and `cf-live` with a scripted model. The link opens, not on the computer's network address; it outlives a restarted gateway;
+nothing is left after Ctrl-C, nor after `kill -9` and a new start.
+
+**Found on the way.** Every task, in the cloud too, ended 5 s late: the SDK waits that long for the thread of its event
+socket, which looks at its stop flag only when another message comes. The session no longer waits for it.
