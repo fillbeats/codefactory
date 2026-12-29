@@ -8,6 +8,7 @@ sandbox may grow without a limit here:
 - ``run_command``: a command's output is read in small pages and only its beginning and its end are kept. The command
   itself runs to its end, so its exit code is still true. (The SDK's own ``execute_command`` collects everything:
   measured, a check that prints without end took 30 MB of the worker's memory per second.)
+- ``let_go_of_events``: a session closes at once, not after the SDK's 5 s wait for its silent event socket.
 - ``cut_off``: once the sandbox is gone, every request is answered "410 Gone" here, at once. The SDK tries a server that
   does not answer again every second for the rest of the task's time limit, and only an answer like this ends that.
 
@@ -22,6 +23,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import httpx
+from openhands.sdk.conversation.impl.remote_conversation import WebSocketCallbackClient
 from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
 from codefactory.agent.types import CommandResult
@@ -119,6 +121,18 @@ def cut_off(remote: RemoteWorkspace) -> None:
     transport = remote.client._transport  # pyright: ignore[reportPrivateUsage]
     if isinstance(transport, BoundedTransport):
         transport.cut_off()
+
+
+def let_go_of_events(conversation: object) -> None:
+    """Before closing a conversation: its event socket is not waited for.
+
+    The SDK gives the socket's thread 5 s to end, but that thread looks at its stop flag only when another message
+    comes, and after a run none does: every task ended 5 s late. The flag is set here; the thread ends with the
+    socket, so with the sandbox at the latest."""
+    client = getattr(conversation, "_ws_client", None)
+    if isinstance(client, WebSocketCallbackClient):
+        client._stop.set()  # pyright: ignore[reportPrivateUsage]
+        client._thread = None  # pyright: ignore[reportPrivateUsage] - stop() then has nothing to wait for
 
 
 def bound_client(remote: RemoteWorkspace) -> RemoteWorkspace:

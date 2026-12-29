@@ -33,7 +33,7 @@ from openhands.sdk import Agent, Conversation
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
-from codefactory.agent.bounded import bound_client, cut_off, run_command
+from codefactory.agent.bounded import bound_client, cut_off, let_go_of_events, run_command
 from codefactory.agent.llm import build_agent, build_llm
 from codefactory.agent.mapping import agent_reply, finish_message, is_agent_step, map_record, slim_raw
 from codefactory.agent.types import (
@@ -505,6 +505,7 @@ class OpenHandsSession:
         conv = self._conv
         if conv is not None:
             try:
+                let_go_of_events(conv)
                 await asyncio.to_thread(conv.close)
             except Exception as e:
                 log.warning("agent_close_failed", error=type(e).__name__)

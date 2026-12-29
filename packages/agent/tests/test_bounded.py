@@ -4,15 +4,28 @@ from __future__ import annotations
 
 import gzip
 import json
+import threading
+import time
 from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+from openhands.sdk.conversation.impl.remote_conversation import WebSocketCallbackClient
 from openhands.sdk.workspace.remote.base import RemoteWorkspace
+from websockets.sync.server import ServerConnection, serve
 
 from codefactory.agent import bounded
-from codefactory.agent.bounded import MIB, AnswerTooLarge, BoundedTransport, Kept, bound_client, run_command
+from codefactory.agent.bounded import (
+    MIB,
+    AnswerTooLarge,
+    BoundedTransport,
+    Kept,
+    bound_client,
+    let_go_of_events,
+    run_command,
+)
 from codefactory.agent.openhands_engine import RemoteAgentWorkspace
 from codefactory.core import AgentError
 
@@ -236,3 +249,34 @@ def test_the_engines_client_is_bounded_and_asks_for_plain_answers() -> None:
     assert client.headers["x-session-api-key"] == "secret"
     assert str(client.base_url) == "http://sandbox:8000"
     assert remote.client is client, "the conversation gets this very client"
+
+
+def test_a_session_closes_without_waiting_for_its_silent_event_socket() -> None:
+    """The SDK's own stop() takes 5 s here: every task ended that much late."""
+    connected, sandbox_gone = threading.Event(), threading.Event()
+
+    def silent(_socket: ServerConnection) -> None:
+        connected.set()
+        sandbox_gone.wait(20)
+
+    with serve(silent, "127.0.0.1", 0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.socket.getsockname()[1]
+        client = WebSocketCallbackClient(f"http://127.0.0.1:{port}", "c1", lambda _event: None)
+        client.start()
+        reader = client._thread  # pyright: ignore[reportPrivateUsage]
+        assert reader is not None and connected.wait(10)
+
+        started = time.monotonic()
+        let_go_of_events(SimpleNamespace(_ws_client=client))
+        client.stop()
+        assert time.monotonic() - started < 1
+
+        sandbox_gone.set()  # the socket closes: its thread ends too, and does not connect again
+        reader.join(10)
+        assert not reader.is_alive()
+
+
+def test_a_conversation_without_an_event_socket_closes_as_before() -> None:
+    let_go_of_events(SimpleNamespace(_ws_client=None))
+    let_go_of_events(object())
