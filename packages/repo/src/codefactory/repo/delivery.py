@@ -498,7 +498,8 @@ def _push(
                     f"Someone pushed to {branch} after the task started and changed the same lines. Nothing was pushed "
                     "and nothing was overwritten: ask Code Factory to redo the change on the branch as it is now.",
                 )
-            if merged.returncode != 0:
+            if merged.returncode != 0:  # git before 2.40 does not know --merge-base
+                log.error("replay_failed", exit_code=merged.returncode, git=scrub(merged.stderr[:300], token))
                 raise RepoError("push_failed", "Could not combine the change with the branch's latest commits.")
             tree = merged.stdout.split()[0] if merged.stdout.split() else ""
             if tree == tree_of(tip):

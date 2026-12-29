@@ -29,9 +29,12 @@ from .fake_files import LocalFiles
 TOKEN = "ghs_pushtokenfortestsonly000000000000"  # noqa: S105 - test value
 
 
+IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@t")
+
+
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(  # noqa: S603
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],  # noqa: S607
+        ["git", *IDENTITY, "-c", "commit.gpgsign=false", *args],  # noqa: S607
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -569,7 +572,11 @@ def pr_origin(tmp_path: Path) -> tuple[Path, Path, str, str]:
     url = f"file://{remote}"
     git(tmp_path, "clone", "-q", "--single-branch", "--depth", "50", "--branch", "feature/pr", url, str(work))
     git(work, "fetch", "-q", "--depth", "50", "origin", "+refs/heads/main:refs/remotes/origin/main")
-    merged = subprocess.run(["git", "merge", "--no-commit", "origin/main"], cwd=work, capture_output=True)  # noqa: S607
+    merged = subprocess.run(  # noqa: S603
+        ["git", *IDENTITY, "merge", "--no-commit", "origin/main"],  # noqa: S607
+        cwd=work,
+        capture_output=True,
+    )
     assert merged.returncode == 1, "the fixture is a real conflict"
     (work / "app.py").write_text("print('phase 6')\nprint('phase 7')\n")  # both sides kept
     git(work, "add", "-A")

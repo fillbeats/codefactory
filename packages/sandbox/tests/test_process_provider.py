@@ -18,6 +18,7 @@ from codefactory.sandbox.process_provider import (
     AgentUser,
     ProcessSandboxProvider,
     link_tools,
+    processes,
     read_tail,
     user_processes,
 )
@@ -48,11 +49,8 @@ def same_folder(a: str, b: Path) -> bool:
 
 
 def alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
+    """Not one that has ended and is only listed until somebody asks for it (in a container without an init: nobody)."""
+    return pid in processes()
 
 
 async def test_create_starts_a_server_in_a_private_folder_and_destroy_removes_everything(tmp_path: Path) -> None:

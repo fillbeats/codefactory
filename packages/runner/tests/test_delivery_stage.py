@@ -139,7 +139,8 @@ async def test_work_continues_on_an_existing_branch(tmp_path: Path) -> None:
 
 async def merge_the_base(ws: AgentWorkspace) -> None:
     """What the agent does to resolve a pull request's conflicts: merge the base and leave it staged."""
-    merged = await ws.execute("git merge --no-commit origin/main")
+    identity = "-c user.name=t -c user.email=t@t"  # a sandbox has one of its own
+    merged = await ws.execute(f"git {identity} merge --no-commit origin/main")
     assert merged.exit_code == 0, merged.stderr
 
 
