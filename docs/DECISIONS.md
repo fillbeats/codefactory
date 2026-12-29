@@ -1466,3 +1466,40 @@ machine knocked on Code Factory each time.
   Docker, B2 with the machine image. A Chromium approves, looks, denies and revokes. It also checks what a page must not
   do: show a request to somebody who is not signed in, let a sign-in of half an hour ago add a machine (by the page or by
   the API), run a machine's name as markup, put an error in the console, be wider than a phone.
+
+## D-64. A second reader of D-60 to D-62: what looked done and was not (2026-12-29)
+
+**Context.** Somebody who had not written those changes reviewed them with one task: break them, and prove it. Sixteen
+defects came back, each with a program that shows it. Most had one cause: a rule was right, and was applied to less than
+it said. Then a run of `cf-attack` against Code Factory's own four services, and the tests in a Linux container without a
+git identity and without an init, found the rest.
+
+**Decision** (contracts 1.11.0: `DiffStats.keys_unsearched`).
+- **All of a change is searched for keys, in the sandbox** (`keys_in_change.py`): `git diff --text | grep`, and only what is
+  found comes back. The saved diff is not searched any more: it ends after 5 MB, and it leaves out what the repository's own
+  `.gitattributes` calls binary, and UTF-16. When the search does not come to its end, the card and the pull request say so.
+  What a change removes is no key in it, and one file cannot push the others off the list.
+- **A key is told by the usual ways to say one** (`keys.py`): "the password for the admin user is …", "admin / …", `curl -u`,
+  a plural, a password in an address. **An ordinary word is none:** with `postgres:postgres` in a request every "postgres" in
+  the pull request was replaced, and in the saved code too.
+- **Everywhere:** the checks' commands in a pull request, file names in events, and an output that was cut first and masked
+  second, so that a token across the cut was shown without its first letter.
+- **`--pass-env`** masks a token as the tools show it: as the user name or in the path of an address, percent-encoded, in
+  base64 with a user name before it, in a file of several lines. What the agent reads of it still goes to the model, and
+  so through Code Factory; the guide said it did not.
+- **An update that breaks off leaves the old command** (`installer.py`). `uv tool install --force` removes first. Our packages
+  have the same version number in every release, so an update names them to be installed again. A package of ours that the
+  gateway lacks is answered with an empty page, not with "not found": uv would then ask PyPI, where anyone can have that name.
+- **Docker may go away while `codefactory up` runs.** It asks for Docker before it connects again. A task that comes meanwhile is
+  given back, which does not count as one of its attempts.
+- **Host mode:** Maven, Gradle and git over ssh ask the system for the user's home, not `HOME`; they are told. After `kill -9`
+  everything the task started ends with the next start, also what had left its folder.
+- **A broken request is not an error of ours** (`servers.py`). A body that ends early, or bytes that are no HTTP after our answer,
+  wrote a traceback each into the log of all four services.
+
+**Not covered.** A key the agent splits or encodes in the code. A repository's own hostile code can also hide one from the
+search, as it runs in the same sandbox. A password that is an ordinary word is masked in an address only.
+
+**How it is checked.** The reviewer's cases are tests now: `test_keys.py`, `test_keys_in_change.py` (with real git and grep),
+`test_mapping.py`, `test_passed_env.py`, `test_installer.py`, `test_cli.py`, `test_executor_safety.py`, `test_process_provider.py`,
+`test_servers.py`; `broken-requests` in `evals/fuzz`.
