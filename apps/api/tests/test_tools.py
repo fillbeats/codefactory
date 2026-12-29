@@ -340,6 +340,27 @@ async def test_the_card_puts_files_that_run_on_push_first_and_says_so(
     assert "tell the user" in response["summary"]
 
 
+async def test_a_key_in_the_change_is_named_before_it_is_approved(superfill: Superfill, store: MemoryTaskStore) -> None:
+    """The saved diff masks it, so nobody would have seen that a real key goes to GitHub."""
+    task_id = await created(superfill)
+    done = result(task_id)
+    stats = DiffStats(files_changed=1, insertions=1, deletions=0, files=["a.ts"], keys=["a.ts:3", ".env"])
+    done = done.model_copy(update={"diff_stats": stats})
+    await store.update_task(task_id, status=TaskStatus.awaiting_approval, result=done)
+    response = await superfill.ok("get_task", {"task_id": task_id})
+    assert "⚠ Seems to contain a key or password: a.ts:3, .env." in response["card"]["detail"]
+    assert response["card"]["detail"].endswith("Say 'approve' to push.")
+    assert "Tell the user before they approve" in response["summary"]
+
+
+async def test_a_key_in_the_request_is_not_in_the_title(superfill: Superfill) -> None:
+    """The title names the pull request; cut off at its length, a key in it would no longer look like one."""
+    secret = "8f3a9b2c4d5e6f708192a3b4c5d6e7f8"  # noqa: S105 - made up
+    task_id = await created(superfill, payload={"task": f"Use the mail service, our key is {secret}, and send mails"})
+    response = await superfill.ok("get_task", {"task_id": task_id})
+    assert "8f3a" not in response["card"]["title"] + response["summary"]
+
+
 async def test_succeeded_card_links_the_pull_request(superfill: Superfill, store: MemoryTaskStore) -> None:
     task_id = await created(superfill)
     pr = delivery(pushed=True, pr_url="https://github.com/acme/web/pull/42", pr_number=42)

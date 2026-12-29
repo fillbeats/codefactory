@@ -933,17 +933,22 @@ async def test_the_users_workspace_secrets_never_go_to_a_machine(env: Env) -> No
     vault = Vault(SecretStr(Vault.generate_key()))
     await vault.put(env.store, owner="u1", repository="acme/web", name="DB_PASSWORD", value="hunter2-hunter2")
     config, key, machine = await env.machine()
-    await env.task(runs_on=machine.id)
-    seen: list[str] = []
+    task_id = await env.task(runs_on=machine.id)
+    seen: list[RunJob] = []
     got = asyncio.Event()
 
     async def on_run(job: RunJob) -> None:
-        seen.append(job.model_dump_json())
+        seen.append(job)
         got.set()
 
     async with runner(config, key, on_run):
         await asyncio.wait_for(got.wait(), 10)
-    assert "hunter2" not in seen[0] and "DB_PASSWORD" not in seen[0]
+    sent = seen[0].model_dump_json()
+    assert "hunter2" not in sent and "DB_PASSWORD" not in sent
+    events = await env.store.list_events(task_id)
+    told = [e for e in events if e.data.get("stage") == "secrets_withheld"]
+    assert len(told) == 1 and "DB_PASSWORD" in told[0].summary and "in the cloud" in told[0].summary
+    assert seen[0].first_seq > told[0].seq, "or the machine's first event would be taken for one already stored"
     assert not any("vault" in f.name for f in fields(GatewayDeps))
 
 

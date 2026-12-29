@@ -10,11 +10,12 @@ those lines carry tracebacks and answers of other servers, which nobody checked 
 """
 
 import contextlib
+import json
 import logging
 import re
 import sys
 import time
-from collections.abc import Generator, Mapping, MutableMapping
+from collections.abc import Generator, Iterable, Mapping, MutableMapping
 from contextlib import contextmanager
 from typing import Any, TextIO, cast
 
@@ -22,6 +23,7 @@ import structlog
 from pydantic import BaseModel, SecretBytes, SecretStr
 from structlog.typing import EventDict, FilteringBoundLogger, Processor, WrappedLogger
 
+from codefactory.core.patches import added_lines
 from codefactory.core.settings import Settings
 from codefactory.core.text import printable
 
@@ -75,16 +77,14 @@ _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
         rf"\1{REDACTED}",
     ),
 )
+PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL)
 _PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _PRIVATE_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 _SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     # The word before the value says it is a credential. In free text only: in code the next word is often just
     # code ("token returned by", "var token interface{}").
     (re.compile(rf"(?i){_begins()}(bearer|token|basic)(\s+|%20)[A-Za-z0-9\-._~+/]{{8,}}=*"), rf"\1\2{REDACTED}"),
-    (
-        re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL),
-        REDACTED,
-    ),
+    (PRIVATE_KEY, REDACTED),
     *_TOKEN_SHAPES,
     # Not in code: a web page's Google key is public, and the page does not work without it.
     (_token("AIza", r"[A-Za-z0-9_\-]{35}"), REDACTED),
@@ -111,10 +111,32 @@ SAME_KEPT = 1000
 _LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
 
 
+_hidden: dict[str, None] = {}
+"""Values this process was told to hide, the longest first."""
+
+
+def hide_values(values: Iterable[str]) -> None:
+    """Mask these values from now on wherever text is redacted, whatever they look like. For a process that works for
+    one user only (the ``codefactory`` command). A value is also hidden as it stands inside JSON."""
+    for value in values:
+        if value:
+            _hidden.update(dict.fromkeys([value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]]))
+    longest_first = sorted(_hidden, key=len, reverse=True)
+    _hidden.clear()
+    _hidden.update(dict.fromkeys(longest_first))
+
+
+def _hide(text: str) -> str:
+    for value in _hidden:
+        text = text.replace(value, REDACTED)
+    return text
+
+
 def redact_tokens(text: str) -> str:
     """Replace only values that are tokens by their shape (sk-, sk_live_, gh*_, github_pat_, AKIA, xox*-, JWTs).
     For source code: the ``name = value`` rule of redact_text would also replace ordinary code (``const key =
     code.trim()`` became ``const key = [REDACTED]``), and its bearer rule prose (``the token [REDACTED] by``)."""
+    text = _hide(text)
     for pattern, replacement in _TOKEN_SHAPES:
         text = pattern.sub(replacement, text)
     return text
@@ -124,22 +146,24 @@ def redact_patch(patch: str) -> str:
     """``redact_tokens`` for a unified diff that must still apply: only added lines are changed (context and removed
     lines are the repository's own text, which ``git apply`` matches exactly), and a private key's lines are each
     replaced, so the hunk keeps its line count. Binary hunks never start with ``+`` and stay as they are."""
-    lines = patch.splitlines(keepends=True)
+    lines = patch.split("\n")
     in_key = False
-    for i, line in enumerate(lines):
-        if not line.startswith("+") or line.startswith("+++ "):
-            in_key = False
-            continue
+    last = -1
+    for added in added_lines(lines):
+        line = lines[added.index]
+        in_key = in_key and added.index == last + 1
+        last = added.index
         if in_key or _PRIVATE_KEY_BEGIN.search(line):
             in_key = not _PRIVATE_KEY_END.search(line)
-            lines[i] = "+" + REDACTED + ("\n" if line.endswith("\n") else "")
+            lines[added.index] = "+" + REDACTED
             continue
-        lines[i] = redact_tokens(line)
-    return "".join(lines)
+        lines[added.index] = redact_tokens(line)
+    return "\n".join(lines)
 
 
 def redact_text(text: str) -> str:
     """Replace anything shaped like a bearer token or a well-known API key in free text."""
+    text = _hide(text)
     for pattern, replacement in _SECRET_SHAPES:
         text = pattern.sub(replacement, text)
     return text

@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from codefactory.contracts import DeliveryResult, GitHubRepoSource, TaskEventKind, TaskRecord
-from codefactory.core import RepoError, get_logger
+from codefactory.core import RepoError, get_logger, mask_keys
 from codefactory.repo import GitTokenProvider
 from codefactory.repo.delivery import push_bundle
 from codefactory.repo.github_api import GitHubApi
@@ -36,15 +36,23 @@ def quoted(summary: str) -> list[str]:
     return [f"> {line}" for line in text.splitlines()]
 
 
+def asked(record: TaskRecord) -> list[str]:
+    """The user's request as a quote, without a key or password they gave the agent in it."""
+    return [f"> {line}" for line in mask_keys(record.spec.prompt).strip().splitlines()[:40]]
+
+
 def pull_request_body(record: TaskRecord) -> str:
     """Plain Markdown from what the run recorded. Agent text is quoted, never interpreted as instructions."""
-    lines = ["### Task", "", *(f"> {line}" for line in record.spec.prompt.strip().splitlines()[:40]), ""]
+    lines = ["### Task", "", *asked(record), ""]
     result = record.result
     if result is not None and result.summary:
-        lines += ["### What the agent did", "", *quoted(result.summary), ""]
+        lines += ["### What the agent did", "", *quoted(mask_keys(result.summary, said_in=record.spec.prompt)), ""]
     if result is not None and result.diff_stats is not None:
         stats = result.diff_stats
         lines += [f"**Changes:** {stats.files_changed} file(s), +{stats.insertions} -{stats.deletions}", ""]
+        if stats.keys:
+            places = ", ".join(f"`{place.replace('`', '')}`" for place in stats.keys)
+            lines += [f"⚠️ **Seems to contain a key or password:** {places}. If it is real, replace it.", ""]
     if result is not None and result.checks:
         lines += ["### Checks", ""]
         lines += [f"- {'✅' if c.passed else '❌'} `{c.command}`" for c in result.checks]
@@ -56,10 +64,10 @@ def pull_request_body(record: TaskRecord) -> str:
 def update_comment(record: TaskRecord, delivery: DeliveryResult) -> str:
     """The note left on a pull request that received a follow-up commit."""
     lines = [f"Code Factory pushed {delivery.commit_sha[:10]} to this pull request.", "", "### Task", ""]
-    lines += [f"> {line}" for line in record.spec.prompt.strip().splitlines()[:40]]
+    lines += asked(record)
     result = record.result
     if result is not None and result.summary:
-        lines += ["", "### What changed", "", *quoted(result.summary)]
+        lines += ["", "### What changed", "", *quoted(mask_keys(result.summary, said_in=record.spec.prompt))]
     if result is not None and result.checks:
         lines += ["", "### Checks", ""]
         lines += [f"- {'✅' if c.passed else '❌'} `{c.command}`" for c in result.checks]
@@ -157,7 +165,7 @@ class GitHubDeliverer:
         if target == branch:
             # Pushed straight to the target (the user asked for that): there is nothing to open a request for.
             return pushed
-        title = record.spec.delivery.pr_title or record.title
+        title = mask_keys(record.spec.delivery.pr_title or record.title)
         number, url = await self._github.create_pull_request(
             token.token,
             repo.repository,

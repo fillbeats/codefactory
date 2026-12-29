@@ -250,7 +250,7 @@ async def take_tasks(home: MachineHome, turns: Turns) -> ConnectError:
         with pytest.raises(ConnectError) as ended:
             await asyncio.wait_for(
                 cli._take_tasks(  # pyright: ignore[reportPrivateUsage]
-                    home, config, key, "host", slots=1, gateway=None, share=False, private=False, apps=None
+                    home, config, key, "host", slots=1, gateway=None, share=False, private=False, passed={}, apps=None
                 ),
                 20,
             )

@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -48,6 +48,11 @@ class WorkerConfig:
 
 class _LeaseLost(Exception):
     pass
+
+
+def _listed(names: Sequence[str], most: int = 5) -> str:
+    more = f" and {len(names) - most} more" if len(names) > most else ""
+    return ", ".join(names[:most]) + more
 
 
 async def _wait(event: asyncio.Event) -> None:
@@ -218,7 +223,11 @@ class Worker:
             await self._complete(job)
             return
 
-        check_env = await self._check_env(record)
+        check_env, withheld = await self._check_env(record)
+        if withheld is not None and record.spec.checks:
+            # Said before the run: a check that needs one of them fails, and its own message will not say why.
+            await events.emit(TaskEventKind.status, withheld, {"stage": "secrets_withheld"})
+            record = await self._store.get_task(record.id) or record  # the run's events are numbered after this one
         cancel = asyncio.Event()
         user_cancel = asyncio.Event()
         watcher = asyncio.create_task(self._watch(record.id, cancel, user_cancel, lost))
@@ -357,14 +366,30 @@ class Worker:
             return
         await self._store.update_task(record.id, status=result.status, result=result, error=result.error)
 
-    async def _check_env(self, record: TaskRecord) -> Mapping[str, str]:
-        if self._vault is None or record.spec.repo.kind != "github":
-            return {}
+    async def _check_env(self, record: TaskRecord) -> tuple[Mapping[str, str], str | None]:
+        """The repository's workspace secrets for its checks, or none and what to tell the user about it."""
+        repo = record.spec.repo
+        if repo.kind != "github":
+            return {}, None
         try:
-            return await self._vault.env_for(self._store, owner=record.owner, repository=record.spec.repo.repository)
+            if self._vault is not None:
+                return await self._vault.env_for(self._store, owner=record.owner, repository=repo.repository), None
+            names = await self._store.list_secret_names(owner=record.owner, repository=repo.repository)
         except CodeFactoryError as error:
             log.warning("vault_unavailable", code=error.code)
-            return {}
+            return {}, "The checks run without the repository's workspace secrets: they could not be read."
+        if not names:
+            return {}, None
+        if self._config.machine_id is not None:
+            return {}, (
+                f"The checks run without the repository's workspace secrets ({_listed(names)}): they never go to a "
+                "user's computer. If a check needs one, run the task in the cloud."
+            )
+        log.warning("vault_key_missing", secrets=len(names))
+        return (
+            {},
+            f"The checks run without the repository's workspace secrets ({_listed(names)}): CF_VAULT_KEY is unset.",
+        )
 
     # ------------------------------------------------------------------------------------------------ deliver jobs
 

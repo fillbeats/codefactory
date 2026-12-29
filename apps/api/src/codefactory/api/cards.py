@@ -22,7 +22,7 @@ from codefactory.contracts.tools import (
     TaskCard,
     TextCard,
 )
-from codefactory.core import printable
+from codefactory.core import mask_keys, printable
 
 TITLE_MAX = 80
 """Task titles derived from the user's text (``create_task``)."""
@@ -81,6 +81,7 @@ def clip(text: str, limit: int) -> str:
 
 def title_from_task(task: str) -> str:
     """A short title from the user's request: its first non-empty line, whitespace collapsed, at most 80 characters."""
+    task = mask_keys(task)  # the title names the pull request too
     first = next((line for line in task.splitlines() if line.strip()), task)
     return clip(" ".join(printable(first).split()), TITLE_MAX) or "Coding task"
 
@@ -157,7 +158,18 @@ def _review_note(record: TaskRecord) -> str:
     names = ", ".join(shown_path(path) for path in files[:FILES_SHOWN])
     more = f" and {len(files) - FILES_SHOWN} more" if len(files) > FILES_SHOWN else ""
     warning = " ⚠ Changes automation that runs on GitHub with the repository's secrets." if risky else ""
-    return f" Files: {names}{more}.{warning}"
+    return f" Files: {names}{more}.{warning}{keys_note(record)}"
+
+
+def keys_note(record: TaskRecord) -> str:
+    """Where the change seems to hold a key: in the diff it is masked, and once pushed it is no secret any more."""
+    result = record.result
+    places = result.diff_stats.keys if result is not None and result.diff_stats is not None else []
+    if not places:
+        return ""
+    names = ", ".join(shown_path(place) for place in places[:FILES_SHOWN])
+    more = f" and {len(places) - FILES_SHOWN} more" if len(places) > FILES_SHOWN else ""
+    return f" ⚠ Seems to contain a key or password: {names}{more}. Everyone who can read the repository will see it."
 
 
 def _push_plan(record: TaskRecord) -> str:
@@ -360,6 +372,7 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
                 if automation_files(record)
                 else ""
             )
+            + (f"{keys_note(record)} Tell the user before they approve." if keys_note(record) else "")
         )
     elif record.cancel_requested and not status.is_terminal:
         text = f"{head} is being cancelled."

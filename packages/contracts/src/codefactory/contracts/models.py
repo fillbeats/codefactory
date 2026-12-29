@@ -491,6 +491,10 @@ class CheckResult(_Value):
         return self.exit_code == 0 and not self.timed_out
 
 
+KEYS_MAX = 20
+"""Places with a key that are named for one change."""
+
+
 class DiffStats(_Value):
     """Size of the change against the baseline."""
 
@@ -498,6 +502,12 @@ class DiffStats(_Value):
     insertions: int = Field(ge=0, description="Lines added.")
     deletions: int = Field(ge=0, description="Lines removed.")
     files: list[str] = Field(description="Paths of changed files, relative to the repository root.")
+    keys: list[str] = Field(
+        default_factory=lambda: [],
+        max_length=KEYS_MAX,
+        description="Where the change seems to hold a key or a password (1.11.0): a path, mostly with a line, like "
+        "src/mail.ts:12. The value itself is nowhere in the task.",
+    )
 
 
 class RunMetrics(_Value):

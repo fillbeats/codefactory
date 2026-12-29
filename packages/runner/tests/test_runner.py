@@ -63,6 +63,28 @@ def statuses(sink: RecordingSink) -> list[str]:
     return [e.data["status"] for e in sink.events if e.kind is TaskEventKind.status and "status" in e.data]
 
 
+async def test_a_key_in_the_change_is_told(tmp_path: Path) -> None:
+    secret = "8f3a9b2c4d5e6f708192a3b4c5d6e7f8"  # noqa: S105 - made up
+
+    async def write(ws: AgentWorkspace) -> None:
+        await ws.upload(f"import os\nKEY = '{secret}'\n".encode(), f"{ws.workdir}/mail.py")
+
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write))
+    result = await rig.runner.run(spec(prompt=f"Send mails. Our key is {secret}"))
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.diff_stats is not None and result.diff_stats.keys == ["mail.py:2"]
+    (told,) = [e for e in rig.sink.events if e.data.get("stage") == "keys_in_change"]
+    assert "mail.py:2" in told.summary and secret not in told.model_dump_json()
+
+
+async def test_the_sandbox_gets_the_users_variables_but_not_instead_of_ours(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello))
+    rig.runner._sandbox_env = {"NPM_TOKEN": "t", "CI": "false"}  # pyright: ignore[reportPrivateUsage]
+    await rig.runner.run(spec())
+    asked = rig.sandboxes.specs[0].env
+    assert (asked["NPM_TOKEN"], asked["CI"]) == ("t", "true")
+
+
 async def test_happy_path(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
     s = spec(checks=["test -f HELLO.md", "grep -q hello HELLO.md"])

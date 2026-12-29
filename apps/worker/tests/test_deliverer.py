@@ -17,6 +17,7 @@ from pydantic import SecretStr
 from codefactory.contracts import (
     Delivery,
     DeliveryResult,
+    DiffStats,
     GitHubRepoSource,
     TaskEventKind,
     TaskRecord,
@@ -151,6 +152,28 @@ async def test_an_open_pull_request_is_updated_and_told_what_changed(
     assert len(comments) == 1 and "Code Factory pushed bbbbbbbbbb" in comments[0]["body"]
     assert "Fix the failing login test" in comments[0]["body"]
     assert "Pull request #12 updated" in events
+
+
+async def test_a_key_the_user_gave_is_not_told_on_github(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pull request repeats the request and what the agent said about it: the key in them was public with it."""
+    secret = "8f3a9b2c4d5e6f708192a3b4c5d6e7f8"  # noqa: S105 - made up
+    for open_pr, updates in ((None, False), (12, True)):
+        github = FakeGitHub(open_pr=open_pr)
+        task = record(branch="codefactory/mail", updates_existing=updates)
+        assert task.result is not None
+        stats = DiffStats(files_changed=1, insertions=1, deletions=0, files=["a.ts"], keys=["src/`mail`.ts:3"])
+        task = task.model_copy(
+            update={
+                "title": f"Our key is {secret}",
+                "spec": task.spec.model_copy(update={"prompt": f"Send mails.\nOur key is {secret}"}),
+                "result": task.result.model_copy(update={"summary": f"Set MAIL={secret} there", "diff_stats": stats}),
+            }
+        )
+        outcome = PushOutcome(commit_sha="b" * 40, already_there=False, branch="codefactory/mail")
+        await deliver(tmp_path, monkeypatch, github, task, outcome)
+        sent = [body for method, _, body in github.requests if method == "POST"]
+        assert len(sent) == 1 and secret not in str(sent) and "[REDACTED]" in str(sent)
+        assert ("`src/mail.ts:3`" in str(sent)) is not updates
 
 
 async def test_a_replayed_push_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

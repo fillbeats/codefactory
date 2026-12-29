@@ -266,7 +266,10 @@ async def s1_pending_sockets_are_capped(ctx: Ctx) -> str:
         try:
             await ws.recv()
             await asyncio.sleep(2)
+            await asyncio.wait_for(await ws.ping(), 5)  # still open? one that made room for another was closed
             return "held"
+        except (websockets.exceptions.ConnectionClosed, TimeoutError):
+            return "ended"
         finally:
             await ws.close()
 
@@ -275,7 +278,8 @@ async def s1_pending_sockets_are_capped(ctx: Ctx) -> str:
     check(held <= 16, f"{held} unauthenticated sockets held at once from one address (cap 16)")
     check(held >= 1, "no socket was accepted at all")
     check(await health() == 200, "the gateway stopped answering")
-    return f"{held} held, {40 - held} refused"
+    ended = outcomes.count("ended")
+    return f"{held} held, {ended} ended to make room, {40 - held - ended} refused"
 
 
 async def s2_junk_frames_close_cleanly(ctx: Ctx) -> str:
@@ -1161,11 +1165,13 @@ async def w2_a_task_directly_on_this_computer(ctx: Ctx, live: Live) -> str:
             ctx.live_tasks.append(spec.id)
             return (await ctx.store.create_task(spec, owner=live.user, title="Eval: directly on this computer")).id
 
-        async def change_of(task_id: str) -> str:
+        async def change_of(task_id: str) -> tuple[str, str]:
             ended = await ctx.until(task_id, TERMINAL, 180)
             record = need(await ctx.store.get_task(task_id), "the task is gone")
             check(ended == "succeeded", f"the task {ended}: {record.error}")
-            return (ctx.settings.artifacts_dir / task_id / "diff.patch").read_text()
+            told = [event.model_dump_json() for event in await ctx.store.list_events(task_id)]
+            told.append(need(record.result, "no result").model_dump_json())
+            return (ctx.settings.artifacts_dir / task_id / "diff.patch").read_text(), "\n".join(told)
 
         try:
             await gateway.start()

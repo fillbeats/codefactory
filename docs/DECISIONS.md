@@ -1408,3 +1408,30 @@ user's first task could not run at all, and in host mode the agent saw more of t
 
 **How it is checked.** `test_images.py`, `test_host_agent_server.py`, `test_process_provider.py`, `test_remote.py`,
 `test_cli.py`, `test_installer.py` (the script in a real shell).
+
+## D-62. Keys: what the user gives, what the agent writes, what a check misses (2026-12-29)
+
+**Context.** Three things about keys went wrong in silence. A user who writes "our key for the mail service is …" had that key
+in the commit message, the branch's name and the pull request, because those repeat the request. An agent that wrote a key
+into the code had it masked in the saved diff, so whoever approved the change could not see that a real one was about to be
+pushed. And a check that needs a workspace secret failed with a message of its own when the secret was not given.
+
+**Decision** (contracts 1.11.0: `DiffStats.keys`).
+- **The request is repeated without its keys** (`core/keys.py`, `mask_keys`): in the commit message, the branch, the title,
+  the pull request, and in what the agent says about its work. Told by shape (`sk-…`), by the words around it ("the password
+  is …"), by an address (`postgres://user:password@…`), or as a long run of letters and digits that is no commit or checksum.
+  The agent gets the request as it was written.
+- **A key in the change is named before it is approved,** as `file:line`, on the card, in the task's steps and in the pull
+  request; also a `.env` or a key file, and a key from the request that has no shape of its own. It is a warning, not a
+  refusal: tests are full of tokens that open nothing, and only the user knows.
+- **Checks without their workspace secrets say so first,** and why: on a user's machine (D-44), without `CF_VAULT_KEY`, or
+  with another one.
+- **`--pass-env NAME`** gives the tasks of one's own computer a variable of the shell, by name only. Its value is masked in
+  all the command writes or sends (`hide_values`), and `AWS_REGION` is not: "eu-west-1" would become "[REDACTED]" in code
+  that is resumed. Names that change which code the sandbox's own programs load are refused.
+
+**Not covered.** A password without a digit that stands in the request like any other word; what the agent sends elsewhere
+while it works.
+
+**How it is checked.** `test_keys.py`, `test_keys_in_change.py`, `test_passed_env.py`, and with the real agent `A4` and `W2` in
+`evals/machines/harness.py`.

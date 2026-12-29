@@ -19,7 +19,7 @@ import random
 import signal
 import sys
 import webbrowser
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from typing import Annotated, Any, cast
@@ -41,6 +41,7 @@ from codefactory.machine.login import (
     default_machine_name,
     machine_platform,
 )
+from codefactory.machine.passed_env import passed_env
 from codefactory.machine.runtime import (
     build_runtime,
     in_isolated_container,
@@ -144,7 +145,11 @@ def main_callback(
             say(ctx.get_help())
             raise typer.Exit(0)
         _logging()
-        _execute(_ask_first(None, False, lambda m: _run_one(task_id, mode=m, gateway=None, share=False, private=False)))
+        _execute(
+            _ask_first(
+                None, False, lambda m: _run_one(task_id, mode=m, gateway=None, share=False, private=False, passed={})
+            )
+        )
 
 
 # ---------------------------------------------------------------------------------------------------------- login
@@ -302,12 +307,28 @@ def up(
             help="Let tasks reach this computer and its network (blocked by default; the internet stays open).",
         ),
     ] = False,
+    pass_env: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--pass-env",
+            metavar="NAME",
+            help="Give tasks this variable of your shell, e.g. NPM_TOKEN (repeatable). The agent can read it.",
+        ),
+    ] = None,
 ) -> None:
     """Run your Code Factory tasks on this computer until stopped (Ctrl-C)."""
     _logging()
+    passed = _passed(pass_env)
 
     def work(chosen: MachineMode) -> Work:
-        return _up(chosen, slots=slots, gateway=gateway, share=share_cli_logins, private=allow_private_network)
+        return _up(
+            chosen,
+            slots=slots,
+            gateway=gateway,
+            share=share_cli_logins,
+            private=allow_private_network,
+            passed=passed,
+        )
 
     _execute(_ask_first(_mode(mode), yes, work))
 
@@ -330,14 +351,36 @@ def run(
             help="Let tasks reach this computer and its network (blocked by default; the internet stays open).",
         ),
     ] = False,
+    pass_env: Annotated[
+        list[str] | None, typer.Option("--pass-env", metavar="NAME", help="See codefactory up --pass-env.")
+    ] = None,
 ) -> None:
     """Run one queued task on this computer now, and show its progress."""
     _logging()
+    passed = _passed(pass_env)
 
     def work(chosen: MachineMode) -> Work:
-        return _run_one(task_id, mode=chosen, gateway=gateway, share=share_cli_logins, private=allow_private_network)
+        return _run_one(
+            task_id,
+            mode=chosen,
+            gateway=gateway,
+            share=share_cli_logins,
+            private=allow_private_network,
+            passed=passed,
+        )
 
     _execute(_ask_first(_mode(mode), yes, work))
+
+
+def _passed(names: list[str] | None) -> dict[str, str]:
+    try:
+        passed = passed_env(names or [], os.environ)
+    except ConfigError as error:
+        warn(error.message)
+        raise typer.Exit(EXIT_CONFIG) from None
+    if passed:
+        say(f"Tasks get {', '.join(passed)} from your shell. The agent can read them, and so can the code it runs.")
+    return passed
 
 
 def _mode(value: str | None) -> MachineMode | None:
@@ -371,14 +414,25 @@ def _confirm_host(mode: MachineMode, yes: bool) -> None:
         raise ConfigError("host_not_confirmed", "Not confirmed. Pass --yes to run in host mode without asking.")
 
 
-async def _up(mode: MachineMode, *, slots: int, gateway: str | None, share: bool, private: bool) -> int:
+async def _up(
+    mode: MachineMode, *, slots: int, gateway: str | None, share: bool, private: bool, passed: Mapping[str, str]
+) -> int:
     home = MachineHome.default()
     config, key = home.load()
     say(f"codefactory {cli_version()} · {config.machine_name} · {mode} mode · {slots} task(s) at a time")
     apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say)
     try:
         return await _take_tasks(
-            home, config, key, mode, slots=slots, gateway=gateway, share=share, private=private, apps=apps
+            home,
+            config,
+            key,
+            mode,
+            slots=slots,
+            gateway=gateway,
+            share=share,
+            private=private,
+            passed=passed,
+            apps=apps,
         )
     finally:
         if apps is not None:
@@ -395,6 +449,7 @@ async def _take_tasks(
     gateway: str | None,
     share: bool,
     private: bool,
+    passed: Mapping[str, str],
     apps: LocalApps | None,
 ) -> int:
     """Connected, and again after each break, until stopped. The apps of finished tasks outlive a connection."""
@@ -456,6 +511,7 @@ async def _take_tasks(
                 share_cli_logins=share,
                 slots=slots,
                 apps=apps,
+                pass_env=passed,
             )
             executor.bind(connection)
             slot.set(executor)
@@ -492,7 +548,9 @@ async def _take_tasks(
     return 0
 
 
-async def _run_one(task_id: str, *, mode: MachineMode, gateway: str | None, share: bool, private: bool) -> int:
+async def _run_one(
+    task_id: str, *, mode: MachineMode, gateway: str | None, share: bool, private: bool, passed: Mapping[str, str]
+) -> int:
     task_id = _task_id(task_id)
     home = MachineHome.default()
     config, key = home.load()
@@ -545,6 +603,7 @@ async def _run_one(task_id: str, *, mode: MachineMode, gateway: str | None, shar
         share_cli_logins=share,
         slots=1,
         apps=apps,
+        pass_env=passed,
     )
     executor.bind(connection)
     slot.set(executor)

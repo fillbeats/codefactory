@@ -13,7 +13,7 @@ import asyncio
 import contextlib
 import re
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,12 +75,14 @@ class MachineExecutor:
         share_cli_logins: bool = False,
         slots: int = 1,
         apps: LocalApps | None = None,
+        pass_env: Mapping[str, str] | None = None,
         repo_sources: Callable[[GatewayConnection, str], RepoSourceFactory] | None = None,
     ) -> None:
         """``git_url``: the server's Git host (its welcome message). Only cloned from, never an exception in the
         firewall: a server must not open this computer's own network by naming an address in it.
         ``apps`` keeps the web apps that tasks leave running and removes sandboxes they leave behind (Docker mode
         only); None: apps end with their task.
+        ``pass_env``: variables of the user's shell that they want tasks to have (``passed_env``).
         ``repo_sources`` (tests): where a task's repository comes from, instead of a GitHub clone with a token
         from the gateway."""
         self._settings = settings
@@ -95,6 +97,7 @@ class MachineExecutor:
         self._keep_runs = keep_runs
         self._repo_sources = repo_sources
         self._share_cli_logins = share_cli_logins
+        self._pass_env = dict(pass_env or {})
         self._slots = max(1, slots)
         self._apps = apps if mode == "docker" else None
         self._running: dict[str, _Running] = {}
@@ -235,6 +238,7 @@ class MachineExecutor:
             owner=self._owner,
             model_access=RemoteModelAccess(connection, job.task_id, docker_sandbox=self._mode == "docker"),
             keep_live=self._apps is not None and self._apps.keeps and job.keep_app_s > 0,
+            sandbox_env=self._pass_env,
         )
 
     async def _keep_app(self, job: RunJob, result: RunResult, live: LiveApp) -> RunResult:

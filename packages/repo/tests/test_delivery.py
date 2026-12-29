@@ -91,6 +91,13 @@ def test_default_branch_and_message() -> None:
     assert len(long) <= 72
 
 
+def test_a_key_in_the_request_stays_out_of_the_history() -> None:
+    secret = "8f3a9b2c4d5e6f708192a3b4c5d6e7f8"  # noqa: S105 - made up
+    for prompt in (f"Key {secret} is for the mails", f"Send mails\n\nThe key is {secret}"):
+        assert "8f3a" not in default_commit_message(prompt, "t-1")
+        assert "8f3a" not in default_branch(prompt, "t-1")
+
+
 async def test_commit_change_makes_one_clean_commit(origin: tuple[Path, Path, str], tmp_path: Path) -> None:
     _, work, base = origin
     files = LocalFiles(work)

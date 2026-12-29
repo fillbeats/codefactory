@@ -32,7 +32,7 @@ from pathlib import Path
 from pydantic import SecretStr
 
 from codefactory.contracts import HIDDEN_CHECKS_DIRNAME
-from codefactory.core import RepoError, get_logger
+from codefactory.core import RepoError, get_logger, mask_keys
 from codefactory.repo.base import SandboxFiles
 from codefactory.repo.gitutil import GIT, check_branch, check_repository, check_sha, failure, ok, q, remote_url, scrub
 
@@ -58,14 +58,15 @@ _AUTHOR_ENV = (
 
 def default_branch(prompt: str, task_id: str) -> str:
     """``codefactory/<slug of the prompt, at most 30 chars>-<first 8 chars of the task id>``."""
-    slug = re.sub(r"[^a-z0-9]+", "-", prompt.lower()).strip("-")[:SLUG_CHARS].strip("-") or "change"
+    slug = re.sub(r"[^a-z0-9]+", "-", mask_keys(prompt).lower()).strip("-")[:SLUG_CHARS].strip("-") or "change"
     short = re.sub(r"[^a-z0-9]+", "", task_id.lower())[:8] or "task"
     return check_branch(f"{BRANCH_PREFIX}{slug}-{short}")
 
 
 def default_commit_message(prompt: str, task_id: str) -> str:
-    """First line of the prompt as the subject (at most 72 chars), the full prompt as the body, and the task id."""
-    text = prompt.strip()
+    """First line of the prompt as the subject (at most 72 chars), the full prompt as the body, and the task id.
+    A key or password in the prompt stays out of it: it would be in the repository's history for ever."""
+    text = mask_keys(prompt).strip()
     first = text.splitlines()[0].strip() if text else "Code Factory change"
     subject = first if len(first) <= 72 else first[:71].rstrip() + "…"
     body = text if text != first else ""

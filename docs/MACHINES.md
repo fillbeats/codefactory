@@ -43,8 +43,18 @@ The first time, Docker mode downloads the image that tasks run in: about 2 GB, o
 
 Host mode is honest about what it is: the agent can read what you can read, and a repository's content can steer an agent.
 Each task has a home folder of its own there, so it does not meet your settings by accident: not the tokens in your
-`~/.bashrc` or a `~/.env`, not your git logins, and not your `~/.npmrc` either, so a project cannot install your private
-packages there yet. Without a terminal to ask in, `--yes` says yes.
+`~/.bashrc` or a `~/.env`, not your git logins, and not your `~/.npmrc` either. Without a terminal to ask in, `--yes` says
+yes.
+
+**Private packages, or anything else a task needs a token for:** name the variable, in any of the three ways.
+
+```bash
+export NPM_TOKEN=…
+codefactory up --pass-env NPM_TOKEN                     # docker run -e NPM_TOKEN … up --pass-env NPM_TOKEN
+```
+
+The agent can read it, and so can every package it installs: give it a token that can only read. Code Factory does not get
+it, and what a task reports has it masked.
 
 ## Every day
 
@@ -81,6 +91,7 @@ no harm on your computer.
 | **Your machine is taken over** | It gets, for a task it runs, a token that can only read that repository, and a model token with that task's budget. It never gets push rights, other tasks, other users' data or your workspace secrets. The change counts only on the task's own branch, after your approval |
 | **The server is taken over** | All it can send is a task, checked here before it starts, never more at once than you allowed. In Docker mode and the machine image a task stays in its container. In host mode it is as strong as you are |
 | **A repository tricks the agent** | In Docker mode it is in a container without rights, with limits on memory, disk and time, that cannot reach your computer or your network. When the task ends, its container is removed |
+| **A key ends up on GitHub** | What you write in a request goes into the commit message and the pull request, without the keys and passwords in it. A key in the code is named, with file and line, before you approve |
 | **Your app is seen by others** | Its port is open on 127.0.0.1 only, and its name is random, so it does not share cookies with your other local pages |
 
 What remains, so that you know: in host mode the agent is you. Whoever copies the key file (`~/.codefactory/machine.key`,
@@ -130,6 +141,5 @@ Results are in the `results/` folder next to each. Run them after a change here.
 ## Not done yet
 
 - More than one gateway replica.
-- Giving a task in host mode chosen variables of your shell, for example the token for private packages.
 - Creating a task from the command line (`codefactory create`); tasks come from Superfill.
 - Windows: the installer is a shell script, and nobody has tried it under WSL. Checked are macOS and Linux containers.

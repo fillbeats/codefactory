@@ -68,6 +68,7 @@ from codefactory.core import (
     SystemClock,
     get_logger,
     log_context,
+    mask_keys,
     printable,
     redact_patch,
     redact_record,
@@ -85,6 +86,7 @@ from codefactory.repo import (
     merged_parent,
 )
 from codefactory.runner.artifacts import ArtifactStore
+from codefactory.runner.keys_in_change import keys_in_change
 from codefactory.runner.ports import ModelAccess, ModelEndpoint, RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
 from codefactory.runner.safety import keeps_package_caches, sandbox_spec_for
@@ -287,9 +289,12 @@ class TaskRunner:
         keep_live: bool = False,
         disk_check_s: float = DISK_CHECK_S,
         explain_after_s: Sequence[float] = EXPLAIN_AFTER_S,
+        sandbox_env: Mapping[str, str] | None = None,
     ) -> None:
         """``model_access`` (step 5): when given, the agent gets a per-task model-proxy token instead of the profile's
-        key (D-16)."""
+        key (D-16). ``sandbox_env``: more variables for the sandbox, which the agent can read (a user's own machine,
+        ``--pass-env``)."""
+        self._sandbox_env = dict(sandbox_env or {})
         self._sandboxes = sandboxes
         self._engine = engine
         self._repo_sources = repo_sources
@@ -388,6 +393,8 @@ class TaskRunner:
             ttl_seconds=limits.max_wall_seconds + 1800,
             cache_volume=cache_volume_for(spec) if keeps_package_caches(settings) else None,
         )
+        if self._sandbox_env:
+            sandbox_spec = sandbox_spec.model_copy(update={"env": {**self._sandbox_env, **sandbox_spec.env}})
         # Not raced against cancel: an interrupted create could leave a container nobody knows about.
         state.handle = await self._sandboxes.create(sandbox_spec, owner=self._owner, task_id=spec.id)
         state.limits = sandbox_spec
@@ -452,10 +459,12 @@ class TaskRunner:
             ws = state.opened.workspace
             await emitter.emit(TaskEventKind.status, "Collecting changes", {"stage": "collecting"})
             diff = await collect_diff(ws, baseline.baseline_sha)
-            state.diff_stats = diff.stats
             # The agent's code, stored so it can be applied again (resume): only token-shaped values in added lines
             # are replaced, so the patch still applies.
-            await self._artifacts.write_bytes(spec.id, DIFF_ARTIFACT, redact_patch(diff.patch).encode("utf-8"))
+            masked = redact_patch(diff.patch)
+            await self._artifacts.write_bytes(spec.id, DIFF_ARTIFACT, masked.encode("utf-8"))
+            keys = keys_in_change(diff.patch, masked, diff.stats.files, request=spec.prompt)
+            state.diff_stats = diff.stats.model_copy(update={"keys": keys})
             await emitter.emit(
                 TaskEventKind.metric,
                 _diff_summary(diff.stats, diff.truncated),
@@ -466,6 +475,12 @@ class TaskRunner:
                     "truncated": diff.truncated,
                 },
             )
+            if keys:
+                await emitter.emit(
+                    TaskEventKind.status,
+                    f"The change seems to contain a key or password: {', '.join(keys[:5])}",
+                    {"stage": "keys_in_change", "places": keys},
+                )
 
             # A question for the user (QUESTION:) is not a finished change: nothing is committed or checked.
             finished = (
@@ -702,7 +717,8 @@ class TaskRunner:
             ws,
             workdir=ws.workdir,
             branch=branch,
-            message=delivery.commit_message or default_commit_message(spec.prompt, spec.id),
+            message=mask_keys(delivery.commit_message or "", said_in=spec.prompt)
+            or default_commit_message(spec.prompt, spec.id),
             base_sha=baseline.baseline_sha,
             merge_parent=merge_parent,
             tree=tree,

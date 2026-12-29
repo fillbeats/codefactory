@@ -161,6 +161,37 @@ async def test_vault_secrets_reach_the_runner(tmp_path: object) -> None:
     assert factory.made[0].calls[0]["check_env"] == {"NPM_TOKEN": "npm-fake-value"}
 
 
+async def test_checks_that_run_without_the_workspace_secrets_say_so() -> None:
+    """The check then fails with a message of its own ("401 from the registry"), which says nothing about why."""
+    from pydantic import SecretStr
+
+    from codefactory.store.vault import Vault
+
+    worker, store, factory, _, _ = rig()
+    vault = Vault(SecretStr(Vault.generate_key()))
+    for n in range(7):
+        await vault.put(store, owner="u1", repository="acme/web", name=f"TOKEN_{n}", value="npm-fake-value")
+    await store.create_task(github_spec("t-no-key"), owner="u1", title="t")
+    await worker.drain()
+    worker._vault = Vault(SecretStr(Vault.generate_key()))  # pyright: ignore[reportPrivateUsage] - not the one used
+    await store.create_task(github_spec("t-other-key"), owner="u1", title="t")
+    await worker.drain()
+    await store.create_task(github_spec("t-other-user"), owner="u2", title="t")
+    await worker.drain()
+
+    async def told(task_id: str) -> list[str]:
+        return [e.summary for e in await store.list_events(task_id) if e.data.get("stage") == "secrets_withheld"]
+
+    (no_key,) = await told("t-no-key")
+    assert "TOKEN_0" in no_key and "and 2 more" in no_key and "CF_VAULT_KEY" in no_key
+    (other_key,) = await told("t-other-key")
+    assert "could not be read" in other_key
+    assert await told("t-other-user") == [], "nothing is said about secrets that are not the user's"
+    assert [r.calls[0]["check_env"] for r in factory.made] == [{}, {}, {}]
+    seqs = [e.seq for e in await store.list_events("t-no-key")]
+    assert seqs == sorted(set(seqs)), "the run's events come after it"
+
+
 @pytest.mark.parametrize("lease_s", [0.06])
 async def test_lost_lease_leaves_the_task_alone(lease_s: float) -> None:
     factory = RunnerFactory(block=True)
