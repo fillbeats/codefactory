@@ -293,7 +293,7 @@ class Gateway:
         if self._dist is None:
             return PlainTextResponse("The installer is not served here.\n", status_code=404)
         return PlainTextResponse(
-            install_script(self.deps.public_url),
+            install_script(self.deps.public_url, self._dist.projects()),
             media_type="text/x-shellscript",
             headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
         )

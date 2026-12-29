@@ -4,8 +4,13 @@ The script installs the ``codefactory`` command for the current user with ``uv t
 virtual environment, Python fetched by uv when the machine has none). Code Factory's own packages (``codefactory-*``,
 and the pinned ``openhands-*`` the agent needs) come only from this gateway's index: it is named first, and with uv's
 ``first-index`` strategy those names are then never looked for on PyPI, so a look-alike package published there cannot
-be installed instead. That is uv's default, but the user's own settings can change it, so the script asks for it.
-Everything else comes from PyPI at the versions in ``constraints.txt`` (uv.lock's).
+be installed instead. That is uv's default, but the user's own settings can change it, so the script asks for it. A
+name of ours that is missing here (a release that is not complete) is answered with an empty page: "not found" would
+send uv to PyPI. Everything else comes from PyPI at the versions in ``constraints.txt`` (uv.lock's).
+
+Run again, the script updates. uv then changes nothing before it has downloaded and unpacked everything, so an update
+that breaks off leaves the old command. (``--force``, for a computer that has none yet or a broken one, removes first.)
+Our packages keep their version numbers from release to release: they are named to be installed again.
 
 Everything is in a function that the last line calls: a download that breaks off in the middle runs nothing.
 """
@@ -16,9 +21,11 @@ import hashlib
 import html
 import re
 import shlex
+from collections.abc import Iterable
 from pathlib import Path
 
 PACKAGE = "codefactory-machine"
+OURS = ("codefactory-", "openhands-")
 CONSTRAINTS = "constraints.txt"
 # One way to split a name (anyone can ask for any file name, and the time must not grow with its square).
 _FILE = re.compile(r"\A(?P<name>[A-Za-z0-9_.]++)-[0-9][A-Za-z0-9_.+!-]*\.(?:whl|tar\.gz)\Z")
@@ -43,7 +50,10 @@ main() {{
   if ! need uv; then
     say "Installing uv (https://docs.astral.sh/uv/), which installs and updates codefactory..."
     curl -LsSf https://astral.sh/uv/install.sh | sh || true
-    PATH="${{XDG_BIN_HOME:-$HOME/.local/bin}}:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+    # The places where its installer puts it.
+    PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+    PATH="${{XDG_BIN_HOME:+$XDG_BIN_HOME:}}${{XDG_DATA_HOME:+$XDG_DATA_HOME/../bin:}}$PATH"
+    PATH="${{UV_INSTALL_DIR:+$UV_INSTALL_DIR:$UV_INSTALL_DIR/bin:}}$PATH"
     export PATH
     if ! need uv; then
       say "codefactory: uv could not be installed. Install it yourself and run this again:" >&2
@@ -52,11 +62,34 @@ main() {{
     fi
   fi
 
+  case "$(uv tool install --help 2>/dev/null)" in
+    *--constraints*) ;;
+    *)
+      say "codefactory: $(uv --version 2>/dev/null || echo 'your uv') is too old. Update it and run this again:" >&2
+      say "  uv self update        # or the way you installed it (brew upgrade uv, pip install -U uv)" >&2
+      exit 1 ;;
+  esac
+
+  case "$(uv tool list 2>/dev/null)" in
+    "{package} "*|*"
+{package} "*) HOW="--upgrade{again}" ;;
+    *) HOW=--force ;;
+  esac
+
   say "Installing codefactory from $GATEWAY ..."
-  uv tool install --force --python 3.12 \\
+  # shellcheck disable=SC2086 # several words, all of them written here
+  if ! uv tool install $HOW --python 3.12 \\
     --index "codefactory=$GATEWAY/dist/simple/" --index-strategy first-index \\
     --constraints "$GATEWAY/dist/constraints.txt" \\
     {package}
+  then
+    if [ "$HOW" = --force ]; then
+      say "codefactory: it could not be installed (see above). Run this again later." >&2
+    else
+      say "codefactory: the update did not work (see above). The version you had is still there." >&2
+    fi
+    exit 1
+  fi
 
   BIN="$(uv tool dir --bin 2>/dev/null || printf '%s' "$HOME/.local/bin")"
   say ""
@@ -75,9 +108,10 @@ main "$@"
 """
 
 
-def install_script(public_url: str) -> str:
-    """The installer, with this gateway's address in it."""
-    return _SCRIPT.format(gateway=shlex.quote(public_url.rstrip("/")), package=PACKAGE)
+def install_script(public_url: str, packages: Iterable[str] = (PACKAGE,)) -> str:
+    """The installer, with this gateway's address in it. ``packages``: the ones it serves itself."""
+    again = "".join(f" --reinstall-package {name}" for name in packages if _PROJECT.fullmatch(name))
+    return _SCRIPT.format(gateway=shlex.quote(public_url.rstrip("/")), package=PACKAGE, again=again)
 
 
 def normalize(name: str) -> str:
@@ -102,17 +136,18 @@ class PackageIndex:
                 by_project.setdefault(normalize(match["name"]), []).append(path)
         return by_project
 
+    def projects(self) -> list[str]:
+        return sorted(self._files())
+
     def projects_page(self) -> str:
-        links = "\n".join(
-            f'<a href="{html.escape(name)}/">{html.escape(name)}</a><br>' for name in sorted(self._files())
-        )
+        links = "\n".join(f'<a href="{html.escape(name)}/">{html.escape(name)}</a><br>' for name in self.projects())
         return f"<!DOCTYPE html>\n<html><body>\n{links}\n</body></html>\n"
 
     def project_page(self, project: str) -> str | None:
         if not _PROJECT.fullmatch(project):
             return None
-        files = self._files().get(project)
-        if not files:
+        files = self._files().get(project, [])
+        if not files and not project.startswith(OURS):
             return None
         links = "\n".join(
             f'<a href="../../files/{html.escape(p.name)}#sha256={self._sha256(p)}">{html.escape(p.name)}</a><br>'
