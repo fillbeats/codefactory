@@ -1122,3 +1122,23 @@ Tests: a small server and a small site with one switch per hole must be found ou
 | C11, C12, C14 | a killed worker, a restarted server and an update in the middle of a task: the task is finished, the data is there |
 | C13 | a user's computer installs `codefactory` from the machine gateway |
 | C15, C16 | nothing is left behind; the allow-list opens the listed hosts and nothing else |
+
+## D-51. The live gateway has a database user that can only look up live apps (2026-12-29)
+
+**What was found.** Of all processes the live gateway is the most exposed: anyone may open a link, and behind it runs
+code an agent wrote. It had no other secret (D-47), but its database address was that of the tables' owner. Whoever broke
+into it could have read every prompt, answer and machine, approved a task that waits for approval, and dropped the tables.
+
+**Decision.**
+- The store has two methods for it, `live_link` (id, owner and live app for a token) and `keep_live` (move the end of an
+  app forward, in one statement, never for one that was stopped). It no longer loads the whole task.
+- `CF_LIVE_DATABASE_URL` names the same database with a user of its own. `codefactory.store.migrate` makes that user and
+  sets its rights each time: read four columns of `tasks` and the users' settings, write one column (`live`). Rights it
+  may have had before are taken away. The password is sent as Postgres stores it, so no log of statements holds it.
+- Compose and Kubernetes use it. Without the setting (development) the live gateway uses `CF_DATABASE_URL`.
+
+**What is left.** Whoever breaks into the live gateway can still see and change where live links lead, which is what the
+process does. The machine gateway faces the internet too, and needs nearly all of the tables: it keeps the owner's user.
+
+Tests: with that user on a real Postgres, the two methods work and 40 other statements are refused; both deployment
+harnesses try nine of them from inside the running live gateway.

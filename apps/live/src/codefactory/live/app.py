@@ -1,7 +1,7 @@
 """``create_app(settings, store)``: the live gateway, an ASGI app (contracts 1.9.0).
 
 Every request's ``Host`` is ``<token>.<live domain>[:port]``; the live domain is the host part of
-``Settings.live_url_template`` after ``{token}.``. The token finds the task (``TaskStore.get_task_by_live_token``),
+``Settings.live_url_template`` after ``{token}.``. The token finds the task (``TaskStore.live_link``),
 and the request goes to ``LiveState.app.upstream_url``, the sandbox's live port as the worker's host reaches it.
 
 - The app sees itself served at ``localhost:<its port>``: ``Host``, ``Origin`` and ``Referer`` are rewritten,
@@ -37,9 +37,9 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
 from websockets.typing import Origin, Subprotocol
 
-from codefactory.contracts import LIVE_TOKEN_PATTERN, LiveState, TaskRecord
+from codefactory.contracts import LIVE_TOKEN_PATTERN, LiveState
 from codefactory.core import Clock, Settings, SystemClock, get_logger, user_settings
-from codefactory.store import TaskStore
+from codefactory.store import LiveLink, TaskStore
 
 _log = get_logger("codefactory.live")
 
@@ -179,7 +179,7 @@ def _dropped(headers: Iterable[tuple[str, str]]) -> set[str]:
 class _Target:
     """Where one request goes, and how the app is told it is served."""
 
-    record: TaskRecord
+    link: LiveLink
     live: LiveState
     public_origin: str  # e.g. https://<token>.live.example.com
     scheme: str  # the public scheme (from the template: TLS ends before the gateway)
@@ -343,18 +343,18 @@ class LiveGateway:
         token = parse_live_host(host, self._domain)
         if token is None:
             return None, 404
-        record = await self._store.get_task_by_live_token(token)
-        live = record.live if record is not None else None
-        if record is None or live is None or live.token != token:
+        link = await self._store.live_link(token)
+        if link is None or link.live.token != token:
             return None, 404
-        if not live.active(self._clock.now()):
+        if not link.live.active(self._clock.now()):
             return None, 410
         public = f"{self._scheme}://{(host or '').strip().lower()}"
-        await self._touch(record, live)
-        return _Target(record=record, live=live, public_origin=public, scheme=self._scheme), 200
+        await self._touch(link)
+        return _Target(link=link, live=link.live, public_origin=public, scheme=self._scheme), 200
 
-    async def _touch(self, record: TaskRecord, live: LiveState) -> None:
+    async def _touch(self, link: LiveLink) -> None:
         """Being used keeps the app alive: a later ``expires_at``, written at most once a minute per app."""
+        live = link.live
         now_mono = self._clock.monotonic()
         last = self._touched.get(live.token)
         if last is not None and now_mono - last < TOUCH_EVERY_S:
@@ -367,20 +367,15 @@ class LiveGateway:
             now = self._clock.now()
             idle_s = float(self._settings.live_idle_s)
             try:  # the owner's own idle time (D-38), when they chose one
-                stored, _ = await self._store.get_user_settings(record.owner)
+                stored, _ = await self._store.get_user_settings(link.owner)
                 _, idle_s = user_settings.live_choice(stored, default_idle_s=idle_s)
             except Exception as error:
                 _log.warning("live.user_settings_not_read", error=type(error).__name__)
             expires = min(now + timedelta(seconds=idle_s), live.ends_at)
             if expires <= live.expires_at:
                 return
-            try:
-                # Read again just before writing: the worker may have stopped it meanwhile; never undo that.
-                fresh = await self._store.get_task_by_live_token(live.token)
-                current = fresh.live if fresh is not None else None
-                if current is None or current.stopped_at is not None or expires <= current.expires_at:
-                    return
-                await self._store.set_live(record.id, current.model_copy(update={"expires_at": expires}))
+            try:  # does nothing when the worker has stopped it meanwhile
+                await self._store.keep_live(live.token, expires)
             except Exception as error:  # an expiry that could not be moved must never break the page
                 _log.warning("live.touch_failed", error=type(error).__name__)
 
@@ -435,7 +430,7 @@ class LiveGateway:
             return
         url = upstream_url(target.live.app.upstream_url, request.scope)
         if url is None:
-            _log.warning("live.bad_target", task_id=target.record.id)
+            _log.warning("live.bad_target", task_id=target.link.task_id)
             await _send_page(send, 400, BAD_REQUEST)
             return
         body_read = asyncio.Event()  # until then the messages are the body's
@@ -472,7 +467,7 @@ class LiveGateway:
         headers = upstream_headers(_text(request.headers.raw), target, client=client)
         async with self._turn(target.live.token) as mine:
             if not mine:
-                _log.warning("live.too_many_requests", task_id=target.record.id)
+                _log.warning("live.too_many_requests", task_id=target.link.task_id)
                 await _send_page(send, 503, BUSY)
                 return
             upstream_request = self.client.build_request(
@@ -484,7 +479,7 @@ class LiveGateway:
             try:
                 response = await self.client.send(upstream_request, stream=True)
             except httpx.HTTPError as error:
-                _log.info("live.upstream_unreachable", task_id=target.record.id, error=type(error).__name__)
+                _log.info("live.upstream_unreachable", task_id=target.link.task_id, error=type(error).__name__)
                 await _send_page(send, 502, NOT_ANSWERING)
                 return
             try:
@@ -501,7 +496,7 @@ class LiveGateway:
                             await send({"type": "http.response.body", "body": chunk, "more_body": True})
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
             except httpx.HTTPError as error:  # the app went away mid-response: end it; the browser sees a cut body
-                _log.info("live.upstream_broke", task_id=target.record.id, error=type(error).__name__)
+                _log.info("live.upstream_broke", task_id=target.link.task_id, error=type(error).__name__)
                 with contextlib.suppress(Exception):
                     await send({"type": "http.response.body", "body": b"", "more_body": False})
             finally:
@@ -521,7 +516,7 @@ class LiveGateway:
             return
         share = self._share(target.live.token)
         if share.websockets >= WEBSOCKETS_PER_APP:
-            _log.warning("live.too_many_websockets", task_id=target.record.id)
+            _log.warning("live.too_many_websockets", task_id=target.link.task_id)
             await ws.close(code=1013)
             return
         share.websockets += 1
@@ -535,7 +530,7 @@ class LiveGateway:
         upstream = urlsplit(target.live.app.upstream_url)
         path = _path(ws.scope)
         if path is None:
-            _log.warning("live.bad_target", task_id=target.record.id)
+            _log.warning("live.bad_target", task_id=target.link.task_id)
             await ws.close(code=1008)
             return
         query = bytes(ws.scope.get("query_string") or b"").decode("latin-1")
@@ -569,7 +564,7 @@ class LiveGateway:
             )
         # ValueError: an app that answers with a redirect to another server, which is not followed.
         except (OSError, InvalidHandshake, InvalidURI, TimeoutError, ValueError) as error:
-            _log.info("live.ws_upstream_unreachable", task_id=target.record.id, error=type(error).__name__)
+            _log.info("live.ws_upstream_unreachable", task_id=target.link.task_id, error=type(error).__name__)
             await ws.close(code=1011)
             return
         try:

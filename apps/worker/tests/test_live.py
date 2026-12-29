@@ -10,7 +10,7 @@ from codefactory.contracts import LIVE_TOKEN_PATTERN, LiveApp, LiveState, Sandbo
 from codefactory.core.testing import FakeClock
 from codefactory.sandbox.base import DiskUse
 from codefactory.sandbox.testing import FakeSandboxProvider
-from codefactory.store import MemoryTaskStore
+from codefactory.store import LiveLink, MemoryTaskStore
 from codefactory.worker.reaper import Reaper
 from codefactory.worker.worker import Worker, WorkerConfig
 
@@ -46,7 +46,7 @@ async def test_a_run_with_a_live_app_gets_a_secret_link_that_lives_while_used() 
     assert re.fullmatch(LIVE_TOKEN_PATTERN, live.token)
     assert live.expires_at == NOW + timedelta(minutes=30) and live.ends_at == NOW + timedelta(hours=3)
     assert live.active(NOW) and live.stopped_at is None
-    assert (await store.get_task_by_live_token(live.token)) == record
+    assert (await store.live_link(live.token)) == LiveLink(task_id=record.id, owner=record.owner, live=live)
 
 
 async def test_every_link_is_different() -> None:

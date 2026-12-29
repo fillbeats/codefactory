@@ -23,6 +23,7 @@ from os import urandom
 from typing import Any
 
 from common import (
+    AS_LIVE,
     GET,
     HERE,
     IMAGES,
@@ -36,6 +37,7 @@ from common import (
     attempt_all,
     check,
     check_inside,
+    check_live_account,
     compare_reach,
     load_images,
     numbered,
@@ -75,6 +77,7 @@ def deploy() -> str:
     kubectl("apply", "-f", "-", stdin=(OVERLAY / "postgres.yaml").read_bytes())
     secrets = {
         "CF_DATABASE_URL": f"postgresql+asyncpg://codefactory:throwaway@postgres.{NS}.svc:5432/codefactory",
+        "CF_LIVE_DATABASE_URL": f"postgresql+asyncpg://codefactory_live:thrown@postgres.{NS}.svc:5432/codefactory",
         "CF_SUPERFILL_SECRET": SECRET,
         "CF_INTERNAL_SERVICE_TOKEN": "throwaway-service-token",
         "CF_VIZHI_API_KEY": "throwaway-model-key",
@@ -249,8 +252,10 @@ def k7_the_live_gateway_reaches_little() -> str:
     wanted = {f"{service_ip('postgres')}:5432": True} | dict.fromkeys(closed, False)
     expect(NS, pod_of("live-gateway"), wanted, "the live gateway")
     env = in_pod(NS, pod_of("live-gateway"), "env", ok=True)
-    check("CF_SUPERFILL_SECRET" not in env and "CF_VAULT_KEY" not in env, "it holds other secrets")
-    return "database and apps only; one secret"
+    held = [name for name in ("CF_SUPERFILL_SECRET", "CF_VAULT_KEY", "CF_DATABASE_URL") if name in env]
+    check(not held, f"it holds other secrets: {held}")
+    own = check_live_account(in_pod(NS, pod_of("live-gateway"), "python -", stdin=AS_LIVE))
+    return f"database and apps only; {own}"
 
 
 def k8_what_the_worker_may_do() -> str:

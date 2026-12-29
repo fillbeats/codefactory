@@ -335,7 +335,7 @@ async def test_without_the_database_visitors_get_a_page() -> None:
     from .test_gateway import serve
 
     class Away(MemoryTaskStore):
-        async def get_task_by_live_token(self, token: str) -> None:
+        async def live_link(self, token: str) -> None:
             raise ConnectionError("postgres is away")
 
     settings = Settings(live_url_template="http://{token}.live.localhost:8781/")

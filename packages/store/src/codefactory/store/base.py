@@ -38,6 +38,16 @@ from codefactory.contracts import (
 )
 from codefactory.contracts.machines import Machine
 
+
+@dataclass(frozen=True, slots=True)
+class LiveLink:
+    """A live app and whose it is: all the live gateway gets to know of a task (D-51)."""
+
+    task_id: str
+    owner: str
+    live: LiveState
+
+
 JobKind = Literal["run", "deliver"]
 """run: provision, run the agent, check, commit (TaskRunner). deliver: push the approved bundle and open the PR."""
 
@@ -111,8 +121,13 @@ class TaskStore(Protocol):
         changes ``updated_at``: being used is not a status change. Raises ``KeyError`` for an unknown task."""
         ...
 
-    async def get_task_by_live_token(self, token: str) -> TaskRecord | None:
-        """The task whose live link has this token (stopped or not), for the live gateway."""
+    async def live_link(self, token: str) -> LiveLink | None:
+        """The live app with this token (stopped or not), for the live gateway."""
+        ...
+
+    async def keep_live(self, token: str, until: datetime) -> bool:
+        """The app is being used: move its ``expires_at`` forward to ``until``, in one step. Never back, and never for
+        one the worker stopped meanwhile; False then."""
         ...
 
     async def list_live_tasks(self) -> list[TaskRecord]:

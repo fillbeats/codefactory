@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     database_url: SecretStr | None = Field(
         default=None, description="Postgres URL, e.g. postgresql+asyncpg://user:pass@host:5432/codefactory."
     )
+    live_database_url: SecretStr | None = Field(
+        default=None,
+        description="The same database for the live gateway, with a user of its own that the migrations make and give "
+        "only the rights it needs (D-51). Without it the live gateway uses database_url.",
+    )
     superfill_secret: SecretStr | None = Field(
         default=None,
         description="Shared HMAC secret for Superfill's signed tool calls (Superfill: CODE_FACTORY_SECRET).",

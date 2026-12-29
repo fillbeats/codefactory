@@ -25,7 +25,7 @@ from starlette.websockets import WebSocket
 from websockets.asyncio.client import connect
 from websockets.typing import Origin, Subprotocol
 
-from codefactory.contracts import LiveApp, LiveState, LocalRepoSource, TaskRecord, TaskSpec
+from codefactory.contracts import LiveApp, LiveState, LocalRepoSource, TaskSpec
 from codefactory.core import Settings, new_id
 from codefactory.core.testing import FakeClock
 from codefactory.live import create_app, parse_live_host
@@ -410,21 +410,13 @@ async def test_use_never_keeps_it_past_its_end(live: Live) -> None:
 
 
 async def test_use_never_revives_an_app_the_worker_stopped_meanwhile(live: Live) -> None:
-    gateway_store = live.store
-    original = gateway_store.get_task_by_live_token
-    calls = 0
+    keep = live.store.keep_live
 
-    async def stopped_between(token: str) -> TaskRecord | None:
-        nonlocal calls
-        calls += 1
-        record = await original(token)
-        if calls == 2 and record is not None and record.live is not None:  # the re-read just before writing
-            stopped = record.live.model_copy(update={"stopped_at": live.clock.now()})
-            await gateway_store.set_live(record.id, stopped)
-            return await original(token)
-        return record
+    async def stopped_between(token: str, until: datetime) -> bool:
+        await live.change(stopped_at=live.clock.now())
+        return await keep(token, until)
 
-    gateway_store.get_task_by_live_token = stopped_between  # type: ignore[method-assign]
+    live.store.keep_live = stopped_between  # type: ignore[method-assign]
     async with live.client() as client:
         live.clock.advance(100)
         await client.get("/echo")

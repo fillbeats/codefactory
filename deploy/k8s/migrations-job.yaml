@@ -43,6 +43,11 @@ spec:
                 secretKeyRef:
                   name: codefactory-secrets
                   key: CF_DATABASE_URL
+            - name: CF_LIVE_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: codefactory-secrets
+                  key: CF_LIVE_DATABASE_URL
           resources:
             requests:
               cpu: 100m

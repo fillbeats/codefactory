@@ -12,10 +12,26 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Callable, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import RowMapping, Select, and_, case, delete, exists, func, insert, or_, select, text, update
+from sqlalchemy import (
+    DateTime,
+    RowMapping,
+    Select,
+    Text,
+    and_,
+    case,
+    delete,
+    exists,
+    func,
+    insert,
+    or_,
+    select,
+    text,
+    update,
+)
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
@@ -33,7 +49,7 @@ from codefactory.contracts import (
 )
 from codefactory.contracts.machines import Machine
 from codefactory.core import Clock, SystemClock, get_logger, new_id
-from codefactory.store.base import RUN_STATUSES, RUNNING_STATUSES, Job, JobKind
+from codefactory.store.base import RUN_STATUSES, RUNNING_STATUSES, Job, JobKind, LiveLink
 from codefactory.store.common import (
     CANCEL_AT_ONCE,
     CANCELLED_BY_USER,
@@ -236,10 +252,30 @@ class PostgresTaskStore:
             raise KeyError(task_id)
         return _record(row)
 
-    async def get_task_by_live_token(self, token: str) -> TaskRecord | None:
+    # The live gateway may have a database account that can do only these two and read settings (D-51,
+    # ``live_role.py``): what they read and write is granted there, column by column.
+
+    async def live_link(self, token: str) -> LiveLink | None:
+        query = select(tasks.c.id, tasks.c.owner, tasks.c.live).where(tasks.c.live_token == token)
         async with self._engine.connect() as conn:
-            row = (await conn.execute(select(tasks).where(tasks.c.live_token == token))).mappings().first()
-            return _record(row) if row else None
+            row = (await conn.execute(query)).mappings().first()
+        if row is None or row["live"] is None:
+            return None
+        return LiveLink(task_id=row["id"], owner=row["owner"], live=LiveState.model_validate(row["live"]))
+
+    async def keep_live(self, token: str, until: datetime) -> bool:
+        live = tasks.c.live
+        moved = update(tasks).where(
+            tasks.c.live_token == token,
+            live["stopped_at"].astext.is_(None),
+            sql_cast(live["expires_at"].astext, DateTime(timezone=True)) < until,
+        )
+        value = until.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        moved = moved.values(
+            live=live.concat(func.jsonb_build_object(sql_cast("expires_at", Text), sql_cast(value, Text)))
+        )
+        async with self._engine.begin() as conn:
+            return bool((await conn.execute(moved)).rowcount)
 
     async def list_live_tasks(self) -> list[TaskRecord]:
         query = select(tasks).where(tasks.c.live_token.is_not(None), tasks.c.live["stopped_at"].astext.is_(None))

@@ -55,6 +55,8 @@ spec:
               value: ""
             - name: KEDA_POSTGRES_CONNECTION
               value: ""
+            - name: CF_LIVE_DATABASE_URL
+              value: ""
             - name: POD_IP
               valueFrom:
                 fieldRef:

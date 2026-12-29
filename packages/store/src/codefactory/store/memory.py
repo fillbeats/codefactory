@@ -25,7 +25,7 @@ from codefactory.contracts import (
 )
 from codefactory.contracts.machines import Machine
 from codefactory.core import Clock, SystemClock, new_id
-from codefactory.store.base import RUN_STATUSES, RUNNING_STATUSES, Job, JobKind
+from codefactory.store.base import RUN_STATUSES, RUNNING_STATUSES, Job, JobKind, LiveLink
 from codefactory.store.common import (
     CANCEL_AT_ONCE,
     CANCELLED_BY_USER,
@@ -169,10 +169,22 @@ class MemoryTaskStore:
             row.record = row.record.model_copy(update={"live": live})
             return row.record
 
-    async def get_task_by_live_token(self, token: str) -> TaskRecord | None:
+    async def live_link(self, token: str) -> LiveLink | None:
         async with self._lock:
-            found = (r.record for r in self._tasks.values() if r.record.live and r.record.live.token == token)
-            return next(found, None)
+            for row in self._tasks.values():
+                if row.record.live is not None and row.record.live.token == token:
+                    return LiveLink(task_id=row.record.id, owner=row.record.owner, live=row.record.live)
+        return None
+
+    async def keep_live(self, token: str, until: datetime) -> bool:
+        async with self._lock:
+            for row in self._tasks.values():
+                live = row.record.live
+                if live is None or live.token != token or live.stopped_at is not None or until <= live.expires_at:
+                    continue
+                row.record = row.record.model_copy(update={"live": live.model_copy(update={"expires_at": until})})
+                return True
+        return False
 
     async def list_live_tasks(self) -> list[TaskRecord]:
         async with self._lock:

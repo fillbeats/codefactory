@@ -263,7 +263,7 @@ def test_the_live_gateway_is_deployed_and_can_reach_little_else() -> None:
     secrets = [
         e["valueFrom"]["secretKeyRef"]["key"] for e in container["env"] if "secretKeyRef" in e.get("valueFrom", {})
     ]
-    assert secrets == ["CF_DATABASE_URL"]
+    assert secrets == ["CF_LIVE_DATABASE_URL"]
     policy = objects[("NetworkPolicy", "codefactory-live-gateway")]["spec"]
     assert policy["podSelector"]["matchLabels"].items() <= labels.items()
     assert [port["port"] for rule in policy["egress"] for port in rule["ports"]] == [53, 53, LIVE_PORT, 5432]
@@ -281,7 +281,17 @@ def test_the_live_gateway_is_deployed_and_can_reach_little_else() -> None:
 def test_compose_gives_the_live_gateway_no_other_secret(compose: dict[str, Any]) -> None:
     service = compose["services"]["live-gateway"]
     assert service["profiles"] == ["live"] and "env_file" not in service and "volumes" not in service
-    assert set(service["environment"]) == {"CF_DATABASE_URL", "CF_LIVE_URL_TEMPLATE", "CF_LIVE_IDLE_S", "CF_LOG_FORMAT"}
+    assert set(service["environment"]) == {
+        "CF_LIVE_DATABASE_URL",
+        "CF_LIVE_URL_TEMPLATE",
+        "CF_LIVE_IDLE_S",
+        "CF_LOG_FORMAT",
+    }
+    assert "//codefactory_live:" in service["environment"]["CF_LIVE_DATABASE_URL"]
+    assert (
+        compose["services"]["migrate"]["environment"]["CF_LIVE_DATABASE_URL"].split("@")[0]
+        == (service["environment"]["CF_LIVE_DATABASE_URL"].split("@")[0])
+    )
     assert service["command"][3:5] == ["--host", "127.0.0.1"], "TLS in front, never the port itself"
     assert "--package codefactory-live" in (DEPLOY / "api.Dockerfile").read_text()
 
@@ -289,8 +299,8 @@ def test_compose_gives_the_live_gateway_no_other_secret(compose: dict[str, Any])
 # What each process reads. The machine gateway and the API face the internet, the worker runs what agents wrote.
 NEEDS = {
     "codefactory-api": {"CF_DATABASE_URL", "CF_SUPERFILL_SECRET"},
-    "codefactory-migrate": {"CF_DATABASE_URL"},
-    "codefactory-live-gateway": {"CF_DATABASE_URL"},
+    "codefactory-migrate": {"CF_DATABASE_URL", "CF_LIVE_DATABASE_URL"},
+    "codefactory-live-gateway": {"CF_LIVE_DATABASE_URL"},
     "codefactory-worker": {"CF_DATABASE_URL", "CF_INTERNAL_SERVICE_TOKEN", "CF_VIZHI_API_KEY", "CF_VAULT_KEY"},
 }
 NEEDS["codefactory-machine-gateway"] = NEEDS["codefactory-worker"]

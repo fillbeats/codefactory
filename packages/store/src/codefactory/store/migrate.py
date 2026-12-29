@@ -6,12 +6,14 @@
     python -m codefactory.store.migrate current            # show the database's revision
 
 The URL comes from ``--url`` or ``CF_DATABASE_URL`` (``Settings.database_url``). It is handed to Alembic in memory
-only; it is never logged or written to a file.
+only; it is never logged or written to a file. When ``CF_LIVE_DATABASE_URL`` is set, an upgrade also makes the live
+gateway's own account, which can do only what that process does (``live_role.py``).
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
 from importlib import resources
 
@@ -19,6 +21,7 @@ from alembic import command
 from alembic.config import Config
 
 from codefactory.core import ConfigError, Settings, configure_logging, get_logger
+from codefactory.store.live_role import grant_live_role
 
 _log = get_logger("codefactory.store.migrate")
 
@@ -62,6 +65,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.action == "upgrade":
         upgrade(url, args.revision or "head", sql=args.sql)
+        if settings.live_database_url and not args.sql and args.revision in (None, "head"):
+            try:
+                asyncio.run(grant_live_role(url, settings.live_database_url.get_secret_value()))
+            except ConfigError as error:
+                _log.error("migrate.failed", code=error.code, message=error.message)
+                return 2
     elif args.action == "downgrade":
         if not args.revision:
             _log.error("migrate.failed", code="revision_required", message="downgrade needs a target revision.")

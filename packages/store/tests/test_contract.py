@@ -26,7 +26,7 @@ from codefactory.contracts import (
 from codefactory.contracts.machines import Machine, fingerprint
 from codefactory.core import new_id
 from codefactory.core.testing import FakeClock
-from codefactory.store import TaskCounts, TaskStore
+from codefactory.store import LiveLink, TaskCounts, TaskStore
 
 
 def gh_spec(repository: str = "acme/web", *, user: str = "user-a") -> TaskSpec:
@@ -552,7 +552,7 @@ async def test_a_live_app_is_kept_found_by_its_token_and_listed_until_stopped(
     other = await create(store)
     before = await store.get_task(task_id)
     assert before is not None and before.live is None
-    assert await store.get_task_by_live_token("a" * 32) is None
+    assert await store.live_link("a" * 32) is None
     assert await store.list_live_tasks() == []
 
     clock.advance(5)
@@ -560,8 +560,7 @@ async def test_a_live_app_is_kept_found_by_its_token_and_listed_until_stopped(
     saved = await store.set_live(task_id, live)
     assert saved.live == live
     assert saved.updated_at == before.updated_at  # being used is not a status change
-    found = await store.get_task_by_live_token("a" * 32)
-    assert found is not None and found.id == task_id and found.live == live
+    assert await store.live_link("a" * 32) == LiveLink(task_id=task_id, owner=before.owner, live=live)
     assert [t.id for t in await store.list_live_tasks()] == [task_id]
 
     used = await store.set_live(task_id, live.model_copy(update={"expires_at": live.expires_at + timedelta(minutes=5)}))
@@ -569,9 +568,31 @@ async def test_a_live_app_is_kept_found_by_its_token_and_listed_until_stopped(
 
     await store.set_live(task_id, live.model_copy(update={"stopped_at": clock.now()}))
     assert await store.list_live_tasks() == []
-    stopped = await store.get_task_by_live_token("a" * 32)
-    assert stopped is not None and stopped.live is not None and stopped.live.stopped_at == clock.now()
+    stopped = await store.live_link("a" * 32)
+    assert stopped is not None and stopped.live.stopped_at == clock.now()
     assert (await store.get_task(other)).live is None  # type: ignore[union-attr]
+
+
+async def test_a_used_live_app_moves_forward_never_back_and_never_when_stopped(
+    store: TaskStore, clock: FakeClock
+) -> None:
+    task_id, other = await create(store), await create(store)
+    live = live_state(clock, "a" * 32)
+    before = await store.set_live(task_id, live)
+    await store.set_live(other, live_state(clock, "b" * 32))
+    later = live.expires_at + timedelta(minutes=5, microseconds=123)
+    assert await store.keep_live("a" * 32, later) is True
+    record = await store.get_task(task_id)
+    assert record is not None and record.live == live.model_copy(update={"expires_at": later})
+    assert record.updated_at == before.updated_at
+    assert await store.keep_live("a" * 32, live.expires_at) is False, "not back"
+    assert await store.keep_live("c" * 32, later) is False, "nobody has that token"
+    assert record.live is not None
+    await store.set_live(task_id, record.live.model_copy(update={"stopped_at": clock.now()}))
+    assert await store.keep_live("a" * 32, later + timedelta(minutes=5)) is False, "the worker stopped it"
+    link, untouched = await store.live_link("a" * 32), await store.live_link("b" * 32)
+    assert link is not None and link.live.expires_at == later and link.live.stopped_at == clock.now()
+    assert untouched is not None and untouched.live.expires_at == live.expires_at
 
 
 async def test_set_live_on_an_unknown_task_raises(store: TaskStore, clock: FakeClock) -> None:

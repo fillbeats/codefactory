@@ -119,6 +119,31 @@ def check_inside(out: str) -> str:
     return "uid 10001, no capabilities, no token, no secret"
 
 
+AS_LIVE = """
+import asyncio, os, asyncpg
+
+async def main():
+    c = await asyncpg.connect(os.environ["CF_LIVE_DATABASE_URL"].replace("+asyncpg", ""))
+    print("looked up", len(await c.fetch("SELECT id, live FROM tasks WHERE live_token IS NOT NULL")))
+    tables = [f"TABLE {name}" for name in ("task_events", "jobs", "machines", "workspace_secrets")]
+    for q in (*tables, "SELECT spec FROM tasks", "SELECT result FROM tasks", "UPDATE tasks SET status = 'pushing'",
+              "DELETE FROM tasks", "CREATE TABLE x (a int)"):
+        try:
+            await c.execute(q)
+            print("OPEN", q)
+        except asyncpg.InsufficientPrivilegeError:
+            print("refused")
+
+asyncio.run(main())
+"""
+
+
+def check_live_account(out: str) -> str:
+    """What ``AS_LIVE`` prints when the live gateway's database user can only look up live apps (D-51)."""
+    check("looked up" in out and out.count("refused") == 9 and "OPEN" not in out, f"its database user: {out[:400]}")
+    return "its database user can only look up live apps"
+
+
 def signed_and_not(ask: Callable[[str, str], str]) -> str:
     """The API answers a signed tool call and refuses an unsigned one. ``ask(arguments, script)`` runs the script with
     Python somewhere inside, with ``HOST PORT PATH`` put before the arguments by the caller."""

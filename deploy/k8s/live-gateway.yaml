@@ -2,7 +2,7 @@
 # internet, in front of code an agent wrote: publish it only through TLS (optional/live-gateway-ingress.yaml), at a
 # wildcard domain of its own (CF_LIVE_URL_TEMPLATE), never below Superfill's.
 #
-# So it holds as little as it can: of the secrets only the database address, no service account, and a NetworkPolicy
+# So it holds as little as it can: of the secrets only a database user that can look up live apps, no service account, and a NetworkPolicy
 # that lets it reach the database and the sandboxes' live port, nothing else in the cluster. The label
 # app.kubernetes.io/name: codefactory-live-gateway is what each sandbox's NetworkPolicy admits.
 apiVersion: apps/v1
@@ -48,11 +48,11 @@ spec:
                 configMapKeyRef:
                   name: codefactory-config
                   key: CF_LIVE_URL_TEMPLATE
-            - name: CF_DATABASE_URL
+            - name: CF_LIVE_DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: codefactory-secrets
-                  key: CF_DATABASE_URL
+                  key: CF_LIVE_DATABASE_URL
           readinessProbe:
             httpGet:
               path: /healthz

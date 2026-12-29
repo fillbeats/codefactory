@@ -46,6 +46,8 @@ services:
     command: ["python", "-m", "codefactory.store.migrate"]
     environment:
       CF_DATABASE_URL: *database-url
+      # It also makes the live gateway's own database user, which may only do what that process does (D-51).
+      CF_LIVE_DATABASE_URL: postgresql+asyncpg://codefactory_live:${LIVE_POSTGRES_PASSWORD:-local-dev-only-change-me}@postgres:5432/codefactory
     depends_on:
       postgres:
         condition: service_healthy
@@ -158,7 +160,7 @@ services:
     image: codefactory-api:local
     command: ["python", "-m", "codefactory.live", "--host", "127.0.0.1", "--port", "8781"]
     environment:
-      CF_DATABASE_URL: postgresql+asyncpg://codefactory:${POSTGRES_PASSWORD:-local-dev-only-change-me}@127.0.0.1:${POSTGRES_PORT:-5432}/codefactory
+      CF_LIVE_DATABASE_URL: postgresql+asyncpg://codefactory_live:${LIVE_POSTGRES_PASSWORD:-local-dev-only-change-me}@127.0.0.1:${POSTGRES_PORT:-5432}/codefactory
       CF_LIVE_URL_TEMPLATE: ${CF_LIVE_URL_TEMPLATE:-http://{token}.live.localhost:8781/}
       CF_LIVE_IDLE_S: ${CF_LIVE_IDLE_S:-1800}
       CF_LOG_FORMAT: json

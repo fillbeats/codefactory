@@ -35,9 +35,10 @@ def _store(settings: Settings, *, memory: bool) -> TaskStore:
     if memory:
         _log.warning("live.memory_store", note="an in-memory store has no live apps; no worker can see it")
         return MemoryTaskStore()
-    if settings.database_url is None:
-        raise ConfigError("database_not_configured", "Set CF_DATABASE_URL, or pass --memory for development.")
-    return PostgresTaskStore.connect(settings.database_url.get_secret_value())
+    url = settings.live_database_url or settings.database_url
+    if url is None:
+        raise ConfigError("database_not_configured", "Set CF_LIVE_DATABASE_URL, or pass --memory for development.")
+    return PostgresTaskStore.connect(url.get_secret_value())
 
 
 async def serve(settings: Settings, *, host: str, port: int, memory: bool) -> None:

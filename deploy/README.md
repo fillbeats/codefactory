@@ -70,6 +70,10 @@ The worker's constraints follow from the Docker driver:
   with `--profile live`. Not a domain below Superfill's: the apps are code agents wrote, and browsers let pages below one
   domain set each other's cookies and send each other's sessions along (the worker logs `live.shares_a_site`). Without a
   domain the worker shares no apps (`live.off`), since the default links lead to the visitor's own computer.
+- **The live gateway has a database user of its own** (D-51), since it faces the internet in front of code an agent wrote:
+  it can look up live apps and move their end forward, and read no task, answer or secret. The migrations make that user
+  each time they run, from `LIVE_POSTGRES_PASSWORD` (Kubernetes: `CF_LIVE_DATABASE_URL` in the Secret). When the
+  database does not let its owner create users, create `codefactory_live` by hand once; the migrations then set its rights.
 - **The allowlist mode** needs the egress proxy (`--profile allowlist`, built from `sandbox-image/egress-proxy/`) and
   the internal network `codefactory-sandboxes`. See WS-P's notes for the worker-side constraints.
 

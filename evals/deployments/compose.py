@@ -23,6 +23,7 @@ from os import urandom
 from typing import Any
 
 from common import (
+    AS_LIVE,
     GET,
     IMAGES,
     INSIDE,
@@ -36,6 +37,7 @@ from common import (
     attempt_all,
     check,
     check_inside,
+    check_live_account,
     compare_reach,
     load_images,
     numbered,
@@ -306,7 +308,12 @@ def c7_each_process_is_shut_in() -> str:
         env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
         holds = tuple(n for n in names if env.get(n))
         check(holds == needs[name], f"{name} holds {holds}, needs {needs[name]}")
-    return "four processes"
+        check(
+            name != "live-gateway" or not env.get("CF_DATABASE_URL"), "the live gateway has the owner's database user"
+        )
+    return "four processes; the live gateway: " + check_live_account(
+        in_box(service("live-gateway"), "python -", stdin=AS_LIVE)
+    )
 
 
 def c8_inside_a_sandbox() -> str:
