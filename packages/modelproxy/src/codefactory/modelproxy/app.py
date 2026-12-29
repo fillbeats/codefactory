@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Coroutine
@@ -33,7 +32,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response, Strea
 from starlette.routing import Route
 
 from codefactory.core import get_logger
-from codefactory.core.text import parse_json
+from codefactory.core.text import json_bytes, parse_json
 from codefactory.modelproxy.grants import GrantState, ModelGrants
 from codefactory.modelproxy.request import for_provider, least_tokens, too_many_parts
 
@@ -334,7 +333,7 @@ class ModelProxyApp:
         body, left_out = for_provider(body, state.model)
         if unknown := [name for name in left_out if state.first_time(name)]:
             log.warning("model_proxy_fields_left_out", task_id=state.task_id, fields=unknown)
-        content = json.dumps(body).encode()
+        content = json_bytes(body)
         upstream_request = self._client.build_request(
             "POST",
             state.upstream.v1_url("chat/completions"),

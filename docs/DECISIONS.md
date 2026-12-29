@@ -1246,5 +1246,11 @@ provider knows the price, hang up before it was told.
 - After a hang-up it reads on for the price, at most a minute; the call still counts as one of three under way.
 - An answer that breaks off says so in the stream. The provider's key is taken out of its answers.
 
+- Half of an emoji (a tool cut a text there) becomes a replacement character. Providers refuse the whole request for one,
+  and as it stays in the conversation, every further step of the task would fail.
+
+The ACP bridge behind it checks the shape of messages and tools at its door: a third of oddly shaped requests ended as
+internal errors before.
+
 **How it is checked.** `model-proxy` in the fuzzer: a hostile sandbox in front, a provider behind that keeps the bill and
 looks at what came through. The tasks must be charged what was billed.

@@ -352,3 +352,15 @@ async def test_the_log_names_what_was_left_out_once() -> None:
                 await client.post("/v1/chat/completions", json={"model": "cheap", "models": ["dear"], "x" * 500: 1})
     told = [line["fields"] for line in logs if line["event"] == "model_proxy_fields_left_out"]
     assert told == [["models", "x" * 40]]
+
+
+async def test_half_an_emoji_does_not_end_the_task() -> None:
+    """The provider reads what comes as UTF-8 and refuses the rest, as the real ones do."""
+
+    async def answer(_: dict[str, Any]) -> Response:
+        return JSONResponse({"choices": []})
+
+    async with rig(answer) as (client, _, got):
+        cut = b'{"model": "cheap", "messages": [{"role": "tool", "content": "done \\ud83d"}]}'
+        assert (await client.post("/v1/chat/completions", content=cut)).status_code == 200
+        assert got[0]["messages"][0]["content"] == "done \ufffd"

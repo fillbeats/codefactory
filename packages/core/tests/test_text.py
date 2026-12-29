@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from codefactory.core import printable, storable_json, storable_text
-from codefactory.core.text import MAX_JSON_DEPTH, parse_json
+from codefactory.core.text import MAX_JSON_DEPTH, json_bytes, parse_json
 
 
 def test_printable_drops_terminal_escapes_and_bidi_overrides() -> None:
@@ -56,3 +56,11 @@ def test_nothing_else_reads_json_with_the_second_error() -> None:
     assert len(sources) > 100
     found = [str(p.relative_to(root)) for p in sources if re.search(r"json\.loads?\(", p.read_text())]
     assert found == [], "use codefactory.core.text.parse_json"
+
+
+def test_json_for_another_server_has_no_half_characters() -> None:
+    value = {"a": ["\ud83d", "whole 🎉", "\udfff x"], "\ud800": "zero \x00", "n": 1.5}
+    written = json_bytes(value)
+    assert json.loads(written) == {"a": ["\ufffd", "whole 🎉", "\ufffd x"], "\ufffd": "zero \x00", "n": 1.5}
+    assert b"\\ud" not in written
+    assert json_bytes({"a": "é"}) == '{"a": "é"}'.encode()

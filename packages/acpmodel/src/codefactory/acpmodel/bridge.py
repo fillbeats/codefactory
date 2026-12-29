@@ -36,6 +36,7 @@ from codefactory.acpmodel.protocol import (
     prompt_blocks,
     render,
     render_all,
+    request_parts,
     system_prompt,
 )
 from codefactory.core import get_logger
@@ -273,10 +274,10 @@ class Bridge:
         self, body: dict[str, Any], *, tags: str | None = None, conversation: str | None = None
     ) -> dict[str, Any]:
         """An OpenAI ``chat.completion`` for an OpenAI request body."""
-        messages = cast(list[dict[str, Any]], body.get("messages") or [])
-        tools = cast(list[dict[str, Any]], body.get("tools") or [])
-        if not messages:
-            raise BridgeError(400, "invalid_request", "messages is empty")
+        try:
+            messages, tools = request_parts(body)
+        except ValueError as error:
+            raise BridgeError(400, "invalid_request", str(error)) from None
         requested = str(body.get("model", "acp-default"))
         model = acp_model(requested)
         task = task_of(tags)

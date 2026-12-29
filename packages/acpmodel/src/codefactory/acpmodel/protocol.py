@@ -193,6 +193,68 @@ def render(message: dict[str, Any]) -> str:
     return f"[{role}]\n{text}"
 
 
+def request_parts(body: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The messages and tools of a request, or ``ValueError`` that says which of them is no message or no tool. What
+    comes here was written by an agent in a sandbox, or by code that runs beside it: everything after this may take
+    its shape for granted."""
+    messages, tools = body.get("messages"), body.get("tools")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages is empty")
+    for i, message in enumerate(cast(list[object], messages)):
+        if wrong := _wrong_message(message):
+            raise ValueError(f"messages[{i}]: {wrong}")
+    if tools is None:
+        return cast(list[dict[str, Any]], messages), []
+    if not isinstance(tools, list):
+        raise ValueError("tools is no list")
+    for i, tool in enumerate(cast(list[object], tools)):
+        if wrong := _wrong_tool(tool):
+            raise ValueError(f"tools[{i}]: {wrong}")
+    return cast(list[dict[str, Any]], messages), cast(list[dict[str, Any]], tools)
+
+
+def _wrong_message(message: object) -> str | None:
+    if not isinstance(message, dict):
+        return "no object"
+    item = cast(dict[str, Any], message)
+    if not isinstance(item.get("role"), str):
+        return "role is no text"
+    if not isinstance(item.get("content"), str | list | None):
+        return "content is no text and no list"
+    if not isinstance(item.get("name"), str | None):
+        return "name is no text"
+    calls = item.get("tool_calls")
+    if not isinstance(calls, list | None):
+        return "tool_calls is no list"
+    for call in cast(list[object], calls or []):
+        function = cast(dict[str, Any], call).get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict) or not isinstance(cast(dict[str, Any], function).get("name"), str):
+            return "a tool call without a function's name"
+        if not isinstance(cast(dict[str, Any], function).get("arguments"), str | dict | None):
+            return "a tool call whose arguments are no text"
+    return None
+
+
+def _wrong_tool(tool: object) -> str | None:
+    function = cast(dict[str, Any], tool).get("function") if isinstance(tool, dict) else None
+    if not isinstance(function, dict):
+        return "no function"
+    item = cast(dict[str, Any], function)
+    if not isinstance(item.get("name"), str) or not item["name"]:
+        return "a function without a name"
+    if not isinstance(item.get("description"), str | None):
+        return "description is no text"
+    parameters = item.get("parameters")
+    if not isinstance(parameters, dict | None):
+        return "parameters is no object"
+    properties = cast(dict[str, Any], parameters or {}).get("properties")
+    if not isinstance(properties, dict | None):
+        return "properties is no object"
+    if not all(isinstance(value, dict) for value in cast(dict[str, Any], properties or {}).values()):
+        return "a property that is no object"
+    return None
+
+
 def images_of(messages: list[dict[str, Any]]) -> list[tuple[str, str] | None]:
     """The images in these messages, in the order their IMAGE_MARKs appear in ``render``: ``(mime type, base64)``, or
     None for one that is not an inline data URL (a remote URL is never fetched) or not one Claude takes (a jpeg,

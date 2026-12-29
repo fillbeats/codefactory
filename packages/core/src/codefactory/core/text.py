@@ -48,6 +48,13 @@ def _containers(value: Any) -> list[Any]:
     return [item for item in cast(list[Any], value) if isinstance(item, dict | list)]
 
 
+def json_bytes(value: Any) -> bytes:
+    """``value`` as JSON any server reads. Half of a surrogate pair becomes ``\ufffd``: a tool that cuts a text in the
+    middle of an emoji leaves one, JSON can write it (``"\\ud83d"``), and model providers refuse the whole request
+    for it. In a conversation it stays, so every further step of the task would fail."""
+    return storable_text(json.dumps(value, ensure_ascii=False)).encode()
+
+
 def storable_text(text: str) -> str:
     """``text`` as Postgres can store it: a NUL character and half of a surrogate pair become ``\ufffd``.
 
