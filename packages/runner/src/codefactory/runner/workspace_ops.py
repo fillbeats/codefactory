@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 
 from codefactory.agent import AgentWorkspace, read_exactly
 from codefactory.contracts import HIDDEN_CHECKS_DIRNAME, CheckResult, DiffStats
-from codefactory.core import REDACTED, RepoError, redact_text
+from codefactory.core import REDACTED, AgentError, RepoError, redact_text
 
 DIFF_MAX_BYTES = 5 * 1024 * 1024
 NAMES_MAX_BYTES = 5 * 1024 * 1024
@@ -103,6 +103,52 @@ BUILD_OUTPUT_EXCLUDES = (
     ".turbo/",
     ".DS_Store",
 )
+
+
+SHOWN_PATHS = 10
+
+
+async def missing_parts(ws: AgentWorkspace) -> list[str]:
+    """What a clone of this repository does not bring, told to the agent: submodules (other repositories, whose
+    folders are empty) and Git LFS files (a few lines of text where the image should be). An agent that does not know
+    it takes them for broken and replaces them. When it cannot be found out, nothing is said."""
+    modules = [
+        line.partition("\t")[2] for line in await _lines(ws, f"{_GIT} ls-files -s") if line.startswith("160000 ")
+    ]
+    rules = [
+        line.split()[0]  # for files that are there, and for files to come
+        for line in await _lines(ws, f"{_GIT} grep -h -I 'filter=lfs' -- .gitattributes '**/.gitattributes'")
+        if not line.lstrip().startswith("#")
+    ]
+    notes: list[str] = []
+    if modules:
+        notes.append(
+            f"These folders are other repositories (git submodules) and are empty here: {_some(modules)}. "
+            "`git submodule update --init <folder>` fetches one that is public. What you change inside them is not "
+            "part of the change you deliver; if the task needs that, say so at the end."
+        )
+    if rules:
+        notes.append(
+            f"This repository keeps some files in Git LFS ({_some(rules)}). Here they are short text files that point "
+            "to the real ones, which are not available. They are not broken: do not replace or edit them, and do not "
+            "add new files with such names (they would be stored in the wrong place). If the task needs that, say so "
+            "at the end."
+        )
+    return notes
+
+
+async def _lines(ws: AgentWorkspace, command: str) -> list[str]:
+    try:
+        out = await read_exactly(ws, command, max_bytes=NAMES_MAX_BYTES, timeout_s=60)
+    except AgentError:
+        return []
+    return [line for line in out.text()[0].split("\n") if line.strip()] if out.ok else []
+
+
+def _some(names: list[str]) -> str:
+    unique = list(dict.fromkeys(short_path(name) for name in names))
+    more = f" and {len(unique) - SHOWN_PATHS} more" if len(unique) > SHOWN_PATHS else ""
+    return ", ".join(unique[:SHOWN_PATHS]) + more
 
 
 async def exclude_build_output(ws: AgentWorkspace) -> None:

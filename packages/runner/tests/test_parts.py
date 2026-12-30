@@ -11,7 +11,13 @@ from codefactory.agent.testing import LocalAgentWorkspace
 from codefactory.contracts import TaskEvent, TaskEventKind
 from codefactory.core import ConfigError, RepoError
 from codefactory.runner import ConsoleSink, LocalArtifactStore, ProfileStore
-from codefactory.runner.workspace_ops import apply_previous_work, collect_diff, exclude_build_output, run_check
+from codefactory.runner.workspace_ops import (
+    apply_previous_work,
+    collect_diff,
+    exclude_build_output,
+    missing_parts,
+    run_check,
+)
 
 REPO_PROFILES = Path(__file__).resolve().parents[3] / "profiles"
 
@@ -151,6 +157,27 @@ async def test_diff_counts_new_changed_deleted_and_binary_files(tmp_path: Path) 
     assert (diff.stats.insertions, diff.stats.deletions) == (2, 0)
     assert "GIT binary patch" in diff.patch  # the bytes themselves, so the saved work can be restored
     assert not diff.truncated
+
+
+async def test_the_agent_is_told_what_a_clone_does_not_bring(tmp_path: Path) -> None:
+    ws, base = await _repo(tmp_path)
+    assert await missing_parts(ws) == []
+    attributes = "# *.zip filter=lfs\n*.txt text\n*.png filter=lfs diff=lfs merge=lfs -text\n"
+    await ws.upload(attributes.encode(), f"{ws.workdir}/.gitattributes")
+    await ws.upload(b"*.ttf filter=lfs -text\n", f"{ws.workdir}/fonts/.gitattributes")
+    module = f"git update-index --add --cacheinfo 160000,{base},vendor/விலை"
+    await ws.execute(f"git add -A && {module}")
+    submodules, lfs = await missing_parts(ws)
+    assert "vendor/விலை" in submodules and "git submodule update --init" in submodules
+    assert "(*.png, *.ttf)" in lfs
+
+
+async def test_many_missing_parts_are_not_all_listed(tmp_path: Path) -> None:
+    ws, base = await _repo(tmp_path)
+    for n in range(12):
+        await ws.execute(f"git update-index --add --cacheinfo 160000,{base},m{n:02}")
+    (note,) = await missing_parts(ws)
+    assert "m09 and 2 more" in note and "m10" not in note
 
 
 async def test_the_diff_is_of_a_tree_and_names_every_file_as_git_does(tmp_path: Path) -> None:

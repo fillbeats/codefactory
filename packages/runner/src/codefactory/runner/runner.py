@@ -99,6 +99,7 @@ from codefactory.runner.workspace_ops import (
     apply_previous_work,
     collect_diff,
     exclude_build_output,
+    missing_parts,
     read_hidden_checks,
     remove_check_env,
     run_check,
@@ -480,6 +481,9 @@ class TaskRunner:
                     {"stage": "empty_repository", "branch": baseline.branch},
                 )
                 state.resume_note = "\n\n".join(p for p in (state.resume_note, EMPTY_NOTE) if p)
+            else:
+                missing = await missing_parts(state.opened.workspace)
+                state.resume_note = "\n\n".join(p for p in (state.resume_note, *missing) if p)
             work_branch = getattr(spec.repo, "work_branch", None)
             if work_branch and baseline.branch == work_branch:
                 await emitter.emit(

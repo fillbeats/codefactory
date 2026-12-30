@@ -1804,3 +1804,16 @@ On a user's machine:
 **How it is checked.** `test_exact_diff.py`, `test_exact.py` and `test_native.py`; `test_engine_docker.py` reads letters across the
 server's pieces and stops a CLI that does not listen, both in the real sandbox. `LocalAgentWorkspace`, which most tests run on, now
 decodes as the server does and uses the shell the server uses.
+
+## D-78. The agent is told what a clone does not bring (2026-12-30)
+
+**What was found.** In a repository with Git LFS the images are short text files, and the folders of submodules are empty. The agent
+was not told, so to it they are broken: it can replace a logo, or add an image that then lies in the repository itself instead of LFS.
+
+**Decision.** The task's text names the submodules and the LFS rules it finds, says that nothing there is broken, and that such files
+are not to be changed or added. If the task needs that, the agent says so at the end.
+
+**What we did not do.** Fetch LFS files, or upload new ones: the push would have to send them to another service with the user's
+access, and the commit would not be the one that was reviewed. When somebody needs it, that is the place to begin.
+
+**How it is checked.** `test_parts.py`.
