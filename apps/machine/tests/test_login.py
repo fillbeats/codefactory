@@ -94,6 +94,66 @@ async def test_only_the_public_key_is_sent_and_polling_handles_pending_and_slow_
     assert (config.machine_id, config.gateway_url) == ("m-1", "https://machines.example")
 
 
+async def test_a_restart_of_superfill_does_not_end_a_login_that_waits() -> None:
+    """One 502 while the user was still typing the code ended ``codefactory login``."""
+    key = MachineKey.generate()
+    fake = FakeSuperfill(
+        [(502, {}), (503, {"error": "starting"}), (500, {"error": "server_error"}), (200, approved(key))]
+    )
+    device = login(fake)
+    started = await device.start(key=key, name="laptop", platform_label="linux")
+    assert await device.wait(started, sleep=no_sleep, clock=lambda: 0.0) == approved(key)
+    assert len(fake.token_bodies) == 4
+
+
+async def test_a_superfill_that_stays_away_ends_the_login_when_the_code_does() -> None:
+    fake = FakeSuperfill([(502, {})] * 1000)
+    device = login(fake)
+    started = await device.start(key=MachineKey.generate(), name="laptop", platform_label="linux")
+    now = 0.0
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    with pytest.raises(LoginError) as raised:
+        await device.wait(started, sleep=sleep, clock=lambda: now)
+    assert raised.value.code == "expired" and now <= 600 + 5
+
+
+@pytest.mark.parametrize("name", ["interval", "expires_in"])
+@pytest.mark.parametrize("value", [10**12, -5, "5", 1e400, None, "soon", [], True])
+async def test_odd_numbers_of_a_server_are_no_crash_and_no_endless_wait(name: str, value: Any) -> None:
+    key = MachineKey.generate()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        answer = FakeSuperfill([]).handler(request)
+        return httpx.Response(200, content=json.dumps({**json.loads(answer.content), name: value}))
+
+    device = DeviceLogin(SERVER, transport=httpx.MockTransport(handler))
+    try:
+        code = await device.start(key=key, name="laptop", platform_label="linux")
+    except LoginError as error:
+        assert error.code == "bad_answer"
+    else:
+        assert 1 <= code.interval <= 60 and code.expires_in <= 3600
+
+
+@pytest.mark.parametrize("body", [b"", b"<html>", b"null", b"[]", b"[" * 100_000, b'{"device_code": 5}'])
+async def test_an_answer_that_is_none_is_said_in_words(body: bytes) -> None:
+    device = DeviceLogin(SERVER, transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=body)))
+    with pytest.raises(LoginError) as raised:
+        await device.start(key=MachineKey.generate(), name="laptop", platform_label="linux")
+    assert raised.value.code == "bad_answer"
+
+
+@pytest.mark.parametrize("url", ["ftp://x", 5, "http://[broken", "https://[::1", "", "https://a b", "http://10.0.0.5"])
+def test_an_approval_with_an_odd_gateway_is_said_in_words(url: Any) -> None:
+    key = MachineKey.generate()
+    with pytest.raises(ConfigError, match="gateway address must be"):
+        config_from_approval(SERVER, {**approved(key), "gateway_url": url}, key)
+
+
 @pytest.mark.parametrize(
     ("error", "code"), [("access_denied", "denied"), ("expired_token", "expired"), ("invalid_grant", "refused")]
 )

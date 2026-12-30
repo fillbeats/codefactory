@@ -130,6 +130,8 @@ LETTERS = "kfjwqpzmxnvbtyrueiwo"
         ("PGPASS", f"db.example:5432:app:ci:{PULL}", [PULL]),
         ("SERVICE_AUTH", f"user=x token={PULL}", [PULL]),
         ("EXTRA_HEADERS", f"Authorization: Basic {BASIC}", [BASIC, PULL]),
+        ("UPSTREAM", "https://tok[en123456789@pypi.example/simple", ["tok[en123456789"]),
+        ("UPSTREAM", "postgres://app:Winter]2024x@db/app", ["Winter]2024x"]),
     ],
 )
 def test_each_secret_inside_a_value_is_hidden(name: str, value: object, secrets: list[str]) -> None:

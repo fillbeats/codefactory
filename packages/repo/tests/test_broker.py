@@ -93,11 +93,22 @@ async def test_transport_errors_are_retryable() -> None:
 
 
 @pytest.mark.parametrize(
-    "body", [{"token": "", "expiresAt": "2026-12-20T13:00:00Z"}, {"token": "x"}, {"token": "x", "expiresAt": "soon"}]
+    "body",
+    [
+        b'{"token": "", "expiresAt": "2026-12-20T13:00:00Z"}',
+        b'{"token": "x"}',
+        b'{"token": "x", "expiresAt": "soon"}',
+        b'{"token": "x", "expiresAt": "2026-12-20T13:00:00"}',  # compared with our clock, that was a TypeError
+        b'{"token": ["x"], "expiresAt": "2026-12-20T13:00:00Z"}',
+        b'{"token": "x", "expiresAt": 5}',
+        b"<html>",
+        b"null",
+        b"[" * 100_000,
+    ],
 )
-async def test_malformed_answers(body: dict[str, str]) -> None:
+async def test_malformed_answers(body: bytes) -> None:
     with pytest.raises(RepoError) as caught:
-        await ask(broker(httpx.MockTransport(lambda r: httpx.Response(200, json=body))))
+        await ask(broker(httpx.MockTransport(lambda r: httpx.Response(200, content=body))))
     assert caught.value.code == "broker_unavailable"
 
 

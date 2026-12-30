@@ -154,8 +154,12 @@ def _in_address(value: str) -> list[str]:
     try:
         parts = urlsplit(value)
         host, user, password = parts.hostname or "", parts.username or "", parts.password or ""
-    except ValueError:
-        return []
+    except ValueError:  # "[" in a token looks like half an IPv6 address: hidden whole, and each half of the sign-in
+        sign_in = value.partition("://")[2].rpartition("@")[0]
+        user, _, password = sign_in.partition(":")
+        given = [part for part in (sign_in, user, password) if _not_a_word(part)]
+        given += [part for part in value.split("/") if _opens_something(part)]
+        return [value, *given] if given else []
     found: list[str] = []
     if password == _NO_PASSWORD:
         password = ""

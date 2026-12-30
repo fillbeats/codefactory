@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import re
 import shlex
-from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter, ValidationError
 
 from codefactory.contracts import REPOSITORY_PATTERN, BranchName
-from codefactory.core import RepoError, redact_text
+from codefactory.core import RepoError, redact_text, split_url
 from codefactory.repo.base import CommandOutcome
 
 SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
@@ -56,7 +55,7 @@ def remote_url(git_url: str, repository: str) -> str:
     base = git_url.rstrip("/")
     if base.startswith("/"):
         return f"{base}/{repository}.git"
-    parts = urlsplit(base)
+    parts = split_url(base)
     if parts.scheme not in ("https", "http", "git", "ssh", "file"):
         raise RepoError("bad_git_url", "The git URL must be https, http, git, ssh, file or an absolute path.")
     if parts.username or parts.password or "@" in parts.netloc:

@@ -22,10 +22,9 @@ import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from urllib.parse import urlsplit
 
 from codefactory.contracts import LiveApp, LocalApp
-from codefactory.core import Clock, SystemClock, get_logger
+from codefactory.core import Clock, SystemClock, get_logger, split_url
 from codefactory.sandbox.base import SandboxProvider
 
 log = get_logger(__name__)
@@ -240,7 +239,7 @@ class LocalApps:
 
 def _local_port(upstream_url: str) -> int | None:
     """The port on this computer's loopback address; None for any other address."""
-    url = urlsplit(upstream_url)
+    url = split_url(upstream_url)
     return url.port if url.hostname == "127.0.0.1" else None
 
 

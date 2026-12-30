@@ -8,6 +8,7 @@ import httpx
 from pydantic import SecretStr
 
 from codefactory.core import RepoError, get_logger
+from codefactory.core.text import parse_json
 from codefactory.repo.gitutil import check_branch, check_repository
 
 log = get_logger(__name__)
@@ -141,7 +142,7 @@ def _as_dict(value: object) -> dict[str, object]:
 
 def _json(response: httpx.Response) -> object:
     try:
-        return cast(object, response.json())
+        return cast(object, parse_json(response.content))
     except ValueError:
         return None
 
@@ -149,7 +150,7 @@ def _json(response: httpx.Response) -> object:
 def _pull(data: object) -> tuple[int, str]:
     pull = _as_dict(data)
     number, url = pull.get("number"), pull.get("html_url")
-    if not isinstance(number, int) or not isinstance(url, str) or not url.startswith("https://"):
+    if type(number) is not int or not isinstance(url, str) or not url.startswith("https://"):
         raise RepoError("pr_failed", "GitHub sent an unexpected answer for the pull request.")
     return number, url
 
@@ -184,6 +185,8 @@ def _error(response: httpx.Response, repository: str) -> RepoError:
         return RepoError("repo_forbidden", f"Code Factory may not open pull requests on {repository}.")
     if status == 404:
         return RepoError("repo_not_found", f"{repository} was not found on GitHub.")
+    if status in (301, 302, 307, 308):
+        return RepoError("repo_moved", f"{repository} was renamed or moved on GitHub. Choose it again in Superfill.")
     if status == 422:
         return RepoError("pr_rejected", f"GitHub refused the pull request: {detail or 'validation failed'}.")
     return RepoError("pr_failed", f"GitHub answered HTTP {status} to the pull request.")

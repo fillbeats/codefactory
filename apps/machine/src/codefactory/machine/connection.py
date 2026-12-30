@@ -13,7 +13,7 @@ import contextlib
 import itertools
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlunsplit
 
 import websockets
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
@@ -38,7 +38,7 @@ from codefactory.contracts.machines import (
     Welcome,
     auth_message,
 )
-from codefactory.core import get_logger
+from codefactory.core import get_logger, split_url
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import LOOPBACK_HOSTS, MachineConfig
 from codefactory.machine.login import check_server_url
@@ -75,7 +75,7 @@ class CallFailed(Exception):
 
 def ws_url(gateway_url: str) -> str:
     """``https://host`` → ``wss://host/v1/machines/connect`` (``http`` → ``ws``)."""
-    parts = urlsplit(gateway_url.rstrip("/"))
+    parts = split_url(gateway_url.rstrip("/"))
     scheme = {"https": "wss", "http": "ws"}[parts.scheme]
     return urlunsplit((scheme, parts.netloc, parts.path + CONNECT_PATH, "", ""))
 
@@ -136,7 +136,7 @@ class GatewayConnection:
         self._slots = slots
         self._only_task = only_task
         if connect_url:
-            host = (urlsplit(connect_url).hostname or "").lower()
+            host = (split_url(connect_url).hostname or "").lower()
             if host not in LOOPBACK_HOSTS and not host.endswith(".localhost"):
                 raise ConnectError("--gateway may only point at this computer or the Docker host.", permanent=True)
         self._url = ws_url(check_server_url(connect_url or config.gateway_url, what="The gateway address"))

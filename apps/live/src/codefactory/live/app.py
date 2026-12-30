@@ -29,7 +29,6 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial
 from typing import Any, Final
-from urllib.parse import urlsplit
 
 import httpx
 from starlette.requests import ClientDisconnect, Request
@@ -40,7 +39,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
 from websockets.typing import Origin, Subprotocol
 
 from codefactory.contracts import LIVE_TOKEN_PATTERN, LiveState
-from codefactory.core import Clock, Settings, SystemClock, get_logger, user_settings
+from codefactory.core import Clock, Settings, SystemClock, get_logger, split_url, user_settings
 from codefactory.core.websockets import LimitedClientConnection, LimitedServerWebSocket, belongs_to
 from codefactory.store import LiveLink, TaskStore
 
@@ -99,7 +98,7 @@ _LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=100)
 
 def live_domain(template: str) -> str:
     """``http://{token}.live.localhost:8781/`` → ``live.localhost``."""
-    host = urlsplit(template.replace("{token}", "token")).hostname or ""
+    host = split_url(template.replace("{token}", "token")).hostname or ""
     return host.split(".", 1)[1].lower() if "." in host else ""
 
 
@@ -317,7 +316,7 @@ class LiveGateway:
         self._store = store
         self._clock: Clock = clock or SystemClock()
         self._domain = live_domain(settings.live_url_template)
-        self._scheme = urlsplit(settings.live_url_template).scheme or "http"
+        self._scheme = split_url(settings.live_url_template).scheme or "http"
         self._given_transport = transport
         self._transport: httpx.AsyncBaseTransport | None = None
         self._touched: dict[str, float] = {}
@@ -563,7 +562,7 @@ class LiveGateway:
             self._returned(target.live.token)
 
     async def _relay_websocket(self, ws: WebSocket, target: _Target) -> None:
-        upstream = urlsplit(target.live.app.upstream_url)
+        upstream = split_url(target.live.app.upstream_url)
         path = _path(ws.scope)
         if path is None:
             _log.warning("live.bad_target", task_id=target.link.task_id)

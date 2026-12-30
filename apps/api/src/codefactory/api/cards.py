@@ -10,7 +10,7 @@ from __future__ import annotations
 import unicodedata
 from datetime import datetime
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 from codefactory.contracts import TaskRecord, TaskStatus
 from codefactory.contracts.tools import (
@@ -22,7 +22,7 @@ from codefactory.contracts.tools import (
     TaskCard,
     TextCard,
 )
-from codefactory.core import mask_keys, printable
+from codefactory.core import mask_keys, printable, split_url
 
 TITLE_MAX = 80
 """Task titles derived from the user's text (``create_task``)."""
@@ -90,10 +90,7 @@ def https_only(url: str | None) -> str | None:
     """``url`` if it is an absolute https URL, else None (Superfill drops every other link)."""
     if not url:
         return None
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return None
+    parts = split_url(url)
     return url if parts.scheme == "https" and parts.netloc and len(url) <= 2000 else None
 
 

@@ -46,6 +46,7 @@ from pydantic import SecretStr
 
 from codefactory.contracts import NetworkPolicy, SandboxHandle, SandboxSpec
 from codefactory.core import Clock, SandboxError, Settings, SystemClock, get_logger, redact_text
+from codefactory.core.text import parse_object
 from codefactory.sandbox.base import (
     LABEL_CREATED_AT,
     LABEL_EXPIRES_AT,
@@ -626,11 +627,7 @@ class KubernetesSandboxProvider:
         raise self._api_error(response, code=code, doing=doing)
 
     def _api_error(self, response: httpx.Response, *, code: str, doing: str) -> SandboxError:
-        try:
-            detail = str(cast(dict[str, Any], response.json()).get("message") or "")
-        except ValueError:
-            detail = ""
-        detail = redact_text(detail)[:500] or response.reason_phrase
+        detail = redact_text(str(parse_object(response.content).get("message") or ""))[:500] or response.reason_phrase
         status = response.status_code
         if status in {401, 403}:
             message = (
@@ -643,7 +640,12 @@ class KubernetesSandboxProvider:
 
     async def _json(self, method: str, path: str, **kwargs: Any) -> dict[str, Any] | None:
         response = await self._send(method, path, **kwargs)
-        return None if response is None else cast(dict[str, Any], response.json())
+        if response is None:
+            return None
+        found = parse_object(response.content)
+        if not found:  # every answer is an object with a kind; this is the page of something in between
+            raise SandboxError("kubernetes_error", "The Kubernetes API sent an unexpected answer.", retryable=True)
+        return found
 
     async def _get_managed_pod(self, sandbox_id: str, *, doing: str, code: str) -> dict[str, Any] | None:
         """The Pod if it exists and is a Code Factory sandbox. Never touches other Pods."""
@@ -707,7 +709,7 @@ class KubernetesSandboxProvider:
         await self._send("POST", self._path("networkpolicies"), body=policy, code=code, doing=doing)
         await self._send("POST", self._path("secrets"), body=secret, code=code, doing="create the sandbox's secret")
         created = await self._send("POST", self._path("pods"), body=pod, code=code, doing="create the sandbox pod")
-        uid = str(((cast(httpx.Response, created).json()).get("metadata") or {}).get("uid") or "")
+        uid = str((parse_object(cast(httpx.Response, created).content).get("metadata") or {}).get("uid") or "")
         if not uid:
             raise SandboxError(code, "Kubernetes created the sandbox pod but returned no uid.")
         owner = owner_reference(name, uid)

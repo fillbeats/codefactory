@@ -31,7 +31,7 @@ from codefactory.core.logging import (
 from codefactory.core.patches import AddedLine, added_lines, diff_path
 from codefactory.core.settings import Settings, lookup_env, lookup_secret
 from codefactory.core.text import printable, storable_json, storable_text
-from codefactory.core.urls import SANDBOX_HOST_ALIAS, host_side_url
+from codefactory.core.urls import SANDBOX_HOST_ALIAS, host_side_url, split_url
 
 __all__ = [
     "KEY_IN_BASE64",
@@ -71,6 +71,7 @@ __all__ = [
     "redact_tokens",
     "redact_value",
     "signed_in_with",
+    "split_url",
     "storable_json",
     "storable_text",
     "strong",

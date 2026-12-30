@@ -1646,3 +1646,25 @@ server that leaves both its parent and its session, like `tmux` does, looks like
 
 **How it is checked.** `test_process_provider.py`: made-up process tables, 3,000 random ones among them, in which everything is said
 to be the task's. The tests that end real processes come after them, and only end what they have started.
+
+## D-72. What another server answers may be anything (2026-12-30)
+
+**What was found** by giving every reader of another server's answer (GitHub, Superfill's token broker, the login, the machine
+gateway, the Kubernetes API, the model in the doctor) an empty body, a proxy's error page, JSON of another kind, and 100,000 brackets:
+- One 502 from Superfill while the user was still typing the code ended `codefactory login`. A deployment is enough for that.
+- 100,000 brackets were a `RecursionError`, and the page of a load balancer in front of the Kubernetes API a `JSONDecodeError`. Neither
+  is one of our errors, so the task failed with "internal error" and was not tried again.
+- A token whose expiry had no time zone was taken, and failed later when it was compared with the clock.
+- A login that said "ask again in 10^12 seconds" waited that long.
+- `codefactory login --server https://[::1` ended with a traceback. And a token with a `[` in it, inside an address given with
+  `--pass-env`, was not hidden.
+
+**Decision.**
+- Answers are read with `codefactory.core.text`: `parse_object` (empty for anything that is no object), `parse_json` (only
+  `ValueError`), `parse_time` (no time without its zone). Addresses are taken apart with `core.split_url` (no parts for anything that
+  is no address). Tests look through the source and refuse `response.json()`, `json.loads` and `urlsplit` elsewhere.
+- A login goes on asking after a 5xx, until the code expires. It asks at least once a minute, and for an hour at most.
+- A repository that was renamed or moved is told as that (`repo_moved`), not as "HTTP 301".
+
+**How it is checked.** `test_github_api.py`, `test_broker.py`, `test_login.py`, `test_remote.py`, `test_kubernetes_provider.py`,
+`test_urls.py` and `test_text.py`: each status with each body gives one of our errors, never the token in it.

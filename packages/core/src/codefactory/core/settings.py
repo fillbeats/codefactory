@@ -3,13 +3,13 @@
 import os
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from codefactory.core.errors import ConfigError
+from codefactory.core.urls import split_url
 
 DEFAULT_ENV_FILE = Path(".env")
 
@@ -280,7 +280,7 @@ class Settings(BaseSettings):
 
 
 def _host(url: str) -> str:
-    return (urlsplit(url.replace("{token}", "token")).hostname or "").lower()
+    return (split_url(url.replace("{token}", "token")).hostname or "").lower()
 
 
 def _is_local(host: str) -> bool:

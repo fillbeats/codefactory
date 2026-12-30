@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from codefactory.core import printable, storable_json, storable_text
-from codefactory.core.text import MAX_JSON_DEPTH, json_bytes, parse_json
+from codefactory.core.text import MAX_JSON_DEPTH, json_bytes, parse_json, parse_object, parse_time
 
 
 def test_printable_drops_terminal_escapes_and_bidi_overrides() -> None:
@@ -47,7 +48,7 @@ def test_json_is_read_as_json_loads_reads_it() -> None:
 
 
 # Files Code Factory wrote itself, the answers of a cluster's API server, and tools for tests.
-_TRUSTED = {"text.py", "toolcheck.py", "mock_model.py", "kubernetes.py", "kubernetes_config.py", "testing.py"}
+_TRUSTED = {"text.py", "mock_model.py", "kubernetes.py", "kubernetes_config.py", "testing.py"}
 
 
 def test_nothing_else_reads_json_with_the_second_error() -> None:
@@ -64,3 +65,26 @@ def test_json_for_another_server_has_no_half_characters() -> None:
     assert json.loads(written) == {"a": ["\ufffd", "whole 🎉", "\ufffd x"], "\ufffd": "zero \x00", "n": 1.5}
     assert b"\\ud" not in written
     assert json_bytes({"a": "é"}) == '{"a": "é"}'.encode()
+
+
+def test_no_answer_of_another_server_is_read_with_the_second_error() -> None:
+    """``response.json()`` is ``json.loads``. The one left reads a sandbox's answer where every error is expected."""
+    root = Path(__file__).parents[3]
+    sources = [p for top in ("packages", "apps") for p in root.glob(f"{top}/*/src/**/*.py") if p.name != "testing.py"]
+    found = [p.name for p in sources if re.search(r"\b(r|response|answer|reply)\.json\(\)", p.read_text())]
+    assert found == ["bounded.py"], "use codefactory.core.text.parse_object or parse_json"
+
+
+@pytest.mark.parametrize(
+    "text", ["", "<html>", "null", "[]", "[{}]", "5", '"a"', b"\xff\x00", "[" * 100_000, '{"a":' * 9000]
+)
+def test_an_answer_that_is_no_object_is_an_empty_one(text: str | bytes) -> None:
+    assert parse_object(text) == {}
+    assert parse_object('{"a": [1]}') == {"a": [1]}
+
+
+def test_a_time_needs_its_zone() -> None:
+    assert parse_time("2026-12-30T10:00:00Z") == datetime(2026, 12, 30, 10, tzinfo=UTC)
+    for text in ("2026-12-30T10:00:00", "2026-12-30", "soon", ""):
+        with pytest.raises(ValueError):
+            parse_time(text)

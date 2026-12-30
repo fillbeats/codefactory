@@ -1,6 +1,8 @@
 import json
+from typing import Any
 
 import httpx
+import pytest
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from pydantic import SecretStr
 
@@ -166,6 +168,26 @@ def test_tool_call_in_text_is_explained() -> None:
     result = check(_reply({"role": "assistant", "content": '<tool_call>{"name": "get_weather"}</tool_call>'}))
     assert not result.ok
     assert "in the text" in result.detail
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "text",
+        ["x"],
+        {"tool_calls": "get_weather"},
+        {"tool_calls": {"name": "get_weather"}},
+        {"tool_calls": [None]},
+        {"tool_calls": [{"function": "get_weather"}]},
+        {"tool_calls": [{"function": {"arguments": "{}"}}]},
+        {"tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "Chennai"}}}]},
+        {"tool_calls": [{"function": {"name": "get_weather", "arguments": "[" * 100_000}}]},
+        {"tool_calls": [{"function": {"name": "get_weather", "arguments": "[]"}}]},
+    ],
+)
+def test_a_reply_of_another_shape_is_a_line_not_a_crash(message: Any) -> None:
+    result = check(_reply(message))
+    assert not result.ok and result.detail
 
 
 def test_bad_arguments_fail() -> None:

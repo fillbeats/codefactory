@@ -9,9 +9,8 @@ import socket
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
-from urllib.parse import urlsplit
 
-from codefactory.core import ConfigError, Settings, get_logger
+from codefactory.core import ConfigError, Settings, get_logger, split_url
 from codefactory.modelproxy import ModelProxy
 from codefactory.repo import SuperfillBroker
 from codefactory.repo.github_api import GitHubApi
@@ -43,7 +42,7 @@ def default_worker_id() -> str:
 
 
 def _proxy_hosts(settings: Settings) -> dict[str, str] | None:
-    if settings.model_proxy and urlsplit(settings.model_proxy_url).hostname == "host.docker.internal":
+    if settings.model_proxy and split_url(settings.model_proxy_url).hostname == "host.docker.internal":
         return {"host.docker.internal": "host-gateway"}
     return None
 

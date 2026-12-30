@@ -11,13 +11,13 @@ nor the issued token is ever logged or put in an error message.
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any, Literal
 
 import httpx
 from pydantic import SecretStr
 
 from codefactory.core import ConfigError, RepoError, Settings, get_logger
+from codefactory.core.text import parse_object, parse_time
 from codefactory.repo.base import GitToken
 
 log = get_logger(__name__)
@@ -85,11 +85,7 @@ class SuperfillBroker:
 
 
 def _body(response: httpx.Response) -> dict[str, Any]:
-    try:
-        data = response.json()
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}  # pyright: ignore[reportUnknownVariableType]
+    return parse_object(response.content)
 
 
 def _parse_token(response: httpx.Response) -> GitToken:
@@ -98,12 +94,11 @@ def _parse_token(response: httpx.Response) -> GitToken:
     if not isinstance(token, str) or not token or not isinstance(expires, str):
         raise RepoError("broker_unavailable", "Superfill's GitHub broker sent an unexpected answer.", retryable=True)
     try:
-        expires_at = datetime.fromisoformat(expires)
+        return GitToken(token=SecretStr(token), expires_at=parse_time(expires))
     except ValueError:
         raise RepoError(
             "broker_unavailable", "Superfill's GitHub broker sent an unexpected answer.", retryable=True
         ) from None
-    return GitToken(token=SecretStr(token), expires_at=expires_at)
 
 
 def _map_error(response: httpx.Response, repository: str) -> RepoError:

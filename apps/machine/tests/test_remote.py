@@ -22,10 +22,16 @@ from codefactory.contracts import (
     TaskStatus,
 )
 from codefactory.contracts.machines import MAX_MESSAGE_BYTES, Events, Finished, RunJob
-from codefactory.core import ConfigError, Settings
+from codefactory.core import ConfigError, RepoError, Settings
 from codefactory.machine.connection import GatewayConnection
 from codefactory.machine.executor import UNREPORTABLE, MachineExecutor, failed_result
-from codefactory.machine.remote import SAVED_WORK_MAX_BYTES, GatewaySink, RemoteModelAccess, RemoteReadArtifacts
+from codefactory.machine.remote import (
+    SAVED_WORK_MAX_BYTES,
+    GatewaySink,
+    RemoteBroker,
+    RemoteModelAccess,
+    RemoteReadArtifacts,
+)
 from codefactory.runner import LocalArtifactStore
 
 TASK = "01a2be15-0846-72f1-9734-b0f3bbe01729"
@@ -83,11 +89,26 @@ async def test_saved_work_that_never_ends_is_not_kept(tmp_path: Path) -> None:
     assert connection.asked == SAVED_WORK_MAX_BYTES // 700_000 + 1
 
 
-@pytest.mark.parametrize("answer", [{"api_key": "k"}, {"base_url": "http://[broken", "api_key": "k"}])
+@pytest.mark.parametrize(
+    "answer",
+    [{}, {"api_key": "k"}, {"base_url": "http://[broken", "api_key": "k"}, {"base_url": "http://127.0.0.1:8782/m/v1"}],
+)
 async def test_a_model_address_that_is_none_is_said_in_words(answer: dict[str, Any]) -> None:
     access = RemoteModelAccess(Connection([answer]).real, TASK, docker_sandbox=True)
     with pytest.raises(ConfigError, match="no usable address"):
         await access.grant(task_id=TASK, owner="u", model=ModelRef(model="m"), budget_usd=1)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{}, {"token": "x"}, {"token": "x", "expires_at": "soon"}, {"token": "x", "expires_at": "2026-12-30T10:00:00"}],
+)
+async def test_a_token_answer_that_is_none_is_an_error_that_is_tried_again(answer: dict[str, Any]) -> None:
+    """It was a ``KeyError``, or a time without a zone that failed later, when the token's age was looked at."""
+    broker = RemoteBroker(Connection([answer]).real, TASK)
+    with pytest.raises(RepoError) as raised:
+        await broker.repo_token(user_id="u", connection_id="c", repository="acme/web", access="pull")
+    assert (raised.value.code, raised.value.retryable) == ("broker_unavailable", True)
 
 
 # ------------------------------------------------------------------------------------------------------- results

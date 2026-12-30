@@ -8,15 +8,15 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlunsplit
 
 from pydantic import SecretStr
 
 from codefactory.contracts import AgentProfile, ModelRef, TaskEvent
 from codefactory.contracts.machines import ARTIFACT_CHUNK_BYTES, Events
-from codefactory.core import ConfigError, RepoError, get_logger, storable_text
+from codefactory.core import ConfigError, RepoError, get_logger, split_url, storable_text
+from codefactory.core.text import parse_time
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.repo import GitToken
 from codefactory.runner import ArtifactStore, ProfileStore
@@ -44,7 +44,10 @@ class RemoteBroker:
             raise RepoError(error.code if error.code.isidentifier() else "broker_rejected", error.message) from None
         except ConnectError as error:
             raise RepoError("broker_unavailable", error.message, retryable=True) from None
-        return GitToken(token=SecretStr(str(data["token"])), expires_at=datetime.fromisoformat(str(data["expires_at"])))
+        try:
+            return GitToken(token=SecretStr(str(data["token"])), expires_at=parse_time(str(data["expires_at"])))
+        except (KeyError, ValueError):
+            raise RepoError("broker_unavailable", "Code Factory sent an unexpected answer.", retryable=True) from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,11 +72,12 @@ class RemoteModelAccess:
         except (CallFailed, ConnectError) as error:
             raise ConfigError("model_unavailable", f"Code Factory's model is not available: {error}") from None
         try:
-            base_url = str(data["base_url"])
-            base_url = sandbox_side_url(base_url) if self._docker else base_url
-        except (KeyError, ValueError):
-            raise ConfigError("model_unavailable", "Code Factory gave no usable address for the model.") from None
-        return _Endpoint(base_url=base_url, api_key=SecretStr(str(data["api_key"])))
+            base_url, api_key = str(data["base_url"]), SecretStr(str(data["api_key"]))
+        except KeyError:
+            base_url, api_key = "", SecretStr("")
+        if not split_url(base_url).hostname:
+            raise ConfigError("model_unavailable", "Code Factory gave no usable address for the model.")
+        return _Endpoint(base_url=sandbox_side_url(base_url) if self._docker else base_url, api_key=api_key)
 
     async def revoke(self, task_id: str, *, api_key: SecretStr | None = None) -> None:
         try:
@@ -84,7 +88,7 @@ class RemoteModelAccess:
 
 def sandbox_side_url(url: str) -> str:
     """A gateway on this computer, as a Docker sandbox on this computer reaches it (``host.docker.internal``)."""
-    parts = urlsplit(url)
+    parts = split_url(url)
     if (parts.hostname or "") not in LOOPBACK:
         return url
     netloc = "host.docker.internal" + (f":{parts.port}" if parts.port else "")

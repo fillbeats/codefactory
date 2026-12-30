@@ -4,6 +4,7 @@ import json
 import math
 import unicodedata
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any, cast
 
 
@@ -46,6 +47,23 @@ def _containers(value: Any) -> list[Any]:
     if not isinstance(value, list):
         return []
     return [item for item in cast(list[Any], value) if isinstance(item, dict | list)]
+
+
+def parse_object(text: str | bytes) -> dict[str, Any]:
+    """The JSON object another server answered with; empty for anything else it may send (a proxy's error page)."""
+    try:
+        value = parse_json(text)
+    except ValueError:
+        return {}
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
+
+
+def parse_time(text: str) -> datetime:
+    """A time another server names. Without its zone it is none (``ValueError``): it cannot be compared with ours."""
+    at = datetime.fromisoformat(text)
+    if at.tzinfo is None:
+        raise ValueError("no time zone")
+    return at
 
 
 def json_bytes(value: Any) -> bytes:

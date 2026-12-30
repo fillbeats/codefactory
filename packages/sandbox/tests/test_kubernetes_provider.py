@@ -6,7 +6,7 @@ import asyncio
 import base64
 import ipaddress
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -341,6 +341,32 @@ async def test_failed_create_removes_what_was_made_and_reports_permissions() -> 
     assert "rbac.yaml" in caught.value.message
     assert not caught.value.retryable
     assert kube.objects == {}  # the Secret and NetworkPolicy made before the Pod are gone
+
+
+@pytest.mark.parametrize("status", [200, 201, 302, 403, 404, 409, 500, 502])
+@pytest.mark.parametrize("body", [b"", b"<html>gateway</html>", b"null", b"[]", b'{"message": [5]}', b"[" * 100_000])
+async def test_whatever_the_api_server_answers_is_an_error_of_ours(status: int, body: bytes) -> None:
+    """The page of a load balancer in front of the API server was a ``JSONDecodeError``, which nobody expected."""
+    provider = KubernetesSandboxProvider(
+        config=KubeConfig(server="https://kube.test:6443", token=SecretStr(TOKEN)),
+        transport=httpx.MockTransport(lambda _r: httpx.Response(status, content=body)),
+        clock=FakeClock(START),
+        probe=Probe(),
+    )
+    name = sandbox_name("task-1")
+    requests: list[Callable[[], Awaitable[Any]]] = [
+        lambda: provider.create(spec(), owner="alice", task_id="task-1"),
+        lambda: provider.destroy(name),
+        lambda: provider.list(),
+        lambda: provider.live_url(name),
+        lambda: provider.logs(name),
+        lambda: provider.relabel(name, owner="bob", task_id="t2", expires_at=START, labels={}),
+    ]
+    for ask in requests:
+        try:
+            await ask()
+        except SandboxError as error:
+            assert TOKEN not in error.message and "[[" not in error.message
 
 
 async def test_server_errors_are_retryable() -> None:

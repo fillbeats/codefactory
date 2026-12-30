@@ -8,11 +8,10 @@ from __future__ import annotations
 
 import socket
 import sys
-from urllib.parse import urlsplit
 
 import docker
 
-from codefactory.core import Settings, get_logger
+from codefactory.core import Settings, get_logger, split_url
 
 log = get_logger(__name__)
 
@@ -25,7 +24,7 @@ def proxy_bind(settings: Settings, *, client: docker.DockerClient | None = None,
     """``host:port`` for the model proxy. ``CF_MODEL_PROXY_BIND`` wins. Asks Docker, so call it in a thread."""
     if settings.model_proxy_bind:
         return settings.model_proxy_bind
-    by_name = urlsplit(settings.model_proxy_url).hostname == DOCKER_HOST_NAME
+    by_name = split_url(settings.model_proxy_url).hostname == DOCKER_HOST_NAME
     if settings.sandbox_provider != "docker" or not by_name:
         # In a pod a NetworkPolicy decides who reaches it. With an address of your own we cannot know which one it is.
         return f"{EVERY_ADDRESS}:{PROXY_PORT}"
