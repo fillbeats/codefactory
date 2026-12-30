@@ -701,6 +701,52 @@ async def test_what_a_killed_command_left_running_ends_with_the_next_start(tmp_p
     assert not alive(int(said)) and not dead.exists()
 
 
+HOLDS = """
+import sys, time
+from pathlib import Path
+from codefactory.sandbox.process_provider import hold
+folder = Path(sys.argv[1]); folder.mkdir(parents=True); assert hold(folder) is not None
+print("held", flush=True); time.sleep(60)
+"""
+
+
+async def test_a_killed_commands_folder_goes_though_its_number_is_in_use_again(tmp_path: Path) -> None:
+    """A machine container that was killed starts again with the same few process numbers: another program (or a thread)
+    had the number of the command from before, and what it left stayed (harness, L3)."""
+    base = tmp_path / "sandboxes"
+    folder = base / f"{os.getppid()}-deadbeef"  # a number that is alive and not ours
+    other = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", HOLDS, str(folder), stdout=asyncio.subprocess.PIPE
+    )
+    assert other.stdout is not None and await other.stdout.readline() == b"held\n"
+    (folder / "proc-aaaaaaaaaaaa").mkdir()
+    assert provider(tmp_path).sweep_stale() == [], "it is in use"
+    other.kill()
+    await other.wait()
+    assert provider(tmp_path).sweep_stale() == [folder.name] and not folder.exists()
+
+
+async def test_a_folder_in_use_is_left_alone_whatever_its_number(tmp_path: Path) -> None:
+    folder = tmp_path / "sandboxes" / "999999-deadbeef"  # no such process: seen from another container, say
+    other = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", HOLDS, str(folder), stdout=asyncio.subprocess.PIPE
+    )
+    try:
+        assert other.stdout is not None and await other.stdout.readline() == b"held\n"
+        assert provider(tmp_path).sweep_stale() == [] and folder.exists()
+    finally:
+        other.kill()
+        await other.wait()
+
+
+async def test_a_folder_of_an_older_version_is_told_by_its_number(tmp_path: Path) -> None:
+    base = tmp_path / "sandboxes"
+    alive_, gone = base / f"{os.getppid()}-deadbeef", base / "999999-deadbeef"
+    alive_.mkdir(parents=True)
+    gone.mkdir()
+    assert provider(tmp_path).sweep_stale() == [gone.name] and alive_.exists()
+
+
 async def test_what_left_the_folder_of_a_killed_command_ends_too(tmp_path: Path) -> None:
     """``(cd / && nohup sleep 295 &)``: macOS does not show the environment of its own programs, and it no longer works
     in the task's folder. Only its session still tells, as long as the one who started it is there."""

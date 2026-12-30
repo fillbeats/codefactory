@@ -1800,6 +1800,9 @@ On a user's machine:
   its own now.
 - After one slow answer Code Factory was not told any more which apps still run, so a link could stay for an app that is gone. It is
   told again after ten minutes.
+- A machine container that was killed and started again could leave a task's folder behind for good: whether the command that made it
+  still runs was told by its process number, and in a container the same few numbers come back. The folder is locked while it is in
+  use now; the system lets go of the lock however the command ends (harness, L3).
 
 **How it is checked.** `test_exact_diff.py`, `test_exact.py` and `test_native.py`; `test_engine_docker.py` reads letters across the
 server's pieces and stops a CLI that does not listen, both in the real sandbox. `LocalAgentWorkspace`, which most tests run on, now

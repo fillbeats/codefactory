@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import contextlib
+import fcntl
 import os
 import re
 import secrets
@@ -218,6 +219,7 @@ class ProcessSandboxProvider:
         # next one removes them (they can hold a task's staged login or secrets for its checks).
         self._instance = self._base / f"{os.getpid()}-{secrets.token_hex(4)}"
         self._swept = False
+        self._lock: int | None = None  # held while this process uses its folder (``hold``)
         self._running: dict[str, _Running] = {}
 
     # ------------------------------------------------------------------------------------------------ protocol
@@ -405,6 +407,9 @@ class ProcessSandboxProvider:
             if self._swept and not self._running and not self._starting:
                 await asyncio.to_thread(_remove_folder, self._base, self._instance)
                 self._swept = False  # another sandbox makes it again
+                if self._lock is not None:
+                    os.close(self._lock)
+                    self._lock = None
 
     # ------------------------------------------------------------------------------------------------ helpers
 
@@ -433,6 +438,7 @@ class ProcessSandboxProvider:
         self.sweep_stale()
         self._instance.mkdir(mode=mode)
         os.chmod(self._instance, mode)  # whatever the umask
+        self._lock = hold(self._instance)
         began = Moment.now()
         (self._instance / BEGAN_NAME).write_text(f"{began.wall} {began.steady}")
         (self._instance / "logs").mkdir(mode=0o700)
@@ -470,9 +476,7 @@ class ProcessSandboxProvider:
             if child == self._instance or child.is_symlink() or not child.is_dir():
                 continue
             match = _INSTANCE.fullmatch(child.name)
-            stale = child.name.startswith("proc-") or (
-                match is not None and (int(match["pid"]) == os.getpid() or not _alive(int(match["pid"])))
-            )
+            stale = child.name.startswith("proc-") or (match is not None and not in_use(child, int(match["pid"])))
             if stale:
                 if not self._users:
                     # An agent-server, or a dev server it started, that outlived its machine: with everything in the
@@ -926,6 +930,44 @@ def _began(instance: Path) -> Moment:
     except (OSError, ValueError):
         info = instance.stat()
         return Moment(min(info.st_ctime, info.st_mtime, getattr(info, "st_birthtime", info.st_ctime)))
+
+
+HELD_NAME = "in-use"
+
+
+def hold(instance: Path) -> int | None:
+    """Lock this process's folder. The system lets go of it when the process ends, however it ends. None where it
+    cannot be locked (a network drive): then the process's number has to do."""
+    new = instance / f"{HELD_NAME}.new"  # nobody sees the file before it is locked
+    fd = os.open(new, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        new.rename(instance / HELD_NAME)
+    except OSError:
+        os.close(fd)
+        new.unlink(missing_ok=True)
+        return None
+    return fd
+
+
+def in_use(instance: Path, pid: int) -> bool:
+    """Whether the process that made this folder still runs. Its number alone does not say: a container that was
+    killed starts again with the same few numbers, and its folder stayed for as long as another program had that one."""
+    if pid == os.getpid():
+        return False
+    try:
+        fd = os.open(instance / HELD_NAME, os.O_RDWR | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return _alive(pid)
+    except OSError:
+        return True  # it cannot be told: left alone
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    return False
 
 
 def _alive(pid: int) -> bool:

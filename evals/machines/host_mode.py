@@ -22,7 +22,7 @@ from codefactory.machine.config import MachineConfig
 SECRET = "eval-canary-of-this-user"  # noqa: S105 - planted, to look for
 PASSED = "eval-registry-token-73915"
 """Of ``--pass-env``: the task gets it, and nobody else sees it."""
-OURS = {"CF_LIVE_DIR", "CF_PREVIEWS_DIR", "CF_SANDBOX_ROOT"}
+OURS = {"CF_LIVE_DIR", "CF_ON_USERS_COMPUTER", "CF_PREVIEWS_DIR", "CF_SANDBOX_ROOT"}
 """What the sandbox itself tells the agent's tools."""
 STEPS = [
     # Names only: what is in the values of this computer's real environment is nobody's business.
