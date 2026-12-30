@@ -119,7 +119,7 @@ fake_app = Starlette(
 
 @contextlib.asynccontextmanager
 async def serve(app: ASGIApp) -> AsyncGenerator[int]:
-    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", ws=VisitorWebSocket)
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None, ws=VisitorWebSocket)
     server = uvicorn.Server(config)
     task = asyncio.create_task(server.serve())
     for _ in range(500):

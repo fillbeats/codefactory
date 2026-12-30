@@ -621,7 +621,8 @@ def test_the_agents_client_knows_the_bridges_refusal() -> None:
         free.bind(("127.0.0.1", 0))
         port = free.getsockname()[1]
     server = uvicorn.Server(
-        uvicorn.Config(create_app(Bridge(backend), api_key="k1"), host="127.0.0.1", port=port, log_level="error")
+        # Its own log settings would stay for every test after this one.
+        uvicorn.Config(create_app(Bridge(backend), api_key="k1"), host="127.0.0.1", port=port, log_config=None)
     )
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()

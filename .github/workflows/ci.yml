@@ -24,7 +24,11 @@ jobs:
       - run: make lint
       - run: make typecheck
       - run: make arch
-      - run: make test
+      - run: make test 2>&1 | tee test.txt
+        shell: bash # with pipefail
+      - name: Which tests failed, for those who cannot open the log
+        if: failure()
+        run: "grep -E '^(FAILED|ERROR) ' test.txt | cut -c1-300 | head -10 | sed 's/^/::error::/'"
 
   docker:
     name: docker tests and sandbox image

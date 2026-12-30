@@ -279,11 +279,12 @@ async def test_up_takes_tasks_until_it_is_stopped(laptop: Laptop) -> None:
 
 async def test_up_ends_when_the_machine_is_removed(laptop: Laptop) -> None:
     working = asyncio.create_task(cli._up("host", slots=1, **RUN))
-    await eventually(lambda: _online(laptop))
+    # Not only online for the server: removed before the welcome arrived, it ends another way.
+    await eventually(lambda: _says(laptop, "Waiting for tasks"))
     await laptop.env.store.revoke_machine(laptop.machine.id, owner="u1")
     assert await asyncio.wait_for(working, 30) == cli.EXIT_CONFIG
     assert "codefactory login" in laptop.told()[-1]
 
 
-async def _online(laptop: Laptop) -> bool:
-    return laptop.env.gateway.hub.online(laptop.machine.id)
+async def _says(laptop: Laptop, words: str) -> bool:
+    return any(words in line for line in laptop.said)
