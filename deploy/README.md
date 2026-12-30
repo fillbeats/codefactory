@@ -85,7 +85,8 @@ What is missing to the steps above when Superfill runs somewhere else and users 
    at once. Not the one Superfill and its database run on.
 2. **Two DNS records** to its IPv4 address, one for Superfill's calls and one for machines. The live apps' domain can wait: without
    it, tasks run and show screenshots, only the link to the running app is missing.
-3. **The firewall** lets in 22, 80 and 443, nothing else.
+3. **The provider's firewall** lets in 22, 80 and 443, nothing else. Not `ufw` on the server itself: its default also stops sandboxes
+   from reaching the worker's model proxy (8790), unless that is allowed for Docker's networks.
 4. **Caddy** on the host (`apt install caddy`), which gets the certificates by itself. `/etc/caddy/Caddyfile`:
 
    ```

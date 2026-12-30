@@ -33,7 +33,7 @@ What works, what is needed before it goes live, and what is known to be open. Re
 
 | Check | Last result |
 |---|---|
-| Unit tests, types, lint, import rules | 2,920 pass on macOS and on Linux, 0 type errors (2026-12-30) |
+| Unit tests, types, lint, import rules | 2,922 pass on macOS, 0 type errors; 2,919 on Linux just before the last three were added (2026-12-30) |
 | Tests with a real Docker | 104 pass (2026-12-30) |
 | `evals/machines` with real agents, a browser, attacks and outages | 43 of 43 in one run (2026-12-30). New since the last status: a machine that loses its network in the middle of a task |
 | Fuzzing, 13 targets, `cf-attack` against our four services among them (1,474 attacks) | no finding (2026-12-30) |
