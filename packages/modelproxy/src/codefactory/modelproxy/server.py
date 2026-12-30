@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator
 from types import TracebackType
 
 import httpx
@@ -114,6 +114,10 @@ class ModelProxyServer:
         log.info("model_proxy_stopped")
 
 
+UserKey = Callable[[str, ModelRef], Awaitable[SecretStr | None]]
+"""For a task id and its model: the key its user saved for it, None for the server's (D-101)."""
+
+
 class ModelProxy:
     """Grants plus a server, as one object that satisfies the runner's ``ModelAccess`` port."""
 
@@ -126,7 +130,9 @@ class ModelProxy:
         upstream_for: UpstreamResolver = upstream_from_env,
         transport: httpx.AsyncBaseTransport | None = None,
         max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
+        user_key: UserKey | None = None,
     ) -> None:
+        self._user_key = user_key
         self.grants = ModelGrants(public_base_url=public_base_url, upstream_for=upstream_for)
         self.app = ModelProxyApp(self.grants, transport=transport, max_request_bytes=max_request_bytes)
         self.server = ModelProxyServer(self.app, host=host, port=port)
@@ -134,10 +140,10 @@ class ModelProxy:
         self._pinned = False  # started explicitly: keep running when grants drop to zero
 
     @classmethod
-    def from_settings(cls, settings: Settings, *, bind: str) -> ModelProxy:
+    def from_settings(cls, settings: Settings, *, bind: str, user_key: UserKey | None = None) -> ModelProxy:
         """``bind``: where to listen when ``model_proxy_bind`` does not say (``codefactory.sandbox.proxy_bind``)."""
         host, port = parse_bind(settings.model_proxy_bind or bind)
-        return cls(public_base_url=settings.model_proxy_url, host=host, port=port)
+        return cls(public_base_url=settings.model_proxy_url, host=host, port=port, user_key=user_key)
 
     async def start(self) -> None:
         """Start and keep running until ``close``."""
@@ -165,8 +171,11 @@ class ModelProxy:
     # --------------------------------------------------------------------------------- ModelAccess (runner port)
 
     async def grant(self, *, task_id: str, owner: str, model: ModelRef, budget_usd: float | None) -> Grant:
+        user_key = await self._user_key(task_id, model) if self._user_key is not None else None
         async with self._lock:
-            granted = self.grants.grant(task_id=task_id, owner=owner, model=model, budget_usd=budget_usd)
+            granted = self.grants.grant(
+                task_id=task_id, owner=owner, model=model, budget_usd=budget_usd, user_key=user_key
+            )
             try:
                 await self.server.start()
             except BaseException:

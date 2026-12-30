@@ -128,7 +128,10 @@ MAX_SDK_EVENTS = MAX_EVENTS_PER_RUN
 
 # Model errors the SDK reports (its LLM exception class names), as codes and messages a user can act on.
 _MODEL_ERRORS: dict[str, tuple[str, str]] = {
-    "LLMAuthenticationError": ("model_auth_failed", "The model gateway rejected the API key."),
+    "LLMAuthenticationError": (
+        "model_auth_failed",
+        "The model gateway rejected the API key. If you saved your own Vizhi token, check that it still works.",
+    ),
     "LLMTimeoutError": ("model_unavailable", "The model did not respond in time. Try again in a few minutes."),
     "LLMServiceUnavailableError": ("model_unavailable", "The model is unavailable right now. Try again later."),
     "LLMNoResponseError": ("model_unavailable", "The model returned an empty response. Try again later."),

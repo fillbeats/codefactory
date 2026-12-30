@@ -13,6 +13,9 @@ data:
   CF_SUPERFILL_URL: https://superfill.example.com
   CF_VIZHI_BASE_URL: https://vizhi.example.com
   CF_MODEL_PROXY: "true"
+  # Users may save their own Vizhi token (D-101): the public half of cf secrets keygen --user-tokens. The other half,
+  # CF_USER_TOKENS_KEY, goes in the Secret.
+  # CF_USER_TOKENS_PUBLIC_KEY: REPLACE_ME
   CF_SANDBOX_PROVIDER: kubernetes
   CF_K8S_NAMESPACE: codefactory-sandboxes
   # CF_K8S_RUNTIME_CLASS: gvisor   # set when the nodes have gVisor or Kata installed (strongly recommended)

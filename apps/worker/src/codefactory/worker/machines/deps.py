@@ -14,6 +14,7 @@ from codefactory.modelproxy.grants import ModelGrants
 from codefactory.repo.base import GitTokenProvider
 from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import TaskStore
+from codefactory.store.user_tokens import UserTokens
 
 AUTH_TIMEOUT_S = 5.0
 """A connection that has not proved its key this long after the challenge is closed."""
@@ -91,6 +92,8 @@ class GatewayDeps:
     clock: Clock
     public_url: str
     server_version: str
+    user_tokens: UserTokens | None = None
+    """The Vizhi tokens users saved for their tasks (D-101); None: this server keeps none."""
 
 
 @dataclass(slots=True, eq=False)

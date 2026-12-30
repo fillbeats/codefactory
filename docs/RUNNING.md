@@ -40,6 +40,9 @@ CF_SUPERFILL_SECRET=<same as Superfill CODE_FACTORY_SECRET>
 # optional
 CF_MODEL_PROXY=true                               # sandboxes get a per-task token, not the Vizhi key (D-16)
 CF_VAULT_KEY=<from cf secrets keygen>
+# Optional: users save their own Vizhi token on the plugin page (docs/SMART_ROUTING.md, D-101).
+# CF_USER_TOKENS_KEY / CF_USER_TOKENS_PUBLIC_KEY: both lines from `uv run cf secrets keygen --user-tokens`
+# To let Vizhi pick the model: CF_DEFAULT_PROFILE=smart (and "smart" in CF_USER_PROFILES, when that is set).
 CF_WORKER_SLOTS=2                                 # tasks per worker; each sandbox reserves ~2 CPU / 4 GB
 CF_PER_USER_RUNNING=1
 # live apps (D-36): the web app the agent built stays running at a link of its own

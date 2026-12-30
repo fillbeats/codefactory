@@ -115,6 +115,9 @@ limits: {max_iterations: 200, max_budget_usd: 2.0, max_wall_seconds: 1800}
 ([D-100](docs/SMART_ROUTING.md)). It needs a Vizhi with smart routing and a "Smart routing" or "Any allowed model" key. It has no prices on
 purpose: Vizhi reports each call's cost. It also uses `system_prompt: compact`, which any profile can.
 
+Users can save their own Vizhi token on the plugin page, so that their tasks are charged to their own Vizhi project
+(D-101): `cf secrets keygen --user-tokens` prints the two settings that turn it on.
+
 ### Adding a benchmark task
 
 Add `evals/tasks/<id>.yaml` (`id`, `fixture`, `kind`, `expect`, `max_minutes`, `prompt`, `checks`, optional `notes`),

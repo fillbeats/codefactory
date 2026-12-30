@@ -16,6 +16,7 @@ import typer
 from codefactory.cli.output import Output
 from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_logging
 from codefactory.store import PostgresTaskStore, TaskStore, async_database_url
+from codefactory.store.user_tokens import new_keys
 from codefactory.store.vault import Vault, check_name
 
 secrets_app = typer.Typer(no_args_is_help=True, help="Workspace secrets for checks (encrypted with CF_VAULT_KEY).")
@@ -53,8 +54,16 @@ def _run(body: Callable[[Settings, TaskStore, Output], Awaitable[int]], *, needs
 
 
 @secrets_app.command("keygen")
-def keygen() -> None:
+def keygen(
+    user_tokens: Annotated[
+        bool, typer.Option("--user-tokens", help="The pair of keys that lets users save their own Vizhi token.")
+    ] = False,
+) -> None:
     """Print a new CF_VAULT_KEY. Keep it with your other secrets; losing it makes stored secrets unreadable."""
+    if user_tokens:
+        private, public = new_keys()
+        print(f"CF_USER_TOKENS_KEY={private}\nCF_USER_TOKENS_PUBLIC_KEY={public}")
+        return
     print(Vault.generate_key())
 
 

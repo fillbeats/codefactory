@@ -73,6 +73,7 @@ services:
       CF_INTERNAL_SERVICE_TOKEN: ""
       CF_VIZHI_API_KEY: ""
       CF_VAULT_KEY: ""
+      CF_USER_TOKENS_KEY: ""  # it saves users' Vizhi tokens with the public one, and cannot read them (D-101)
       GITHUB_TOKEN: ""
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"

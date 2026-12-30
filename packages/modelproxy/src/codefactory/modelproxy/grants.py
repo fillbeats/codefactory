@@ -20,7 +20,7 @@ from pydantic import SecretStr
 
 from codefactory.contracts import ModelRef
 from codefactory.core import get_logger
-from codefactory.modelproxy.upstream import Upstream, upstream_from_env
+from codefactory.modelproxy.upstream import Upstream, upstream_from_env, upstream_with_key
 
 log = get_logger(__name__)
 
@@ -160,13 +160,22 @@ class ModelGrants:
     def base_url(self) -> str:
         return self._base_url
 
-    def grant(self, *, task_id: str, owner: str, model: ModelRef, budget_usd: float | None) -> Grant:
+    def grant(
+        self,
+        *,
+        task_id: str,
+        owner: str,
+        model: ModelRef,
+        budget_usd: float | None,
+        user_key: SecretStr | None = None,
+    ) -> Grant:
         """A new token for ``task_id`` that may call only ``model.model``, up to ``budget_usd`` (None: no ceiling).
+        ``user_key``: the user's own key for the endpoint, used in place of the server's (D-101).
 
         Granting again for the same task revokes the earlier token. Raises ``ConfigError`` when the profile's model
         endpoint is not configured.
         """
-        upstream = self._upstream_for(model)
+        upstream = self._upstream_for(model) if user_key is None else upstream_with_key(model, user_key)
         token = TOKEN_PREFIX + secrets.token_urlsafe(TOKEN_BYTES)
         state = GrantState(
             task_id=task_id, owner=owner, model=model, budget_usd=budget_usd, upstream=upstream, token=SecretStr(token)
@@ -178,7 +187,13 @@ class ModelGrants:
         if budget_usd is not None and model.input_cost_per_mtok is None and model.output_cost_per_mtok is None:
             # Only a warning: an endpoint that reports usage.cost is still charged correctly.
             log.warning("model_proxy_prices_unknown", task_id=task_id, model=model.model)
-        log.info("model_grant_created", task_id=task_id, model=model.model, budget_usd=budget_usd)
+        log.info(
+            "model_grant_created",
+            task_id=task_id,
+            model=model.model,
+            budget_usd=budget_usd,
+            charged_to="server" if user_key is None else "user",
+        )
         return Grant(task_id=task_id, model=model.model, base_url=self._base_url, api_key=SecretStr(token))
 
     def revoke(self, task_id: str, *, token: SecretStr | None = None) -> GrantState | None:

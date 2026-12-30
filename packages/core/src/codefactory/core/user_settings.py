@@ -8,15 +8,15 @@ The fields depend on this server: the profiles it has, the default profile's bud
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml  # pyright: ignore[reportMissingTypeStubs]
 from pydantic import ValidationError
 
-from codefactory.contracts import AgentProfile
+from codefactory.contracts import AgentProfile, ModelRef
 from codefactory.contracts.tools import SettingsField, SettingsOption, SettingsValue
 from codefactory.core.settings import Settings
 
@@ -24,6 +24,8 @@ from codefactory.core.settings import Settings
 # still left as a placeholder (the same pattern as `cf doctor`'s check, plus "SET-ME", the README's own placeholder).
 HIDDEN_PROFILES = frozenset({"mock"})
 _PLACEHOLDER_MODEL = re.compile(r"change[_-]?me|set[_-]?me|placeholder|^<.*>$|^todo$|set[_-]?model", re.IGNORECASE)
+VIZHI_URL_ENV, VIZHI_KEY_ENV = "CF_VIZHI_BASE_URL", "CF_VIZHI_API_KEY"
+VIZHI_TOKEN_FIELD = "vizhi_token"  # noqa: S105 - the setting's name
 DEFAULT_BUDGET_USD = 5.0
 DEFAULT_MINUTES = 40
 
@@ -41,6 +43,13 @@ class ProfileFacts:
     default: str
     budget_usd: float  # the default profile's max_budget_usd
     minutes: int  # the default profile's max_wall_seconds, in minutes
+    vizhi: bool = False  # whether one of them is a model of Vizhi
+
+
+def is_vizhi(model: ModelRef) -> bool:
+    """Whether the model is called at Vizhi with the server's Vizhi key: a user's own token can take its place. Both
+    are looked at, so that a token never goes to another address."""
+    return (model.base_url_env, model.api_key_env) == (VIZHI_URL_ENV, VIZHI_KEY_ENV)
 
 
 def read_profiles(directory: Path) -> dict[str, AgentProfile]:
@@ -73,7 +82,14 @@ def profile_facts(settings: Settings) -> ProfileFacts:
     budget = chosen.limits.max_budget_usd if chosen and chosen.limits.max_budget_usd else DEFAULT_BUDGET_USD
     minutes = max(5, round(chosen.limits.max_wall_seconds / 60)) if chosen else DEFAULT_MINUTES
     labels = {n: profiles[n].label or n for n in names}
-    return ProfileFacts(names=names, labels=labels, default=default, budget_usd=float(budget), minutes=int(minutes))
+    return ProfileFacts(
+        names=names,
+        labels=labels,
+        default=default,
+        budget_usd=float(budget),
+        minutes=int(minutes),
+        vizhi=any(is_vizhi(p.model) for p in profiles.values()),
+    )
 
 
 CLOUD = "cloud"
@@ -81,10 +97,15 @@ CLOUD = "cloud"
 
 
 def settings_fields(
-    settings: Settings, facts: ProfileFacts, *, machines: Sequence[tuple[str, str]] = ()
+    settings: Settings,
+    facts: ProfileFacts,
+    *,
+    machines: Sequence[tuple[str, str]] = (),
+    tokens: Mapping[str, str] | None = None,
 ) -> list[SettingsField]:
     """The settings, in the order Superfill shows them (grouped by ``group``). ``machines``: the user's machines as
-    ``(id, name)``; with the machine gateway on, the form lets them choose where their tasks run (D-44)."""
+    ``(id, name)``; with the machine gateway on, the form lets them choose where their tasks run (D-44). ``tokens``:
+    how the tokens end that the user saved, by field (D-101); None: this server keeps none."""
     cap = float(settings.user_max_budget_usd)
     where: list[SettingsField] = []
     if settings.machine_public_url:
@@ -101,6 +122,25 @@ def settings_fields(
                     SettingsOption(value=CLOUD, label="Code Factory cloud"),
                     *(SettingsOption(value=machine_id, label=f"My machine: {name}") for machine_id, name in machines),
                 ],
+            )
+        )
+    own_token: list[SettingsField] = []
+    # Without the model proxy a cloud task calls Vizhi with the server's key: the user's would be saved and not used.
+    if tokens is not None and facts.vizhi and settings.vizhi_base_url and settings.model_proxy:
+        saved = tokens.get(VIZHI_TOKEN_FIELD)
+        own_token.append(
+            SettingsField(
+                key=VIZHI_TOKEN_FIELD,
+                group="Agent",
+                label="Your Vizhi token",
+                help="Tasks that run on a Vizhi model are then charged to your own Vizhi project. It is stored "
+                "encrypted and never shown again. Without one they use Code Factory's.",
+                type="text",
+                secret=True,
+                saved=saved,
+                max_length=200,
+                pattern=r"vz_[A-Za-z0-9]+_[A-Za-z0-9_\-]{12,190}",
+                placeholder=f"Saved ({saved}). Paste another to replace it." if saved else "vz_live_…",
             )
         )
     fields = [
@@ -143,6 +183,7 @@ def settings_fields(
             default=facts.default or None,
             options=[SettingsOption(value=n, label=facts.labels.get(n, n)) for n in facts.names],
         ),
+        *own_token,
         SettingsField(
             key="max_budget_usd",
             group="Agent",
@@ -252,12 +293,12 @@ def _checked_text(field: SettingsField, text: str, bad: Any) -> str:
 
 def apply_changes(fields: list[SettingsField], stored: dict[str, Any], changes: dict[str, Any]) -> dict[str, Any]:
     """The stored values after ``changes``: checked, unknown keys refused, null resets a key to its default. Raises
-    ``SettingsError`` on the first wrong value (nothing is changed then)."""
+    ``SettingsError`` on the first wrong value (nothing is changed then). Tokens go through ``split_tokens``."""
     by_key = {f.key: f for f in fields}
     out = {k: v for k, v in stored.items() if k in by_key}
     for key, value in changes.items():
         field = by_key.get(key)
-        if field is None:
+        if field is None or field.secret:
             raise SettingsError(f"{key}: there is no such setting")
         if value is None:
             out.pop(key, None)
@@ -266,13 +307,30 @@ def apply_changes(fields: list[SettingsField], stored: dict[str, Any], changes: 
     return out
 
 
+def split_tokens(
+    fields: list[SettingsField], changes: Mapping[str, Any]
+) -> tuple[dict[str, Any], dict[str, str | None]]:
+    """The changes without the tokens, which are never kept with the other values, and the tokens: checked, None to
+    remove one. An empty text is left out: somebody typed and thought better of it."""
+    secret = {f.key: f for f in fields if f.secret}
+    tokens: dict[str, str | None] = {}
+    for key, field in secret.items():
+        if key not in changes:
+            continue
+        value = changes[key]
+        checked = None if value is None else check_value(field, value)
+        if checked != "":
+            tokens[key] = cast("str | None", checked)
+    return {k: v for k, v in changes.items() if k not in secret}, tokens
+
+
 def resolve(fields: list[SettingsField], stored: dict[str, Any]) -> dict[str, SettingsValue]:
     """The values in force: each saved value that is still valid (a removed profile, a lowered cap: the default),
     else the field's default."""
     values: dict[str, SettingsValue] = {}
     for field in fields:
         value = field.default
-        if field.key in stored and stored[field.key] is not None:
+        if field.key in stored and stored[field.key] is not None and not field.secret:
             try:
                 value = check_value(field, stored[field.key])
             except SettingsError:

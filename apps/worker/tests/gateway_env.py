@@ -33,6 +33,7 @@ from codefactory.modelproxy.upstream import Upstream
 from codefactory.repo import GitToken
 from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import MemoryTaskStore
+from codefactory.store.user_tokens import UserTokens
 from codefactory.worker.machines import Gateway, GatewayDeps
 from codefactory.worker.machines.app import MachineWebSocket
 
@@ -107,7 +108,7 @@ class Env:
 
 
 @contextlib.asynccontextmanager
-async def open_env(tmp_path: Path) -> AsyncGenerator[Env]:
+async def open_env(tmp_path: Path, *, user_tokens: UserTokens | None = None) -> AsyncGenerator[Env]:
     """A gateway on a real port, with a memory store."""
     port = free_port()
     url = f"http://127.0.0.1:{port}"
@@ -144,6 +145,7 @@ async def open_env(tmp_path: Path) -> AsyncGenerator[Env]:
         clock=SystemClock(),
         public_url=url,
         server_version="test",
+        user_tokens=user_tokens,
     )
     gateway = Gateway(deps, model_app=ModelProxyApp(grants))
     server = uvicorn.Server(
