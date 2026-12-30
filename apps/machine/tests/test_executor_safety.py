@@ -237,7 +237,7 @@ async def test_a_task_that_comes_while_docker_is_away_goes_back_to_the_queue(tmp
     assert executor.busy == 0
 
 
-async def test_a_task_sent_before_the_executor_exists_waits_for_it() -> None:
+async def test_a_task_sent_before_the_executor_exists_waits_for_it_and_so_does_its_cancel() -> None:
     """The gateway may send a task the moment the machine connects (found by the harness: it was lost)."""
     import asyncio
 
@@ -250,16 +250,17 @@ async def test_a_task_sent_before_the_executor_exists_waits_for_it() -> None:
             received.append(job.task_id)
 
         async def on_cancel(self, message: CancelJob) -> None:
-            return None
+            received.append(f"cancel {message.run_id}")
 
     slot = ExecutorSlot()
     job = RunJob(task_id=TASK, run_id=RUN, first_seq=1, spec=spec(), profile=PROFILE)
     waiting = asyncio.create_task(slot.on_run(job))
+    cancel = asyncio.create_task(slot.on_cancel(CancelJob(task_id=TASK, run_id=RUN)))
     await asyncio.sleep(0.05)
     assert received == []
     slot.set(Executor())  # pyright: ignore[reportArgumentType]
-    await asyncio.wait_for(waiting, 5)
-    assert received == [TASK]
+    await asyncio.wait_for(asyncio.gather(waiting, cancel), 5)
+    assert received == [TASK, f"cancel {RUN}"]
 
 
 def test_the_agent_does_not_start_when_the_private_network_cannot_be_blocked(monkeypatch: pytest.MonkeyPatch) -> None:

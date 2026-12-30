@@ -349,6 +349,9 @@ class ExecutorSlot:
             await self._executor.on_run(job)
 
     async def on_cancel(self, message: CancelJob) -> None:
+        """After its task, which may be waiting here too: a cancel that found no executor would be lost."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._ready.wait(), timeout=EXECUTOR_READY_S)
         if self._executor is not None:
             await self._executor.on_cancel(message)
 

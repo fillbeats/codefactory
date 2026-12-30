@@ -820,7 +820,8 @@ async def _logs(task_id: str, follow: bool) -> int:
             events = cast(list[dict[str, Any]], data.get("events") or [])
             for event in events:
                 after = max(after, int(event["seq"]))
-                say(f"{event['at'][11:19]}  {event['kind']:<14} {event['summary']}")
+                at = datetime.fromisoformat(event["at"]).astimezone()  # the reader's own time
+                say(f"{at:%H:%M:%S}  {event['kind']:<14} {event['summary']}")
             if events and (not follow or len(events) >= 100):
                 continue  # they come in parts: there may be more
             task = data["task"]

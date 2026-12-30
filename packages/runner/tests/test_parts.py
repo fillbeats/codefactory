@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -108,15 +109,23 @@ async def test_artifacts_are_redacted(tmp_path: Path) -> None:
 # ------------------------------------------------------------------------------------------------ console
 
 
-async def test_console_sink_hides_other_unless_verbose() -> None:
+async def test_console_sink_hides_other_unless_verbose_and_shows_the_readers_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def event(kind: TaskEventKind) -> TaskEvent:
         return TaskEvent(task_id="t", seq=1, at=datetime(2026, 1, 1, 12, 0, tzinfo=UTC), kind=kind, summary="hi")
 
     out = io.StringIO()
     sink = ConsoleSink(out, colour=False)
-    await sink.emit(event(TaskEventKind.command))
-    await sink.emit(event(TaskEventKind.other))
-    assert out.getvalue() == "12:00:00      $ hi\n"
+    monkeypatch.setenv("TZ", "Asia/Kolkata")
+    time.tzset()
+    try:
+        await sink.emit(event(TaskEventKind.command))
+        await sink.emit(event(TaskEventKind.other))
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert out.getvalue() == "17:30:00      $ hi\n"
     verbose = io.StringIO()
     await ConsoleSink(verbose, colour=False, verbose=True).emit(event(TaskEventKind.other))
     assert "hi" in verbose.getvalue()
