@@ -46,7 +46,10 @@ log = get_logger(__name__)
 MAX_SESSIONS = 32
 MAX_CORRECTIONS = 2
 TOOLED_AGENTS = ("codex", "antigravity")  # agents with function tools of their own, which their models prefer
-PROMPT_TIMEOUT_S = 900.0
+# One reply. Whoever waits for it waits longer (the model proxy 840 s, the agent's model client 870 s), also when a hung
+# reply was asked again: the innermost gives up first, so a reply being written is never thrown away and asked anew.
+PROMPT_TIMEOUT_S = 600.0
+REFUSED = "content_policy_violation"  # the code clients know a refusal by
 # Past this many tokens of context, Claude Code is asked to compact the session (/compact). Every step re-reads the
 # whole context: tasks grew to 180–205k tokens, and re-reading was half of what they cost (D-43). Claude Code compacts
 # on its own only near its limit.
@@ -480,13 +483,19 @@ class Bridge:
 
     async def _prompt(self, session: _Session, text: str | list[dict[str, Any]]) -> PromptOutcome:
         try:
-            return await self._backend.prompt(session.id, text, timeout_s=self._timeout, limits=ReplyLimits())
+            outcome = await self._backend.prompt(session.id, text, timeout_s=self._timeout, limits=ReplyLimits())
         except StalledError as error:
             raise BridgeError(504, "model_stalled", f"The ACP agent stopped answering ({error}).") from error
         except TimeoutError as error:
             raise BridgeError(504, "model_timeout", "The ACP agent did not answer in time.") from error
         except AcpError as error:
             raise _bridge_error(error) from error
+        if outcome.stop_reason == "refusal":
+            # The text is the agent's notice about it ("API Error: ... safeguards flagged this message"), not the
+            # model's answer: passed on as one, a task ended well with that as its summary. Never asked again here.
+            log.warning("acp model refused", reason=outcome.text.strip()[:300])
+            raise BridgeError(400, REFUSED, "The model declined this request because of its safety rules.")
+        return outcome
 
     def _remember(
         self,

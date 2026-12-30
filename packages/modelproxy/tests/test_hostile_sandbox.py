@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -70,11 +71,39 @@ def test_tools_that_are_no_list_are_left_out(tools: Any) -> None:
 def test_the_least_a_call_costs() -> None:
     text = {"role": "user", "content": [{"type": "text", "text": "x" * 8000}]}
     picture = {"role": "user", "content": [{"image_url": {"url": "data:image/png;base64," + "A" * 10**6}}]}
-    assert least_tokens({"messages": [text]}) // 10 == 100
-    assert least_tokens({"messages": [text, picture]}) // 10 == 100
+    assert 1000 <= least_tokens({"messages": [text]}) < 1020
+    assert 1000 <= least_tokens({"messages": [text, picture]}) < 1020
     assert least_tokens({"messages": [1] * 1000}) == 250
     assert least_tokens({"messages": "x" * 80}) == 10
     assert least_tokens({}) == 0
+
+
+@pytest.mark.parametrize(
+    "hidden",
+    cast(
+        list[Any],
+        [
+            {"tool_choice": ["x" * 80_000] * 40},
+            {"response_format": {"type": "json_schema", "json_schema": {"schema": {"description": "x" * 3_200_000}}}},
+            {
+                "tools": [
+                    {"type": "function", "function": {"name": "f", "parameters": {"properties": {"x" * 3_200_000: {}}}}}
+                ]
+            },
+            {"messages": [{"role": "user", "content": "data:" + "x" * 3_200_000}]},
+            {"messages": [{"role": "user", "content": "அ" * 1_100_000}]},
+            {"messages": [{"role": "user", "content": ""}] * 100_000},
+        ],
+    ),
+    ids=["other-field", "answer-schema", "parameter-names", "no-picture", "tamil", "empty-messages"],
+)
+def test_nothing_that_costs_goes_uncounted(hidden: dict[str, Any]) -> None:
+    """Fuzzing: only the texts in messages and tools were counted, so a task with 0.20 USD left made a call of 4 USD."""
+    assert least_tokens({"model": "m", **hidden}) > 370_000
+
+
+def test_what_does_not_go_on_is_not_counted() -> None:
+    assert least_tokens({"metadata": "x" * 80_000}) == 0
 
 
 def test_an_answer_is_never_longer_than_the_profile_allows() -> None:
@@ -393,3 +422,37 @@ async def test_half_an_emoji_does_not_end_the_task() -> None:
         cut = b'{"model": "cheap", "messages": [{"role": "tool", "content": "done \\ud83d"}]}'
         assert (await client.post("/v1/chat/completions", content=cut)).status_code == 200
         assert got[0]["messages"][0]["content"] == "done \ufffd"
+
+
+async def test_a_provider_that_breaks_off_as_the_caller_hangs_up_leaves_no_loose_end() -> None:
+    """Fuzzing: asyncio reported a failure "never retrieved", with a traceback in the log for what was no fault."""
+    broken = asyncio.Event()
+
+    class Breaking:
+        async def aiter_bytes(self) -> AsyncGenerator[bytes]:
+            yield event("a")
+            await broken.wait()
+            raise httpx.RemoteProtocolError("peer closed connection")
+
+        async def aclose(self) -> None:
+            return None
+
+    reported: list[Any] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: reported.append(context))
+    grants = ModelGrants(public_base_url="http://proxy", upstream_for=lambda _: Upstream("http://x", SecretStr(KEY)))
+    grants.grant(task_id="t", owner="o", model=PRICED, budget_usd=5.0)
+    state = grants.get("t")
+    assert state is not None
+    app = ModelProxyApp(grants)
+    answer = app._relay(state, cast(httpx.Response, Breaking()), sent=1)  # pyright: ignore[reportPrivateUsage]
+    await anext(answer)
+    waiting = asyncio.ensure_future(anext(answer))
+    await asyncio.sleep(0.02)
+    waiting.cancel()
+    broken.set()
+    await asyncio.wait({waiting})
+    await asyncio.sleep(0.02)
+    await app.aclose()
+    gc.collect()
+    await asyncio.sleep(0)
+    assert reported == []

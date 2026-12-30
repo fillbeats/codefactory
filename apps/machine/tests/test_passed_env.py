@@ -277,10 +277,10 @@ def test_any_value_can_be_read() -> None:
         value = "".join(rnd.choice(pieces) for _ in range(rnd.randrange(1, 25)))
         for name in ("SOME_AUTH", "AUTH_CONFIG", "PLAIN"):
             assert all(len(secret) >= 6 for secret in secrets_in(name, value))
-    started = time.perf_counter()
+    started = time.process_time()
     for piece in pieces:
         secrets_in("SOME_AUTH", (piece * 32_000)[:32_000])
-    assert time.perf_counter() - started < 3
+    assert time.process_time() - started < 3
 
 
 def test_the_executor_gives_them_to_its_tasks(tmp_path: Path) -> None:

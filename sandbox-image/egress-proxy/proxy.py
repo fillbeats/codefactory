@@ -41,7 +41,7 @@ from urllib.parse import urlsplit
 MAX_HEAD_BYTES = 16 * 1024
 HEAD_TIMEOUT_S = 30.0
 CONNECT_TIMEOUT_S = 10.0
-IDLE_TIMEOUT_S = 600.0  # nothing in either direction
+IDLE_TIMEOUT_S = 900.0  # nothing in either direction; an answer of the model that is not streamed can take 870 s
 CLOSE_TIMEOUT_S = 5.0
 CHUNK = 16 * 1024
 CONNECTIONS_MAX = 800

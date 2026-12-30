@@ -136,7 +136,11 @@ _MODEL_ERRORS: dict[str, tuple[str, str]] = {
         "context_too_long",
         "The conversation grew larger than the model can read. Ask a narrower question or use a larger model.",
     ),
-    "LLMContentPolicyViolationError": ("model_refused", "The model refused the request (content policy)."),
+    "LLMContentPolicyViolationError": (
+        "model_refused",
+        "The model declined this task because of its safety rules. Say in the task what the change is for, or leave "
+        "out the part it should not do.",
+    ),
     "LLMBadRequestError": ("model_bad_request", "The model gateway rejected a request."),
 }
 # Words in a rate-limit error that mean a spending or token limit, not a short burst limit.

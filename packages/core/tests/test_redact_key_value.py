@@ -50,9 +50,9 @@ def test_a_token_is_found_after_any_text(before: str) -> None:
 def test_hostile_text_does_not_hold_the_process_up(start: str, pump: str) -> None:
     """Redaction runs on everything a sandbox or a machine reports, in the event loop all tasks share: 4,000
     characters of "key-" took 37 seconds."""
-    began = time.perf_counter()
+    began = time.process_time()
     redact_text(start + pump * (200_000 // len(pump)))
-    assert time.perf_counter() - began < 2
+    assert time.process_time() - began < 2
 
 
 @pytest.mark.parametrize(

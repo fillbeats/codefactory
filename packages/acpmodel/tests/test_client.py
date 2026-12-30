@@ -384,3 +384,40 @@ async def test_a_reply_that_streams_nothing_is_given_up(tmp_path: Path) -> None:
     finally:
         await client.aclose()
     assert any("cancel" in json.loads(line) for line in log.read_text().splitlines())
+
+
+async def test_a_model_that_thinks_for_long_is_not_taken_for_a_hung_one(tmp_path: Path) -> None:
+    """N6: planning a whole project took more than two minutes of thinking, of which the adapter passes nothing on. All
+    six tries were given up, and the task failed. The model's own stream is asked for, and counts as a sign of life."""
+    log = tmp_path / "log.jsonl"
+    client = AcpClient([sys.executable, str(FAKE)], env={"PATH": "/usr/bin:/bin", "FAKE_ACP_LOG": str(log)})
+    client.idle_timeout_s = 0.5
+    try:
+        session = await client.new_session(cwd=str(tmp_path), system_prompt="x", model=None)
+        outcome = await client.prompt(session, "THINK well", timeout_s=30)
+    finally:
+        await client.aclose()
+    assert outcome.text == "well THINK", "what the stream says is not part of the reply"
+    entries = [json.loads(line) for line in log.read_text().splitlines()]
+    asked = next(entry["session_new"] for entry in entries if "session_new" in entry)
+    wanted = asked["_meta"]["claudeCode"]["emitRawSDKMessages"]
+    assert {"type": "stream_event"} in wanted and {"type": "system", "subtype": "thinking_tokens"} in wanted
+
+
+def test_agents_that_say_nothing_while_the_model_thinks_get_longer() -> None:
+    assert AcpClient(["codex-acp"]).idle_timeout_s > AcpClient(["claude-agent-acp"]).idle_timeout_s
+
+
+async def test_a_reply_nobody_waits_for_is_cancelled(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    client = AcpClient([sys.executable, str(FAKE)], env={"PATH": "/usr/bin:/bin", "FAKE_ACP_LOG": str(log)})
+    try:
+        session = await client.new_session(cwd=str(tmp_path), system_prompt="x", model=None)
+        asking = asyncio.create_task(client.prompt(session, "HANG", timeout_s=30))
+        await asyncio.sleep(0.2)
+        asking.cancel()
+        await asyncio.wait({asking})
+        assert (await client.prompt(session, "a b", timeout_s=10)).text == "b a", "the client still works"
+    finally:
+        await client.aclose()
+    assert any("cancel" in json.loads(line) for line in log.read_text().splitlines())

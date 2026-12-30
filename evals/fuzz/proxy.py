@@ -22,6 +22,7 @@ from pydantic import SecretStr
 from codefactory.contracts import ModelRef
 from codefactory.core import Settings, configure_logging
 from codefactory.modelproxy import ModelGrants, ModelProxyApp, Upstream
+from codefactory.modelproxy import app as app_module
 from codefactory.modelproxy.request import FIELDS
 from codefactory.modelproxy.server import ModelProxyServer
 
@@ -33,6 +34,7 @@ IN_USD, OUT_USD = 5.0, 25.0  # per million tokens
 BUDGET = 0.5
 TASKS = 600
 LONGEST = 4000  # tokens of one answer
+FOR_CF_ATTACK = ("attacker-0", "attacker-1")  # their provider works: cf-attack takes its failures for the proxy's
 BODY: dict[str, Any] = {
     "model": "cheap", "messages": [{"role": "system", "content": "You write code."}, {"role": "user", "content": "Hi " * 300}],
     "tools": [{"type": "function", "function": {"name": "run", "description": "", "parameters": {"type": "object"}}}],
@@ -59,6 +61,7 @@ async def serve(port: int, provider: int, key: str, folder: Path) -> None:
         for name in names
     }
     (folder / "tokens.json").write_text(json.dumps(tokens))
+    app_module.KEEP_ALIVE_S = 0.2  # so that slow answers of the provider here count as long ones
     server = ModelProxyServer(ModelProxyApp(grants), host="127.0.0.1", port=port)
     await server.start()
     while True:
@@ -123,7 +126,7 @@ class Provider:
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
             "usage": {"prompt_tokens": asked, "completion_tokens": said},
         }
-        pick = rnd.random()
+        pick = 1 if task in FOR_CF_ATTACK else rnd.random()
         if pick < 0.08:  # nonsense that is still an answer; what it costs nobody knows
             await self._send(
                 writer, 200, self.odd.written(self.odd.change(whole), broken=0.3).encode("utf-8", "replace")
@@ -168,7 +171,7 @@ async def sandbox(world: World) -> None:
     odd = world.odd(name)
     copy = world.copies[name]
     rnd = odd.rnd
-    tokens: dict[str, str] = json.loads((world.folder / "tokens.json").read_text())
+    tokens: dict[str, str] = json.loads((world.own / "tokens.json").read_text())
     mine = [task for i, task in enumerate(tokens) if task != "victim" and i % 4 == copy % 4]
     url = f"http://127.0.0.1:{world.proxy}"
     async with httpx.AsyncClient(base_url=url, timeout=30) as client:
@@ -223,7 +226,7 @@ async def sandbox(world: World) -> None:
 
 def settle(world: World, provider: Provider) -> None:
     """The bill and what the tasks were charged: nobody pays for another, and no budget is only a word."""
-    spent: dict[str, float] = json.loads((world.folder / "spent.json").read_text())
+    spent: dict[str, float] = json.loads((world.own / "spent.json").read_text())
     if spent["victim"] != 0 or provider.bill["victim"]:
         world.findings.add("the victim's task was charged for somebody else's calls", str(spent["victim"]))
     # A prompt may cost twice what it is taken for before the call; three answers may be under way at the end.

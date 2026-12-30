@@ -1820,3 +1820,39 @@ are not to be changed or added. If the task needs that, the agent says so at the
 access, and the commit would not be the one that was reviewed. When somebody needs it, that is the place to begin.
 
 **How it is checked.** `test_parts.py`.
+
+## D-79. A model may think for minutes without a word (2026-12-30)
+
+**What was found.** The largest order of the eval (N6, a service with roles, mails and Markdown from nothing) failed without a line
+written: "The model did not respond in time". Planning it took the model three minutes. Current models leave the text of their
+thinking out, the ACP adapter passes nothing on meanwhile, and our bridge gave a reply up after 120 s of silence. Six tries, thirteen
+minutes, every one of them a working model.
+
+**Decision.**
+
+- The bridge asks the adapter for the model's own stream (`emitRawSDKMessages`). Its messages come about once a second and count as
+  signs of life; what they say is not looked at. Agents that have no such stream (Codex, Antigravity, OpenCode) get 240 s.
+- Whoever makes an answer gives up before whoever waits for it: bridge 600 s, model proxy 840 s, the agent's client 870 s, egress proxy
+  900 s. It was the other way round (900, 600, 300), so an answer that took more than five minutes was thrown away while it was being
+  written, and asked again from the start. A test compares the numbers.
+- The model proxy sends a blank every 25 s while an answer that is not streamed is made. JSON allows it, and what stands between a
+  user's machine and the gateway no longer breaks the connection off. An error after that comes in the body, with its status as the
+  code, which clients read as well.
+- When a task ends or a chat is closed, the model stops. It worked on for nobody before. A sandbox that hangs up by itself still
+  pays for the whole answer.
+- A refusal of the model (its safety rules) is the error `model_refused`. The adapter gives it as text, "API Error: …", and a task
+  ended well with that as its summary. It is not asked again.
+
+**How it is checked.** `test_client.py` and `test_bridge.py` of the bridge, `test_long_answers.py` (also with the client the agent
+uses), `test_model_access.py` for the order of the limits, and N6 with the real model: 28 of 28 hidden tests.
+
+## D-80. The least a call costs counts everything that goes on (2026-12-30)
+
+**What was found.** Fuzzing: a task with 0.20 USD left made a call of 4 USD. The proxy refuses a call that costs more than what is left,
+by the least it can cost, but it counted only the texts in messages and tools: not the other fields (an answer's schema), not names (a
+tool's parameters), and nothing that began with `data:`, picture or not. Letters of several bytes counted as one.
+
+**Decision.** One token for eight bytes of every field that goes on, names and empty values too; only a picture's data is left out.
+That is still half of what text usually has, so no honest call is refused for it.
+
+**How it is checked.** `test_hostile_sandbox.py`, and the target `model-proxy` of the fuzzer on six seeds.

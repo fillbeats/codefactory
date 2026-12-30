@@ -39,7 +39,9 @@ from codefactory.modelproxy.request import for_provider, least_tokens, too_many_
 log = get_logger(__name__)
 
 DEFAULT_MAX_REQUEST_BYTES = 8 * 1024 * 1024
-UPSTREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
+# An answer that is not streamed sends nothing until it is whole. Longer than a model endpoint needs for one (the bridge
+# gives up after 600 s), shorter than the agent's own client waits (MODEL_CALL_TIMEOUT_S, 870 s).
+UPSTREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=840.0, write=60.0, pool=10.0)
 BYTES_PER_TOKEN = 4  # the estimate used only when upstream reports no usage
 MAX_SSE_LINE = 1024 * 1024
 MAX_CLIENT_TAGS = 10
@@ -50,6 +52,12 @@ SLOT_MAX_AGE_S = 900.0
 """A slot whose call end was never seen is freed after this (longer than any upstream read)."""
 MAX_REFUSALS = 30
 """Requests of one task that were wrong, in a minute. Reading one takes time from all tasks of the worker."""
+KEEP_ALIVE_S = 25.0
+"""An answer that is not streamed says nothing until the model is done, and what stands between a user's machine and the
+gateway (a load balancer, a home router) breaks off connections that say nothing, often after a minute. So a blank goes
+out this often, which JSON allows in front of a value."""
+OVER_CHECK_S = 1.0
+"""How often a waiting call looks whether its task has ended: then nobody needs the answer, and the model stops."""
 READ_ON_S = 60.0
 MAX_REPORTED = 10**9
 """Tokens or dollars of one call that are believed."""
@@ -57,6 +65,7 @@ _BROKE_OFF = (
     b'\n\ndata: {"error": {"message": "The model service broke off its answer.", "type": "upstream_broke_off", '
     b'"code": "upstream_broke_off"}}\n\n'
 )
+_AT_ONCE = {"X-Accel-Buffering": "no"}  # nginx would keep the blanks back until it has a page of them
 _ACCEPT = ("application/json", "text/event-stream", "*/*")
 _CLIENT_TAG = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 _RESERVED_TAG_PREFIXES = ("task-", "owner-")
@@ -147,6 +156,16 @@ KEY_MIN = 16
 """Shorter ones may be no key at all: "none", "EMPTY", "x", for a model server on one's own computer."""
 
 
+async def _ended(work: asyncio.Future[Any]) -> None:
+    """``work``, stopped when it still runs. How it ended is looked at: nobody else does any more, and asyncio reports
+    a failure that nobody saw."""
+    if not work.done():
+        work.cancel()
+        await asyncio.wait({work})
+    if not work.cancelled():
+        work.exception()
+
+
 class ModelProxyApp:
     """The ASGI app plus its upstream HTTP client. ``asgi`` is what a server runs; ``aclose`` releases the client."""
 
@@ -163,7 +182,7 @@ class ModelProxyApp:
         self.max_in_flight = max_in_flight
         self._transport = transport
         self._http: httpx.AsyncClient | None = None
-        self._unfinished: set[asyncio.Task[None]] = set()
+        self._unfinished: set[asyncio.Task[Any]] = set()
         self.asgi = Starlette(
             routes=[
                 Route("/healthz", self._healthz, methods=["GET"]),
@@ -329,6 +348,8 @@ class ModelProxyApp:
         if ticket is None:
             log.warning("model_proxy_denied", reason="too_many_in_flight", task_id=state.task_id)
             return _error(429, "too_many_requests", "Too many model calls at once for this task.")
+        if body.get("stream") is not True:
+            return await self._whole(state, request, body, ticket)
         try:
             response = await self._forward(state, request, body, ticket)
         except BaseException:
@@ -337,6 +358,56 @@ class ModelProxyApp:
         if not isinstance(response, StreamingResponse):
             state.leave(ticket)
         return response
+
+    async def _whole(self, state: GrantState, request: Request, body: dict[str, Any], ticket: int) -> Response:
+        """An answer in one piece. Making it goes on when the caller hangs up: it costs money, and only its end says
+        how much."""
+        making = asyncio.create_task(self._forward(state, request, body, ticket))
+        self._unfinished.add(making)
+
+        def made(task: asyncio.Task[Response]) -> None:
+            state.leave(ticket)
+            self._unfinished.discard(task)
+            if not task.cancelled() and (error := task.exception()) is not None:  # the caller may have hung up
+                log.error("model_proxy_failed", task_id=state.task_id, error=type(error).__name__, exc_info=error)
+
+        making.add_done_callback(made)
+        await asyncio.wait({making}, timeout=KEEP_ALIVE_S)
+        if making.done():
+            return making.result()
+        return StreamingResponse(self._kept_alive(state, making), media_type="application/json", headers=_AT_ONCE)
+
+    async def _kept_alive(self, state: GrantState, making: asyncio.Task[Response]) -> AsyncIterator[bytes]:
+        while not making.done():
+            yield b" "
+            await asyncio.wait({making}, timeout=KEEP_ALIVE_S)
+        try:
+            response = making.result()
+        except Exception:  # logged when it happened
+            response = _error(500, "internal_error", "Internal server error.")
+        if response.status_code < 400:
+            yield bytes(response.body)
+            return
+        # The status went out long ago. Clients read an error in the body too, with its status as the code.
+        kind, message = "upstream_error", "The model service answered with an error."
+        with contextlib.suppress(ValueError):
+            said: Any = parse_json(bytes(response.body))
+            if isinstance(said, dict) and isinstance(error := cast(dict[str, Any], said).get("error"), dict):
+                told = cast(dict[str, Any], error)
+                kind, message = str(told.get("type") or kind), str(told.get("message") or message)
+        yield json_bytes({"error": {"message": message, "type": kind, "code": response.status_code}})
+
+    async def _send(self, state: GrantState, request: httpx.Request, *, stream: bool) -> httpx.Response | None:
+        """The model service's answer; None when the task ended meanwhile (the model then stops too)."""
+        sending = asyncio.ensure_future(self._client.send(request, stream=stream))
+        try:
+            while not sending.done():
+                if state.revoked:
+                    return None
+                await asyncio.wait({sending}, timeout=OVER_CHECK_S)
+            return sending.result()
+        finally:
+            await _ended(sending)
 
     async def _forward(self, state: GrantState, request: Request, body: dict[str, Any], ticket: int) -> Response:
         """Send the call upstream. A streamed answer frees its slot when the stream ends (``_relay``)."""
@@ -352,10 +423,16 @@ class ModelProxyApp:
             content=content,
         )
         try:
-            upstream = await self._client.send(upstream_request, stream=stream)
+            upstream = await self._send(state, upstream_request, stream=stream)
+        except httpx.ReadTimeout:
+            log.warning("model_proxy_upstream_slow", task_id=state.task_id, path="chat/completions")
+            return _error(504, "upstream_timeout", "The model did not answer in time.")
         except httpx.HTTPError:
             log.warning("model_proxy_upstream_failed", task_id=state.task_id, path="chat/completions")
             return _error(502, "upstream_unavailable", "The model service could not be reached.")
+        if upstream is None:
+            log.info("model_proxy_call_cut", task_id=state.task_id, reason="revoked")
+            return _error(401, "invalid_token", "Invalid or revoked model token.")
 
         media_type = upstream.headers.get("content-type", "application/json")
         if not stream or upstream.status_code >= 400:
@@ -395,9 +472,8 @@ class ModelProxyApp:
             self._charge(state, scanner.usage, sent=sent, received=scanner.bytes_seen)
 
         async def close(last: asyncio.Task[bytes | None] | None) -> None:
-            if last is not None and not last.done():
-                last.cancel()
-                await asyncio.wait([last])
+            if last is not None:
+                await _ended(last)
             await upstream.aclose()
 
         async def read_on(last: asyncio.Task[bytes | None] | None) -> None:

@@ -110,7 +110,9 @@ The machine gateway is the one part that machines connect to. It is part of both
 ([deploy/README.md](../deploy/README.md)), off until it has an address.
 
 1. A DNS name with TLS in front of port 8782, for example `https://machines.codefactory.example`. WebSockets must pass,
-   with read timeouts of at least a minute (the gateway pings every 20 s).
+   with read timeouts of at least a minute: the gateway pings every 20 s. Machines call the model through this address
+   too. An answer can take 14 minutes, during which something is sent every 25 s, so nothing in front may limit how long
+   one answer takes in all (Google Cloud's load balancer does, after 30 s, until its backend timeout is raised).
 2. `CF_MACHINE_PUBLIC_URL` = exactly that address. Machines sign it and refuse any other.
 3. `CF_MACHINE_TRUST_FORWARDED=true` when that proxy sets `X-Forwarded-For` or adds to it (the last entry counts), and
    machines cannot reach port 8782 past it. Without it all machines share the proxy's address, and one stranger's failed

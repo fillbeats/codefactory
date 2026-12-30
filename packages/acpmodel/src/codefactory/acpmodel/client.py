@@ -52,7 +52,8 @@ log = get_logger(__name__)
 PROTOCOL_VERSION = 1
 READ_LIMIT = 64 * 1024 * 1024
 REQUEST_TIMEOUT_S = 120.0
-IDLE_TIMEOUT_S = 120.0  # a reply that streams nothing for this long has hung
+IDLE_TIMEOUT_S = 120.0  # Claude: a reply that gives no sign of life for this long has hung (see SIGNS_OF_LIFE)
+IDLE_TIMEOUT_QUIET_S = 240.0  # the other agents may say nothing while the model thinks, so they get longer
 IDLE_CHECK_S = 5.0
 
 
@@ -107,6 +108,10 @@ def agent_kind(command: Sequence[str]) -> AgentKind:
 # whoever wrote the text. Two locks, each enough alone (evals/bridge checks both against the real CLI): attachments
 # off, and no path readable.
 CLAUDE_SWITCHES = {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
+# Current models leave the text of their thinking out, and the adapter then says nothing until the reply begins: on a
+# demanding step (planning a whole project) a working model was taken for a hung one after two minutes, every time.
+# These messages of the model's own stream arrive about once a second meanwhile. Only that they came is looked at.
+SIGNS_OF_LIFE = [{"type": "stream_event"}, {"type": "system", "subtype": "thinking_tokens"}]
 CLAUDE_LOCKDOWN: dict[str, Any] = {
     "permissions": {"deny": ["Read(//**)", "Read(~/**)", "Edit(//**)", "Bash", "WebFetch"]}
 }
@@ -353,7 +358,7 @@ class AcpClient:
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._collectors: dict[str, _Collector] = {}
-        self.idle_timeout_s = IDLE_TIMEOUT_S
+        self.idle_timeout_s = IDLE_TIMEOUT_S if self.kind == "claude" else IDLE_TIMEOUT_QUIET_S
         self._session_cost: dict[str, float] = {}
         self._write_lock = asyncio.Lock()
         self._start_lock = asyncio.Lock()
@@ -495,6 +500,10 @@ class AcpClient:
         params = cast(dict[str, Any], message.get("params") or {})
         if method == "session/update":
             self._on_update(params)
+        elif method == "_claude/sdkMessage":
+            collector = self._collectors.get(str(params.get("sessionId", "")))
+            if collector is not None:
+                collector.last_update = time.monotonic()
         if "id" in message:  # a request from the agent to us
             await self._answer_agent_request(message["id"], str(method), params)
 
@@ -592,7 +601,7 @@ class AcpClient:
                 "cwd": cwd,
                 "mcpServers": [],
                 "systemPrompt": {"mode": "override", "content": [{"type": "text", "text": system_prompt}]},
-                "_meta": {"claudeCode": {"options": options}},
+                "_meta": {"claudeCode": {"options": options, "emitRawSDKMessages": SIGNS_OF_LIFE}},
             },
         )
         session_id = str(result["sessionId"])
@@ -690,8 +699,8 @@ class AcpClient:
         try:
             try:
                 result = await self._prompt_watched(session_id, blocks, collector, timeout_s=timeout_s)
-            except TimeoutError:
-                with contextlib.suppress(AcpError):
+            except (TimeoutError, asyncio.CancelledError):  # given up, or nobody waits for it any more
+                with contextlib.suppress(AcpError, OSError):
                     await self.notify("session/cancel", {"sessionId": session_id})
                 raise
             usage = cast(dict[str, Any], result.get("usage") or {})

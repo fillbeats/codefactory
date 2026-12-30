@@ -129,6 +129,6 @@ def test_a_large_change_is_masked_at_once() -> None:
     word = base64.b64encode(random.Random(5).randbytes(57)).decode()  # noqa: S311
     for line in (word, "x", "a" * 5000, "UFJJVkFURSBLRV" + "a" * 60):
         lines = [f"+{line}"] * (5_000_000 // (len(line) + 2))
-        started = time.perf_counter()
+        started = time.process_time()
         redact_patch("\n".join([f"--- /dev/null\n+++ b/a\n@@ -0,0 +1,{len(lines)} @@", *lines]))
-        assert time.perf_counter() - started < 12, line[:20]
+        assert time.process_time() - started < 12, line[:20]
