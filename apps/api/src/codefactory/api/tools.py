@@ -170,6 +170,9 @@ class ToolContext:
         limits = LimitOverrides(max_budget_usd=prefs.max_budget_usd, max_wall_seconds=prefs.max_minutes * 60)
         return prefs.profile or self.profile, limits
 
+    def now(self) -> datetime:
+        return (self.clock or SystemClock()).now()
+
     async def respond(self, record: TaskRecord, summary: str | None = None) -> ToolSuccess:
         """``success`` with the name of the machine the task runs on (D-44)."""
         found = await self.store.get_machine(record.machine_id) if record.machine_id is not None else None
@@ -235,7 +238,7 @@ async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
     profile, limits = await ctx.task_options(request.user.id)
     prefs = await ctx.preferences(request.user.id)
     machine, refused = await machine_tools.choose_machine(
-        ctx.store, ctx.settings, owner=request.user.id, asked=payload.machine, prefs=prefs
+        ctx.store, ctx.settings, owner=request.user.id, asked=payload.machine, prefs=prefs, now=ctx.now()
     )
     if refused is not None:
         return refused
@@ -295,6 +298,7 @@ async def explain_code(ctx: ToolContext, request: ToolRequest, payload: BaseMode
         owner=request.user.id,
         asked=payload.machine,
         prefs=await ctx.preferences(request.user.id),
+        now=ctx.now(),
     )
     if refused is not None:
         return refused
@@ -349,11 +353,12 @@ async def run_app(ctx: ToolContext, request: ToolRequest, payload: BaseModel) ->
         owner=request.user.id,
         asked=payload.machine,
         prefs=await ctx.preferences(request.user.id),
+        now=ctx.now(),
     )
     if refused is not None:
         return refused
     if machine is not None and (why_not := machine_tools.no_apps(machine, settings=ctx.settings)) is not None:
-        if payload.machine is not None:
+        if payload.machine is not None or machine_tools.only_machines(ctx.settings):
             return why_not
         machine = None
     if machine is None and ctx.settings is not None and (off := ctx.settings.live_off_reason()) is not None:
@@ -533,17 +538,20 @@ async def resume_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
     # (the saved work is a patch, which any model can continue from). Without per-user settings: the same profile.
     profile, limits = await ctx.task_options(request.user.id)
     # The same machine when it is still the user's, else where their tasks run now (D-44).
-    machine, _ = await machine_tools.choose_machine(
+    machine, refused = await machine_tools.choose_machine(
         ctx.store,
         ctx.settings,
         owner=request.user.id,
         asked=None,
         prefs=await ctx.preferences(request.user.id),
+        now=ctx.now(),
     )
     if previous.spec.runs_on is not None:
         kept = await ctx.store.get_machine(previous.spec.runs_on)
         if kept is not None and not kept.revoked and kept.owner == request.user.id:
-            machine = kept
+            machine, refused = kept, None
+    if refused is not None:
+        return refused
     spec = previous.spec.model_copy(
         update={
             "runs_on": machine.id if machine is not None else None,

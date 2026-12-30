@@ -1947,3 +1947,35 @@ on PyPI. When the script installed uv itself, it did not say that the command wa
 next time. On Alpine it ended after minutes in a compiler's error; now it says at once that Alpine does not work.
 
 **How it is checked.** `test_installer.py`, and by hand on Debian, Ubuntu (Intel), Fedora and macOS.
+
+## D-85. Users' computers only: a server that runs no task (2026-12-30)
+
+**Why.** The first real use is on users' own computers, with a server that already runs Superfill under Coolify. The deployment we had
+needs the server's Docker for the worker. Whoever has that socket is root there, and has Superfill's data.
+
+**Decision.**
+
+- **`CF_CLOUD_TASKS=false`.** The worker takes no task. It pushes what users approved, ends what waited too long, and never asks for
+  Docker. The API refuses to start with it when no address for machines is set, since nothing would then run a task.
+- **"Cloud" then means the user's own computer:** their only one, or the only one that is connected. With several, the answer asks which. With none, it
+  says how to add one, and no task is left waiting for a computer that may never come. `run_app` never falls back to a cloud that is not there.
+- **`deploy/docker-compose.laptops.yml`** is that server: database, API, worker, machine gateway. No Docker socket, no published port, a memory limit
+  each. Only the API is in Superfill's network, only the gateway has a domain. Services are called `codefactory-…`: Docker answers a
+  service's name in every network it is in, and a shared one may have another `postgres`.
+- **Secrets have names of their own there,** without `CF_`, and each service names the ones it gets. Coolify adds its whole `.env` to every
+  container, and where a file has `CF_SUPERFILL_SECRET: ""` it puts the real value back (read in its `applicationParser`). The way
+  `docker-compose.yml` keeps secrets from a process would have given the gateway on the internet the secret with which one can act as any user.
+- **A release does not wait for a Mac.** GitHub found no macOS runner for v0.2.0 and gave up, so it was never published. A Mac on which the
+  command does not work still stops a release. Each release also publishes the machine image.
+
+**A first start that failed.** Docker fills a new volume from the image of each container created with it. Three of ours were created at once, and
+one start of `docker-compose.yml` ended with "file exists". It happened once, on a busy computer, and 125 further tries did not bring it
+about again. The migration, which is created before the others, now has the volume as well, so only one container ever fills it.
+
+**What CI had against us.** `make test` failed on GitHub and never here, since we run the folders side by side and it runs them in one process. A
+server that one test started with uvicorn's own log settings left them to all later tests. And one test removed a machine before it had
+been welcomed, which ends another way. CI now names the failed tests as annotations, which can be read without a login.
+
+**How it is checked.** `evals/deployments/laptops.py`: the file changed as Coolify changes it, behind Traefik with Coolify's labels. A computer connects, does a
+task, and after the approval its change becomes a pull request on a stand-in for GitHub; no token that can push is asked for
+before. After an update it connects again by itself. `test_deploy_manifests.py` fails when a service could get a secret it does not need.

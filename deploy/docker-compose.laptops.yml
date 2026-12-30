@@ -1,0 +1,179 @@
+# Code Factory where tasks run on users' own computers only (D-85): the small part a server has to run. Nothing here
+# starts a sandbox, so nothing here gets the Docker socket, and it fits beside Superfill on the same server.
+# See deploy/README.md, "Users' computers only".
+#
+# In Coolify: Build Pack "Docker Compose", Base Directory /deploy, Docker Compose Location /docker-compose.laptops.yml.
+# One domain, for codefactory-machines: https://machines.example.com:8782 (the port is the container's; users see
+# https://machines.example.com). The API gets none: Superfill reaches it at http://codefactory-api:8080 over the
+# network they share.
+#
+# Anywhere else, with TLS in front of codefactory-machines:
+#   docker compose -f deploy/docker-compose.laptops.yml up -d --build
+#
+# Coolify gives every container every variable, and puts the value back where a file sets it to "". So the secrets have
+# names of their own here, which no process reads, and each service says which it gets. Do not add them as CF_….
+
+name: codefactory-laptops
+
+# In place of every secret, also where one is given under the name its process reads.
+x-withheld: &withheld
+  POSTGRES_PASSWORD: withheld
+  SUPERFILL_SECRET: withheld
+  SUPERFILL_SERVICE_TOKEN: withheld
+  VIZHI_API_KEY: withheld
+  USER_TOKENS_KEY: withheld
+
+x-database-url: &database-url postgresql+asyncpg://codefactory:${POSTGRES_PASSWORD:?}@codefactory-postgres:5432/codefactory
+
+x-service: &service
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:size=512m
+  logging: &logging
+    driver: local # Docker's default keeps everything a container ever said, until the disk is full
+    options: { max-size: 20m, max-file: "5" }
+  restart: unless-stopped
+
+services:
+  # The names are long because Superfill's network has other projects' containers in it, some called "postgres" too.
+  codefactory-postgres:
+    image: postgres:16-alpine
+    environment:
+      <<: *withheld
+      POSTGRES_DB: codefactory
+      POSTGRES_USER: codefactory
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codefactory -d codefactory"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 512m
+    logging: *logging
+    restart: unless-stopped
+
+  codefactory-migrate:
+    <<: *service
+    image: codefactory-api:laptops
+    build: &api-build
+      context: ..
+      dockerfile: deploy/api.Dockerfile
+    command: ["python", "-m", "codefactory.store.migrate"]
+    environment:
+      <<: *withheld
+      CF_DATABASE_URL: *database-url
+      CF_LOG_FORMAT: json
+    volumes:
+      # It needs none of it, but it is made first: Docker fills a new volume from the image, and when the others did
+      # that at the same time a first start sometimes ended with "file exists".
+      - artifacts:/data:ro
+    depends_on:
+      codefactory-postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # What Superfill calls. It alone is in Superfill's network.
+  codefactory-api:
+    <<: *service
+    image: codefactory-api:laptops
+    build: *api-build
+    environment:
+      <<: *withheld
+      CF_DATABASE_URL: *database-url
+      CF_SUPERFILL_SECRET: ${SUPERFILL_SECRET:?}
+      CF_SUPERFILL_URL: ${CF_SUPERFILL_URL:?}
+      CF_CLOUD_TASKS: "false"
+      CF_MACHINE_PUBLIC_URL: ${CF_MACHINE_PUBLIC_URL:?}
+      CF_MACHINE_IMAGE: ${CF_MACHINE_IMAGE:-ghcr.io/fillbeats/codefactory-machine:latest}
+      CF_DEFAULT_PROFILE: ${CF_DEFAULT_PROFILE:-default}
+      CF_USER_PROFILES: ${CF_USER_PROFILES:-["default","smart"]}
+      CF_USER_TOKENS_PUBLIC_KEY: ${CF_USER_TOKENS_PUBLIC_KEY:-}
+      CF_ARTIFACTS_DIR: /data/runs
+      CF_LOG_FORMAT: json
+    volumes:
+      - artifacts:/data:ro # tasks' screenshots, which it only shows (D-83)
+    networks: [default, superfill]
+    mem_limit: 512m
+    depends_on:
+      codefactory-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  # Runs no task: it pushes what users approved, and ends what waited too long.
+  codefactory-worker:
+    <<: *service
+    image: codefactory-worker:laptops
+    build: &worker-build
+      context: ..
+      dockerfile: deploy/worker.Dockerfile
+    environment:
+      <<: *withheld
+      CF_DATABASE_URL: *database-url
+      CF_SUPERFILL_URL: ${CF_SUPERFILL_URL:?}
+      CF_INTERNAL_SERVICE_TOKEN: ${SUPERFILL_SERVICE_TOKEN:?}
+      CF_CLOUD_TASKS: "false"
+      CF_DEFAULT_PROFILE: ${CF_DEFAULT_PROFILE:-default}
+      CF_ARTIFACTS_DIR: /data/runs
+      CF_LOG_FORMAT: json
+    volumes:
+      - artifacts:/data
+    depends_on:
+      codefactory-migrate:
+        condition: service_completed_successfully
+    mem_limit: 1g
+    stop_grace_period: 2m # a push that has begun
+
+  # The only one the internet reaches (D-44): users' computers connect here, and their agents ask the models through it.
+  codefactory-machines:
+    <<: *service
+    image: codefactory-worker:laptops
+    build: *worker-build
+    command: ["python", "-m", "codefactory.worker.machines"]
+    environment:
+      <<: *withheld
+      CF_DATABASE_URL: *database-url
+      CF_SUPERFILL_URL: ${CF_SUPERFILL_URL:?}
+      CF_INTERNAL_SERVICE_TOKEN: ${SUPERFILL_SERVICE_TOKEN:?}
+      CF_VIZHI_BASE_URL: ${CF_VIZHI_BASE_URL:?}
+      CF_VIZHI_API_KEY: ${VIZHI_API_KEY:?}
+      CF_USER_TOKENS_KEY: ${USER_TOKENS_KEY:-}
+      CF_USER_TOKENS_PUBLIC_KEY: ${CF_USER_TOKENS_PUBLIC_KEY:-}
+      CF_MODEL_PROXY: "true"
+      CF_CLOUD_TASKS: "false"
+      CF_MACHINE_BIND: 0.0.0.0:8782
+      CF_MACHINE_PUBLIC_URL: ${CF_MACHINE_PUBLIC_URL:?}
+      CF_MACHINE_TRUST_FORWARDED: "true" # the proxy in front says who connects
+      CF_MACHINE_SANDBOX_IMAGE: ${CF_MACHINE_SANDBOX_IMAGE:-ghcr.io/fillbeats/codefactory-sandbox:latest}
+      CF_DEFAULT_PROFILE: ${CF_DEFAULT_PROFILE:-default}
+      CF_ARTIFACTS_DIR: /data/runs
+      CF_LOG_FORMAT: json
+    volumes:
+      - artifacts:/data
+    depends_on:
+      codefactory-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8782/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    mem_limit: 1g # whatever comes from the internet, Superfill on the same server keeps its memory
+    stop_grace_period: 1m
+
+networks:
+  # Where Superfill runs. Coolify calls it "coolify", unless Superfill's destination has a network of its own.
+  superfill:
+    name: ${SUPERFILL_NETWORK:-coolify}
+    external: true
+
+volumes:
+  pgdata:
+  artifacts:

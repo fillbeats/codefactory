@@ -32,6 +32,11 @@ def create_app(
     if settings.superfill_secret is None or not settings.superfill_secret.get_secret_value():
         raise ConfigError("superfill_secret_missing", "Set CF_SUPERFILL_SECRET (Superfill's CODE_FACTORY_SECRET).")
     secret = settings.superfill_secret.get_secret_value()
+    if not settings.cloud_tasks and not settings.machine_public_url:
+        raise ConfigError(
+            "nothing_runs_tasks",
+            "With CF_CLOUD_TASKS=false only users' own computers run tasks: set CF_MACHINE_PUBLIC_URL.",
+        )
     used_clock: Clock = clock or SystemClock()
     offered = profile_facts(settings)
     if offered.default != settings.default_profile:

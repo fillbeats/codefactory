@@ -41,6 +41,11 @@ def enabled(settings: Settings | None) -> bool:
     return settings is not None and bool(settings.machine_public_url)
 
 
+def only_machines(settings: Settings | None) -> bool:
+    """No task runs on this server itself (D-85)."""
+    return settings is not None and not settings.cloud_tasks
+
+
 def gateway_url(settings: Settings) -> str:
     return (settings.machine_public_url or "").rstrip("/")
 
@@ -53,11 +58,12 @@ def is_online(machine: Machine, *, settings: Settings, now: datetime) -> bool:
 def no_apps(machine: Machine, *, settings: Settings | None) -> ToolFailure | None:
     """Why an app cannot be started on this machine; None when it can, as far as is known (it may never have been
     connected). An older command would run the task and leave nothing to open."""
+    cloud = "" if only_machines(settings) else " Or run the app in the cloud."
     if machine.mode == "host":
         return ToolFailure(
             code="machine_without_docker",
             message=f'"{machine.name}" runs tasks without Docker, so an app would stop with its task. Start it with '
-            "codefactory up --mode docker, or run the app in the cloud.",
+            f"codefactory up --mode docker.{cloud}",
         )
     version = _VERSION.match(machine.version or "")
     if version is not None and (int(version[1]), int(version[2])) < APPS_SINCE:
@@ -65,7 +71,7 @@ def no_apps(machine: Machine, *, settings: Settings | None) -> ToolFailure | Non
         return ToolFailure(
             code="machine_outdated",
             message=f'The codefactory command on "{machine.name}" is too old to keep an app running. Install it again '
-            f"there{update}, then start codefactory up. Or run the app in the cloud.",
+            f"there{update}, then start codefactory up.{cloud}",
         )
     return None
 
@@ -169,13 +175,14 @@ async def choose_machine(
     owner: str,
     asked: str | None,
     prefs: user_settings.UserSettings | None,
+    now: datetime,
 ) -> tuple[Machine | None, ToolFailure | None]:
     """Where a new task runs: the machine asked for (name or id, or "cloud"), else the user's ``run_on``, else the
     cloud. A saved ``run_on`` naming a machine that is gone falls back to the cloud; one asked for by name must
-    exist."""
+    exist. Where there is no cloud (D-85), one of the user's machines, or what to do to have one."""
     wanted = asked if asked is not None else (prefs.run_on if prefs is not None else user_settings.CLOUD)
     if not wanted or wanted.strip().lower() == user_settings.CLOUD:
-        return None, None
+        return await _any_machine(store, settings, owner=owner, now=now) if only_machines(settings) else (None, None)
     if settings is None or not enabled(settings):
         return None, MACHINES_OFF if asked is not None else None
     machines = await store.list_machines(owner=owner)
@@ -184,8 +191,35 @@ async def choose_machine(
     if len(found) == 1:
         return found[0], None
     if asked is None:
-        return None, None  # the saved choice is gone: the cloud
+        # The saved choice is gone: the cloud.
+        return await _any_machine(store, settings, owner=owner, now=now) if only_machines(settings) else (None, None)
     names = ", ".join(f'"{m.name}"' for m in machines) or "none yet"
     return None, ToolFailure(
         code="unknown_machine", message=f'No machine named "{clean_label(wanted)[:64]}". Your machines: {names}.'
+    )
+
+
+async def _any_machine(
+    store: TaskStore, settings: Settings | None, *, owner: str, now: datetime
+) -> tuple[Machine | None, ToolFailure | None]:
+    """The user's only machine, or the only one that is connected. A task for one that is not waits for it."""
+    if settings is None or not enabled(settings):
+        return None, MACHINES_OFF
+    machines = await store.list_machines(owner=owner)
+    online = [m for m in machines if is_online(m, settings=settings, now=now)]
+    for these in (machines, online):
+        if len(these) == 1:
+            return these[0], None
+    if not machines:
+        return None, ToolFailure(
+            code="no_machine",
+            message="Tasks run on the user's own computer here, and none is connected yet. They add one on the Code "
+            "Factory plugin page under Your machines: install the command, then codefactory login and codefactory up. "
+            "Then ask again.",
+        )
+    names = ", ".join(f'"{m.name}"' for m in (online or machines))
+    return None, ToolFailure(
+        code="which_machine",
+        message=f"Which computer should do it? The user has {names}. Ask them and pass the name as machine; they can "
+        "also choose one for all tasks on the plugin page (Run tasks on).",
     )

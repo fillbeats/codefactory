@@ -18,7 +18,7 @@ codefactory up                                          # waits for tasks until 
 ```
 
 It runs on macOS and Linux (not Alpine), and on Windows inside WSL. That is the latest release on GitHub;
-`CODEFACTORY_RELEASE=v0.2.0` before `sh` takes another one. Each deployment also serves the version that fits it, at
+`CODEFACTORY_RELEASE=v0.2.1` before `sh` takes another one. Each deployment also serves the version that fits it, at
 `https://<machine gateway>/install.sh`.
 
 The plugin page in Superfill (Code Factory → machines) shows these commands with your addresses filled in, lists your
@@ -64,6 +64,9 @@ codefactory up --pass-env NPM_TOKEN                     # docker run -e NPM_TOKE
 The agent can read it, and so can every package it installs: give it a token that can only read. It is masked in all that a
 task reports and saves. What the agent itself reads or prints is part of its conversation with the model, and that goes
 through Code Factory.
+
+**A company network that replaces certificates:** point `SSL_CERT_FILE` at your company's bundle for the command, and in host mode
+add `--pass-env SSL_CERT_FILE`, so that the agent trusts it too. Without that a task ends with "the model is unavailable".
 
 ## Every day
 
@@ -128,12 +131,18 @@ The machine gateway is the one part that machines connect to. It is part of both
    sandbox image, named in `CF_MACHINE_SANDBOX_IMAGE` (unset: `CF_SANDBOX_IMAGE`). Docker mode downloads the second one. An
    image tagged `:local` is never downloaded, so with one Docker mode works on your own computer only; the gateway
    says so when it starts (`machine_sandbox_image_not_published`).
+   Each release publishes both: `ghcr.io/fillbeats/codefactory-machine` and `ghcr.io/fillbeats/codefactory-sandbox`.
 5. Superfill: `CODE_FACTORY_URL` and `CODE_FACTORY_SECRET` as for the plugin. Login is at `<superfill>/cli/activate`.
    The command's default is `https://superfill.fillbeats.com`; another address goes in `codefactory login --server`.
 6. One gateway only (one replica). During an update machines reconnect by themselves.
 
+**No tasks on the server at all:** `CF_CLOUD_TASKS=false`. Then a task without a computer named goes to the user's only one, or the only
+one that is connected; with several, Superfill asks which. Who has none is told how to add one. The server needs no Docker: see
+"Users' computers only (Coolify)" in [deploy/README.md](../deploy/README.md).
+
 | Setting | Default | |
 |---|---|---|
+| `CF_CLOUD_TASKS` | true | false: the server runs no task itself, only users' computers do |
 | `CF_MACHINE_MAX_SLOTS` | 4 | tasks at once on one machine |
 | `CF_MACHINE_HEARTBEAT_S` | 20 | ping interval; two missed answers end a connection |
 | `CF_LIVE_MAX_S` | 10800 (3 h) | how long an app may stay up, on machines too |
@@ -148,7 +157,7 @@ To try all of it on one computer: [RUNNING.md](RUNNING.md), section 5.
 | `… --live --attack` | real agents on a machine: tasks up to approval, cancel, kill in the middle, resume, repositories that try to steal secrets |
 | `… --disrupt` | the gateway is killed in the middle of a task; the database hangs |
 | `evals/fuzz/fuzz.py` | random and mutated messages at every service, the machine's own side included; `cf-attack`, the tool our agents get, against our own services |
-| `evals/deployments/` | the Compose and Kubernetes deployments, set up as their README says, then attacked |
+| `evals/deployments/` | the Compose and Kubernetes deployments, set up as their README says, then attacked; and `laptops.py`: users' computers only, as Coolify runs it |
 
 Results are in the `results/` folder next to each. Run them after a change here.
 

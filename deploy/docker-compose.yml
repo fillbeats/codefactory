@@ -52,6 +52,10 @@ services:
       CF_DATABASE_URL: *database-url
       # It also makes the live gateway's own database user, which may only do what that process does (D-51).
       CF_LIVE_DATABASE_URL: postgresql+asyncpg://codefactory_live:${LIVE_POSTGRES_PASSWORD:-local-dev-only-change-me}@postgres:5432/codefactory
+    # It needs none of it, but it is made first: Docker fills a new volume from the image, and when the others did that at
+    # the same time a first start sometimes ended with "file exists" (D-85).
+    volumes:
+      - artifacts:/data:ro
     depends_on:
       postgres:
         condition: service_healthy

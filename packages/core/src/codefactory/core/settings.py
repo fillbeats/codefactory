@@ -121,6 +121,11 @@ class Settings(BaseSettings):
         "Cloudflare); the live gateway (python -m codefactory.live) answers every host under that domain.",
     )
     # --- machines (1.10.0, D-44): users' own computers run their tasks ------------------------------------------
+    cloud_tasks: bool = Field(
+        default=True,
+        description="Whether this server runs tasks itself. false: only users' own computers do (D-85). The worker "
+        "then needs no Docker and only pushes what users approved.",
+    )
     machine_public_url: str | None = Field(
         default=None,
         pattern=r"^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$",

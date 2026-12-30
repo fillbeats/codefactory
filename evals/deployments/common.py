@@ -41,7 +41,7 @@ def run(*args: str, stdin: bytes | str | None = None, ok: bool = True, timeout: 
     done = subprocess.run(args, input=data, capture_output=True, timeout=timeout, check=False)  # noqa: S603
     text = done.stdout.decode(errors="replace")
     if ok and done.returncode != 0:
-        raise Failed(f"{' '.join(args)[:300]}: {done.stderr.decode(errors='replace')[-600:]}{text[-300:]}")
+        raise Failed(f"{' '.join(args)[:300]}: {done.stderr.decode(errors="replace")[-600:]}{text[-300:]}")
     return text if ok else text + done.stderr.decode(errors="replace")
 
 
@@ -151,7 +151,9 @@ before the headers."""
 
 def call_tool(ask: Ask, tool: str, given: dict[str, Any] | None = None, *, signed: bool = True) -> str:
     """What the API answers to a tool call of the harness's user, as Superfill sends it."""
-    body = json.dumps({"callId": "c1", "chatId": "chat", "user": {"id": "eval"}, "input": given or {}})
+    call = f"c{time.time_ns()}"  # the same one twice would be the same task
+    request = {"callId": call, "chatId": "chat", "user": {"id": "eval"}, "connectionId": "github", "input": given or {}}
+    body = json.dumps(request)
     script = f"BODY = {body!r}\n" + GET.replace(
         'c.request("GET", path,', 'c.request("POST", path, body=sys.stdin.read() or BODY,'
     )

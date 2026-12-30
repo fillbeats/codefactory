@@ -462,8 +462,9 @@ def caddyfile() -> str:
     return "{\n\tlocal_certs\n}\n" + block
 
 
-def laptop(ask: Ask, ca: str) -> str:
-    """A user's computer with a login, as ``codefactory login`` leaves it; it runs ``codefactory up``."""
+def laptop(ask: Ask, ca: str, names: tuple[str, ...] = (API_NAME, MACHINES_NAME), trusting: str = "") -> str:
+    """A user's computer with a login, as ``codefactory login`` leaves it; it runs ``codefactory up``. It finds the
+    server under these ``names``. ``trusting``: an image that trusts ``ca`` itself; its tasks do too."""
     key = MachineKey.generate()
     asked = {"name": "laptop", "platform": "harness", "public_key": key.public_key}
     said = call_tool(ask, "register_machine", asked)
@@ -485,9 +486,11 @@ def laptop(ask: Ask, ca: str) -> str:
             path.chmod(0o600)
             tar.add(path, path.name)
     run("docker", "rm", "-f", "-v", LAPTOP, ok=False)
-    hosts = [f"--add-host={name}:{address(HOST)}" for name in (API_NAME, MACHINES_NAME)]
-    run("docker", "create", "--name", LAPTOP, "--cap-add", "NET_ADMIN", *hosts,
-        "-e", "SSL_CERT_FILE=/var/lib/codefactory/ca.crt", MACHINE, "up")  # fmt: skip
+    hosts = [f"--add-host={name}:{address(HOST)}" for name in names]
+    runs = ("-e", "SSL_CERT_FILE=/var/lib/codefactory/ca.crt", MACHINE, "up")
+    if trusting:
+        runs = (trusting, "up", "--pass-env", "SSL_CERT_FILE")
+    run("docker", "create", "--name", LAPTOP, "--cap-add", "NET_ADMIN", *hosts, *runs)
     run("docker", "cp", "-", f"{LAPTOP}:/var/lib/codefactory", stdin=files.getvalue())
     run("docker", "start", LAPTOP)
     return data["machine"]["id"]

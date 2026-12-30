@@ -93,7 +93,7 @@ async def build_worker(
     async with contextlib.AsyncExitStack() as stack:
         stack.push_async_callback(store.close)
         proxy: ModelProxy | None = None
-        if settings.model_proxy:
+        if settings.model_proxy and settings.cloud_tasks:  # machines have one of their own, in their gateway
             proxy = ModelProxy.from_settings(
                 settings, bind=await asyncio.to_thread(proxy_bind, settings), user_key=own_key
             )
@@ -103,7 +103,9 @@ async def build_worker(
         sandboxes = sandbox_provider_from_settings(
             settings,
             extra_hosts=_proxy_hosts(settings),
-            pool=pool_spec(settings, profiles.get(settings.default_profile)) if settings.warm_pool_size else None,
+            pool=pool_spec(settings, profiles.get(settings.default_profile))
+            if settings.warm_pool_size and settings.cloud_tasks
+            else None,
         )
         if isinstance(sandboxes, WarmPoolProvider):
             await sandboxes.start()
@@ -114,7 +116,11 @@ async def build_worker(
         engine = build_engine(settings)  # the same engines as `cf run`: beats, or a native CLI (D-42)
 
         no_live = settings.live_off_reason()
-        if no_live is not None:
+        if not settings.cloud_tasks:
+            _log.info(
+                "no_cloud_tasks", note="Only users' own computers run tasks; this worker pushes what they approve."
+            )
+        elif no_live is not None:
             _log.warning("live.off", reason=no_live)
         elif settings.live_shares_a_site():
             _log.warning(
@@ -147,7 +153,8 @@ async def build_worker(
         config = WorkerConfig(
             worker_id=worker_id,
             slots=settings.worker_slots,
-            per_user_running=settings.per_user_running,
+            # None at once is none at all: only pushes are taken, and Docker is never asked for anything (D-85).
+            per_user_running=settings.per_user_running if settings.cloud_tasks else 0,
             live_idle_s=settings.live_idle_s,
             live_max_s=settings.live_max_s,
             live_per_user=settings.live_per_user,
@@ -155,7 +162,7 @@ async def build_worker(
         worker = Worker(store=store, runner_factory=runner_factory, deliverer=deliverer, config=config, vault=vault)
         reaper = Reaper(
             store=store,
-            sandboxes=sandboxes,
+            sandboxes=sandboxes if settings.cloud_tasks else None,
             deliverer=deliverer,
             approval_ttl=timedelta(hours=settings.approval_ttl_hours),
             max_run_attempts=config.max_run_attempts,

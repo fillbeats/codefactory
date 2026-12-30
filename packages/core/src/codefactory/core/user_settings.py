@@ -115,11 +115,17 @@ def settings_fields(
                 group="Agent",
                 label="Run tasks on",
                 help="Code Factory's cloud, or one of your own computers running codefactory up (a task can still "
-                "name another).",
+                "name another)."
+                if settings.cloud_tasks
+                else "Your tasks run on your own computers, while codefactory up runs there (a task can still name "
+                "another).",
                 type="select",
                 default=CLOUD,
                 options=[
-                    SettingsOption(value=CLOUD, label="Code Factory cloud"),
+                    SettingsOption(
+                        value=CLOUD,
+                        label="Code Factory cloud" if settings.cloud_tasks else "My computer that is connected",
+                    ),
                     *(SettingsOption(value=machine_id, label=f"My machine: {name}") for machine_id, name in machines),
                 ],
             )

@@ -1,7 +1,8 @@
 # Deploying Code Factory
 
-Two ways to run Code Factory: **one Docker host** with Compose (sandboxes are sibling containers), or **Kubernetes**
-(each sandbox is a Pod in its own namespace). Both run the same two images:
+Three ways to run Code Factory: **one Docker host** with Compose (sandboxes are sibling containers), **Kubernetes**
+(each sandbox is a Pod in its own namespace), or **users' computers only**: the server runs no task, so it can be small
+and stand beside other things, in Coolify for example. All run the same images:
 
 | Image | Dockerfile | Runs | Contains |
 |---|---|---|---|
@@ -235,6 +236,50 @@ already runs, so the worker keeps no pool then and says so (`warm_pool_off`). Po
 rewritten to the real owner and task. The pool's sandboxes count against the ResourceQuota: size the quota for
 `workers × (CF_WORKER_SLOTS + CF_WARM_POOL_SIZE)`.
 
+## Option 3: users' computers only (Coolify)
+
+Tasks run where `codefactory up` runs, and nowhere else (D-85). The server keeps the tasks, lets the computers connect,
+passes their questions on to the models and pushes what users approve. It starts no sandbox, so nothing on it gets the
+Docker socket. `docker-compose.laptops.yml` is for a server that Coolify manages and Superfill already runs on.
+
+1. **DNS:** `machines.<your domain>` → the server, straight to it (Cloudflare: "DNS only"). Behind another proxy all computers
+   have that one's address, and share one limit on failed attempts.
+2. **Coolify:** a new resource from this repository, in Superfill's project and on the same server. Build Pack
+   **Docker Compose**, Base Directory `/deploy`, Docker Compose Location `/docker-compose.laptops.yml`.
+3. **Domain:** only for `codefactory-machines`: `https://machines.<your domain>:8782`. The port is the container's; the
+   address stays without it. The others get none. Leave "Connect to predefined network" off: the API joins
+   Superfill's network by itself, and the database must not.
+4. **Environment variables.** The secrets have no `CF_` in front here. Coolify gives every container every variable, and under
+   these names a process gets only those the file hands it.
+
+   ```bash
+   POSTGRES_PASSWORD=          # letters and digits: openssl rand -hex 24
+   SUPERFILL_SECRET=           # openssl rand -hex 32; Superfill's CODE_FACTORY_SECRET
+   SUPERFILL_SERVICE_TOKEN=    # openssl rand -hex 32; Superfill's INTERNAL_SERVICE_TOKEN
+   VIZHI_API_KEY=              # a token of its own for Code Factory
+   CF_VIZHI_BASE_URL=          # the host of the Vizhi API, https://…
+   CF_SUPERFILL_URL=https://superfill.example.com
+   CF_MACHINE_PUBLIC_URL=https://machines.example.com
+   CF_MACHINE_SANDBOX_IMAGE=ghcr.io/fillbeats/codefactory-sandbox:v0.2.1
+   ```
+
+   Coolify does not deploy while a required one is empty. Turn "Available at Buildtime" off for the secrets: no build needs them.
+5. **Superfill's variables:** `CODE_FACTORY_URL=http://codefactory-api:8080`, `CODE_FACTORY_SECRET` and
+   `INTERNAL_SERVICE_TOKEN` as above. Then deploy it again.
+6. **Try it:** `https://machines.<your domain>/healthz` says ok, and Superfill's plugin page shows Code Factory's settings.
+
+Where Superfill's network is not called `coolify`, set `SUPERFILL_NETWORK`. For users' own Vizhi tokens (D-101) add
+`USER_TOKENS_KEY` and `CF_USER_TOKENS_PUBLIC_KEY`, the pair from `cf secrets keygen --user-tokens`.
+
+The tasks and the changes waiting for approval are in two volumes, `pgdata` and `artifacts`: Coolify asks about them when the resource
+is deleted, and does not back them up by itself.
+
+Without Coolify, with TLS in front of `codefactory-machines`: the same variables in `deploy/.env`, a network for Superfill and
+`docker compose -f deploy/docker-compose.laptops.yml up -d --build`.
+
+Do not use `docker-compose.yml` in Coolify: it keeps secrets from a process by giving it an empty one, and Coolify puts the real
+one back. Its worker also has the server's Docker, and with it Superfill and everything else there.
+
 ## The machine gateway (D-44)
 
 Users' own computers connect to it, so it is the one part that faces the internet:
@@ -260,4 +305,8 @@ Users' own computers connect to it, so it is the one part that faces the interne
 Both deployments are proven on throwaway hosts by `evals/deployments/` (D-49, D-50): Compose on a Linux server with a
 Docker of its own, Kubernetes on a k3s cluster. Each harness follows this file's steps, runs tasks with a scripted model
 and attacks the deployment from inside and outside; run them after changing anything here. Not proven yet: a managed
-cluster with several nodes and a ReadWriteMany volume, gVisor or Kata, KEDA, and the TLS proxies in front.
+cluster with several nodes and a ReadWriteMany volume, gVisor or Kata, KEDA, and an ingress controller in front.
+
+Users' computers only is proven by `evals/deployments/laptops.py`: the file changed as Coolify changes it (after its source, not
+with Coolify itself), behind the proxy it runs, with stand-ins for Superfill and GitHub, from the first connection to the
+pull request and through an update.

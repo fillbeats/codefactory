@@ -9,9 +9,10 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
+from codefactory.api.app import create_app
 from codefactory.contracts import LocalApp, TaskStatus
 from codefactory.contracts.machines import fingerprint
-from codefactory.core import Settings
+from codefactory.core import ConfigError, Settings
 from codefactory.core.machine_keys import MachineKey
 from codefactory.core.testing import FakeClock
 from codefactory.store import MemoryTaskStore
@@ -246,3 +247,78 @@ async def test_run_app_needs_docker_on_the_machine(superfill: Superfill, store: 
     got = await superfill.ok("run_app", {"repository": "acme/web", "branch": "x"})
     record = await store.get_task(got["data"]["task_id"])
     assert record is not None and record.spec.runs_on == machine["id"]
+
+
+# ------------------------------------------------------------------- only users' own computers run tasks (D-85)
+
+
+class TestWithoutACloud:
+    @pytest.fixture
+    def settings(self, settings: Settings) -> Settings:
+        return settings.model_copy(update={"cloud_tasks": False})
+
+    async def ran_on(self, store: MemoryTaskStore, got: dict[str, Any]) -> str | None:
+        record = await store.get_task(got["data"]["task_id"])
+        assert record is not None
+        return record.spec.runs_on
+
+    @pytest.mark.parametrize("asked", [{}, {"machine": "cloud"}])
+    async def test_without_a_computer_the_user_hears_how_to_add_one(
+        self, superfill: Superfill, store: MemoryTaskStore, asked: dict[str, str]
+    ) -> None:
+        for tool, payload in (
+            ("create_task", CREATE),
+            ("explain_code", {"repository": "acme/web", "question": "What does it do?"}),
+            ("run_app", {"repository": "acme/web"}),
+        ):
+            refused = await superfill.fail(tool, payload | asked)
+            assert refused["code"] == "no_machine" and "codefactory login" in refused["message"], tool
+        assert await store.list_tasks(owner="user-a") == []
+
+    async def test_the_only_computer_gets_every_task_and_the_only_connected_one_of_several(
+        self, superfill: Superfill, store: MemoryTaskStore
+    ) -> None:
+        laptop = await register(superfill)
+        assert await self.ran_on(store, await superfill.ok("create_task", CREATE)) == laptop["id"]  # it waits for it
+        desk = await register(superfill, "desk")
+        refused = await superfill.fail("create_task", CREATE | {"task": "Another one"})
+        assert (
+            refused["code"] == "which_machine" and '"desk"' in refused["message"] and '"laptop"' in refused["message"]
+        )
+        await store.touch_machine(desk["id"], platform="linux", mode="docker", version="0.2.0", slots=1)
+        got = await superfill.ok("create_task", CREATE | {"task": "Another one"})
+        assert await self.ran_on(store, got) == desk["id"]
+        got = await superfill.ok("create_task", CREATE | {"task": "A third", "machine": "laptop"})
+        assert await self.ran_on(store, got) == laptop["id"]
+        await superfill.ok("save_settings", {"values": {"run_on": laptop["id"]}})
+        got = await superfill.ok("create_task", CREATE | {"task": "A fourth"})
+        assert await self.ran_on(store, got) == laptop["id"]
+        await superfill.ok("revoke_machine", {"machine_id": laptop["id"]})  # what was chosen is gone
+        got = await superfill.ok("create_task", CREATE | {"task": "A fifth"})
+        assert await self.ran_on(store, got) == desk["id"]
+
+    async def test_an_app_never_falls_back_to_a_cloud(self, superfill: Superfill, store: MemoryTaskStore) -> None:
+        laptop = await register(superfill)
+        await store.touch_machine(laptop["id"], platform="linux", mode="host", version="0.2.0", slots=1)
+        refused = await superfill.fail("run_app", {"repository": "acme/web"})
+        assert refused["code"] == "machine_without_docker" and "cloud" not in refused["message"]
+
+    async def test_a_task_is_not_resumed_nowhere(self, superfill: Superfill, store: MemoryTaskStore) -> None:
+        laptop = await register(superfill)
+        got = await superfill.ok("create_task", CREATE)
+        await superfill.ok("cancel_task", {"task_id": got["data"]["task_id"]})
+        await superfill.ok("revoke_machine", {"machine_id": laptop["id"]})
+        refused = await superfill.fail("resume_task", {"task_id": got["data"]["task_id"]})
+        assert refused["code"] == "no_machine"
+
+    async def test_the_plugin_page_offers_no_cloud(self, superfill: Superfill) -> None:
+        laptop = await register(superfill)
+        form = (await superfill.ok("get_settings", {}))["data"]
+        (field,) = [f for f in form["fields"] if f["key"] == "run_on"]
+        assert [o["value"] for o in field["options"]] == ["cloud", laptop["id"]]  # the value that means "no choice"
+        assert "cloud" not in (field["help"] + field["options"][0]["label"]).lower()
+
+    def test_it_does_not_start_where_nothing_could_run_a_task(self, settings: Settings, store: MemoryTaskStore) -> None:
+        with pytest.raises(ConfigError) as refused:
+            create_app(settings.model_copy(update={"machine_public_url": None}), store)
+        assert refused.value.code == "nothing_runs_tasks"

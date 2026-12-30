@@ -3,6 +3,7 @@ the "restricted" Pod Security Standard, and compose keeps ports on 127.0.0.1 and
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -372,3 +373,79 @@ def test_the_migrations_need_only_what_exists_before_the_rest_is_applied() -> No
     assert "envFrom" not in container
     names = {str(source) for var in container["env"] for source in (var.get("valueFrom") or {}).values()}
     assert names and all("codefactory-secrets" in name for name in names)
+
+
+# --- docker-compose.laptops.yml: users' computers only, in Coolify (D-85) ---------------------------------------------
+
+LAPTOPS = "docker-compose.laptops.yml"
+# The process of each service, and the secrets it is given. Coolify gives every container every variable.
+GIVEN = {
+    "codefactory-postgres": {"POSTGRES_PASSWORD"},
+    "codefactory-migrate": {"POSTGRES_PASSWORD"},
+    "codefactory-api": {"POSTGRES_PASSWORD", "SUPERFILL_SECRET"},
+    "codefactory-worker": {"POSTGRES_PASSWORD", "SUPERFILL_SERVICE_TOKEN"},
+    "codefactory-machines": {"POSTGRES_PASSWORD", "SUPERFILL_SERVICE_TOKEN", "VIZHI_API_KEY", "USER_TOKENS_KEY"},
+}
+
+
+@pytest.fixture
+def laptops() -> dict[str, Any]:
+    (doc,) = documents(DEPLOY / LAPTOPS)
+    return doc
+
+
+def test_in_coolify_each_process_gets_only_its_secrets(laptops: dict[str, Any]) -> None:
+    """Coolify puts the real value back where a file has an empty one, so ``CF_SUPERFILL_SECRET: ""`` kept nothing from
+    the gateway on the internet. Here each secret has a name no process reads, and stands for something else in every
+    container that must not have it."""
+    withheld = laptops["x-withheld"]
+    assert set(withheld) == set.union(*GIVEN.values()) and set(withheld.values()) == {"withheld"}
+    assert not [name for name in withheld if name.startswith("CF_")]
+    assert set(laptops["services"]) == set(GIVEN)
+    for name, service in laptops["services"].items():
+        environment: dict[str, str] = service["environment"]
+        assert "" not in environment.values(), f"{name}: Coolify replaces an empty value"
+        used = {secret for secret in withheld if any(f"${{{secret}:" in value for value in environment.values())}
+        assert used == GIVEN[name], name
+        own = {"POSTGRES_PASSWORD"} if name == "codefactory-postgres" else set[str]()
+        assert {key for key in withheld if environment[key] != "withheld"} == own, name
+
+
+def test_the_laptops_deployment_stands_beside_superfill(laptops: dict[str, Any]) -> None:
+    services = laptops["services"]
+    for name, service in services.items():
+        assert not service.get("ports") and "network_mode" not in service and service.get("mem_limit", name), name
+        assert "docker.sock" not in str(service), name
+        # Superfill's network has other projects in it, and some of them a "postgres" too.
+        assert name.startswith("codefactory-")
+        assert service.get("networks") == (["default", "superfill"] if name == "codefactory-api" else None), name
+        if name != "codefactory-postgres":
+            assert service["read_only"] is True and service["cap_drop"] == ["ALL"], name
+            assert service["security_opt"] == ["no-new-privileges:true"], name
+            assert service["build"]["context"] == ".." and (ROOT / service["build"]["dockerfile"]).is_file(), name
+        settings = {key: value for key, value in service["environment"].items() if key.startswith("CF_")}
+        assert {key.removeprefix("CF_").lower() for key in settings} <= set(Settings.model_fields), name
+        if name not in ("codefactory-postgres", "codefactory-migrate"):
+            assert settings["CF_CLOUD_TASKS"] == "false", name
+    assert services["codefactory-api"]["volumes"] == ["artifacts:/data:ro"]
+    assert services["codefactory-migrate"]["restart"] == "no", "else Coolify starts it again and again"
+    assert laptops["networks"] == {"superfill": {"name": "${SUPERFILL_NETWORK:-coolify}", "external": True}}
+
+
+@pytest.mark.parametrize("file", ["docker-compose.yml", LAPTOPS])
+def test_a_new_volume_is_filled_by_one_container(file: str) -> None:
+    """Docker fills it from the image of whoever is created with it. Three at once: "mkdir …/_data/runs: file exists",
+    and the first deployment had failed. The migration is created before all that wait for it."""
+    (doc,) = documents(DEPLOY / file)
+    users = {n: s for n, s in doc["services"].items() if any("artifacts:" in str(v) for v in s.get("volumes") or [])}
+    (first,) = [name for name in users if name.endswith("migrate")]
+    assert users[first]["volumes"] == ["artifacts:/data:ro"]
+    assert len(users) >= 3 and all(first in s["depends_on"] for name, s in users.items() if name != first)
+
+
+def test_the_readme_names_every_variable_coolify_asks_for() -> None:
+    required = set(re.findall(r"\$\{([A-Z_]+):\?", (DEPLOY / LAPTOPS).read_text()))
+    section = (DEPLOY / "README.md").read_text().split("## Option 3")[1].split("\n## ")[0]
+    named = set(re.findall(r"^ *([A-Z_]+)=", section, re.M))
+    assert required and required <= named
+    assert "http://codefactory-api:8080" in section and ":8782`" in section

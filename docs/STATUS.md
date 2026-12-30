@@ -27,22 +27,27 @@ What works, what is needed before it goes live, and what is known to be open. Re
 | **A user's own computer** | A task never fills the disk (D-65) and ends nothing but what it started (D-66, D-71, D-74) |
 | **Finished work is kept** | when the database goes away (D-68), when a file beside it cannot be written (D-73), byte for byte in any language (D-77). A push GitHub refuses says why (D-76), and a wrong answer of another server is one of our errors, tried again where that helps (D-72) |
 | **Cost of a task** | The profile `smart` lets Vizhi pick a cheap or a strong model for each task and sends a shorter prompt; users can save their own Vizhi token and pay for their own tasks ([`SMART_ROUTING.md`](SMART_ROUTING.md), D-100, D-101). Both are off until chosen or set up |
-| **Deployment** | Compose for one server, Kubernetes manifests with autoscaling (D-49, D-50) |
-| **Public repository** | PolyForm Noncommercial licence, contributor terms, `install.sh` that installs the command from a GitHub release, a workflow that makes the release (D-84). Not run on GitHub yet: that needs the first tag |
+| **Deployment** | Compose for one server, Kubernetes manifests with autoscaling (D-49, D-50). A small server beside Superfill in Coolify when only users' computers run tasks (D-85) |
+| **Public repository** | PolyForm Noncommercial licence, contributor terms, `install.sh` that installs the command from a GitHub release, a workflow that makes the release (D-84). The first tag, v0.2.0, made the sandbox image and no release: GitHub had no Mac to try it on (D-85) |
 
 ## How it was checked
 
 | Check | Last result |
 |---|---|
-| Unit tests, types, lint, import rules | 2,935 pass on macOS, 0 type errors; on Linux 2,919 of an earlier version the same day (2026-12-30) |
+| Unit tests, types, lint, import rules | 2,946 pass on macOS and on Linux, there in one process as on GitHub; 0 type errors (2026-12-30) |
 | Tests with a real Docker | 104 pass (2026-12-30) |
 | `evals/machines` with real agents, a browser, attacks and outages | 43 of 43 in one run (2026-12-30). New since the last status: a machine that loses its network in the middle of a task |
 | Fuzzing, 13 targets, `cf-attack` against our four services among them (1,474 attacks) | no finding (2026-12-30) |
 | `evals/deployments`: Compose 19, Kubernetes 15 scenarios | all pass (2026-12-30, after the fixes of D-83) |
+| `evals/deployments/laptops.py`: users' computers only, 8 scenarios | all pass (2026-12-30) |
 | Since smart routing was merged in (`a4778cb`): real tasks on a machine and on the worker, with cancel and resume | 7 of 7 (2026-12-30). The unit tests above are of this version; the other rows are of `6229e57`, before the merge |
 | Projects built by the agent and judged by tests of our own (testfactory N1 to N6) | all pass; N2 at the second try, N5 at the third, N6 after the fix of D-79 and a correction of its own tests (2026-12-29 and 30) |
 
 ## Needed before it goes live
+
+**With users' computers only, beside Superfill in Coolify,** the way it goes live first, the list is short: "Option 3" in
+[`deploy/README.md`](../deploy/README.md), a published release, both images public, and points 1 and 7 below. The rest is for a
+server that runs tasks itself.
 
 1. **Superfill.** The plugin page, the machine login and the task cards are on Superfill's `main` (from `4b68c1f` on, which also
    repairs the update of a database that already has access control). Its migrations do not run by themselves: run
