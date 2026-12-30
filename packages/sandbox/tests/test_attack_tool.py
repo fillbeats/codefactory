@@ -55,6 +55,28 @@ async def attack(*args: str, cwd: Path) -> tuple[int, str]:
     return process.returncode, output.decode()
 
 
+async def test_on_a_users_computer_only_what_it_started_is_attacked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In host mode port 3000 may be the user's own program, with their data in it."""
+    monkeypatch.setenv("CF_ON_USERS_COMPUTER", "1")
+    asked: list[str] = []
+
+    async def theirs(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        asked.append((await reader.readline()).decode())
+        writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(theirs, "127.0.0.1", 0)
+    port = str(server.sockets[0].getsockname()[1])
+    for command in ([], ["--", "node server.mjs"]):
+        code, said = await attack(port, "--request", 'POST /pay {"amount": 1}', *command, cwd=tmp_path)
+        assert code == 2 and "may be the user's own" in said
+    assert len(asked) == 2 and all(line.startswith("GET / ") for line in asked), "asked whether it is there, no more"
+    server.close()
+
+
 async def attack_server(folder: Path, hole: str) -> tuple[int, str]:
     port = free_port()
     shutil.copy(SERVER, folder / "server.mjs")

@@ -4,11 +4,13 @@ Code Factory turns a coding request into a finished, reviewed change in a GitHub
 (OpenHands) coding agent in an isolated sandbox, checks the result, and pushes after the user approves. It is offered
 to users as a plugin in Superfill, on web and mobile.
 
-**Status:** step 0 (repository foundation). The workspace, tooling, CI and package skeletons exist; the agent runner
-is being built as described in [`docs/briefs/01-foundation-and-agent-runner.md`](docs/briefs/01-foundation-and-agent-runner.md).
+**Status:** works from start to end on one computer, not live yet. What is completed, what is needed and what is open:
+[`docs/STATUS.md`](docs/STATUS.md).
 
 | Document | What it covers |
 |---|---|
+| [`docs/STATUS.md`](docs/STATUS.md) | What works, what is needed before it goes live, what is open |
+| [`docs/MACHINES.md`](docs/MACHINES.md) | Running tasks on your own computer: install, login, modes, security |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System context, components, code structure, task lifecycle, security, scale, roadmap |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decisions and their reasons |
 | [`docs/briefs/`](docs/briefs/) | One build brief per step, and the work plan for parallel sessions |

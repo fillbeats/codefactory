@@ -21,10 +21,14 @@ from codefactory.core import SandboxError
 from codefactory.sandbox.process_provider import (
     TOOLS,
     AgentUser,
+    Process,
     ProcessSandboxProvider,
     add_tools,
+    elapsed,
+    end_user,
     folder_bytes,
     link_tools,
+    of_the_task,
     processes,
     read_tail,
     user_processes,
@@ -213,13 +217,14 @@ async def test_a_server_built_on_a_users_computer_can_be_attacked_too(tmp_path: 
 def test_nothing_is_added_where_it_is_already_there_or_cannot_run(tmp_path: Path) -> None:
     programs = tmp_path / "programs"
     programs.mkdir()
-    add_tools(tmp_path / "no-node", str(programs))
-    assert not (tmp_path / "no-node").exists()
+    bare = {"PATH": str(programs), "HOME": "/Users/me"}
+    add_tools(tmp_path / "no-node", bare)
+    assert not (tmp_path / "no-node" / "cf-attack").exists()
     for name in ("node", "cf-attack"):
         (programs / name).write_text("#!/bin/sh\n")
         (programs / name).chmod(0o755)
-        add_tools(tmp_path / f"with-{name}", str(programs))
-        assert (tmp_path / f"with-{name}").exists() == (name == "node")
+        add_tools(tmp_path / f"with-{name}", bare)
+        assert (tmp_path / f"with-{name}" / "cf-attack").exists() == (name == "node")
 
 
 def test_the_tools_are_those_of_the_image() -> None:
@@ -304,6 +309,105 @@ def test_shared_tools_are_linked_not_copied_or_writable(tmp_path: Path) -> None:
     assert not (tmp_path / "mine" / "lastKnownGood.json").is_symlink()
 
 
+def computer(monkeypatch: pytest.MonkeyPatch) -> dict[int, Process]:
+    """A Mac at work, as ``ps`` shows it: process, parent, session, when it began. The task began at 1000."""
+    monkeypatch.setattr(os, "getpid", lambda: 300)
+    return {
+        1: Process(0, 1, 0),
+        200: Process(1, 1, 10),  # the user's terminal, in the session of all applications
+        210: Process(200, 210, 20),  # its shell
+        300: Process(210, 210, 30),  # codefactory, typed there
+        220: Process(1, 1, 40),  # the user's editor, with unsaved work
+        221: Process(220, 1, 41),
+        230: Process(220, 230, 50),  # a shell in it
+        400: Process(300, 400, 1001),  # the task's agent-server
+        410: Process(400, 410, 1010),  # its terminal
+        411: Process(410, 410, 1011),  # a command in it
+        420: Process(1, 420, 1012),  # a server the agent put in the background, in a session of its own
+        500: Process(1, 1, 1020),  # `open -a …`: macOS gives it the task's environment
+        501: Process(500, 1, 1021),
+        510: Process(500, 510, 1022),  # a shell the user opened in it: it has that environment too
+        511: Process(510, 510, 1023),
+        600: Process(1, 1, 1030),  # an application the user opened meanwhile, without any of it
+    }
+
+
+def test_what_the_user_has_open_is_never_ended_with_a_task(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The agent had opened an application. All applications of a Mac are in one session: with the task every single one
+    was ended, the user's editor and Docker too."""
+    table = computer(monkeypatch)
+    marked = {400, 410, 411, 420, 500, 501, 510, 511}
+    task = {400, 410, 411, 420}
+    assert of_the_task(table, since=1000, marked=marked, sessions=set(), left=set()) == task
+    # Whatever is said to be the task's: the session of all applications, a process in it, one that is older.
+    everything = set(table)
+    assert of_the_task(table, since=1000, marked=marked, sessions={0, 1, 410, 420}, left={500, 600, 230}) == task
+    assert of_the_task(table, since=1000, marked=everything, sessions=everything, left=everything) <= task
+    assert of_the_task(table, since=2000, marked=everything, sessions=everything, left=everything) == set()
+    # Started again after `kill -9`, from a terminal that a task had opened: it does not end itself.
+    table[210] = Process(500, 210, 1040)
+    table[300] = Process(210, 210, 1050)
+    assert of_the_task(table, since=1000, marked={*marked, 210, 300}, sessions=set(), left=set()) == task - {
+        400,
+        410,
+        411,
+    }
+
+
+def test_a_task_makes_no_session_of_the_users_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import codefactory.sandbox.process_provider as module
+
+    table = computer(monkeypatch)
+    ended: list[int] = []
+
+    def told(_folder: Path) -> set[int]:
+        return {400, 410, 411, 420, 500, 501}
+
+    def end(pid: int, _signal: int) -> None:
+        ended.append(pid)
+        table.pop(pid)
+
+    monkeypatch.setattr(module, "processes", lambda: dict(table))
+    monkeypatch.setattr(module, "marked", told)
+    monkeypatch.setattr(module, "working_in", lambda _folder: {500, 600})  # pyright: ignore[reportUnknownLambdaType]
+    monkeypatch.setattr(os, "kill", end)
+    monkeypatch.setattr(os, "getsid", lambda _pid: 210)  # pyright: ignore[reportUnknownLambdaType]
+    sessions = module.task_sessions(tmp_path, 400, since=1000)
+    assert sessions == {400, 410, 420}
+    assert module.end_task_processes(tmp_path, {*sessions, 1, 0}, since=1000) == 4 and sorted(ended) == [
+        400,
+        410,
+        411,
+        420,
+    ]
+
+
+def test_the_age_of_a_process_is_read() -> None:
+    mine = processes()[os.getpid()]
+    assert 0 <= time.time() - mine.began < 24 * 3600 and mine.session == os.getsid(0)
+    ages = {"00:05": 5, "10:05": 605, "02:10:05": 7805, "3-02:10:05": 3 * 86400 + 7805}
+    assert {text: elapsed(text) for text in ages} == ages
+
+
+def test_nobody_who_also_works_here_is_ended_as_a_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``kill -9 -1`` as a user ends all they have: only for the users that the machine image made for tasks."""
+
+    def never(*_: object, **__: object) -> None:
+        raise AssertionError("nothing is run")
+
+    monkeypatch.setattr(subprocess, "run", never)
+    assert not end_user(AgentUser(uid=os.getuid(), gid=os.getgid(), name="me"))
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert not end_user(AgentUser(uid=0, gid=0, name="root"))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="`open` is a Mac's")
+def test_an_application_the_agent_opens_gets_the_users_surroundings(tmp_path: Path) -> None:
+    add_tools(tmp_path / "tools", {"PATH": "/usr/bin:/bin", "HOME": "/Users/me and you", "NPM_TOKEN": "secret"})
+    command = (tmp_path / "tools" / "open").read_text()
+    assert "HOME='/Users/me and you'" in command and "secret" not in command and "env -i" in command
+
+
 def test_processes_of_a_user_are_found_by_any_of_their_ids(tmp_path: Path) -> None:
     for pid, uid, state in (
         (10, "10101\t10101", "S"),
@@ -340,16 +444,16 @@ async def test_a_removal_that_is_cancelled_goes_on_to_its_end(tmp_path: Path, mo
     loop = asyncio.get_running_loop()
     ends = module.end_task_processes
 
-    def slowly(folder: Path, sessions: set[int] | None = None) -> int:
+    def slowly(folder: Path, sessions: set[int] | None = None, *, since: float) -> int:
         loop.call_soon_threadsafe(began.set)
         time.sleep(0.2)
-        return ends(folder, sessions)
+        return ends(folder, sessions, since=since)
 
     monkeypatch.setattr(module, "end_task_processes", slowly)
     sandboxes = provider(tmp_path)
     handle = await sandboxes.create(spec(), owner="u", task_id="t")
     await sandboxes.wait_ready(handle, timeout_s=20)
-    server = module.task_sessions(Path(handle.root).parent)
+    server = module.task_sessions(Path(handle.root).parent, since=0)
     assert server and all(alive(pid) for pid in server)
     watch = asyncio.create_task(sandboxes.destroy(handle.id))
     await began.wait()

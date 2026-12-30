@@ -868,6 +868,49 @@ async def api_reads(world: World) -> None:
             world.findings.done[name] += 1
 
 
+async def cf_attack(world: World) -> None:
+    """The tool Code Factory gives its agents (D-48), against Code Factory: one working example of each request."""
+    if (node := shutil.which("node")) is None:
+        world.findings.add("cf-attack: node is not installed")
+        return
+    keys = [t for name, t in json.loads((world.folder / "tokens.json").read_text()).items() if name != "victim"]
+    chat = json.dumps({"model": "cheap", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 50})
+    call = json.dumps({"callId": "c", "user": {"id": "u"}, "connectionId": None, "chatId": "x", "input": {}})
+    signature = {"type": "auth", "machine_id": "m", "nonce": "x", "signature": "y", "role": "runner", "version": "1"}
+    attacks: dict[str, tuple[int, list[str]]] = {
+        "machine gateway": (world.gateway, [
+            *("--request", "GET /install.sh"), *("--request", "GET /dist/simple/codefactory-machine/"),
+            *("--request", "GET /dist/files/codefactory_machine-0.1.0-py3-none-any.whl"),
+            *("--request", "GET /dist/constraints.txt"), *("--ws", "/v1/machines/connect"),
+            *("--say", json.dumps(signature | {"platform": "p"})), *("--say", '{"type": "heartbeat"}'),
+        ]),
+        "API": (world.api, [
+            *("--request", "GET /healthz"), *("--request", "GET /v1/tasks?limit=5"),
+            *("--request", f"GET /v1/tasks/{new_id()}/events?after=1"), *("--request", f"POST /tools/get_settings {call}"),
+        ]),
+        "live gateway": (world.live, [*("--request", "GET /healthz"), *("--request", "GET /"), *("--ws", "/ws")]),
+        "model proxy": (world.proxy, [
+            *("--header", f"Authorization: Bearer {keys[0]}"), *("--other-header", f"Authorization: Bearer {keys[1]}"),
+            *("--request", "GET /v1/models"), *("--request", f"POST /v1/chat/completions {chat}"),
+        ]),
+    }  # fmt: skip
+
+    async def one(name: str, port: int, args: list[str]) -> None:
+        run = await asyncio.create_subprocess_exec(
+            node, str(ROOT / "sandbox-image" / "attack" / "cf-attack.mjs"), str(port), *args,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, cwd=world.folder,
+        )  # fmt: skip
+        said = (await run.communicate())[0].decode(errors="replace")
+        sent = re.match(r"cf-attack: ([0-9]+) attacks", said)
+        world.findings.done["cf-attack"] += int(sent[1]) if sent else 0
+        for problem in re.findall(r"^PROBLEM +(.+)$", said, re.MULTILINE):
+            world.findings.add(f"cf-attack, {name}: {problem}", said)
+        if sent is None or run.returncode not in (0, 1):
+            world.findings.add(f"cf-attack, {name}: it did not run", said)
+
+    await asyncio.gather(*(one(name, port, args) for name, (port, args) in attacks.items()))
+
+
 class HostileApp:
     """The app behind a live link: it answers with whatever it likes."""
 
@@ -1056,6 +1099,7 @@ TARGETS: dict[str, tuple[Callable[[World], Awaitable[None]], int]] = {
     "live-sockets": (live_sockets, 1),
     "model-proxy": (proxy.sandbox, 4),
     "egress-proxy": (egress.sandbox, 1),
+    "cf-attack": (cf_attack, 1),
 }
 
 

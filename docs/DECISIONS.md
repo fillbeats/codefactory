@@ -1529,3 +1529,25 @@ fills the disk under everything else the user has open.
 
 **How it is checked.** `W3` in `evals/machines/harness.py`: a real `codefactory up` on a small disk of its own, a task that runs
 `cat /dev/zero > big`, then a disk with too little room for the next one. `test_room.py`, `test_process_provider.py`, `test_runner.py`.
+
+## D-66. A task in host mode ends nothing of the user's (2026-12-30)
+
+**Context.** The worst defect of the machines so far. At the end of a host-mode task everything it left running is ended, told by
+its environment, its sessions and its folder. A Mac gives an application that is opened (`open -a …`, a link, a dev server that
+shows its page) the environment of whoever opens it, and runs **all** applications of the user in one session, 1. So one
+opened application made session 1 the task's, and at its end every program the user had open was killed: the editor, Docker,
+everything. A reviewer suspected it, and the program that proved it did exactly that to the computer it ran on.
+
+**Decision.**
+- **What is a task's own is decided in one place** (`of_the_task` in `process_provider.py`), on a table of processes, so that it is
+  tested without ending anything. Never a process of session 1, never one started from an application the task opened, never
+  one that is older than the task, never `codefactory` itself.
+- **Applications the agent opens get the user's surroundings**, not the task's (an `open` of our own in the task's `PATH`): their
+  home would be gone after the task. `BROWSER=none` keeps dev servers from opening windows at all.
+- **`kill -9 -1` as a user** is for the machine image, whose users exist only for tasks. It is refused for root, for oneself and
+  without root.
+- **`cf-attack` on a user's computer attacks only what it started itself.** Port 3000 may be the user's own program.
+- **The tests that end real processes refuse to end anything that is older than the test**, and fail then.
+
+**How it is checked.** `test_process_provider.py` (the Mac of that day as a table of processes), `test_attack_tool.py`, and once by
+hand with a real application: it stays, what the task started is gone, no other program is touched.

@@ -138,7 +138,7 @@ To try all of it on one computer: [RUNNING.md](RUNNING.md), section 5.
 | `evals/machines/harness.py` | attacks on a running gateway (junk, floods, forged signatures, other users' tasks, a push to main, a second copy), a hostile task in the machine image, an app on this computer |
 | `… --live --attack` | real agents on a machine: tasks up to approval, cancel, kill in the middle, resume, repositories that try to steal secrets |
 | `… --disrupt` | the gateway is killed in the middle of a task; the database hangs |
-| `evals/fuzz/fuzz.py` | random and mutated messages at every service, the machine's own side included |
+| `evals/fuzz/fuzz.py` | random and mutated messages at every service, the machine's own side included; `cf-attack`, the tool our agents get, against our own services |
 | `evals/deployments/` | the Compose and Kubernetes deployments, set up as their README says, then attacked |
 
 Results are in the `results/` folder next to each. Run them after a change here.

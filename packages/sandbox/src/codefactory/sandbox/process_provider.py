@@ -54,6 +54,10 @@ BIND_HOST = "127.0.0.1"
 STOP_GRACE_S = 5.0
 READY_POLL_S = 0.2
 DU_TIMEOUT_S = 60
+CLOCK_S = 2.0
+"""How far the age of a process may be off: ``ps`` counts whole seconds."""
+BEGAN_NAME = "began"
+"""In a process's own folder: when it began, for whoever tidies up after it."""
 LOG_TAIL_BYTES = 256 * 1024
 MARKER = "CF_SANDBOX_ROOT"
 """In the environment of everything a task starts: its work folder."""
@@ -100,6 +104,9 @@ TOOL_FOLDERS: Mapping[str, tuple[str, ...]] = {
 """Where version managers look in the user's home when their variable is not set. A task has another home, and would
 not find the tools that its ``PATH`` names: the variable is set for it. Only folders that hold programs, no logins."""
 
+ON_USERS_COMPUTER = "CF_ON_USERS_COMPUTER"
+"""Tells our tools that they do not run in a container of their own."""
+
 TOOLS = Path(__file__).parent / "tools"
 """The same files as in ``sandbox-image/`` (``tests/test_process_provider.py`` compares them)."""
 
@@ -140,6 +147,8 @@ class _Running:
     log: Path
     user: AgentUser | None = None
     labels: dict[str, str] = field(default_factory=lambda: {})
+    began: float = field(default_factory=time.time)
+    """Before its first process: nothing older is ever ended with it."""
 
 
 class ProcessSandboxProvider:
@@ -209,6 +218,7 @@ class ProcessSandboxProvider:
         port = free_port()
         session_key = secrets.token_urlsafe(32)
         env = self._env(spec, folder, session_key, user)
+        began = time.time()
         fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
             process = await asyncio.create_subprocess_exec(
@@ -240,7 +250,9 @@ class ProcessSandboxProvider:
             expires_at=now + timedelta(seconds=spec.ttl_seconds),
             root=str(root),
         )
-        self._running[sandbox_id] = _Running(handle, folder, process, owner, task_id, log_path, user, dict(spec.labels))
+        self._running[sandbox_id] = _Running(
+            handle, folder, process, owner, task_id, log_path, user, dict(spec.labels), began
+        )
         log.info("sandbox_created", sandbox_id=sandbox_id, provider=PROVIDER_NAME, port=port)
         return handle
 
@@ -281,8 +293,9 @@ class ProcessSandboxProvider:
                     self._unusable.add(running.user.uid)
                 await asyncio.to_thread(remove_user_files, running.user)
             else:  # while they still run: what they started is told by whose session it is in
-                sessions = await asyncio.to_thread(task_sessions, running.folder, running.process.pid)
-                await asyncio.to_thread(end_task_processes, running.folder, sessions)
+                since = running.began
+                sessions = await asyncio.to_thread(task_sessions, running.folder, running.process.pid, since=since)
+                await asyncio.to_thread(end_task_processes, running.folder, sessions, since=since)
             await _stop_group(running.process)
             await asyncio.to_thread(_remove_folder, self._instance, running.folder)
             running.log.unlink(missing_ok=True)
@@ -382,6 +395,7 @@ class ProcessSandboxProvider:
         self.sweep_stale()
         self._instance.mkdir(mode=mode)
         os.chmod(self._instance, mode)  # whatever the umask
+        (self._instance / BEGAN_NAME).write_text(str(time.time()))
         (self._instance / "logs").mkdir(mode=0o700)
         self._swept = True
 
@@ -393,7 +407,7 @@ class ProcessSandboxProvider:
             (folder / name).mkdir(mode=0o700)
         if user is None:
             (folder / "home" / ".gitconfig").write_text(GIT_CONFIG)
-            add_tools(folder / "tools", self._environ.get("PATH"))
+            add_tools(folder / "tools", self._environ)
             return
         corepack = self._environ.get("COREPACK_HOME")
         if corepack:
@@ -424,7 +438,8 @@ class ProcessSandboxProvider:
                 if not self._users:
                     # An agent-server, or a dev server it started, that outlived its machine: with everything in the
                     # sessions of those that can still be told, while they can.
-                    end_task_processes(child, task_sessions(child))
+                    since = _began(child)
+                    end_task_processes(child, task_sessions(child, since=since), since=since)
                 _remove_folder(self._base, child)
                 removed.append(child.name)
         if removed:
@@ -442,7 +457,7 @@ class ProcessSandboxProvider:
             env["HOME"] = str(home)
             env |= _own_home(home)
             if (folder / "tools").is_dir():
-                env["PATH"] = f"{folder / 'tools'}{os.pathsep}{env['PATH']}"
+                env["PATH"] = f"{folder / 'tools'}{os.pathsep}{env.get('PATH') or os.defpath}"
         else:
             env |= {
                 "HOME": str(home),
@@ -465,6 +480,9 @@ class ProcessSandboxProvider:
             "CF_PREVIEWS_DIR": str(workspace / ".cf-previews"),
             "CF_LIVE_DIR": str(workspace / ".cf-live"),
         }
+        if user is None:
+            # Dev servers open their page in the user's browser, and what is on a port here may be the user's own.
+            env |= {"BROWSER": "none", ON_USERS_COMPUTER: "1"}
         return env
 
     async def _fail(self, handle: SandboxHandle, reason: str) -> None:
@@ -536,15 +554,26 @@ def folder_bytes(folder: Path) -> int | None:
         return None
 
 
-def add_tools(folder: Path, path: str | None) -> None:
-    """Code Factory's own commands that need nothing but Node, for a computer that has not our image: cf-attack (D-48),
-    so that a server built here is attacked before it is done, as one built in a container is."""
-    if shutil.which("cf-attack", path=path) is not None or shutil.which("node", path=path) is None:
-        return
-    folder.mkdir(mode=0o700)
-    command = folder / "cf-attack"
-    command.write_text(f'#!/bin/sh\nexec node {shlex.quote(str(TOOLS / "cf-attack.mjs"))} "$@"\n')
-    command.chmod(0o700)
+def add_tools(folder: Path, environ: Mapping[str, str]) -> None:
+    """Commands for a task on a computer that has not our image: cf-attack (D-48), which needs nothing but Node, so that
+    a server built here is attacked before it is done, as one built in a container is. And on a Mac an ``open`` that
+    gives an application the user's surroundings, not the task's: its home is gone when the task is over."""
+    path = environ.get("PATH")
+    commands: dict[str, str] = {}
+    if shutil.which("cf-attack", path=path) is None and shutil.which("node", path=path) is not None:
+        commands["cf-attack"] = f'exec node {shlex.quote(str(TOOLS / "cf-attack.mjs"))} "$@"'
+    if sys.platform == "darwin":
+        theirs = {
+            name: environ[name] for name in ("HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG") if environ.get(name)
+        }
+        theirs["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"  # what the Finder gives them
+        settings = " ".join(f"{name}={shlex.quote(value)}" for name, value in theirs.items())
+        commands["open"] = f'exec /usr/bin/env -i {settings} /usr/bin/open "$@"'
+    if commands:
+        folder.mkdir(mode=0o700)
+    for name, does in commands.items():
+        (folder / name).write_text(f"#!/bin/sh\n{does}\n")
+        (folder / name).chmod(0o700)
 
 
 def link_tools(source: Path, target: Path) -> None:
@@ -560,7 +589,11 @@ def link_tools(source: Path, target: Path) -> None:
 
 
 def end_user(user: AgentUser) -> bool:
-    """Kill every process of ``user``, whatever session or group it moved to. True when none is left."""
+    """Kill every process of ``user``, whatever session or group it moved to. True when none is left. Only as root and
+    for a user made for tasks: as somebody who also works here, it would end everything they have open."""
+    if os.geteuid() != 0 or user.uid in (0, os.getuid()):
+        log.error("agent_user_not_ended", user=user.name)
+        return False
     for _ in range(20):
         # As the user, "kill everything I may signal": the kernel does it in one go, so a process that keeps forking
         # does not get away.
@@ -605,32 +638,45 @@ def remove_user_files(user: AgentUser) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class _Process:
+class Process:
     parent: int
     session: int
+    began: float
+    """When, in seconds since 1970."""
 
 
-def processes(proc: Path = Path("/proc")) -> dict[int, _Process]:
-    """Every live process: its parent and its session (a terminal, or what a program started for itself)."""
-    found: dict[int, tuple[int, str]] = {}
+def processes(proc: Path = Path("/proc")) -> dict[int, Process]:
+    """Every live process: its parent, its session (a terminal, or what a program started for itself) and its age."""
+    found: dict[int, tuple[int, str, float]] = {}
+    now = time.time()
     if (proc / "self" / "stat").exists():
+        up, tick = float((proc / "uptime").read_text().split()[0]), os.sysconf("SC_CLK_TCK")
         for entry in proc.iterdir():
             if entry.name.isdigit():
                 with contextlib.suppress(OSError, ValueError, IndexError):
                     # "<pid> (<name>) <state> <parent> …": the name may hold spaces and brackets itself
                     words = (entry / "stat").read_text(errors="replace").rpartition(")")[2].split()
-                    found[int(entry.name)] = (int(words[1]), words[0])
+                    found[int(entry.name)] = (int(words[1]), words[0], now - up + int(words[19]) / tick)
     else:
-        for line in _listed(["/bin/ps", "-axo", "pid=,ppid=,stat="]):
-            words = line.split()
-            if len(words) == 3:
-                found[int(words[0])] = (int(words[1]), words[2].decode("ascii", "replace"))
-    table: dict[int, _Process] = {}
-    for pid, (parent, state) in found.items():
+        for line in _listed(["/bin/ps", "-axo", "pid=,ppid=,stat=,etime="]):
+            words = line.decode("ascii", "replace").split()
+            if len(words) == 4:
+                found[int(words[0])] = (int(words[1]), words[2], now - elapsed(words[3]))
+    table: dict[int, Process] = {}
+    for pid, (parent, state, began) in found.items():
         if not state.startswith("Z"):
             with contextlib.suppress(OSError):
-                table[pid] = _Process(parent, os.getsid(pid))
+                table[pid] = Process(parent, os.getsid(pid), began)
     return table
+
+
+def elapsed(text: str) -> int:
+    """``ps``' ``[[days-]hours:]minutes:seconds``."""
+    days, _, clock = text.rpartition("-")
+    seconds = 0
+    for part in clock.split(":"):
+        seconds = seconds * 60 + int(part)
+    return seconds + int(days or 0) * 86400
 
 
 def _listed(command: Sequence[str]) -> list[bytes]:
@@ -677,35 +723,59 @@ def working_in(folder: Path) -> set[int]:
     return {pid for pid, cwd in found.items() if cwd == place or cwd.startswith(place + "/")}
 
 
-def _with_children(roots: set[int], table: Mapping[int, _Process]) -> set[int]:
+def _with_children(roots: set[int], table: Mapping[int, Process]) -> set[int]:
     found = set(roots)
     while more := {pid for pid, p in table.items() if p.parent in found} - found:
         found |= more
     return found
 
 
-def task_sessions(folder: Path, server: int | None = None) -> set[int]:
+def of_the_task(
+    table: Mapping[int, Process], *, since: float, marked: set[int], sessions: set[int], left: set[int]
+) -> set[int]:
+    """Which processes are a task's own, on a computer where the user's programs run too. ``marked``: they have the
+    task's environment. ``sessions``: those the task made. ``left``: they work in its folder.
+
+    None of these is enough. A Mac gives an application that is opened (``open -a …``, a link, a dev server that shows
+    its page) the environment of whoever opens it, and runs all the user's applications in one session, 1. So never a
+    process of that session, nor one that was started from such an application (a shell in a terminal the task opened),
+    nor one that was there before the task (``since``), nor this process and those it was started by."""
+    opened = {pid for pid in marked if pid in table and table[pid].session <= 1}
+    spared = _with_children(opened, table) | _ourselves(table)
+    roots = marked | left | {pid for pid, p in table.items() if p.session in sessions - {0, 1}}
+    return {
+        pid
+        for pid in _with_children(roots, table) - spared
+        if pid > 1 and pid in table and table[pid].session > 1 and table[pid].began >= since - CLOCK_S
+    }
+
+
+def task_sessions(folder: Path, server: int | None = None, *, since: float) -> set[int]:
     """The sessions of everything the task runs now (the agent-server, each terminal of its agent). A program that is
     left behind keeps its session when the shell that started it is gone."""
     table = processes()
-    task = _with_children(marked(folder) | ({server} if server is not None else set()), table)
-    return {table[pid].session for pid in task if pid in table} - {os.getsid(0), 0}
+    roots = marked(folder) | ({server} if server is not None else set())
+    task = of_the_task(table, since=since, marked=roots, sessions=set(), left=set())
+    return {table[pid].session for pid in task} - {os.getsid(0), 0, 1}
 
 
-def end_task_processes(folder: Path, sessions: set[int] | None = None) -> int:
-    """On a bare computer tasks run as the user. Ends what a task left running, told by its environment, by the
-    ``sessions`` it had, or by where it works: in the task's folder, with nobody left who started it (a terminal the
-    user opened there has a parent, and stays). Returns how many."""
+def end_task_processes(folder: Path, sessions: set[int] | None = None, *, since: float) -> int:
+    """On a bare computer tasks run as the user. Ends what a task left running since it began (``of_the_task``), told
+    by its environment, by the ``sessions`` it had, or by where it works: in the task's folder, with nobody left who
+    started it (a terminal the user opened there has a parent, and stays). Returns how many."""
     ended: set[int] = set()
     for turn in range(5):  # one that is just being started is seen the next time
         table = processes()
-        left = marked(folder) | {pid for pid, p in table.items() if p.session in (sessions or ())}
-        if turn or not left:  # it takes longer to find these
-            left |= {pid for pid in working_in(folder) if pid in table and table[pid].parent <= 1}
-        left = _with_children(left, table) - _ourselves(table)
-        if not left:
+
+        def own(left: set[int], table: dict[int, Process] = table) -> set[int]:
+            return of_the_task(table, since=since, marked=marked(folder), sessions=sessions or set(), left=left)
+
+        found = own(set())
+        if turn or not found:  # it takes longer to find these
+            found = own({pid for pid in working_in(folder) if pid in table and table[pid].parent <= 1})
+        if not found:
             break
-        for pid in left:
+        for pid in found:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, signal.SIGKILL)
                 ended.add(pid)
@@ -713,7 +783,7 @@ def end_task_processes(folder: Path, sessions: set[int] | None = None) -> int:
     return len(ended)
 
 
-def _ourselves(table: Mapping[int, _Process]) -> set[int]:
+def _ourselves(table: Mapping[int, Process]) -> set[int]:
     """This process and those it was started by: never ended, wherever they were started."""
     found: set[int] = set()
     pid = os.getpid()
@@ -724,6 +794,15 @@ def _ourselves(table: Mapping[int, _Process]) -> set[int]:
 
 
 _INSTANCE = re.compile(r"(?P<pid>[0-9]{1,10})-[0-9a-f]{8}")
+
+
+def _began(instance: Path) -> float:
+    """When the process that had this folder began; without its note, when the folder was made as far as can be told."""
+    try:
+        return float((instance / BEGAN_NAME).read_text()[:40])
+    except (OSError, ValueError):
+        info = instance.stat()
+        return min(info.st_ctime, info.st_mtime, getattr(info, "st_birthtime", info.st_ctime))
 
 
 def _alive(pid: int) -> bool:

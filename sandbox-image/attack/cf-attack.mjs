@@ -1831,6 +1831,11 @@ for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => (stopApp(),
 process.on("exit", stopApp);
 
 const running = await answers(1500);
+if (process.env.CF_ON_USERS_COMPUTER) {
+  // A computer with other programs on it: only what this command itself started is attacked.
+  if (!options.command.length) fail("give the command that starts the app after --: what runs here already may be the user's own");
+  if (running) fail(`something answers on port ${options.port} already, and it may be the user's own: leave it alone and take another port`);
+}
 if (options.command.length) {
   if (running) fail(`something answers on port ${options.port} already: stop it (cf-live --stop), take another port, or leave out the command`);
   await startApp();
