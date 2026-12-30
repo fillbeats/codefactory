@@ -151,7 +151,7 @@ async def _repo(tmp_path: Path) -> tuple[LocalAgentWorkspace, str]:
 
 async def test_diff_counts_new_changed_deleted_and_binary_files(tmp_path: Path) -> None:
     ws, base = await _repo(tmp_path)
-    await ws.execute("echo b >> a.txt && printf 'x\\n' > new.txt && printf '\\x00\\x01' > bin.dat")
+    await ws.execute("echo b >> a.txt && printf 'x\\n' > new.txt && printf '\\000\\001' > bin.dat")
     diff = await collect_diff(ws, base)
     assert sorted(diff.stats.files) == ["a.txt", "bin.dat", "new.txt"]
     assert (diff.stats.insertions, diff.stats.deletions) == (2, 0)
@@ -201,7 +201,7 @@ async def test_saved_work_with_a_binary_file_can_be_restored(tmp_path: Path) -> 
     """Review finding: without --binary the patch only said "Binary files differ", so resuming dropped all the
     earlier attempt's work as soon as it held one image."""
     ws, base = await _repo(tmp_path)
-    await ws.execute("echo b >> a.txt && printf '\\x89PNG\\x00\\x01\\xff' > logo.png")
+    await ws.execute("echo b >> a.txt && printf '\\211PNG\\000\\001\\377' > logo.png")
     diff = await collect_diff(ws, base)
     await ws.execute("git reset -q --hard HEAD && git clean -fdq")
     applied = await apply_previous_work(ws, diff.patch)

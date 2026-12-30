@@ -53,6 +53,7 @@ from codefactory.machine.runtime import (
     pick_mode,
     remove_runs,
     sweep_leftovers,
+    tidy_docker,
 )
 from codefactory.sandbox.images import has_image, pull_image
 
@@ -558,6 +559,8 @@ async def _take_tasks(
                     if await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_id), runs_dir=home.runs_dir):
                         say("Removed what an earlier run left behind.")
                 swept = True
+            with contextlib.suppress(Exception):
+                await tidy_docker(runtime)
             executor = MachineExecutor(
                 settings=runtime.settings,
                 sandboxes=runtime.sandboxes,

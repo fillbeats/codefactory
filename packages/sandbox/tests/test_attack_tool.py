@@ -251,7 +251,7 @@ SITE_HOLES = {
     "signs out by address": ("LOOK AT  Opening an address signs people out", "GET /logout"),
     "a session after signing out": ("PROBLEM  Signing out leaves the session open", "POST /logout"),
     "a planted cookie": ("PROBLEM  A cookie that someone planted", "a cookie made up"),
-    "looks first, writes later": ("PROBLEM  What may work once worked several times", "POST /names: 20 of 20"),
+    "looks first, writes later": ("PROBLEM  What may work once worked several times", "of 20 were accepted"),
     "any file is served": (
         "PROBLEM  An uploaded file is served as a page",
         "picture = a web page: GET /picture is text/html",

@@ -6,6 +6,7 @@ import os
 import socket
 import ssl
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -18,7 +19,7 @@ from codefactory.contracts.machines import sandbox_owner
 from codefactory.core import ConfigError
 from codefactory.machine import runtime
 from codefactory.machine.reasons import plain_reason
-from codefactory.sandbox import DockerSandboxProvider
+from codefactory.sandbox import DockerSandboxProvider, SandboxInfo
 
 TASK = "01a2be15-0846-72f1-9734-b0f3bbe01729"
 
@@ -94,6 +95,33 @@ def test_a_firewall_that_cannot_be_set_stops_the_start(monkeypatch: pytest.Monke
         with pytest.raises(ConfigError) as caught:
             runtime.block_private_network([])
         assert caught.value.code == "private_network_open"
+
+
+async def test_docker_is_tidied_of_old_caches_and_helpers_of_a_killed_command() -> None:
+    """Only Code Factory's own computers did it. On a user's each repository's package cache stayed for good."""
+    now = datetime.now(UTC)
+    did: list[str] = []
+
+    class Docker(DockerSandboxProvider):
+        def __init__(self) -> None: ...
+
+        async def list(self, *, owner: str | None = None) -> Any:
+            def one(name: str, owner: str | None, minutes: int | None) -> SandboxInfo:
+                ends = None if minutes is None else now + timedelta(minutes=minutes)
+                return SandboxInfo(name, "docker", "created", "i:1", owner, None, None, None, ends, {})
+
+            return [one("left", None, -1), one("busy", None, 5), one("task", "machine-m1", -1), one("odd", None, None)]
+
+        async def destroy(self, sandbox_id: str) -> None:
+            did.append(sandbox_id)
+
+        async def drop_old_caches(self) -> list[str]:
+            did.append("caches")
+            return []
+
+    here = runtime.MachineRuntime(mode="docker", settings=cast(Any, None), sandboxes=Docker(), engine=cast(Any, None))
+    await runtime.tidy_docker(here)
+    assert did == ["left", "caches"]
 
 
 async def test_what_an_earlier_run_left_is_removed_and_nothing_else(

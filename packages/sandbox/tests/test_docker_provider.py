@@ -602,6 +602,21 @@ async def test_a_cache_with_too_many_files_to_count_is_over_every_limit(monkeypa
     assert client.containers.helpers == set(), "each one that was too slow was stopped"
 
 
+async def test_a_helper_whose_process_was_killed_ends_like_a_sandbox() -> None:
+    """Docker had made the container, and nobody was there to remove it. It stayed for good, and so did the cache."""
+    provider, client, _, box = await with_cache()
+    client.api.sizes[box] = 1000
+    await provider.disk_used(box)
+    for helper in (client.containers.measured[0], client.containers.firewalls[0]):
+        left = FakeContainer(id="c-left", labels=helper["labels"], status="created", log_bytes=b"", run_kwargs=helper)
+        info = info_from_attrs(left.attrs)
+        assert not info.is_expired(datetime.now(UTC) + timedelta(minutes=5)), "it may still be working"
+        assert info.is_expired(datetime.now(UTC) + timedelta(minutes=11)) and info.owner is None
+        client.containers.by_id[left.id] = left
+        await provider.destroy(left.id)
+        assert left.removed
+
+
 async def test_docker_out_of_reach_is_not_a_cache_with_too_many_files(monkeypatch: pytest.MonkeyPatch) -> None:
     def gone(_self: Any, timeout: float | None = None) -> dict[str, int]:
         raise requests.exceptions.ConnectionError("refused")

@@ -1885,3 +1885,19 @@ lost connection too.
 **How it is checked.** `test_executor_faults.py` breaks the connection at every call a task makes after its agent began, starts it
 again and looks at what the second agent finds; `test_resume.py`, `test_logs.py`; L10 of the machines harness takes a
 machine off the network in the middle of a task.
+
+## D-82. What helps for a moment has an expiry too (2026-12-30)
+
+**What was found**, by looking at a computer after many test runs: two containers that measure a package cache, created and never
+started, days old. A process that is killed between creating and removing one leaves it, and Docker does not drop a volume that any
+container names, so the cache of that repository stayed for good. And on users' own computers nobody dropped old caches at all:
+only the reaper did, which runs with the worker.
+
+**Decision.**
+
+- Such a helper (this one, and the one that sets a sandbox's firewall) carries an expiry of ten minutes, in the label a sandbox has.
+  Whoever removes expired sandboxes removes it, without knowing what it is.
+- `codefactory up` in Docker mode does the same whenever it connects: expired helpers, and caches older than 30 days that no
+  container uses. It takes at most 30 s, and a failure is no reason not to work.
+
+**How it is checked.** `test_docker_provider.py`, `test_runtime.py`.

@@ -7,6 +7,7 @@ import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from codefactory.agent import AgentEngine
@@ -216,6 +217,23 @@ async def sweep_leftovers(runtime: MachineRuntime, *, owner: str, runs_dir: Path
             await sandboxes.destroy(info.id)
             removed += 1
     return removed
+
+
+TIDY_S = 30.0
+
+
+async def tidy_docker(runtime: MachineRuntime) -> None:
+    """Whenever this computer connects: old package caches, and helpers of a command that was killed. On Code Factory's
+    own computers the reaper does it; here nobody did, and each repository's cache stayed for good."""
+    sandboxes = runtime.sandboxes
+    if not isinstance(sandboxes, DockerSandboxProvider):
+        return
+    now = datetime.now(UTC)
+    async with asyncio.timeout(TIDY_S):  # a task may be waiting already
+        for info in await sandboxes.list():
+            if info.owner is None and info.is_expired(now):
+                await sandboxes.destroy(info.id)
+        await sandboxes.drop_old_caches()
 
 
 def _runs(runs_dir: Path) -> list[str]:

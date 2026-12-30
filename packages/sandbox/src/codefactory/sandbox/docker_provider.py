@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import docker
@@ -82,6 +82,9 @@ its disk limit off with millions of tiny files."""
 CACHE_MAX_AGE = timedelta(days=30)
 """A package cache is made anew after this long: caches of repositories nobody works on any more do not pile up, and
 nothing a task left in one stays for good."""
+HELPER_MAX_AGE = timedelta(minutes=10)
+"""A container that helps for seconds and is still there after this was left by a process that was killed. It has an
+expiry like a sandbox, so whoever removes those removes it; until then no cache it looks at can be dropped."""
 READY_LOG_LINES = 50
 PROBE_TIMEOUT_S = 2.0
 PORT_POLL_S = 0.1
@@ -246,6 +249,11 @@ def info_from_attrs(attrs: Mapping[str, Any]) -> SandboxInfo:
         expires_at=_parse_time(labels.get(LABEL_EXPIRES_AT)),
         labels=labels,
     )
+
+
+def _helper_labels(component: str) -> dict[str, str]:
+    until = datetime.now(UTC) + HELPER_MAX_AGE
+    return {LABEL_MANAGED: "true", LABEL_COMPONENT: component, LABEL_EXPIRES_AT: until.isoformat()}
 
 
 def _container_name(task_id: str) -> str:
@@ -468,7 +476,7 @@ class DockerSandboxProvider:
                 cap_drop=["ALL"],
                 cap_add=["NET_ADMIN", "NET_RAW"],
                 security_opt=["no-new-privileges"],
-                labels={LABEL_MANAGED: "true", LABEL_COMPONENT: "firewall"},
+                labels=_helper_labels("firewall"),
                 detach=True,
             )
             # The exit code is the answer: what a container printed cannot be read back with every log driver.
@@ -691,7 +699,7 @@ class DockerSandboxProvider:
                 mem_limit="256m",
                 pids_limit=16,
                 volumes={volume: {"bind": CACHE_MOUNT, "mode": "ro"}},
-                labels={LABEL_MANAGED: "true", LABEL_COMPONENT: "disk"},
+                labels=_helper_labels("disk"),
                 log_config=LogConfig(type="json-file", config={"max-size": "1m"}),  # read back below
                 detach=True,
             )
