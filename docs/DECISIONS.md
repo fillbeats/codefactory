@@ -1562,11 +1562,14 @@ came up with the test for them.
 - **What was given comes first, and the short before the long.** `grep` gets 200 values at most, because the one of macOS needs a
   tenth of a second more for each. A certificate given with `--pass-env` has a hundred lines with several forms each, and pushed a
   short token out of the list. Now the values themselves come before their forms (JSON, address, base64).
-- **A found place is cut at 16,000 characters.** A source map inside a file is one line of several megabytes that begins like a
-  token. It used up what the search may return, and the files after it were not searched.
+- **A found place is cut at 40,000 characters.** A source map inside a file is one line of several megabytes that begins like a
+  token. It used up what the search may return, and the files after it were not searched. Now a sign-in token must have its full
+  stop to be looked at, which a source map has not. What is cut all the same counts as "not completely searched".
 - **The repository's own `diff.interHunkContext` and `diff.orderFile` no longer count.** The first one gave wrong line numbers.
   The second one, with a file that is not there, made the whole task fail ("Could not compute the diff").
 - **A private key in base64 is one**, as Kubernetes keeps it in a secret, and so is a PGP key. Certificates and public keys are not.
+  It is told by "PRIVATE KEY" anywhere in the run, because a certificate or an empty line often stands before it, and when `base64`
+  has wrapped it, all of its lines are masked. The first version saw only a key at the very beginning, and masked one line.
 
 **How it is checked.** `test_keys_in_change.py` and `test_logging.py`.
 

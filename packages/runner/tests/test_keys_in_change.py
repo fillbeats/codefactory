@@ -175,6 +175,24 @@ async def test_a_private_key_in_base64_is_one(tmp_path: Path) -> None:
     assert found == KeysFound(["secret.yaml:2", "ssh.yaml:2"], complete=True)
 
 
+async def test_a_private_key_in_base64_may_come_after_something(tmp_path: Path) -> None:
+    key = f"-----BEGIN PRIVATE KEY-----\n{'MIIEabcd' * 8}\n-----END PRIVATE KEY-----\n"
+    both = base64.b64encode(
+        f"-----BEGIN CERTIFICATE-----\n{'MIIDabcd' * 200}\n-----END CERTIFICATE-----\n{key}".encode()
+    )
+    wrapped = base64.encodebytes(key.encode()).decode()
+    found = await search(tmp_path, {"both.yaml": f"a: 1\ntls: {both.decode()}\n", "key.b64": wrapped})
+    assert found.complete and found.places[:2] == ["both.yaml:2", "key.b64:1"]
+
+
+@pytest.mark.parametrize(("chars", "complete"), [(20_000, True), (60_000, False)])
+async def test_what_is_cut_counts_as_not_searched(tmp_path: Path, chars: int, complete: bool) -> None:
+    """A key at the end of one very long word was lost, and nothing said so."""
+    text = f"x=sk-{'a-' * 5}!{'b' * chars}&k={STRIPE}\n"
+    found = await search(tmp_path, {"q.txt": text, "z.ts": f'k = "{STRIPE}"\n'})
+    assert found == KeysFound(["q.txt:1", "z.ts:1"] if complete else ["z.ts:1"], complete=complete)
+
+
 async def test_a_long_line_does_not_end_the_search(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A source map inside the file begins like a token, and can be some megabytes long."""
     monkeypatch.setattr("codefactory.runner.keys_in_change.MAX_FOUND_BYTES", 40_000)

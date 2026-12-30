@@ -16,7 +16,7 @@ import logging
 import re
 import sys
 import time
-from collections.abc import Generator, Iterable, Mapping, MutableMapping
+from collections.abc import Generator, Iterable, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from typing import Any, TextIO, cast
 from urllib.parse import quote
@@ -95,6 +95,29 @@ _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 KEY_WORDS.append("eyJ")
+
+MIN_BASE64_BYTES = 10
+
+
+def _in_base64(value: str) -> list[str]:
+    """What base64 makes of ``value``, whatever stands before and after it: three forms, for the three places where a
+    group of three bytes can begin. The characters that also hold bits of a neighbour are left out."""
+    data = value.encode("utf-8", "surrogatepass")
+    if len(data) < MIN_BASE64_BYTES:
+        return []
+    found: list[str] = []
+    for before in range(3):
+        text = base64.b64encode(bytes(before) + data).decode()[-(-before * 8 // 6) : (before + len(data)) * 8 // 6]
+        found += [text, text.replace("+", "-").replace("/", "_")]
+    return found
+
+
+KEY_IN_BASE64 = tuple(dict.fromkeys(_in_base64("PRIVATE KEY")))
+"""How "PRIVATE KEY" stands in base64, whatever is before it: a certificate, the curve's parameters, an empty line."""
+_BASE64_RUN = re.compile(r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{16,}+={0,2}")
+_BASE64_LINE = re.compile(r"[A-Za-z0-9+/_\-]++={0,2}")
+_FIRST_BASE64_LINE = re.compile(r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{40,128}+={0,2}\Z")
+"""Nobody wraps lines that are longer: one is all there is."""
 PRIVATE_KEY = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.DOTALL
 )
@@ -125,7 +148,6 @@ _SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
         rf"\1\2\3{REDACTED}",
     ),
 )
-MIN_BASE64_BYTES = 10
 SAME_LINES = 10
 SAME_S = 60.0
 SAME_KEPT = 1000
@@ -150,19 +172,6 @@ def hide_values(values: Iterable[str]) -> None:
     _hidden.update(longest_first)
 
 
-def _in_base64(value: str) -> list[str]:
-    """What base64 makes of ``value``, whatever stands before and after it: three forms, for the three places where a
-    group of three bytes can begin. The characters that also hold bits of a neighbour are left out."""
-    data = value.encode("utf-8", "surrogatepass")
-    if len(data) < MIN_BASE64_BYTES:
-        return []
-    found: list[str] = []
-    for before in range(3):
-        text = base64.b64encode(bytes(before) + data).decode()[-(-before * 8 // 6) : (before + len(data)) * 8 // 6]
-        found += [text, text.replace("+", "-").replace("/", "_")]
-    return found
-
-
 def hidden_values() -> list[str]:
     """For a search that can look for so many only: first what was given, then its other forms, and the short ones
     before the long. The lines of a certificate are many, and must not push out the token that was given with it."""
@@ -175,11 +184,55 @@ def _hide(text: str) -> str:
     return text
 
 
+def _private_keys_in_base64(text: str) -> str:
+    """Without the runs of base64 that hold a private key, on one line or wrapped as ``base64`` does it."""
+    if "\n" in text and _holds_private_key(text.replace("\n", "")):
+        lines = text.split("\n")
+        for at in _wrapped_private_keys(lines):
+            alone = _BASE64_LINE.fullmatch(_unquoted(lines[at]))
+            lines[at] = REDACTED if alone else _FIRST_BASE64_LINE.sub(REDACTED, lines[at].rstrip())
+        text = "\n".join(lines)
+    if not _holds_private_key(text):
+        return text
+    return _BASE64_RUN.sub(lambda run: REDACTED if _holds_private_key(run[0]) else run[0], text)
+
+
+def _holds_private_key(text: str) -> bool:
+    return any(form in text for form in KEY_IN_BASE64)
+
+
+def _wrapped_private_keys(lines: Sequence[str]) -> list[int]:
+    """The lines of base64, one below the other, that are a private key together. All have the same length but the last,
+    which is shorter: what comes after that one is something else."""
+    found: list[int] = []
+    block: list[int] = []
+    width = 0
+    for at, line in enumerate([*lines, " "]):  # the last one ends the last block
+        text = _unquoted(line)
+        alone = _BASE64_LINE.fullmatch(text) is not None
+        goes_on = bool(block) and alone and (len(text) <= width or not width)
+        if goes_on:
+            block.append(at)
+            if len(text) >= width:
+                width = len(text)
+                continue
+        if len(block) > 1 and _holds_private_key("".join(_unquoted(lines[n]) for n in block)):
+            found += block
+        begins = not goes_on and _FIRST_BASE64_LINE.search(line.rstrip()) is not None
+        block = [at] if begins else []
+        width = len(text) if begins and alone else 0  # after "key: " the first one is shorter
+    return found
+
+
+def _unquoted(line: str) -> str:
+    return line.strip().rstrip("\"',;")
+
+
 def redact_tokens(text: str) -> str:
     """Replace only values that are tokens by their shape (sk-, sk_live_, gh*_, github_pat_, AKIA, xox*-, JWTs).
     For source code: the ``name = value`` rule of redact_text would also replace ordinary code (``const key =
     code.trim()`` became ``const key = [REDACTED]``), and its bearer rule prose (``the token [REDACTED] by``)."""
-    text = _hide(text)
+    text = _private_keys_in_base64(_hide(text))
     for pattern, replacement in _TOKEN_SHAPES:
         text = pattern.sub(replacement, text)
     return text
@@ -197,7 +250,19 @@ def redact_patch(patch: str) -> str:
     lines = patch.split("\n")
     in_key = False
     last = -1
-    for added in added_lines(lines):
+    added_ones = list(added_lines(lines))
+    # What does not follow on another added line is kept apart from it, by a line that is no base64.
+    texts: list[str] = []
+    places: list[int] = []
+    for added in added_ones:
+        if places and added.index != places[-1] + 1:
+            texts.append(" ")
+            places.append(-1)
+        texts.append(lines[added.index][1:])
+        places.append(added.index)
+    for at in _wrapped_private_keys(texts):
+        lines[places[at]] = "+" + REDACTED
+    for added in added_ones:
         line = lines[added.index]
         in_key = in_key and added.index == last + 1
         last = added.index
@@ -211,7 +276,7 @@ def redact_patch(patch: str) -> str:
 
 def redact_text(text: str) -> str:
     """Replace anything shaped like a bearer token or a well-known API key in free text."""
-    text = _hide(text)
+    text = _private_keys_in_base64(_hide(text))
     for pattern, replacement in _SECRET_SHAPES:
         text = pattern.sub(replacement, text)
     return text

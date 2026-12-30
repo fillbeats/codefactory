@@ -16,7 +16,7 @@ from pathlib import PurePosixPath
 
 from codefactory.agent import AgentWorkspace
 from codefactory.contracts import KEYS_MAX
-from codefactory.core import KEY_WORDS, diff_path, get_logger, hidden_values, is_key_line, keys_said
+from codefactory.core import KEY_IN_BASE64, KEY_WORDS, diff_path, get_logger, hidden_values, is_key_line, keys_said
 from codefactory.runner.workspace_ops import DIFF, short_path
 
 log = get_logger(__name__)
@@ -24,8 +24,9 @@ log = get_logger(__name__)
 PER_FILE = 3
 SEARCH_TIMEOUT_S = 180.0
 MAX_FOUND_BYTES = 4_000_000
-MAX_FOUND_LINE = 16_000
-"""More of one place is not needed to tell a key: a source map can be one line of several megabytes."""
+MAX_FOUND_LINE = 40_000
+"""One place can be a line of several megabytes. This is more than the longest value ``--pass-env`` takes. What is cut
+here counts as not searched."""
 MAX_WORDS = 200
 WORDS_NAME = ".git/codefactory-search"
 _END = "@@ -0,0 +0,0 @@"
@@ -80,7 +81,9 @@ async def find_keys(ws: AgentWorkspace, baseline_sha: str, tree: str, files: lis
 # "task-list-item"): the grep of macOS needs ten times as long for that.
 _HEADERS = (r"\+\+\+ .*", r"@@ -[0-9,]+ \+[0-9,]+ @@")
 _PRIVATE = "-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----"
-_SHAPES = tuple(word.replace("(?:", "(") + "[A-Za-z0-9_.-]{10}" for word in KEY_WORDS)
+# A sign-in token has a full stop in it, and the source map inside a file, which begins like one, has none.
+_AFTER = {"eyJ": r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8}"}
+_SHAPES = tuple(word.replace("(?:", "(") + _AFTER.get(word, "[A-Za-z0-9_.-]{10}") for word in KEY_WORDS)
 _HEX = "[0-9A-Fa-f]"
 _BEFORE = ("[^A-Za-z0-9_]", r"\\[abefnrtv]", f"%{_HEX * 2}", rf"\\x{_HEX * 2}", rf"\\u{_HEX * 4}", r"\[[0-9;]*m")
 _REST = "[^][:space:]\"'`<>,;(){}]*"
@@ -90,11 +93,12 @@ def _expressions(*expressions: str) -> str:
     return "".join(f" -e {shlex.quote(expression)}" for expression in expressions)
 
 
-_LINES = _expressions(*(f"^{header}" for header in _HEADERS), _PRIVATE, *_SHAPES)
+_LINES = _expressions(*(f"^{header}" for header in _HEADERS), _PRIVATE, *KEY_IN_BASE64, *_SHAPES)
 _PLACES = _expressions(
     "^[0-9]+:",
     *(f"^[0-9]+:{header}" for header in _HEADERS),
     _PRIVATE,
+    *(f"{word}{_REST}" for word in KEY_IN_BASE64),
     *(f"{before}{shape}{_REST}" for shape in _SHAPES for before in _BEFORE),
 )
 
@@ -106,8 +110,9 @@ def places(found: Sequence[str], said: Sequence[str]) -> KeysFound:
     files: dict[str, None] = {}
     seen: dict[str, int] = {}
     path, start, old, new, first, at = "", 0, 0, 0, 0, 0
-    complete = False
+    complete, cut = False, False
     for text in found:
+        whole = len(text) < MAX_FOUND_LINE // 4 or len(text.encode("utf-8", "replace")) < MAX_FOUND_LINE
         if number := _NUMBER.match(text):
             at, text = int(number[1]), text[number.end() :]
         if at > start + old + new:  # between the hunks: a header
@@ -124,11 +129,12 @@ def places(found: Sequence[str], said: Sequence[str]) -> KeysFound:
         if at <= start + old or short_path(path) in files:  # a line that goes; or the whole file is named already
             continue
         into = shaped if is_key_line(text) else given if any(word in text for word in said) else None
+        cut = cut or (into is None and not whole)
         place = f"{short_path(path)}:{first + at - start - old - 1}"
         if into is not None and place not in shaped and place not in given and seen.get(path, 0) < PER_FILE:
             seen[path] = seen.get(path, 0) + 1
             into[place] = None
-    return KeysFound([*files, *shaped, *given][:KEYS_MAX], complete=complete)
+    return KeysFound([*files, *shaped, *given][:KEYS_MAX], complete=complete and not cut)
 
 
 def _holds_secrets(path: str) -> bool:

@@ -12,6 +12,7 @@ from codefactory.core.errors import (
 from codefactory.core.ids import new_id
 from codefactory.core.keys import keys_said, looks_like_key, looks_random, mask_keys, signed_in_with, strong
 from codefactory.core.logging import (
+    KEY_IN_BASE64,
     KEY_WORDS,
     REDACTED,
     configure_logging,
@@ -32,6 +33,7 @@ from codefactory.core.text import printable, storable_json, storable_text
 from codefactory.core.urls import SANDBOX_HOST_ALIAS, host_side_url
 
 __all__ = [
+    "KEY_IN_BASE64",
     "KEY_WORDS",
     "REDACTED",
     "SANDBOX_HOST_ALIAS",
