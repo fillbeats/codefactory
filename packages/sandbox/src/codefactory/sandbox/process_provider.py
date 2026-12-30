@@ -56,6 +56,9 @@ READY_POLL_S = 0.2
 DU_TIMEOUT_S = 60
 CLOCK_S = 2.0
 """How far the age of a process may be off: ``ps`` counts whole seconds."""
+_AGE = re.compile(r"(?:(?P<days>\d+)-)?(?:(?P<hours>\d+):)?(?P<minutes>-?\d+):(?P<seconds>-?\d+)")
+APPLICATIONS = ("/Applications/", "/System/Applications/", "/System/Library/CoreServices/", "~/Applications/")
+"""Where a Mac's applications are. Xcode's hold the developer tools too (git, python3), which are none."""
 BEGAN_NAME = "began"
 """In a process's own folder: when it began, for whoever tidies up after it."""
 LOG_TAIL_BYTES = 256 * 1024
@@ -137,6 +140,33 @@ class AgentUser:
     name: str
 
 
+def _steady() -> float:
+    """Seconds that nobody can set, and that go on while the computer sleeps."""
+    name = "CLOCK_BOOTTIME" if hasattr(time, "CLOCK_BOOTTIME") else "CLOCK_MONOTONIC_RAW"
+    return time.clock_gettime(getattr(time, name))
+
+
+@dataclass(frozen=True, slots=True)
+class Moment:
+    """A time that is still right after somebody has set the clock."""
+
+    wall: float
+    steady: float | None = None
+
+    @classmethod
+    def now(cls) -> Moment:
+        return cls(time.time(), _steady())
+
+    def as_processes_say(self) -> float:
+        """This moment on the scale of ``Process.began``. Linux counts from the start of the computer, so what it says
+        moves with the clock. A Mac keeps the time that was shown: a process begun after the clock was set back seems
+        older than it is, and one from before it does not change."""
+        if self.steady is None:
+            return self.wall
+        moved = (time.time() - self.wall) - (_steady() - self.steady)
+        return self.wall + (moved if sys.platform == "linux" else min(0.0, moved))
+
+
 @dataclass(slots=True)
 class _Running:
     handle: SandboxHandle
@@ -147,7 +177,7 @@ class _Running:
     log: Path
     user: AgentUser | None = None
     labels: dict[str, str] = field(default_factory=lambda: {})
-    began: float = field(default_factory=time.time)
+    began: Moment = field(default_factory=lambda: Moment.now())
     """Before its first process: nothing older is ever ended with it."""
 
 
@@ -218,7 +248,9 @@ class ProcessSandboxProvider:
         port = free_port()
         session_key = secrets.token_urlsafe(32)
         env = self._env(spec, folder, session_key, user)
-        began = time.time()
+        if user is None and env.get("PATH"):
+            await asyncio.to_thread(write_profile, folder / "home", env["PATH"])
+        began = Moment.now()
         fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
             process = await asyncio.create_subprocess_exec(
@@ -293,8 +325,10 @@ class ProcessSandboxProvider:
                     self._unusable.add(running.user.uid)
                 await asyncio.to_thread(remove_user_files, running.user)
             else:  # while they still run: what they started is told by whose session it is in
-                since = running.began
-                sessions = await asyncio.to_thread(task_sessions, running.folder, running.process.pid, since=since)
+                since = running.began.as_processes_say()
+                # The number of a server that has ended may be another program's by now.
+                server = running.process.pid if running.process.returncode is None else None
+                sessions = await asyncio.to_thread(task_sessions, running.folder, server, since=since)
                 await asyncio.to_thread(end_task_processes, running.folder, sessions, since=since)
             await _stop_group(running.process)
             await asyncio.to_thread(_remove_folder, self._instance, running.folder)
@@ -395,7 +429,8 @@ class ProcessSandboxProvider:
         self.sweep_stale()
         self._instance.mkdir(mode=mode)
         os.chmod(self._instance, mode)  # whatever the umask
-        (self._instance / BEGAN_NAME).write_text(str(time.time()))
+        began = Moment.now()
+        (self._instance / BEGAN_NAME).write_text(f"{began.wall} {began.steady}")
         (self._instance / "logs").mkdir(mode=0o700)
         self._swept = True
 
@@ -438,7 +473,7 @@ class ProcessSandboxProvider:
                 if not self._users:
                     # An agent-server, or a dev server it started, that outlived its machine: with everything in the
                     # sessions of those that can still be told, while they can.
-                    since = _began(child)
+                    since = _began(child).as_processes_say()
                     end_task_processes(child, task_sessions(child, since=since), since=since)
                 _remove_folder(self._base, child)
                 removed.append(child.name)
@@ -510,8 +545,11 @@ def _own_home(home: Path) -> dict[str, str]:
 async def _stop_group(process: asyncio.subprocess.Process) -> None:
     """SIGTERM the process group, then SIGKILL whatever is left after ``STOP_GRACE_S``."""
     if process.returncode is not None:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)  # children may outlive the server
+        # Its children may outlive the server, and keep its number from being given to another. When a process has that
+        # number, none of them is left, and the group is a stranger's.
+        if process.pid not in await asyncio.to_thread(processes):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
         return
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(process.pid, signal.SIGTERM)
@@ -574,6 +612,14 @@ def add_tools(folder: Path, environ: Mapping[str, str]) -> None:
     for name, does in commands.items():
         (folder / name).write_text(f"#!/bin/sh\n{does}\n")
         (folder / name).chmod(0o700)
+
+
+def write_profile(home: Path, path: str) -> None:
+    """A login shell (``bash -lc``) begins with the system's own ``PATH``: a Mac puts ``/usr/bin`` first again, Debian
+    replaces all of it. The task's tools and the user's version managers would be lost, and ``open`` be the system's."""
+    (home / ".profile").write_text(f"export PATH={shlex.quote(path)}\n")
+    for name in (".bash_profile", ".zprofile"):
+        (home / name).write_text('. "$HOME/.profile"\n')
 
 
 def link_tools(source: Path, target: Path) -> None:
@@ -643,11 +689,13 @@ class Process:
     session: int
     began: float
     """When, in seconds since 1970."""
+    program: str = ""
+    """On a Mac: where its file is."""
 
 
 def processes(proc: Path = Path("/proc")) -> dict[int, Process]:
     """Every live process: its parent, its session (a terminal, or what a program started for itself) and its age."""
-    found: dict[int, tuple[int, str, float]] = {}
+    found: dict[int, tuple[int, str, float, str]] = {}
     now = time.time()
     if (proc / "self" / "stat").exists():
         up, tick = float((proc / "uptime").read_text().split()[0]), os.sysconf("SC_CLK_TCK")
@@ -656,27 +704,28 @@ def processes(proc: Path = Path("/proc")) -> dict[int, Process]:
                 with contextlib.suppress(OSError, ValueError, IndexError):
                     # "<pid> (<name>) <state> <parent> …": the name may hold spaces and brackets itself
                     words = (entry / "stat").read_text(errors="replace").rpartition(")")[2].split()
-                    found[int(entry.name)] = (int(words[1]), words[0], now - up + int(words[19]) / tick)
+                    found[int(entry.name)] = (int(words[1]), words[0], now - up + int(words[19]) / tick, "")
     else:
-        for line in _listed(["/bin/ps", "-axo", "pid=,ppid=,stat=,etime="]):
-            words = line.decode("ascii", "replace").split()
-            if len(words) == 4:
-                found[int(words[0])] = (int(words[1]), words[2], now - elapsed(words[3]))
+        for line in _listed(["/bin/ps", "-axo", "pid=,ppid=,stat=,etime=,comm="]):
+            words = os.fsdecode(line).split(None, 4)
+            with contextlib.suppress(ValueError, IndexError):
+                program = words[4].strip() if len(words) > 4 else ""
+                found[int(words[0])] = (int(words[1]), words[2], now - elapsed(words[3]), program)
     table: dict[int, Process] = {}
-    for pid, (parent, state, began) in found.items():
+    for pid, (parent, state, began, program) in found.items():
         if not state.startswith("Z"):
             with contextlib.suppress(OSError):
-                table[pid] = Process(parent, os.getsid(pid), began)
+                table[pid] = Process(parent, os.getsid(pid), began, program)
     return table
 
 
 def elapsed(text: str) -> int:
-    """``ps``' ``[[days-]hours:]minutes:seconds``."""
-    days, _, clock = text.rpartition("-")
-    seconds = 0
-    for part in clock.split(":"):
-        seconds = seconds * 60 + int(part)
-    return seconds + int(days or 0) * 86400
+    """``ps``' ``[[days-]hours:]minutes:seconds``. Below zero (``-66:-35``) when the clock was set back since."""
+    age = _AGE.fullmatch(text)
+    if age is None:
+        raise ValueError(f"not an age: {text[:40]!r}")
+    days, hours, minutes, seconds = (int(part or 0) for part in age.group("days", "hours", "minutes", "seconds"))
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
 
 
 def _listed(command: Sequence[str]) -> list[bytes]:
@@ -738,16 +787,41 @@ def of_the_task(
 
     None of these is enough. A Mac gives an application that is opened (``open -a …``, a link, a dev server that shows
     its page) the environment of whoever opens it, and runs all the user's applications in one session, 1. So never a
-    process of that session, nor one that was started from such an application (a shell in a terminal the task opened),
-    nor one that was there before the task (``since``), nor this process and those it was started by."""
-    opened = {pid for pid in marked if pid in table and table[pid].session <= 1}
-    spared = _with_children(opened, table) | _ourselves(table)
+    process of that session, nor what belongs to one (``_of_applications``), nor one that was there before the task
+    (``since``), nor this process and those it was started by."""
+    spared = _of_applications(table, sessions) | _ourselves(table)
     roots = marked | left | {pid for pid, p in table.items() if p.session in sessions - {0, 1}}
     return {
         pid
         for pid in _with_children(roots, table) - spared
         if pid > 1 and pid in table and table[pid].session > 1 and table[pid].began >= since - CLOCK_S
     }
+
+
+def _of_applications(table: Mapping[int, Process], sessions: set[int]) -> set[int]:
+    """What the user's applications run: everything below one that is not below this process too (an editor's helpers, a
+    shell in a terminal, whoever has opened that), what is in a session with it (put in the background there), and an
+    application's helper that has left it, unless it is in one of the task's ``sessions``. Only by where it comes from:
+    ``ps`` does not show the environment of the applications that come with macOS."""
+    us = os.getpid()
+    found: set[int] = set()
+    for pid in table:
+        way: list[int] = []
+        at = pid
+        while at > 1 and at != us and at in table and at not in way:
+            way.append(at)
+            one = table[at]
+            left_it = one.parent <= 1 and one.session not in sessions and _is_application(one.program)
+            if at in found or one.session <= 1 or left_it:
+                found.update(way)
+                break
+            at = one.parent
+    theirs = {table[pid].session for pid in found} - {0, 1}
+    return found | {pid for pid, p in table.items() if p.session in theirs}
+
+
+def _is_application(program: str) -> bool:
+    return program.startswith(tuple(map(os.path.expanduser, APPLICATIONS))) and "/Contents/Developer/" not in program
 
 
 def task_sessions(folder: Path, server: int | None = None, *, since: float) -> set[int]:
@@ -796,13 +870,14 @@ def _ourselves(table: Mapping[int, Process]) -> set[int]:
 _INSTANCE = re.compile(r"(?P<pid>[0-9]{1,10})-[0-9a-f]{8}")
 
 
-def _began(instance: Path) -> float:
+def _began(instance: Path) -> Moment:
     """When the process that had this folder began; without its note, when the folder was made as far as can be told."""
     try:
-        return float((instance / BEGAN_NAME).read_text()[:40])
+        wall, *steady = (float(part) for part in (instance / BEGAN_NAME).read_text()[:80].split())
+        return Moment(wall, *steady[:1])
     except (OSError, ValueError):
         info = instance.stat()
-        return min(info.st_ctime, info.st_mtime, getattr(info, "st_birthtime", info.st_ctime))
+        return Moment(min(info.st_ctime, info.st_mtime, getattr(info, "st_birthtime", info.st_ctime)))
 
 
 def _alive(pid: int) -> bool:

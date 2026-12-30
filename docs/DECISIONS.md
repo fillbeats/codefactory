@@ -1622,3 +1622,27 @@ start, the user's one answered, and **the attacks went to the user's own app, wi
 
 **How it is checked.** `test_attack_tool.py`: a slow program of the user on either address, and one that takes the port while the
 task's app starts. All of them fail on the version before.
+
+## D-71. Whose a process is, is told by where it comes from (2026-12-30)
+
+**What was found**, all in the rule of D-66 and none of it met in practice:
+- An application that the task opened was spared because its environment said so. macOS hides the environment of its own applications
+  (Terminal, Finder). A Terminal the task had opened was not recognised, and the user's programs in it would have been ended.
+- When the agent-server had ended by itself, its number was still used. A program of the user that got the number would have been
+  ended with the task.
+- After the clock was set back, everything looked older than the task, so nothing of it was ended. On a Mac `ps` prints an age
+  like `00:-45` then, and the removal of the task failed.
+- `bash -lc` puts the system's `PATH` first again: the task got the system's `open` there, and not ours.
+
+**Decision** (`process_provider.py`).
+- **Everything below an application of the user is the user's**, unless this process is in between. So is what is in a session with it,
+  and an application's helper that has left it. No environment is read for that.
+- A number of a process counts only while the process runs.
+- The beginning of a task is kept on the clock and on a counter that nobody can set. The difference tells how far the clock was moved.
+- The task's home has a `.profile` that puts its own `PATH` first again, also for login shells.
+
+**What is left.** An application that is opened past our `open` (`osascript`, or `/usr/bin/open` with its full path) and starts a
+server that leaves both its parent and its session, like `tmux` does, looks like the task's own. That server is ended.
+
+**How it is checked.** `test_process_provider.py`: made-up process tables, 3,000 random ones among them, in which everything is said
+to be the task's. The tests that end real processes come after them, and only end what they have started.

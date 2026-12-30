@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import shlex
 import shutil
 import signal
@@ -21,6 +22,7 @@ from codefactory.core import SandboxError
 from codefactory.sandbox.process_provider import (
     TOOLS,
     AgentUser,
+    Moment,
     Process,
     ProcessSandboxProvider,
     add_tools,
@@ -32,6 +34,7 @@ from codefactory.sandbox.process_provider import (
     processes,
     read_tail,
     user_processes,
+    write_profile,
 )
 
 FAKE = Path(__file__).with_name("fake_agent_server.py")
@@ -347,11 +350,134 @@ def test_what_the_user_has_open_is_never_ended_with_a_task(monkeypatch: pytest.M
     # Started again after `kill -9`, from a terminal that a task had opened: it does not end itself.
     table[210] = Process(500, 210, 1040)
     table[300] = Process(210, 210, 1050)
-    assert of_the_task(table, since=1000, marked={*marked, 210, 300}, sessions=set(), left=set()) == task - {
-        400,
-        410,
-        411,
+    assert of_the_task(table, since=1000, marked={*marked, 210, 300}, sessions=set(), left=set()) == task
+
+
+def ended_of(table: dict[int, Process], *, marked: set[int], server: int | None = 400, since: float = 1000) -> set[int]:
+    """What ``task_sessions`` and ``end_task_processes`` do, one after the other."""
+    roots = marked | ({server} if server else set())
+    task = of_the_task(table, since=since, marked=roots, sessions=set(), left=set())
+    sessions = {table[pid].session for pid in task} - {0, 1}
+    return of_the_task(table, since=since, marked=marked, sessions=sessions, left=set())
+
+
+def test_a_terminal_the_task_opened_is_spared_though_nothing_says_that_it_did(monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS hides the environment of its own applications, so the Terminal and its shell are not marked. What the user
+    runs in there has the task's environment and shows it: the user's own programs were ended."""
+    table = computer(monkeypatch)
+    table |= {
+        520: Process(500, 520, 1022),  # login
+        521: Process(520, 520, 1023),  # zsh
+        522: Process(521, 520, 1100),  # node, from Homebrew
+        523: Process(1, 520, 1101),  # a server the user put in the background there
+        530: Process(1, 530, 1024, "/Applications/Docker.app/Contents/MacOS/com.docker.backend"),  # left its parent
+        531: Process(530, 530, 1025),
     }
+    task = {400, 410, 411, 420}
+    assert ended_of(table, marked={400, 411, 420, 522, 523, 530, 531}) == task
+    assert ended_of(table, marked=set(table)) == task
+    # The browser of its own tests, and git, are the task's, wherever they are installed.
+    chrome, xcode = "/Applications/Google Chrome.app/Contents/MacOS/x", "/Applications/Xcode.app/Contents/Developer/x"
+    table |= {
+        540: Process(410, 540, 1026, chrome),
+        541: Process(540, 540, 1027, chrome),
+        550: Process(1, 550, 1028, xcode),
+    }
+    assert ended_of(table, marked={400, 540, 541, 550}) == {400, 410, 411, 540, 541, 550}
+
+
+def test_nothing_of_an_application_is_ever_a_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Any tree of processes, and everything in it is said to be the task's."""
+    monkeypatch.setattr(os, "getpid", lambda: 3)
+    rnd = random.Random(8)  # noqa: S311
+    for _ in range(3000):
+        table = {1: Process(0, 1, 0), 2: Process(1, 1, 0), 3: Process(2, 3, 0)}
+        for pid in range(4, rnd.randrange(5, 14)):
+            parent = rnd.choice([1, *table])
+            table[pid] = Process(parent, rnd.choice([1, pid, table[parent].session]), 2000)
+        pids = set(table)
+        ended = of_the_task(table, since=1000, marked=pids, sessions=pids, left=pids)
+        for pid in pids:
+            way = [pid]
+            while table[way[-1]].parent > 1 and way[-1] != 3:
+                way.append(table[way[-1]].parent)
+            if 3 not in way and any(table[one].session <= 1 for one in way):
+                assert not ended & way_of_session(table, table[pid].session), (
+                    "the application, or what is in its session"
+                )
+        assert not ended & {1, 2, 3}
+
+
+def way_of_session(table: dict[int, Process], session: int) -> set[int]:
+    return {pid for pid, one in table.items() if one.session == session and session > 1}
+
+
+async def test_the_number_of_a_server_that_ended_belongs_to_nobody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agent-server had ended by itself, and its number was given to a program of the user: with the task that one
+    was ended, and all it had started."""
+    import codefactory.sandbox.process_provider as module
+
+    asked: list[int | None] = []
+    groups: list[int] = []
+    sandboxes = provider(tmp_path, "--die")
+    handle = await sandboxes.create(spec(), owner="u", task_id="t")
+    running = sandboxes._running[handle.id]  # pyright: ignore[reportPrivateUsage]
+    await asyncio.wait_for(running.process.wait(), 20)
+
+    def sessions(_folder: Path, server: int | None = None, *, since: float) -> set[int]:
+        asked.append(server)
+        return set()
+
+    def nothing(_folder: Path, _sessions: set[int] | None = None, *, since: float) -> int:
+        return 0
+
+    theirs = {running.process.pid: Process(1, running.process.pid, time.time())}
+    monkeypatch.setattr(module, "task_sessions", sessions)
+    monkeypatch.setattr(module, "end_task_processes", nothing)
+    monkeypatch.setattr(module, "processes", lambda: theirs)
+    monkeypatch.setattr(os, "killpg", lambda pid, _signal: groups.append(pid))  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    await sandboxes.destroy(handle.id)
+    assert asked == [None] and groups == []
+
+
+@pytest.mark.parametrize("moved", [-3600, -10, 0, 10, 3600])
+@pytest.mark.parametrize("system", ["linux", "darwin"])
+def test_a_clock_that_is_set_changes_nothing(monkeypatch: pytest.MonkeyPatch, moved: int, system: str) -> None:
+    """Set back by ten seconds, everything looked older than the task, and nothing of it was ended."""
+    import codefactory.sandbox.process_provider as module
+
+    clock = {"wall": 5000.0, "steady": 700.0}
+    monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr(time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(module, "_steady", lambda: clock["steady"])
+    began = Moment.now()
+    clock = {"wall": 5060.0 + moved, "steady": 760.0}  # a minute later, and the clock was set
+    booted = clock["wall"] - clock["steady"]
+
+    def said(steady: float, wall: float) -> float:
+        """What ``processes`` makes of it: Linux counts from the start of the computer, a Mac keeps the time."""
+        return booted + steady if system == "linux" else wall
+
+    table = {
+        1: Process(0, 1, 0),
+        600: Process(1, 600, said(100, 4400)),  # the user's, ten minutes older than the task
+        700: Process(1, 700, said(701, 5001)),  # the task's, before the clock was set
+        710: Process(700, 710, said(755, 5055 + moved)),  # and after it
+    }
+    ended = of_the_task(table, since=began.as_processes_say(), marked={600, 700, 710}, sessions=set(), left=set())
+    assert ended == ({600, 700, 710} if system == "darwin" and moved == -3600 else {700, 710})
+
+
+def test_a_login_shell_finds_the_tasks_tools_first(tmp_path: Path) -> None:
+    write_profile(tmp_path, f"/task's/tools:{os.defpath}")
+    for shell in ("/bin/sh", "/bin/bash", "/bin/zsh"):
+        if os.path.exists(shell):
+            env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+            command = [shell, "-l", "-c", 'echo "$PATH"']
+            done = subprocess.run(command, env=env, capture_output=True, text=True, check=True)  # noqa: S603
+            assert done.stdout.startswith("/task's/tools:"), shell
 
 
 def test_a_task_makes_no_session_of_the_users_its_own(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -386,6 +512,7 @@ def test_the_age_of_a_process_is_read() -> None:
     mine = processes()[os.getpid()]
     assert 0 <= time.time() - mine.began < 24 * 3600 and mine.session == os.getsid(0)
     ages = {"00:05": 5, "10:05": 605, "02:10:05": 7805, "3-02:10:05": 3 * 86400 + 7805}
+    ages |= {"00:-45": -45, "-66:-35": -3995}  # the clock was set back: this ended the removal of every task
     assert {text: elapsed(text) for text in ages} == ages
 
 
