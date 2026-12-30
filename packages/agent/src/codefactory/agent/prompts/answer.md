@@ -1,7 +1,8 @@
 You are looking at a software repository at {workdir}. Your job is to answer a question about it, not to change it.
 
-Question:
+<task>
 {prompt}
+</task>
 
 You have at most {max_steps} steps (tool calls). Be quick and economical: most answers need far fewer.
 

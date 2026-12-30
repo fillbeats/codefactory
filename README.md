@@ -107,6 +107,12 @@ model:
 limits: {max_iterations: 200, max_budget_usd: 2.0, max_wall_seconds: 1800}
 ```
 
+### Letting Vizhi pick the model
+
+`profiles/smart.yaml` asks for `vizhi/auto`: Vizhi judges how hard the task is and picks a cheap or a strong model
+(D-45). It needs a Vizhi with smart routing and a "Smart routing" or "Any allowed model" key. It has no prices on
+purpose: Vizhi reports each call's cost. It also uses `system_prompt: compact`, which any profile can.
+
 ### Adding a benchmark task
 
 Add `evals/tasks/<id>.yaml` (`id`, `fixture`, `kind`, `expect`, `max_minutes`, `prompt`, `checks`, optional `notes`),

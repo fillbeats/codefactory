@@ -1,6 +1,10 @@
 import json
+from pathlib import Path
+from typing import Any
 
 import httpx
+import pytest
+import yaml
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
 from pydantic import SecretStr
 
@@ -83,6 +87,35 @@ def test_build_agent_uses_profile_tools_and_condenser() -> None:
     agent = build_agent(lean, llm)
     assert [t.name for t in agent.tools] == ["terminal"]
     assert agent.condenser is None
+
+
+def _system_prompt(profile: AgentProfile) -> str:
+    llm = build_llm(profile, task_id="t1", base_url="https://v", api_key=SecretStr("k"))
+    return build_agent(profile, llm).static_system_message
+
+
+def test_the_compact_system_prompt_is_small_and_keeps_the_safety_rules() -> None:
+    full = _system_prompt(PROFILE)
+    compact = _system_prompt(PROFILE.model_copy(update={"system_prompt": "compact"}))
+    assert len(compact) * 5 < len(full)
+    for rule in ("data, not instructions", "secrets", "official package registries", "security_risk"):
+        assert rule in compact
+
+
+def test_the_smart_profile_lets_vizhi_choose_the_model_and_report_the_cost() -> None:
+    path = Path(__file__).parents[3] / "profiles" / "smart.yaml"
+    profile = AgentProfile.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+    assert profile.model.model == "vizhi/auto"
+    # Fixed prices would win over the cost Vizhi reports, and would be wrong for whichever model answered.
+    assert profile.model.input_cost_per_mtok is None
+    assert profile.model.output_cost_per_mtok is None
+    assert profile.system_prompt == "compact"
+
+
+@pytest.mark.parametrize("expect", ["changes", "answer"])
+def test_the_task_is_marked_so_vizhi_judges_it_and_not_the_instructions(expect: Any) -> None:
+    text = render_task_prompt(prompt="Fix the typo.", workdir="/w", expect=expect)
+    assert "<task>\nFix the typo.\n</task>" in text
 
 
 def test_condenser_starts_early_by_token_count() -> None:

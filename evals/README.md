@@ -37,6 +37,8 @@ repository. Two contain a seeded bug that their visible tests do not catch (see 
 | `python-cli-table-refactor` | python-cli | refactor | Extract `format_table`; output byte-for-byte unchanged |
 | `web-ui-filters` | web-ui | ui | All / Active / Done filter buttons |
 | `web-ui-items-left` | web-ui | ui | Footer counts items still to buy |
+| `python-cli-where` | python-cli | feature | Hard: a query language for `filter --where`, with exact error positions |
+| `node-api-safe-writes` | node-api | multi_file | Hard: ETag/If-Match and idempotency keys |
 | `web-ui-brand-colours` | web-ui | ambiguous | "Use our new brand colours", with no colours given |
 
 ### Task file format

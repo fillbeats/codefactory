@@ -13,6 +13,11 @@ def load_template(expect: str = "changes") -> str:
     return files("codefactory.agent").joinpath("prompts", name).read_text(encoding="utf-8")
 
 
+def compact_system_prompt() -> str:
+    """The short system prompt (``AgentProfile.system_prompt: compact``, D-45)."""
+    return files("codefactory.agent").joinpath("prompts", "system_compact.md").read_text(encoding="utf-8").strip()
+
+
 # Sent when an answer task reaches its step limit: one last short run in which the agent must answer (the engine
 # allows it only a few more steps).
 ANSWER_WRAP_UP = (

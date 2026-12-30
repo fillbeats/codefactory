@@ -1,0 +1,22 @@
+# Vizhi's smart routing chooses the model for each task (D-45): `vizhi/auto` judges how hard the task is, sends easy
+# and ordinary work to a small, cheap model and hard work to a strong one, and moves up when the agent keeps failing.
+# Which models those are is set in Vizhi (the project's Config, or the platform's defaults), not here.
+#
+# The key must belong to a Vizhi project: a "Smart routing" key, or an "Any allowed model" one. No prices: they depend
+# on the model that answered, so Vizhi reports each call's cost (usage.cost) and the budget limit uses that.
+name: smart
+label: Smart (Vizhi picks the model for each task)
+model:
+  model: vizhi/auto
+  base_url_env: CF_VIZHI_BASE_URL
+  api_key_env: CF_VIZHI_API_KEY
+  temperature: 0.2
+# Everything here is sent again on every step: the short system prompt and no task tracker save about 3,900 tokens
+# a step compared with `default`.
+system_prompt: compact
+tools: [terminal, file_editor]
+condenser: true
+limits:
+  max_iterations: 120
+  max_budget_usd: 2.0
+  max_wall_seconds: 1800
