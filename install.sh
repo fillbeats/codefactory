@@ -3,7 +3,7 @@
 # Then run `codefactory login` to connect this computer to your Code Factory account.
 set -eu
 
-# Another release: CODEFACTORY_RELEASE=v0.2.0
+# Another release: CODEFACTORY_RELEASE=v0.2.1
 REPOSITORY=https://github.com/fillbeats/codefactory
 if [ -n "${CODEFACTORY_RELEASE:-}" ]; then
   FROM="$REPOSITORY/releases/download/$CODEFACTORY_RELEASE"

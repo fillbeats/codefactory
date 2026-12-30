@@ -1,5 +1,6 @@
-# A tag such as v0.2.0 makes a release (D-84): the `codefactory` command, which install.sh in the repository installs, and
-# the image that its Docker mode runs tasks in. The command is tried on Linux and macOS before anybody can get it.
+# A tag such as v0.2.0 makes a release (D-84): the `codefactory` command, which install.sh in the repository installs,
+# the image that its Docker mode runs tasks in, and the one that has the command in it. The command is tried on Linux
+# and macOS before anybody can get it.
 name: release
 
 on:
@@ -10,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  IMAGE: ghcr.io/${{ github.repository_owner }}/codefactory-sandbox
+  IMAGES: ghcr.io/${{ github.repository_owner }}
 
 jobs:
   build:
@@ -36,7 +37,7 @@ jobs:
     needs: build
     strategy:
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/download-artifact@v4
@@ -46,8 +47,22 @@ jobs:
       - run: CODEFACTORY_RELEASE_URL="file://$PWD/release" sh release/install.sh
       - run: '"$HOME/.local/bin/codefactory" --version'
 
+  try-on-a-mac:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - run: CODEFACTORY_RELEASE_URL="file://$PWD/release" sh release/install.sh
+      - run: '"$HOME/.local/bin/codefactory" --version'
+
+  # GitHub sometimes has no Mac for a quarter of an hour, and then gives up: v0.2.0 was never published. That does not
+  # stop a release, a Mac on which the command does not work does.
   publish:
-    needs: try
+    needs: [try, try-on-a-mac]
+    if: ${{ !cancelled() && needs.try.result == 'success' && needs.try-on-a-mac.result != 'failure' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -61,6 +76,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   image:
+    needs: build
     strategy:
       matrix:
         include:
@@ -72,13 +88,21 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
       - run: sandbox-image/build.sh && sandbox-image/smoke.sh
+      - run: deploy/build_machine_dist.sh dist/machine
+      - run: >-
+          docker build -f deploy/machine.Dockerfile --build-arg SANDBOX_IMAGE=codefactory-sandbox:local
+          -t codefactory-machine:local .
+      - run: docker run --rm codefactory-machine:local --version
       - run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
         env:
           TOKEN: ${{ github.token }}
       - run: |
-          docker tag codefactory-sandbox:local "$IMAGE:$GITHUB_REF_NAME-$ARCH"
-          docker push "$IMAGE:$GITHUB_REF_NAME-$ARCH"
+          for name in codefactory-sandbox codefactory-machine; do
+            docker tag "$name:local" "$IMAGES/$name:$GITHUB_REF_NAME-$ARCH"
+            docker push "$IMAGES/$name:$GITHUB_REF_NAME-$ARCH"
+          done
         env:
           ARCH: ${{ matrix.arch }}
 
@@ -91,6 +115,8 @@ jobs:
       - run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
         env:
           TOKEN: ${{ github.token }}
-      - run: >-
-          docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME" -t "$IMAGE:latest"
-          "$IMAGE:$GITHUB_REF_NAME-amd64" "$IMAGE:$GITHUB_REF_NAME-arm64"
+      - run: |
+          for name in codefactory-sandbox codefactory-machine; do
+            image="$IMAGES/$name:$GITHUB_REF_NAME"
+            docker buildx imagetools create -t "$image" -t "$IMAGES/$name:latest" "$image-amd64" "$image-arm64"
+          done

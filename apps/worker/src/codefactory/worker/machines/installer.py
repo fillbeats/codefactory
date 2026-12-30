@@ -133,7 +133,7 @@ CONSTRAINTS="$GATEWAY/dist/constraints.txt\""""
 ARCHIVE = "codefactory-machine.tar.gz"
 """What a release has: ``packages/`` with ``simple/`` (the index), ``files/``, ``constraints.txt`` and the licences."""
 
-_FROM_RELEASE = """# Another release: CODEFACTORY_RELEASE=v0.2.0
+_FROM_RELEASE = """# Another release: CODEFACTORY_RELEASE=v0.2.1
 REPOSITORY={repository}
 if [ -n "${{CODEFACTORY_RELEASE:-}}" ]; then
   FROM="$REPOSITORY/releases/download/$CODEFACTORY_RELEASE"
