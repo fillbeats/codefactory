@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -9,8 +10,24 @@ from collections.abc import Generator
 import pytest
 from pydantic import BaseModel, SecretStr
 
-from codefactory.core import REDACTED, Settings, configure_logging, get_logger, log_context, redact_record, redact_value
-from codefactory.core.logging import LibraryLogs, redact_text
+from codefactory.core import (
+    REDACTED,
+    Settings,
+    configure_logging,
+    get_logger,
+    hidden_values,
+    hide_values,
+    log_context,
+    redact_record,
+    redact_value,
+)
+from codefactory.core.logging import (
+    LibraryLogs,
+    _hidden,  # pyright: ignore[reportPrivateUsage]
+    is_key_line,
+    redact_text,
+    redact_tokens,
+)
 
 BEARER = "Bearer abcdefghijklmnop1234567890"
 
@@ -43,6 +60,47 @@ def test_token_shaped_text_is_redacted_anywhere(text: str) -> None:
     assert REDACTED in redacted
     for secret in ("abcdefghijklmnop1234567890", "sk-abc", "ghp_abc", "github_pat_11", "eyJhbGciOiJIUzI1"):
         assert secret not in redacted
+
+
+KINDS = ["", "RSA ", "EC ", "DSA ", "OPENSSH ", "ENCRYPTED ", "PGP "]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_private_key_is_masked_also_in_base64(kind: str) -> None:
+    name = f"{kind}PRIVATE KEY{' BLOCK' if kind == 'PGP ' else ''}"
+    pem = f"-----BEGIN {name}-----\n{'MIIEabcd' * 8}\n-----END {name}-----\n"
+    assert redact_text(f"cat key:\n{pem}done") == f"cat key:\n{REDACTED}\ndone"
+    encoded = base64.b64encode(pem.encode()).decode()
+    assert redact_text(f"  tls: {encoded}\n") == f"  tls: {REDACTED}\n"
+    assert redact_tokens(f'const pem = atob("{encoded}");') == f'const pem = atob("{REDACTED}");'
+    assert is_key_line(f"  tls: {encoded}")
+
+
+@pytest.mark.parametrize(
+    "kind", ["CERTIFICATE", "PUBLIC KEY", "RSA PUBLIC KEY", "EC PARAMETERS", "PGP PUBLIC KEY BLOCK"]
+)
+def test_what_everyone_may_see_is_not_masked(kind: str) -> None:
+    pem = f"-----BEGIN {kind}-----\n{'MIIEabcd' * 8}\n-----END {kind}-----\n"
+    for text in (pem, f"ca: {base64.b64encode(pem.encode()).decode()}\n"):
+        assert redact_text(text) == text
+
+
+@pytest.fixture
+def nothing_hidden_after() -> Generator[None]:
+    yield
+    _hidden.clear()
+
+
+@pytest.mark.usefixtures("nothing_hidden_after")
+def test_the_hidden_values_begin_with_what_was_given_and_is_short() -> None:
+    lines = [f"{n:03}" + "MIIEabcd/+" * 6 for n in range(300)]
+    hide_values([*lines, "short-token-4711"])
+    hide_values(["a much longer token, given later"])
+    assert hidden_values()[:2] == ["short-token-4711", "a much longer token, given later"]
+    assert set(hidden_values()[2:302]) == set(lines)
+    in_base64 = base64.b64encode(b"x:short-token-4711").decode()
+    assert any(value in in_base64 for value in hidden_values()[302:308])
+    assert redact_text(f"{lines[5]} short-token-4711") == f"{REDACTED} {REDACTED}"
 
 
 def test_ordinary_text_is_untouched() -> None:

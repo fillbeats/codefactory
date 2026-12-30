@@ -76,6 +76,15 @@ _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     (_token("ya29\\.", r"[A-Za-z0-9_\-]{20,}"), REDACTED),
     (_token("1//0", r"[A-Za-z0-9_\-]{40,}"), REDACTED),
     (_token("GOCSPX-", r"[A-Za-z0-9_\-]{20,}"), REDACTED),
+    # A private key in base64, as Kubernetes keeps one: "-----BEGIN ", and then the first letters of "PRIVATE KEY",
+    # "RSA PRIVATE KEY", EC, DSA, OPENSSH, ENCRYPTED and PGP. Certificates and public keys begin with other ones.
+    (
+        _token(
+            "LS0tLS1CRUdJTi(?:BQUklWQVRFI|BSU0EgUFJJV|BFQyBQUklWQ|BEU0EgUFJJV|BPUEVOU1NII|BFTkNSWVBUR|BQR1AgUFJJV)",
+            r"[A-Za-z0-9+/=_\-]{16,}",
+        ),
+        REDACTED,
+    ),
     # Each run of these characters is looked at once, from its start to its first "eyJ" (see _SECRET_SHAPES).
     (
         re.compile(
@@ -86,9 +95,11 @@ _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 KEY_WORDS.append("eyJ")
-PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.DOTALL)
-_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
-_PRIVATE_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.DOTALL
+)
+_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
+_PRIVATE_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
 _SECRET_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     # The word before the value says it is a credential. In free text only: in code the next word is often just
     # code ("token returned by", "var token interface{}").
@@ -121,21 +132,22 @@ SAME_KEPT = 1000
 _LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
 
 
-_hidden: dict[str, None] = {}
-"""Values this process was told to hide, the longest first."""
+_hidden: dict[str, bool] = {}
+"""Values this process was told to hide, the longest first. True: as it was given, and not one of its other forms."""
 
 
 def hide_values(values: Iterable[str]) -> None:
     """Mask these values from now on wherever text is redacted, whatever they look like. For a process that works for
     one user only (the ``codefactory`` command). A value is also hidden as it stands inside JSON or an address, and in
     base64 (``user:token``, as npm keeps it and ``Authorization: Basic`` sends it)."""
-    for value in values:
-        if value:
-            in_json = [json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]]
-            _hidden.update(dict.fromkeys([value, *in_json, quote(value, safe=""), *_in_base64(value)]))
-    longest_first = sorted(_hidden, key=len, reverse=True)
+    for value in filter(None, values):
+        in_json = [json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]]
+        for form in (*in_json, quote(value, safe=""), *_in_base64(value)):
+            _hidden.setdefault(form, False)
+        _hidden[value] = True
+    longest_first = sorted(_hidden.items(), key=lambda item: len(item[0]), reverse=True)
     _hidden.clear()
-    _hidden.update(dict.fromkeys(longest_first))
+    _hidden.update(longest_first)
 
 
 def _in_base64(value: str) -> list[str]:
@@ -152,7 +164,9 @@ def _in_base64(value: str) -> list[str]:
 
 
 def hidden_values() -> list[str]:
-    return list(_hidden)
+    """For a search that can look for so many only: first what was given, then its other forms, and the short ones
+    before the long. The lines of a certificate are many, and must not push out the token that was given with it."""
+    return sorted(_hidden, key=lambda value: (not _hidden[value], len(value)))
 
 
 def _hide(text: str) -> str:

@@ -1,5 +1,7 @@
 """A key in the agent's change is named, so that nobody approves it unseen. With real git and grep."""
 
+import base64
+import random
 import subprocess
 import time
 from collections.abc import Iterator, Mapping
@@ -37,10 +39,19 @@ def write(folder: Path, files: Files) -> None:
         path.write_bytes(content.encode() if isinstance(content, str) else content)
 
 
-async def search(root: Path, after: Files, *, before: Files | None = None, request: str = "Add a mailer") -> KeysFound:
+async def search(
+    root: Path,
+    after: Files,
+    *,
+    before: Files | None = None,
+    request: str = "Add a mailer",
+    config: Mapping[str, str] | None = None,
+) -> KeysFound:
     project = root / "project"
     project.mkdir()
     git(project, "init", "-q")
+    for name, value in (config or {}).items():
+        git(project, "config", name, value)
     write(project, {"README.md": "x\n", **(before or {})})
     git(project, "add", "-A")
     git(project, "commit", "-qm", "base")
@@ -145,6 +156,48 @@ def passed_on() -> Iterator[str]:
 
 async def test_a_variable_of_the_users_shell_is_named(tmp_path: Path, passed_on: str) -> None:
     assert (await search(tmp_path, {".npmrc": f"a=1\n//r.example/:_x={passed_on}\n"})).places == [".npmrc:2"]
+
+
+async def test_a_certificate_passed_too_does_not_push_a_token_out(tmp_path: Path, passed_on: str) -> None:
+    lines = [base64.b64encode(random.Random(n).randbytes(48)).decode() for n in range(300)]  # noqa: S311
+    hide_values(["\n".join(lines), *lines, "a short one"])
+    npmrc = f"//r.example/:_authToken={passed_on}\n"
+    assert (await search(tmp_path, {".npmrc": npmrc})).places == [".npmrc:1"]
+
+
+async def test_a_private_key_in_base64_is_one(tmp_path: Path) -> None:
+    def secret(kind: str) -> str:
+        pem = f"-----BEGIN {kind}-----\n{'MIIEabcd' * 8}\n-----END {kind}-----\n"
+        return f"data:\n  tls: {base64.b64encode(pem.encode()).decode()}\n"
+
+    after = {"secret.yaml": secret("RSA PRIVATE KEY"), "ssh.yaml": secret("OPENSSH PRIVATE KEY")}
+    found = await search(tmp_path, {**after, "ca.yaml": secret("CERTIFICATE"), "pub.yaml": secret("PUBLIC KEY")})
+    assert found == KeysFound(["secret.yaml:2", "ssh.yaml:2"], complete=True)
+
+
+async def test_a_long_line_does_not_end_the_search(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A source map inside the file begins like a token, and can be some megabytes long."""
+    monkeypatch.setattr("codefactory.runner.keys_in_change.MAX_FOUND_BYTES", 40_000)
+    data = "eyJ2ZXJzaW9uIjoz" + base64.b64encode(random.Random(1).randbytes(150_000)).decode()  # noqa: S311
+    built = f"x();\n//# sourceMappingURL=data:application/json;base64,{data}\n"
+    found = await search(tmp_path, {"dist/app.js": built, "z.ts": f'\nconst k = "{STRIPE}"\n'})
+    assert found == KeysFound(["z.ts:2"], complete=True)
+
+
+async def test_the_repositorys_own_settings_do_not_mislead(tmp_path: Path) -> None:
+    before = {"a.txt": "".join(f"{n}\n" for n in range(1, 7))}
+    after = {"a.txt": f"1\nk={GITHUB}\n3\n4\nk={GITHUB}\n6\n"}
+    odd = {
+        "diff.interHunkContext": "5",
+        "diff.context": "9",
+        "diff.orderFile": "not-there",
+        "diff.noprefix": "true",
+        "diff.mnemonicPrefix": "true",
+        "diff.external": "false",
+        "color.ui": "always",
+        "core.quotePath": "false",
+    }
+    assert await search(tmp_path, after, before=before, config=odd) == KeysFound(["a.txt:2", "a.txt:5"], complete=True)
 
 
 async def test_a_search_that_does_not_end_is_said(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

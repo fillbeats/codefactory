@@ -23,10 +23,11 @@ _SHA = re.compile(r"^[0-9a-f]{7,64}$")
 # once left a new file out of the change, and their colours made the saved patch useless.
 _GIT = "GIT_CONFIG_GLOBAL=/dev/null git -c core.quotepath=off"
 # As it is, whatever the repository's own settings say: no program that shows it differently (diff.external, a text
-# converter), nothing left out, and the form ``git apply`` reads.
+# converter), nothing left out, no list of files that gives the order (one that is not there is an error), and the form
+# ``git apply`` reads.
 DIFF = (
     f"{_GIT} diff --no-renames --no-ext-diff --no-textconv --no-color --no-relative --submodule=short"
-    " --ignore-submodules=none --src-prefix=a/ --dst-prefix=b/"
+    " --ignore-submodules=none --src-prefix=a/ --dst-prefix=b/ --inter-hunk-context=0 -O/dev/null"
 )
 
 

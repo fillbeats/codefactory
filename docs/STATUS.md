@@ -21,7 +21,7 @@ What works, what is needed before it goes live, and what is known to be open. Re
 | **Machines** | Install with one command, login by approving in the browser (no token to copy), Docker or host mode, one task with `codefactory run --id`, list, logs, approve, cancel, revoke; apps open on the user's own computer; `--pass-env` for registry tokens (D-44, D-59, D-61 to D-66) |
 | **WebSocket and network security** | Each connection signs a one-time challenge with the machine's key and the server's address; browsers are refused; limits on connections, size, frames, memory and idle time; what a removed machine still does is cut off (D-44, D-54, D-56, D-60) |
 | **Sandbox security** | No credentials inside, no way to the private network, limits on disk, memory, processes and time, an egress allow-list that checks the name too (D-16, D-45, D-46, D-58) |
-| **Keys and secrets** | Keys a user writes in a request do not reach commit messages, pull requests or logs; the whole change is searched and a key in it is named before approval (D-55, D-62, D-64) |
+| **Keys and secrets** | Keys a user writes in a request do not reach commit messages, pull requests or logs; the whole change is searched and a key in it is named before approval (D-55, D-62, D-64, D-67) |
 | **What the agent builds** | It attacks its own servers with `cf-attack` before it finishes; the same tool runs against our own services (D-48) |
 | **A user's own computer** | A task never fills the disk (D-65) and ends nothing but what it started (D-66) |
 | **Deployment** | Compose for one server, Kubernetes manifests with autoscaling (D-49, D-50) |
@@ -62,10 +62,6 @@ Steps: [`deploy/README.md`](../deploy/README.md).
 ## Known and open
 
 **To fix next**
-- `--pass-env` with a value of many lines (a certificate): a short token passed next to it can be missed when the change is
-  searched for keys. Found by review, not fixed yet.
-- A very large generated file (a source map of several MB) can stop the search for keys before its end. The card and the pull
-  request then say that the change was not searched completely.
 - The second independent security review was interrupted; only its first findings are in.
 
 **Limits by design**

@@ -1551,3 +1551,20 @@ everything. A reviewer suspected it, and the program that proved it did exactly 
 
 **How it is checked.** `test_process_provider.py` (the Mac of that day as a table of processes), `test_attack_tool.py`, and once by
 hand with a real application: it stays, what the task started is gone, no other program is touched.
+
+## D-67. The search for keys gives up nothing quietly (2026-12-30)
+
+**Context.** The reader of D-64 looked at the new search again and found three changes with a real key it did not name. A fourth
+came up with the test for them.
+
+**Decision.**
+- **What was given comes first, and the short before the long.** `grep` gets 200 values at most, because the one of macOS needs a
+  tenth of a second more for each. A certificate given with `--pass-env` has a hundred lines with several forms each, and pushed a
+  short token out of the list. Now the values themselves come before their forms (JSON, address, base64).
+- **A found place is cut at 16,000 characters.** A source map inside a file is one line of several megabytes that begins like a
+  token. It used up what the search may return, and the files after it were not searched.
+- **The repository's own `diff.interHunkContext` and `diff.orderFile` no longer count.** The first one gave wrong line numbers.
+  The second one, with a file that is not there, made the whole task fail ("Could not compute the diff").
+- **A private key in base64 is one**, as Kubernetes keeps it in a secret, and so is a PGP key. Certificates and public keys are not.
+
+**How it is checked.** `test_keys_in_change.py` and `test_logging.py`.

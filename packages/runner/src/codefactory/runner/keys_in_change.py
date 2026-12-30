@@ -24,6 +24,8 @@ log = get_logger(__name__)
 PER_FILE = 3
 SEARCH_TIMEOUT_S = 180.0
 MAX_FOUND_BYTES = 4_000_000
+MAX_FOUND_LINE = 16_000
+"""More of one place is not needed to tell a key: a source map can be one line of several megabytes."""
 MAX_WORDS = 200
 WORDS_NAME = ".git/codefactory-search"
 _END = "@@ -0,0 +0,0 @@"
@@ -58,7 +60,8 @@ async def find_keys(ws: AgentWorkspace, baseline_sha: str, tree: str, files: lis
             f"{{ {DIFF} --text --unified=0 {baseline_sha} {tree} && printf '\\n%s\\n' {shlex.quote(_END)}; }}"
             # UTF-16 is ASCII with zero bytes; "\\ No newline at end of file" is not a line of the file
             " | LC_ALL=C tr -d '\\000' | LC_ALL=C grep -av '^\\\\'"
-            f" | LC_ALL=C grep -anE{_LINES}{words} | LC_ALL=C grep -aoE{_PLACES}{words} | head -c {MAX_FOUND_BYTES}",
+            f" | LC_ALL=C grep -anE{_LINES}{words} | LC_ALL=C grep -aoE{_PLACES}{words}"
+            f" | LC_ALL=C cut -b1-{MAX_FOUND_LINE} | head -c {MAX_FOUND_BYTES}",
             timeout_s=SEARCH_TIMEOUT_S,
         )
     finally:
@@ -76,7 +79,7 @@ async def find_keys(ws: AgentWorkspace, baseline_sha: str, tree: str, files: lis
 # the rules everything else is masked by. First whole lines, without what must stand before a key ("sk-", and not
 # "task-list-item"): the grep of macOS needs ten times as long for that.
 _HEADERS = (r"\+\+\+ .*", r"@@ -[0-9,]+ \+[0-9,]+ @@")
-_PRIVATE = "-----BEGIN [A-Z ]*PRIVATE KEY-----"
+_PRIVATE = "-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----"
 _SHAPES = tuple(word.replace("(?:", "(") + "[A-Za-z0-9_.-]{10}" for word in KEY_WORDS)
 _HEX = "[0-9A-Fa-f]"
 _BEFORE = ("[^A-Za-z0-9_]", r"\\[abefnrtv]", f"%{_HEX * 2}", rf"\\x{_HEX * 2}", rf"\\u{_HEX * 4}", r"\[[0-9;]*m")
