@@ -55,26 +55,56 @@ async def attack(*args: str, cwd: Path) -> tuple[int, str]:
     return process.returncode, output.decode()
 
 
-async def test_on_a_users_computer_only_what_it_started_is_attacked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """In host mode port 3000 may be the user's own program, with their data in it."""
-    monkeypatch.setenv("CF_ON_USERS_COMPUTER", "1")
-    asked: list[str] = []
+class Theirs:
+    """A program of the user, with their data in it, that needs a while for its first answer."""
 
-    async def theirs(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        asked.append((await reader.readline()).decode())
-        writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-        await writer.drain()
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    async def __call__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if line := await reader.readline():
+            self.asked.append(line.decode())
+            await asyncio.sleep(2.5 if len(self.asked) == 1 else 0)
+            writer.write(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
         writer.close()
 
-    server = await asyncio.start_server(theirs, "127.0.0.1", 0)
-    port = str(server.sockets[0].getsockname()[1])
-    for command in ([], ["--", "node server.mjs"]):
-        code, said = await attack(port, "--request", 'POST /pay {"amount": 1}', *command, cwd=tmp_path)
-        assert code == 2 and "may be the user's own" in said
-    assert len(asked) == 2 and all(line.startswith("GET / ") for line in asked), "asked whether it is there, no more"
-    server.close()
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+async def test_on_a_users_computer_only_what_it_started_is_attacked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    """In host mode port 3000 may be the user's own program: a slow one was taken for a free port, and then attacked."""
+    monkeypatch.setenv("CF_ON_USERS_COMPUTER", "1")
+    theirs = Theirs()
+    async with await asyncio.start_server(theirs, host, 0) as server:
+        port = str(server.sockets[0].getsockname()[1])
+        for command in ([], ["--", "node", "-e", f"require('http').createServer().listen({port}, '127.0.0.1')"]):
+            code, said = await attack(port, "--request", 'POST /pay {"amount": 1}', *command, cwd=tmp_path)
+            assert code == 2 and "may be the user's own" in said
+    assert not theirs.asked, "it was asked nothing at all"
+
+
+async def test_what_took_the_port_while_the_app_started_is_not_attacked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CF_ON_USERS_COMPUTER", "1")
+    theirs, port = Theirs(), free_port()
+    started = tmp_path / "started"
+    attacking = asyncio.create_task(attack(str(port), "--", f"touch {started}; exec sleep 60", cwd=tmp_path))
+    while not started.exists():
+        await asyncio.sleep(0.02)
+    async with await asyncio.start_server(theirs, "127.0.0.1", port):
+        code, said = await attacking
+    assert code == 2 and "not started by this command" in said
+    assert all(line.startswith("GET / ") for line in theirs.asked), "asked whether it is there, no more"
+
+
+async def test_an_app_on_localhost_may_be_on_ipv6_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """As Node's and Vite's "localhost" is on a Mac."""
+    monkeypatch.setenv("CF_ON_USERS_COMPUTER", "1")
+    app = "require('http').createServer((q, a) => a.end('ok')).listen(process.env.PORT, '::1')"
+    code, said = await attack(str(free_port()), "--", "node", "-e", app, cwd=tmp_path)
+    assert code == 0 and " 0 problems" in said, said
 
 
 async def attack_server(folder: Path, hole: str) -> tuple[int, str]:

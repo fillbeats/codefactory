@@ -32,7 +32,7 @@
 // Exit code 0: nothing wrong was found (that is not a proof that there is nothing). 1: problems. 2: wrong use.
 // It knows nothing about what the app is for: who may see what is for the app's own tests.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -41,7 +41,10 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 
-const HOST = "127.0.0.1";
+const HOSTS = ["127.0.0.1", "::1"];
+let host = HOSTS[0]; // where the app answers: one that listens on "localhost" may be on ::1 only
+/** A computer with other programs on it: only what this command itself started is attacked. */
+const USERS_COMPUTER = Boolean(process.env.CF_ON_USERS_COMPUTER);
 const ANSWER_MS = 5000;
 const FOREIGN = "https://attacker.example";
 const SISTER = "https://other.example.com";
@@ -219,6 +222,7 @@ function judge(name, answer) {
 const folder = fs.mkdtempSync(path.join(os.tmpdir(), "cf-attack-"));
 const logFile = path.join(folder, "app.log");
 let app = null;
+let starts = 0;
 let signedIn = { token: "", cookies: new Map() }; // cookie name → {value, line}
 let first = signedIn; // the --login account, whoever is sending now
 let proof; // a page only someone who is signed in gets
@@ -241,7 +245,83 @@ function stopApp() {
   app = null;
 }
 
+/** Whether anything takes connections on the port: the user's own program does so long before it answers. */
+const taken = async () => (await Promise.all(HOSTS.map((host) => new Promise((resolve) => {
+  const socket = net.connect({ host, port: options.port });
+  const done = (yes) => (socket.destroy(), resolve(yes));
+  socket.setTimeout(1000, () => done(true));
+  socket.once("connect", () => done(true));
+  socket.once("error", () => done(false));
+})))).includes(true);
+
+/** Does the app answer, and on which of the two addresses? */
+async function answersSomewhere(ms) {
+  for (host of HOSTS) if (await answers(ms)) return true;
+  host = HOSTS[0];
+  return false;
+}
+
+/** The processes that listen on the port. One that cannot be told is 0. */
+function listeners() {
+  if (os.platform() !== "linux") {
+    const { stdout } = spawnSync("lsof", ["-nP", `-iTCP:${options.port}`, "-sTCP:LISTEN", "-Fp"], { encoding: "utf8" });
+    return [...(stdout ?? "").matchAll(/^p(\d+)$/gm)].map((m) => Number(m[1]));
+  }
+  const sockets = new Map();
+  for (const table of ["/proc/net/tcp", "/proc/net/tcp6"].filter(fs.existsSync)) {
+    for (const line of fs.readFileSync(table, "utf8").split("\n").slice(1)) {
+      const [, local, , state, , , , , , inode] = line.trim().split(/\s+/);
+      if (state === "0A" && parseInt(local.split(":")[1], 16) === options.port) sockets.set(`socket:[${inode}]`, 0);
+    }
+  }
+  for (const pid of fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+    try {
+      for (const fd of fs.readdirSync(`/proc/${pid}/fd`)) {
+        const socket = fs.readlinkSync(`/proc/${pid}/fd/${fd}`);
+        if (sockets.has(socket)) sockets.set(socket, Number(pid));
+      }
+    } catch {
+      /* ended meanwhile, or another user's */
+    }
+  }
+  return [...sockets.values()];
+}
+
+/** The parent and the group of a process; none for one that ended. */
+function family(pid) {
+  try {
+    if (os.platform() === "linux") return fs.readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").split(" ").slice(1, 3).map(Number);
+    return spawnSync("ps", ["-o", "ppid=,pgid=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim().split(/\s+/).map(Number);
+  } catch {
+    return [0, 0];
+  }
+}
+
+/** Do only the app that this command started, and what it started in turn, listen on the port? */
+function isOurs() {
+  const ours = (pid) => {
+    for (let up = pid, seen = 0; up > 1 && seen < 50; seen++) {
+      const [parent, group] = family(up);
+      if (up === app.pid || group === app.pid) return true;
+      up = parent;
+    }
+    return false;
+  };
+  const all = listeners();
+  return all.length > 0 && all.every(ours);
+}
+
+/** On a user's computer: stop when another program has the port. */
+function onlyOurs() {
+  if (USERS_COMPUTER && !isOurs()) fail(`what listens on port ${options.port} was not started by this command, and it may be the user's own: leave it alone, and take another port (an app in a container of its own cannot be attacked here)`);
+}
+
 async function startApp() {
+  const moments = starts++ ? 10 : 0; // for the app that was just stopped to give the port back
+  for (let tries = 0; await taken(); tries++) {
+    if (tries === moments) fail(`something listens on port ${options.port} already${USERS_COMPUTER ? ", and it may be the user's own: leave it alone and take another port" : ": stop it (cf-live --stop), take another port, or leave out the command"}`);
+    await sleep(200);
+  }
   const out = fs.openSync(logFile, "a");
   const [file, args] =
     options.command.length === 1 ? ["bash", ["-c", options.command[0]]] : [options.command[0], options.command.slice(1)];
@@ -252,7 +332,7 @@ async function startApp() {
   app.on("error", () => {});
   fs.closeSync(out);
   for (const until = Date.now() + options.wait * 1000; Date.now() < until; await sleep(150)) {
-    if (await answers(1000)) return signIn();
+    if (await answersSomewhere(1000)) return onlyOurs(), signIn();
     if (app.exitCode !== null) break;
   }
   const log = logTail(25);
@@ -303,7 +383,7 @@ function exchange(bytes, { ms = ANSWER_MS, then = "wait", from } = {}) {
   return new Promise((resolve) => {
     let got = Buffer.alloc(0);
     let quiet;
-    const socket = net.connect({ host: HOST, port: options.port, ...(from ? { localAddress: from } : {}) });
+    const socket = net.connect({ host, port: options.port, ...(from ? { localAddress: from } : {}) });
     const done = (refused = false) => {
       clearTimeout(limit);
       clearTimeout(quiet);
@@ -379,7 +459,7 @@ function encode(entries, multipart = entries.some(([, v]) => typeof v !== "strin
 }
 
 /** An address of its own (127.x.y.z): a limit per address then only meets the attack that guesses passwords. */
-const elsewhere = () => (os.platform() === "linux" ? { from: `127.${100 + crypto.randomInt(100)}.${1 + crypto.randomInt(250)}.${1 + crypto.randomInt(250)}` } : {});
+const elsewhere = () => (os.platform() === "linux" && host === HOSTS[0] ? { from: `127.${100 + crypto.randomInt(100)}.${1 + crypto.randomInt(250)}.${1 + crypto.randomInt(250)}` } : {});
 
 const pageOf = new Map(); // request → the address of the page with its form
 /** The hidden fields that go with a form (a CSRF token), fresh from the page it is on, and where it is sent. */
@@ -1117,7 +1197,7 @@ async function hugeBody() {
     const status = await new Promise((resolve) => {
       let sent = 0;
       let text = "";
-      const socket = net.connect({ host: HOST, port: options.port });
+      const socket = net.connect({ host, port: options.port });
       const limit = setTimeout(() => socket.destroy(), 20_000);
       const chunk = Buffer.alloc(1024 * 1024, "a");
       const push = () => {
@@ -1158,7 +1238,7 @@ async function hugeBody() {
 async function slowClients() {
   const open = (bytes) =>
     new Promise((resolve) => {
-      const socket = net.connect({ host: HOST, port: options.port }, () => socket.write(bytes, () => resolve(socket)));
+      const socket = net.connect({ host, port: options.port }, () => socket.write(bytes, () => resolve(socket)));
       socket.on("error", () => resolve(socket));
       socket.on("data", () => {});
       setTimeout(() => resolve(socket), 2000); // a full queue: that one waits in vain for minutes
@@ -1501,7 +1581,7 @@ class Client {
 
   constructor(target, extra = []) {
     this.ready = new Promise((resolve) => {
-      this.socket = net.connect({ host: HOST, port: options.port }, () =>
+      this.socket = net.connect({ host, port: options.port }, () =>
         this.socket.write(request("GET", target, {
           headers: ["Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13", `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString("base64")}`, `Origin: http://localhost:${options.port}`]
             .filter((line) => !extra.some((e) => e.split(":")[0] === line.split(":")[0])).concat(extra).filter((line) => !/:\s*$/.test(line)),
@@ -1830,17 +1910,11 @@ function finish(note = "") {
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => (stopApp(), process.exit(130)));
 process.on("exit", stopApp);
 
-const running = await answers(1500);
-if (process.env.CF_ON_USERS_COMPUTER) {
-  // A computer with other programs on it: only what this command itself started is attacked.
-  if (!options.command.length) fail("give the command that starts the app after --: what runs here already may be the user's own");
-  if (running) fail(`something answers on port ${options.port} already, and it may be the user's own: leave it alone and take another port`);
-}
 if (options.command.length) {
-  if (running) fail(`something answers on port ${options.port} already: stop it (cf-live --stop), take another port, or leave out the command`);
   await startApp();
 } else {
-  if (!running) fail(`nothing answers on port ${options.port}; give the command that starts the app after --`);
+  if (USERS_COMPUTER) fail("give the command that starts the app after --: what runs here already may be the user's own");
+  if (!(await answersSomewhere(15_000))) fail(`nothing answers on port ${options.port}; give the command that starts the app after --`);
   await signIn();
 }
 // On a site with cookies a POST without a body is a form that is only a button.
@@ -1855,6 +1929,7 @@ const steps = [
 ];
 for (const step of steps) {
   await stay();
+  onlyOurs();
   await step();
 }
 finish();

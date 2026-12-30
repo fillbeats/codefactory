@@ -41,7 +41,7 @@ from websockets.typing import Origin, Subprotocol
 
 from codefactory.contracts import LIVE_TOKEN_PATTERN, LiveState
 from codefactory.core import Clock, Settings, SystemClock, get_logger, user_settings
-from codefactory.core.websockets import LimitedClientConnection, LimitedServerWebSocket
+from codefactory.core.websockets import LimitedClientConnection, LimitedServerWebSocket, belongs_to
 from codefactory.store import LiveLink, TaskStore
 
 _log = get_logger("codefactory.live")
@@ -555,6 +555,7 @@ class LiveGateway:
             await ws.close(code=1013)
             return
         share.websockets += 1
+        belongs_to(ws.scope, target.live.token)
         try:
             await self._relay_websocket(ws, target)
         finally:
@@ -598,7 +599,7 @@ class LiveGateway:
                 compression=None,
                 proxy=None,
                 create_connection=partial(  # pyright: ignore[reportArgumentType] - it is only called
-                    LimitedClientConnection, group=(ws.headers.get("host") or "").lower()
+                    LimitedClientConnection, group=target.live.token
                 ),
                 logger=_QUIET,
             )

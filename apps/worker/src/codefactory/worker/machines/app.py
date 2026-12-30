@@ -37,6 +37,7 @@ from codefactory.contracts.machines import (
 )
 from codefactory.core import get_logger
 from codefactory.core.machine_keys import verify
+from codefactory.core.websockets import LimitedServerWebSocket, belongs_to
 from codefactory.modelproxy.app import ModelProxyApp
 from codefactory.worker.machines.deps import (
     ALIVE_WAIT_S,
@@ -53,6 +54,12 @@ from codefactory.worker.machines.session import MachineSession
 log = get_logger(__name__)
 
 RESTARTING = "Code Factory is restarting; reconnecting."
+
+
+class MachineWebSocket(LimitedServerWebSocket):
+    """A machine's connection: until it has signed in, it holds one short message at most."""
+
+    held_while_unknown = 64 * 1024
 
 
 class MachineHub:
@@ -169,6 +176,7 @@ class Gateway:
             # A browser page: the command line never sends Origin. Refused before the upgrade (HTTP 403).
             await ws.close(code=1008)
             return
+        belongs_to(ws.scope, f"address {address}", known=False)
         self._note_forwarded(ws)
         limit = asyncio.timeout(HANDSHAKE_TIMEOUT_S)
         place = self.gate.admit(address, lambda: limit.reschedule(asyncio.get_running_loop().time()))
@@ -190,6 +198,7 @@ class Gateway:
         if found is None:
             return
         machine, auth = found
+        belongs_to(ws.scope, f"user {machine.owner}")
         if auth.role != "runner" and self.hub.clients(machine.id) >= MAX_CLIENT_CONNECTIONS:
             with contextlib.suppress(Exception):
                 await ws.send_text(

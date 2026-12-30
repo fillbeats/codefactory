@@ -732,6 +732,25 @@ async def test_a_request_in_chunks_reaches_the_app_without_a_length(live: Live) 
     assert "content-length" not in [name for name, _ in seen["headers"]]
 
 
+async def test_visitors_cannot_choose_whose_memory_they_use(live: Live) -> None:
+    """The group was the ``Host`` header, whose port may be any: one app's visitors were many groups, and another app's
+    were the largest."""
+    writers: list[asyncio.StreamWriter] = []
+    for port in range(3):
+        reader, writer = await asyncio.open_connection("127.0.0.1", live.gateway_port)
+        writer.write(
+            f"GET /hmr HTTP/1.1\r\nHost: {live.host.partition(':')[0]}:{1000 + port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
+        )
+        assert b" 101 " in await reader.readuntil(b"\r\n\r\n")
+        writers.append(writer)
+    groups = [holder.group for holder in LEDGER._held]  # pyright: ignore[reportPrivateUsage]
+    assert groups.count(TOKEN) == 6, "both sides of each"
+    assert set(groups) <= {TOKEN, "address 127.0.0.1"}, "the app in this process has no gateway to say whose it is"
+    for writer in writers:
+        writer.close()
+
+
 async def test_an_app_cannot_make_the_gateway_hold_its_messages_without_end(
     live: Live, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

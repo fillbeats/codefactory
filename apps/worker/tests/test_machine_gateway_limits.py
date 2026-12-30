@@ -20,6 +20,7 @@ from websockets.asyncio.client import ClientConnection
 from codefactory.contracts import TaskEvent, TaskEventKind, TaskStatus
 from codefactory.contracts.machines import CONNECT_PATH, Call, Events, Finished, Machine, RunJob, auth_message
 from codefactory.core.machine_keys import MachineKey
+from codefactory.core.websockets import LEDGER
 from codefactory.machine import cli
 from codefactory.machine.config import MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
@@ -383,3 +384,57 @@ async def test_requests_of_a_machine_that_was_cut_off_say_why(env: Env) -> None:
     await asyncio.wait_for(connection.closed.wait(), 5)
     assert connection.bye is not None and connection.bye.code == "revoked"
     await connection.close()
+
+
+# --------------------------------------------------------------------------------------- one that holds much at once
+
+
+async def begin_message(size: int) -> AsyncGenerator[str]:
+    yield "x" * size
+    await asyncio.sleep(3600)
+
+
+async def test_one_user_who_holds_much_does_not_end_the_uploads_of_others(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All machines were one group: the largest message of all was ended, which was the honest one."""
+    monkeypatch.setattr(LEDGER, "limit", 4 * MIB)
+    config, key, _ = await env.machine("honest")
+    greedy: list[GatewayConnection] = []
+    sending: list[asyncio.Task[None]] = []
+    for number in range(3):
+        theirs, their_key, _ = await env.machine("greedy", name=f"m{number}")
+        for _ in range(4):
+            connection = client(theirs, their_key)
+            await connection.open()
+            greedy.append(connection)
+            assert connection._ws is not None  # pyright: ignore[reportPrivateUsage]
+            sending.append(
+                asyncio.create_task(connection._ws.send(begin_message(330_000)))  # pyright: ignore[reportPrivateUsage]
+            )
+    await eventually(lambda: _true(LEDGER.total > 3.7 * MIB))
+    piece: dict[str, Any] = {"task_id": "t", "name": "delivery.bundle", "offset": 0, "data": "A" * 690_000}
+    async with client(config, key) as honest:
+        for _ in range(5):
+            with pytest.raises(CallFailed):  # answered: there is no such task
+                await honest.call("artifact_put", {**piece, "final": False})
+    assert any(connection.closed.is_set() for connection in greedy), "theirs paid for it"
+    for task, connection in zip(sending, greedy, strict=True):
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+        await connection.close()
+    await eventually(lambda: _true(LEDGER.total == 0))
+
+
+async def _true(value: bool) -> bool:
+    return value
+
+
+async def test_whoever_has_not_signed_in_holds_one_short_message(env: Env) -> None:
+    """Strangers held 256 connections of two megabytes each, without a key."""
+    async with websockets.connect(f"{env.url.replace('http', 'ws')}{CONNECT_PATH}", ping_interval=None) as ws:
+        await ws.recv()  # the challenge
+        with pytest.raises(websockets.ConnectionClosed):
+            await asyncio.wait_for(ws.send(begin_message(400_000)), 10)
+    assert LEDGER.total < 64 * 1024

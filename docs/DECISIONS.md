@@ -1219,8 +1219,9 @@ does not read: four connections of one app made the live gateway hold 780 MB, so
 
 **Decision** (`core/websockets.py`, for both gateways).
 - Frames are counted per connection in windows of 10 s, control frames on their own (200), data in slices of 4 KB.
-- A ledger holds what waits for all connections of the process. Over 64 MB it ends the largest connection of the app
-  that holds the most: an attacker with many small ones cannot get an honest large one ended.
+- A ledger holds what waits for all connections of the process. Over 64 MB it ends the largest connection of whoever
+  holds the most: an attacker with many small ones cannot get an honest large one ended. Who that is, is said by the
+  gateway (D-69).
 - Compression is off. Our machine client never used it, and 16 KB could unpack to 16 MB.
 
 **What is left.** The limits are per process and per connection. Many addresses at once are the job of what stands
@@ -1588,3 +1589,33 @@ the job stayed behind and the reaper ran everything again. A pull request could 
 **How it is checked.** `test_worker_faults.py`: each call fails before or after it was carried out, and a database that goes and
 comes back at random under 24 tasks, a worker and a reaper. No task may be lost, and none may run twice. Eleven of these tests fail
 on the version before. `test_database_outage_docker.py` kills a real Postgres (`-m docker`).
+
+## D-69. Whose memory a WebSocket uses is said by the gateway (2026-12-30)
+
+**What was found.** The ledger of D-54 took the group from the request: the `Host` line and the path. On the machine gateway every
+connection has the same path, so all users were one group, and the largest connection in it was ended. **One user who held 60 MB
+stopped the uploads of everybody.** On the live gateway a visitor could write another port in `Host` and count as a new group each time.
+
+**Decision** (`core/websockets.py`, `belongs_to`).
+- The gateway names the group when it knows it: the user of the machine after the sign-in, the running app of a visitor. A
+  connection of the gateway to the app counts for the same app.
+- Until then it is the address of the peer, never something the peer wrote.
+- **Before the sign-in a connection to the machine gateway may hold 64 KB**, one short message. More ends it at once.
+
+**How it is checked.** `test_machine_gateway_limits.py` (one user holds much while another uploads; strangers) and
+`test_gateway.py` (visitors who choose their `Host`). The attacks of the reviewer who found it no longer cut anyone else off.
+
+## D-70. On a user's computer `cf-attack` attacks only what it has started itself (2026-12-30)
+
+**What was found.** In host mode the task's app and the user's own programs share the ports. `cf-attack` asked the port for a page and
+took it for free when none came within 1.5 s. A dev server that compiles its first page needs longer. The task's app then could not
+start, the user's one answered, and **the attacks went to the user's own app, with their data in it**.
+
+**Decision.**
+- A port is taken as soon as something accepts a connection, on 127.0.0.1 or ::1. It is not asked anything.
+- After the app has started, and before each kind of attack, `cf-attack` looks up which processes listen on the port (`/proc`, on
+  macOS `lsof`). If one of them was not started by this command, it stops. That includes an app in a container of its own.
+- An app that listens on `localhost` may be on ::1 only, as with Vite on a Mac. It is attacked there; before, it "did not answer".
+
+**How it is checked.** `test_attack_tool.py`: a slow program of the user on either address, and one that takes the port while the
+task's app starts. All of them fail on the version before.

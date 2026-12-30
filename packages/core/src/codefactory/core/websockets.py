@@ -8,7 +8,10 @@ that sends too many.
 
 They also count what is held for each connection: large messages that nobody takes. Four connections of one app whose
 visitors did not read made the live gateway hold 780 MB. When all connections together hold more than ``HELD_MAX``,
-one is ended: the largest of the group (all connections of one app) that holds the most.
+one is ended: the largest of the group that holds the most. A group is what one user is answerable for (their machines,
+their app), and only the gateway knows it: it says so with ``belongs_to`` once it has found out. Nothing that the peer
+sends decides it. With the ``Host`` header as the group, all machines were one, and one user who began 100 messages of
+0.6 MB and sent no more of them had everybody else's uploads ended.
 
 Import this module only where uvicorn and websockets are installed (the two gateways); nothing in core needs it.
 """
@@ -17,13 +20,15 @@ from __future__ import annotations
 
 import time
 from collections import Counter, deque
-from typing import Any, Protocol
+from collections.abc import MutableMapping
+from typing import Any, Protocol, cast
 
 from uvicorn._types import ASGIReceiveEvent, ASGISendEvent
 from uvicorn.protocols.utils import ClientDisconnected
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
 from websockets.asyncio.client import ClientConnection
 from websockets.frames import DATA_OPCODES, Frame
+from websockets.http11 import Request
 from websockets.typing import Data
 
 from codefactory.core.logging import get_logger
@@ -129,16 +134,41 @@ class _Messages:
         self._handed_out = 0
 
 
+_BELONGS_TO = "codefactory.belongs_to"
+
+
+def belongs_to(scope: MutableMapping[str, Any], group: str, *, known: bool = True) -> None:
+    """The connection of this ASGI scope counts as ``group``'s from now on. ``known`` False: that is only where it comes
+    from, and it may hold no more than ``held_while_unknown``. Does nothing without ``LimitedServerWebSocket``."""
+    tell = scope.get("extensions", {}).get(_BELONGS_TO)
+    if tell is not None:
+        tell["call"](group, known)
+
+
 class LimitedServerWebSocket(WebSocketsSansIOProtocol):
     """uvicorn's WebSocket (``ws=`` of its config), with a limit on frames. Subclass it to change ``data_frames``."""
 
     data_frames = 4_000
+    held_while_unknown: int | None = None
+    """The most one may hold until the gateway knows whose it is; None: no limit of its own."""
     ledger = LEDGER
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._limit = FrameLimit(self.data_frames)
         self._messages = _Messages()
+        self._group: str | None = None
+        self._known = False
+
+    def handle_connect(self, event: Request) -> None:
+        super().handle_connect(event)
+        if self.handshake_complete:
+            return  # refused
+        extensions = cast(dict[str, Any], self.scope.setdefault("extensions", {}))
+        extensions[_BELONGS_TO] = {"call": self._belongs_to}
+
+    def _belongs_to(self, group: str, known: bool) -> None:
+        self._group, self._known = group, known
 
     def data_received(self, data: bytes) -> None:
         for at in range(0, len(data), SLICE_BYTES):
@@ -154,9 +184,7 @@ class LimitedServerWebSocket(WebSocketsSansIOProtocol):
 
     @property
     def group(self) -> str:
-        """Whose memory it counts as: what the visitor asked for, which for the live gateway is the app."""
-        request = getattr(self, "request", None)  # (uvicorn has none before the handshake)
-        return next(iter(request.headers.get_all("Host")), "").lower() if request is not None else ""
+        return self._group if self._group is not None else f"address {self.client[0] if self.client else ''}"
 
     def held_bytes(self) -> int:
         return len(self.conn.reader.buffer) + self._messages.held + self.transport.get_write_buffer_size()
@@ -167,8 +195,14 @@ class LimitedServerWebSocket(WebSocketsSansIOProtocol):
         self.transport.abort()
 
     def _count(self) -> None:
-        if not self._limit.exceeded:
-            self.ledger.update(self)
+        if self._limit.exceeded:
+            return
+        if not self._known and self.held_while_unknown is not None and self.held_bytes() > self.held_while_unknown:
+            held = self.held_bytes()
+            self.ledger.remove(self)
+            self.end_for_memory(held)
+            return
+        self.ledger.update(self)
 
     async def receive(self) -> ASGIReceiveEvent:
         self._messages.next_wanted()

@@ -25,7 +25,6 @@ from codefactory.contracts.machines import (
 from codefactory.core import Settings, SystemClock, new_id
 from codefactory.core.machine_keys import MachineKey
 from codefactory.core.servers import limited_http
-from codefactory.core.websockets import LimitedServerWebSocket
 from codefactory.machine.config import MachineConfig
 from codefactory.machine.connection import GatewayConnection
 from codefactory.modelproxy.app import ModelProxyApp
@@ -35,6 +34,7 @@ from codefactory.repo import GitToken
 from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import MemoryTaskStore
 from codefactory.worker.machines import Gateway, GatewayDeps
+from codefactory.worker.machines.app import MachineWebSocket
 
 from .fakes import github_spec
 
@@ -152,7 +152,7 @@ async def open_env(tmp_path: Path) -> AsyncGenerator[Env]:
             host="127.0.0.1",
             port=port,
             http=limited_http(),
-            ws=LimitedServerWebSocket,
+            ws=MachineWebSocket,
             ws_max_size=MAX_MESSAGE_BYTES,
             ws_per_message_deflate=False,  # as the real one: compressed, a slow reader would not be slow
             log_config=None,
