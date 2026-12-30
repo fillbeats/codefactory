@@ -4,9 +4,12 @@ import contextlib
 import json
 import logging
 import os
+import random
 import subprocess
 import sys
-from collections.abc import Generator
+import textwrap
+from collections.abc import Callable, Generator
+from pathlib import Path
 
 import pytest
 from pydantic import BaseModel, SecretStr
@@ -26,6 +29,7 @@ from codefactory.core.logging import (
     LibraryLogs,
     _hidden,  # pyright: ignore[reportPrivateUsage]
     is_key_line,
+    redact_patch,
     redact_text,
     redact_tokens,
 )
@@ -359,3 +363,76 @@ get_logger("x").debug("not_shown")
     for secret in ("sess-4f9a1c", "Winter2024!", "abcdefghijklmnop1234567890"):
         assert secret not in done.stderr
     assert "not_shown" not in done.stderr
+
+
+def _pem(kind: str, size: int) -> str:
+    body = base64.b64encode(random.Random(size).randbytes(size)).decode()  # noqa: S311
+    return f"-----BEGIN {kind}-----\n" + "\n".join(textwrap.wrap(body, 64)) + f"\n-----END {kind}-----\n"
+
+
+SHOWN: dict[str, Callable[[list[str]], list[str]]] = {
+    "as it is": lambda w: w,
+    "cat -n": lambda w: [f"{i:6}\t{line}" for i, line in enumerate(w, 1)],
+    "grep -n": lambda w: [f"{i}:{line}" for i, line in enumerate(w, 1)],
+    "a diff": lambda w: ["+" + line for line in w],
+    "a diff in colours": lambda w: [f"\x1b[32m+{line}\x1b[m" for line in w],
+    "strings of Python": lambda w: ["KEY = (", *(f'    "{line}"' for line in w), ")"],
+    "strings joined with +": lambda w: ["const key =", *(f'  "{line}" +' for line in w[:-1]), f'  "{w[-1]}";'],
+    "a list in JSON": lambda w: ["[", *(f'  "{line}",' for line in w), "]"],
+    "one text in JSON": lambda w: [json.dumps({"tls.key": "\n".join(w), "n": 1})],
+    "a shell": lambda w: [*(line + "\\" for line in w[:-1]), w[-1]],
+    "a comment": lambda w: ["# " + line for line in w],
+    "a quote": lambda w: ["> " + line for line in w],
+    "with empty lines": lambda w: [x for line in w for x in (line, "")],
+    "from Windows": lambda w: [line + "\r" for line in w],
+    "after a name": lambda w: ["tls.key: " + w[0], *("  " + line for line in w[1:])],
+}
+
+
+@pytest.mark.parametrize("shown", SHOWN)
+def test_a_wrapped_private_key_in_base64_is_masked_however_it_is_shown(shown: str) -> None:
+    """28 of 30 lines stayed readable in an event and in the saved diff: a line counted only with nothing beside it."""
+    keys = [("PRIVATE KEY", 48), ("EC PRIVATE KEY", 121), ("RSA PRIVATE KEY", 1190), ("OPENSSH PRIVATE KEY", 1823)]
+    for kind, size in keys:
+        for before in ("", _pem("CERTIFICATE", 700)):
+            for width in (32, 64, 76, 160):
+                wrapped = textwrap.wrap(base64.b64encode((before + _pem(kind, size)).encode()).decode(), width)
+                lines = ["def f(x):", "    return x", *SHOWN[shown](wrapped), "print(f(1))", "x = 1"]
+                text = redact_text("\n".join(lines))
+                diff = redact_patch(f"@@ -0,0 +1,{len(lines)} @@\n" + "\n".join("+" + line for line in lines))
+                where = f"{kind}, {width} wide"
+                for piece in wrapped:
+                    if len(piece) >= 12:
+                        assert piece not in text and piece not in diff, where
+                for around in ("def f(x):", "    return x", "print(f(1))", "x = 1"):
+                    assert around in text.split("\n") and f"+{around}" in diff.split("\n"), where
+                assert diff.count("\n") == len(lines), "each line of the diff is still one"
+
+
+def test_other_base64_stays_as_it_is() -> None:
+    data = base64.b64encode(random.Random(1).randbytes(3000)).decode()  # noqa: S311
+    for wrapped in (
+        textwrap.wrap(data, 76),
+        textwrap.wrap(base64.b64encode(_pem("CERTIFICATE", 900).encode()).decode()),
+    ):
+        text = "\n".join(["-----BEGIN PUBLIC KEY-----", *wrapped, "UFJJVkF is no key"])
+        assert redact_text(text) == text
+
+
+def test_the_saved_diff_still_applies_with_a_key_on_one_line(tmp_path: Path) -> None:
+    """The "+" of the added line is a letter of base64 too. It went with the key, and git said "corrupt patch"."""
+    key = base64.b64encode(_pem("PRIVATE KEY", 1190).encode()).decode()
+
+    def git(*args: str, given: str | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", *args], cwd=tmp_path, input=given, capture_output=True, text=True)  # noqa: S603, S607
+
+    git("init", "-q")
+    (tmp_path / "a.py").write_text("y = 2\n")
+    (tmp_path / "key.b64").write_text(key + "\n")
+    git("add", "-A")
+    patch = redact_patch(git("diff", "--cached", "--no-color").stdout)
+    git("rm", "-qrf", ".")
+    assert key[:40] not in patch
+    done = git("apply", given=patch)
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "a.py").read_text() == "y = 2\n" and (tmp_path / "key.b64").read_text() == f"{REDACTED}\n"

@@ -16,8 +16,9 @@ import logging
 import re
 import sys
 import time
-from collections.abc import Generator, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, TextIO, cast
 from urllib.parse import quote
 
@@ -115,9 +116,20 @@ def _in_base64(value: str) -> list[str]:
 KEY_IN_BASE64 = tuple(dict.fromkeys(_in_base64("PRIVATE KEY")))
 """How "PRIVATE KEY" stands in base64, whatever is before it: a certificate, the curve's parameters, an empty line."""
 _BASE64_RUN = re.compile(r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{16,}+={0,2}")
-_BASE64_LINE = re.compile(r"[A-Za-z0-9+/_\-]++={0,2}")
-_FIRST_BASE64_LINE = re.compile(r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{40,128}+={0,2}\Z")
-"""Nobody wraps lines that are longer: one is all there is."""
+_BASE64 = re.compile(r"[A-Za-z0-9+/_\-]++={0,2}")
+_HALVES = tuple(dict.fromkeys(half for form in KEY_IN_BASE64 for half in (form[:7], form[-7:])))
+"""One of them is still whole when a line ends in the middle of the words. No other text has them."""
+KEY_ACROSS_LINES = (
+    rf"({'|'.join(form[: n + 1] for form in KEY_IN_BASE64 for n in range(6, len(form) - 1))})[^A-Za-z0-9+/]*$",
+    rf"\+[^A-Za-z0-9+/]*({'|'.join(form[-n - 1 :] for form in KEY_IN_BASE64 for n in range(6, len(form) - 1))})",
+)
+"""For grep and Python: an added line that ends, or begins, in the middle of the words. At least half of them stand
+there."""
+_ACROSS_LINES = re.compile("|".join(KEY_ACROSS_LINES))
+_COLOUR = re.compile(r"\x1b\[[0-9;]{0,20}m")
+_NEW_LINE_IN_TEXT = re.compile(r"(?:\\r)?\\n")
+_DIGITS = re.compile(r"[0-9]+")
+MIN_WRAPPED_AT = 24
 PRIVATE_KEY = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.DOTALL
 )
@@ -186,14 +198,12 @@ def _hide(text: str) -> str:
 
 def _private_keys_in_base64(text: str) -> str:
     """Without the runs of base64 that hold a private key, on one line or wrapped as ``base64`` does it."""
-    if "\n" in text and _holds_private_key(text.replace("\n", "")):
-        lines = text.split("\n")
-        for at in _wrapped_private_keys(lines):
-            alone = _BASE64_LINE.fullmatch(_unquoted(lines[at]))
-            lines[at] = REDACTED if alone else _FIRST_BASE64_LINE.sub(REDACTED, lines[at].rstrip())
-        text = "\n".join(lines)
-    if not _holds_private_key(text):
+    if not _may_hold_private_key(text):
         return text
+    lines = text.split("\n")
+    for at, start, end in reversed(_wrapped_private_keys(lines)):
+        lines[at] = lines[at][:start] + REDACTED + lines[at][end:]
+    text = "\n".join(lines)
     return _BASE64_RUN.sub(lambda run: REDACTED if _holds_private_key(run[0]) else run[0], text)
 
 
@@ -201,31 +211,88 @@ def _holds_private_key(text: str) -> bool:
     return any(form in text for form in KEY_IN_BASE64)
 
 
-def _wrapped_private_keys(lines: Sequence[str]) -> list[int]:
-    """The lines of base64, one below the other, that are a private key together. All have the same length but the last,
+def _may_hold_private_key(text: str) -> bool:
+    """The same, also when the words stand on two lines."""
+    return any(half in text for half in _HALVES)
+
+
+@dataclass(frozen=True, slots=True)
+class _Run:
+    """The longest base64 in a line, and what stands before it."""
+
+    line: int
+    start: int
+    text: str
+    before: str
+    bare: bool
+    """Nothing that has a letter is beside it: it may be one line of several."""
+
+
+def _runs(lines: Sequence[str]) -> Iterator[_Run | None]:
+    """One for each line, also for those that stand inside a text of JSON with ``\\n`` between them. None: an empty
+    one."""
+    for n, line in enumerate(lines):
+        line = _COLOUR.sub(lambda colour: " " * len(colour[0]), line)
+        start = 0
+        for end, begin in [*((m.start(), m.end()) for m in _NEW_LINE_IN_TEXT.finditer(line)), (len(line), 0)]:
+            part = line[start:end]
+            longest = max(_BASE64.finditer(part), key=lambda m: m.end() - m.start(), default=None)
+            if longest is None:
+                yield None
+            else:
+                before, after = part[: longest.start()], part[longest.end() :]
+                closed = after[:1] in ("'", '"')  # whatever comes then is not part of it
+                bare = not any(c.isalpha() for c in (before if closed else before + after))
+                yield _Run(n, start + longest.start(), longest[0], _DIGITS.sub("0", before.strip()), bare)
+            start = begin
+
+
+def _wrapped_private_keys(lines: Sequence[str]) -> list[tuple[int, int, int]]:
+    """Where a private key in base64 stands on several lines, one below the other: line, start and end. However it is
+    shown: with line numbers, quoted, in quotes, as a diff, in colours. All lines have the same length but the last,
     which is shorter: what comes after that one is something else."""
-    found: list[int] = []
-    block: list[int] = []
-    width = 0
-    for at, line in enumerate([*lines, " "]):  # the last one ends the last block
-        text = _unquoted(line)
-        alone = _BASE64_LINE.fullmatch(text) is not None
-        goes_on = bool(block) and alone and (len(text) <= width or not width)
-        if goes_on:
-            block.append(at)
-            if len(text) >= width:
-                width = len(text)
+    found: list[tuple[int, int, int]] = []
+    block: list[_Run] = []
+    width, empty = 0, 0
+
+    def end() -> None:
+        nonlocal width, empty
+        if len(block) > 1 and _holds_private_key("".join(_pieces(block))):
+            found.extend((run.line, run.start, run.start + len(run.text)) for run in block)
+        block.clear()
+        width = empty = 0
+
+    runs = list(_runs(lines))
+    for at, run in enumerate(runs):
+        if run is None:
+            empty += 1
+            if empty > 1:
+                end()
+            continue
+        size = len(run.text)
+        fits = run.bare and (not width or size <= width) and (len(block) < 2 or run.before == block[-1].before)
+        if block and fits:
+            if size >= width:  # after "key: " the first line is shorter: the second one says how long they are
+                block.append(run)
+                width, empty = size, 0
                 continue
-        if len(block) > 1 and _holds_private_key("".join(_unquoted(lines[n]) for n in block)):
-            found += block
-        begins = not goes_on and _FIRST_BASE64_LINE.search(line.rstrip()) is not None
-        block = [at] if begins else []
-        width = len(text) if begins and alone else 0  # after "key: " the first one is shorter
+            last = "".join(_pieces([*block, run]))
+            if len(last) % 4 == 0 or at == len(runs) - 1:
+                block.append(run)
+                end()
+                continue
+        end()
+        if size >= MIN_WRAPPED_AT:
+            block.append(run)
+            width = size if run.bare else 0
+    end()
     return found
 
 
-def _unquoted(line: str) -> str:
-    return line.strip().rstrip("\"',;")
+def _pieces(block: Sequence[_Run]) -> list[str]:
+    """What base64 wrote: in a diff each line has a ``+`` before it, which is a letter of base64 too."""
+    marked = all(run.text[0] == "+" for run in block)
+    return [run.text[marked:] for run in block]
 
 
 def redact_tokens(text: str) -> str:
@@ -239,8 +306,12 @@ def redact_tokens(text: str) -> str:
 
 
 def is_key_line(line: str) -> bool:
-    """A token by its shape, a hidden value or the first line of a private key stands in it."""
-    return redact_tokens(line) != line or _PRIVATE_KEY_BEGIN.search(line) is not None
+    """A token by its shape, a hidden value or the first line of a private key stands in it. ``line``: as in a diff."""
+    return (
+        redact_tokens(line) != line
+        or _PRIVATE_KEY_BEGIN.search(line) is not None
+        or (_may_hold_private_key(line) and _ACROSS_LINES.search(line) is not None)
+    )
 
 
 def redact_patch(patch: str) -> str:
@@ -260,8 +331,10 @@ def redact_patch(patch: str) -> str:
             places.append(-1)
         texts.append(lines[added.index][1:])
         places.append(added.index)
-    for at in _wrapped_private_keys(texts):
-        lines[places[at]] = "+" + REDACTED
+    if _may_hold_private_key(patch):
+        for at, start, end in reversed(_wrapped_private_keys(texts)):
+            line = lines[places[at]]
+            lines[places[at]] = line[: start + 1] + REDACTED + line[end + 1 :]
     for added in added_ones:
         line = lines[added.index]
         in_key = in_key and added.index == last + 1
@@ -270,7 +343,7 @@ def redact_patch(patch: str) -> str:
             in_key = not _PRIVATE_KEY_END.search(line)
             lines[added.index] = "+" + REDACTED
             continue
-        lines[added.index] = redact_tokens(line)
+        lines[added.index] = "+" + redact_tokens(line[1:])  # "+" is a letter of base64: it would go with the key
     return "\n".join(lines)
 
 

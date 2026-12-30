@@ -16,7 +16,16 @@ from pathlib import PurePosixPath
 
 from codefactory.agent import AgentWorkspace
 from codefactory.contracts import KEYS_MAX
-from codefactory.core import KEY_IN_BASE64, KEY_WORDS, diff_path, get_logger, hidden_values, is_key_line, keys_said
+from codefactory.core import (
+    KEY_ACROSS_LINES,
+    KEY_IN_BASE64,
+    KEY_WORDS,
+    diff_path,
+    get_logger,
+    hidden_values,
+    is_key_line,
+    keys_said,
+)
 from codefactory.runner.workspace_ops import DIFF, short_path
 
 log = get_logger(__name__)
@@ -93,12 +102,13 @@ def _expressions(*expressions: str) -> str:
     return "".join(f" -e {shlex.quote(expression)}" for expression in expressions)
 
 
-_LINES = _expressions(*(f"^{header}" for header in _HEADERS), _PRIVATE, *KEY_IN_BASE64, *_SHAPES)
+_LINES = _expressions(*(f"^{header}" for header in _HEADERS), _PRIVATE, *KEY_IN_BASE64, *KEY_ACROSS_LINES, *_SHAPES)
 _PLACES = _expressions(
     "^[0-9]+:",
     *(f"^[0-9]+:{header}" for header in _HEADERS),
     _PRIVATE,
     *(f"{word}{_REST}" for word in KEY_IN_BASE64),
+    *KEY_ACROSS_LINES,
     *(f"{before}{shape}{_REST}" for shape in _SHAPES for before in _BEFORE),
 )
 
