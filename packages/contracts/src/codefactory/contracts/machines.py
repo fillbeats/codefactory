@@ -328,6 +328,14 @@ class TaskParams(_Msg):
     task_id: str = Field(pattern=TASK_ID_PATTERN)
 
 
+class TaskApprove(TaskParams):
+    keys_shown: bool = Field(
+        default=False,
+        description="The user has seen where the change seems to hold a key or a password (1.12.0). Without it such a "
+        "change is not approved: pushed, it is no secret any more.",
+    )
+
+
 class ArtifactPut(_Msg):
     task_id: str = Field(pattern=TASK_ID_PATTERN)
     name: Annotated[str, AfterValidator(artifact_name)] = Field(pattern=ARTIFACT_NAME_PATTERN)

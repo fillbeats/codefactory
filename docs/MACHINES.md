@@ -66,7 +66,7 @@ through Code Factory.
 | `codefactory up --slots 2` | two tasks at once (at most 8, and what the server allows) |
 | `codefactory tasks` | your recent tasks |
 | `codefactory logs --id <task> -f` | a task's steps, as they happen |
-| `codefactory approve --id <task>` / `cancel --id <task>` | as in Superfill |
+| `codefactory approve --id <task>` / `cancel --id <task>` | as in Superfill. When the change seems to contain a key, it shows where and asks first (`--yes`: approve all the same) |
 | `codefactory status` | who this computer is, and whether Code Factory answers |
 | `codefactory logout` | removes this computer from your account and deletes its key |
 

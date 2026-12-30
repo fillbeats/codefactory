@@ -833,10 +833,41 @@ async def _logs(task_id: str, follow: bool) -> int:
 
 
 @app.command()
-def approve(task_id: Annotated[str, typer.Option("--id", help="The task waiting for approval.")]) -> None:
+def approve(
+    task_id: Annotated[str, typer.Option("--id", help="The task waiting for approval.")],
+    yes: Annotated[bool, typer.Option("--yes", help="Also when the change seems to contain a key.")] = False,
+) -> None:
     """Approve a finished task: Code Factory pushes it."""
     _logging()
-    _execute(_simple("task_approve", task_id, "Approved; pushing."))
+    _execute(_approve_after_a_look(task_id, yes))
+
+
+def _approve_after_a_look(task_id: str, yes: bool) -> Callable[[], Work]:
+    """The question comes when no connection is open: it can stay on the screen for as long as it likes."""
+
+    def ask() -> Work:
+        task = asyncio.run(_call("task_get", {"task_id": _task_id(task_id)}))["task"]
+        keys = cast(list[str], task.get("keys") or [])
+        named = bool(keys or task.get("keys_unsearched"))
+        if task["status"] == "awaiting_approval" and named:
+            if keys:
+                warn("The change seems to contain a key or password:")
+                for place in keys:
+                    warn(f"  {place}")
+                warn("Everyone who can read the repository will see it.")
+            if task.get("keys_unsearched"):
+                warn("Not all of the change could be searched for keys and passwords.")
+            if not yes and (not sys.stdin.isatty() or not typer.confirm("Push it all the same", default=False)):
+                raise ConfigError("keys_not_confirmed", "Not approved. Pass --yes to approve it without being asked.")
+        return _simple("task_approve", task_id, "Approved; pushing.", **({"keys_shown": True} if named else {}))
+
+    return ask
+
+
+async def _call(method: str, params: dict[str, Any]) -> dict[str, Any]:
+    config, key = MachineHome.default().load()
+    async with _client(config, key) as connection:
+        return await connection.call(method, params)
 
 
 @app.command()
@@ -846,11 +877,8 @@ def cancel(task_id: Annotated[str, typer.Option("--id", help="The task.")]) -> N
     _execute(_simple("task_cancel", task_id, "Cancel requested."))
 
 
-async def _simple(method: str, task_id: str, done: str) -> int:
-    task_id = _task_id(task_id)
-    config, key = MachineHome.default().load()
-    async with _client(config, key) as connection:
-        data = await connection.call(method, {"task_id": task_id})
+async def _simple(method: str, task_id: str, done: str, **more: Any) -> int:
+    data = await _call(method, {"task_id": _task_id(task_id), **more})
     say(f"{done} ({data['task']['status']})")
     return 0
 

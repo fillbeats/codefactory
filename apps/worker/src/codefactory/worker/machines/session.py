@@ -59,6 +59,7 @@ from codefactory.contracts.machines import (
     Pong,
     Reply,
     RunJob,
+    TaskApprove,
     TaskGet,
     TaskParams,
     TasksList,
@@ -664,9 +665,16 @@ class MachineSession:
         return {"task": task_summary(record), "events": [e.model_dump(mode="json") for e in events]}
 
     async def _task_approve(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        record = await self._owned(TaskParams.model_validate(params).task_id)
+        asked = TaskApprove.model_validate(params)
+        record = await self._owned(asked.task_id)
         if record.status is not TaskStatus.awaiting_approval:
             raise CallError("not_awaiting_approval", f"The task is {record.status.value}, not waiting for approval.")
+        stats = record.result.diff_stats if record.result else None
+        if stats is not None and (stats.keys or stats.keys_unsearched) and not asked.keys_shown:
+            # A command from before 1.12.0 does not ask its user: it says this instead.
+            found = f"it seems to contain a key or password: {', '.join(stats.keys[:5])}" if stats.keys else ""
+            why = found or "not all of it could be searched for keys and passwords"
+            raise CallError("keys_in_change", f"The change was not approved, because {why}. Look at it in Superfill.")
         return {"task": task_summary(await self.deps.store.approve(record.id))}
 
     async def _task_cancel(self, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -765,6 +773,7 @@ _HANDLERS: dict[str, _Handler] = {
 def task_summary(record: TaskRecord) -> dict[str, Any]:
     """What the command line shows of a task. No secrets: the spec's repository, never its connection."""
     spec = record.spec
+    stats = record.result.diff_stats if record.result else None
     return {
         "id": record.id,
         "title": record.title,
@@ -776,6 +785,9 @@ def task_summary(record: TaskRecord) -> dict[str, Any]:
         "branch": record.delivery.branch if record.delivery else None,
         "pr_url": record.delivery.pr_url if record.delivery else None,
         "summary": record.result.summary if record.result else None,
+        "files_changed": len(stats.files) if stats else 0,
+        "keys": stats.keys if stats else [],
+        "keys_unsearched": stats.keys_unsearched if stats else False,
         "error": record.error.model_dump() if record.error else None,
         "cancel_requested": record.cancel_requested,
     }

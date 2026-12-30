@@ -994,7 +994,20 @@ async def live_links(world: World) -> None:
             if odd.rnd.random() < 0.7:  # (the HTTP server answers a wrong length itself)
                 chosen = [line for line in chosen if not re.match(rb"Content-Length: (9|-|\xb2)", line)]
             raw = method + b" " + target + b" HTTP/1.1\r\n" + b"\r\n".join([lines[0], *chosen])
-            sent = raw + b"\r\nConnection: close\r\n\r\n" + odd.rnd.choice([b"", b"hello", b"5\r\nhello\r\n0\r\n\r\n"])
+            sent = (
+                raw
+                + b"\r\nConnection: close\r\n\r\n"
+                + odd.rnd.choice(
+                    [
+                        b"",
+                        b"hello",
+                        b"5\r\nhello\r\n0\r\n\r\n",
+                        b"ZZ\r\n",
+                        b"5\r\nhelloX\r\n",
+                        b"\x16\x03\x01 x\r\n\r\n",
+                    ]
+                )
+            )
             world.findings.last[name] = repr(sent[:300])
             answer = b""
             with contextlib.suppress(OSError, TimeoutError):

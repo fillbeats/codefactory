@@ -16,9 +16,9 @@ from typing import Any
 import pytest
 
 from codefactory.agent.testing import LocalAgentWorkspace, Script, ScriptedAgentEngine
-from codefactory.contracts import TaskStatus
+from codefactory.contracts import DiffStats, TaskStatus
 from codefactory.contracts.machines import Machine
-from codefactory.core import Settings, new_id
+from codefactory.core import ConfigError, Settings, new_id
 from codefactory.machine import cli
 from codefactory.machine.config import MachineHome
 from codefactory.machine.connection import CallFailed, GatewayConnection
@@ -28,7 +28,7 @@ from codefactory.repo import RepoBaseline
 from codefactory.runner import RepoSourceFactory
 from codefactory.sandbox.testing import FakeSandboxProvider
 
-from .fakes import delivery_for, github_spec
+from .fakes import delivery_for, github_spec, run_result
 from .gateway_env import Env, event, eventually, has_status
 
 # pyright: reportPrivateUsage=false
@@ -170,6 +170,66 @@ async def test_approve_and_cancel(laptop: Laptop) -> None:
         with pytest.raises(CallFailed) as refused:
             await cli._simple(method, foreign, "")
         assert refused.value.code == "not_found"
+
+
+async def with_a_key(laptop: Laptop, *, keys: list[str], unsearched: bool = False) -> str:
+    task_id = await laptop.task()
+    stats = DiffStats(
+        files_changed=1, insertions=1, deletions=0, files=["pay.ts"], keys=keys, keys_unsearched=unsearched
+    )
+    result = run_result(task_id, TaskStatus.succeeded).model_copy(update={"diff_stats": stats})
+    await laptop.env.store.update_task(
+        task_id, status=TaskStatus.awaiting_approval, result=result, delivery=delivery_for(task_id)
+    )
+    return task_id
+
+
+async def approve(task_id: str, *, yes: bool = False) -> int:
+    """As the command does it: first the question, in a thread because it has a loop of its own here."""
+    return await (await asyncio.to_thread(cli._approve_after_a_look(task_id, yes)))
+
+
+async def test_a_key_in_the_change_is_named_before_it_is_approved(
+    laptop: Laptop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The change was pushed, and the command said "Approved": the key was named only in the log and in Superfill."""
+    task_id = await with_a_key(laptop, keys=["src/pay.ts:12", "x\x1b[2J.env"])
+    asked: list[str] = []
+
+    def answer(text: str, *, default: bool) -> bool:
+        asked.append(text)
+        return len(asked) == 2 or default
+
+    monkeypatch.setattr("typer.confirm", answer)
+    monkeypatch.setattr("sys.stdin", Terminal(terminal=False))
+    with pytest.raises(ConfigError, match="--yes"):
+        await approve(task_id)
+    monkeypatch.setattr("sys.stdin", Terminal(terminal=True))
+    with pytest.raises(ConfigError, match="Not approved"):
+        await approve(task_id)
+    assert asked == ["Push it all the same"], "nobody is asked who cannot answer"
+    said = laptop.told()
+    assert "  src/pay.ts:12" in said and "\x1b" not in "".join(said)
+    assert await has_status(laptop.env, task_id, TaskStatus.awaiting_approval)
+    assert await approve(task_id) == 0 and laptop.told()[-1] == "Approved; pushing. (pushing)"
+
+    second = await with_a_key(laptop, keys=[], unsearched=True)
+    with pytest.raises(CallFailed, match="not all of it could be searched") as refused:
+        await cli._simple("task_approve", second, "")  # as a command from before does it
+    assert refused.value.code == "keys_in_change"
+    assert await approve(second, yes=True) == 0
+    assert "Not all of the change could be searched for keys and passwords." in laptop.told()
+    third = await with_a_key(laptop, keys=[])
+    assert await approve(third) == 0 and laptop.told() == ["Approved; pushing. (pushing)"], "and nothing else"
+    assert len(asked) == 2
+
+
+class Terminal:
+    def __init__(self, *, terminal: bool) -> None:
+        self._terminal = terminal
+
+    def isatty(self) -> bool:
+        return self._terminal
 
 
 async def test_run_one_task_here(laptop: Laptop) -> None:
