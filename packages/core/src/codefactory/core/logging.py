@@ -360,6 +360,14 @@ def _printable_errors(_logger: WrappedLogger, _method: str, event_dict: EventDic
 def configure_logging(settings: Settings, *, tracebacks: bool = True) -> None:
     """Configure structlog for this process. Safe to call again (tests, CLI re-entry). ``tracebacks`` False: errors
     are one line, without the code they came from."""
+    _write_as(settings.log_format, _LEVELS[settings.log_level], tracebacks=tracebacks)
+    root = logging.getLogger()
+    for handler in [h for h in root.handlers if _writes_to_console(h)]:
+        root.removeHandler(handler)
+    root.addHandler(LibraryLogs())
+
+
+def _write_as(log_format: str, level: int, *, tracebacks: bool) -> None:
     processors: list[Processor] = [
         structlog.contextvars.merge_contextvars,
         structlog.processors.add_log_level,
@@ -367,20 +375,16 @@ def configure_logging(settings: Settings, *, tracebacks: bool = True) -> None:
         structlog.processors.format_exc_info if tracebacks else _short_error,
         _redact_processor,
     ]
-    if settings.log_format == "json":
+    if log_format == "json":
         processors.append(structlog.processors.JSONRenderer())
     else:
         processors += [_printable_errors, structlog.dev.ConsoleRenderer(colors=sys.stderr.isatty())]
     structlog.configure(
         processors=processors,
-        wrapper_class=structlog.make_filtering_bound_logger(_LEVELS[settings.log_level]),
+        wrapper_class=structlog.make_filtering_bound_logger(level),
         logger_factory=structlog.PrintLoggerFactory(file=cast(TextIO, _Stderr(sys.stderr))),
         cache_logger_on_first_use=False,
     )
-    root = logging.getLogger()
-    for handler in [h for h in root.handlers if _writes_to_console(h)]:
-        root.removeHandler(handler)
-    root.addHandler(LibraryLogs())
 
 
 def _writes_to_console(handler: logging.Handler) -> bool:
@@ -459,6 +463,9 @@ class _NamedLogger:
         self._name = name
 
     def __getattr__(self, attr: str) -> Any:
+        if not structlog.is_configured():
+            # structlog's own way hides nothing, and shows each local variable of a crash: keys and tokens too.
+            _write_as("console", _LEVELS["INFO"], tracebacks=True)
         return getattr(structlog.get_logger().bind(logger=self._name), attr)
 
 

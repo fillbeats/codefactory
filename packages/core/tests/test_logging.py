@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import os
+import subprocess
 import sys
 from collections.abc import Generator
 
@@ -339,3 +340,22 @@ def test_a_library_that_never_says_the_same_does_not_fill_the_memory(root: loggi
     for i in range(5000):
         ours.handle(logging.LogRecord("x", logging.WARNING, "x.py", 1, f"line {i}", (), None))
     assert len(ours._seen) <= 1000  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_program_that_never_set_up_its_log_shows_no_secret_either() -> None:
+    """structlog's own way printed the local variables of every function a crash went through."""
+    code = """
+from codefactory.core import get_logger
+def call(session, given):
+    raise RuntimeError("no answer to Authorization: Bearer abcdefghijklmnop1234567890")
+try:
+    call("sess-4f9a1c", {"password": "Winter2024!"})
+except RuntimeError:
+    get_logger("x").exception("it_crashed")
+get_logger("x").debug("not_shown")
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)  # noqa: S603
+    assert "it_crashed" in done.stderr and "RuntimeError" in done.stderr and done.stdout == ""
+    for secret in ("sess-4f9a1c", "Winter2024!", "abcdefghijklmnop1234567890"):
+        assert secret not in done.stderr
+    assert "not_shown" not in done.stderr

@@ -1678,10 +1678,16 @@ once, and by stopping the task or the worker at each of them:
 - A worker that ended during a task's clean-up did not wait for it. The sandbox stayed until the reaper came. One with a running app
   stayed until its time was over, although nobody had its link.
 - A cancellation that came while the agent's last events were read was swallowed.
+- On a user's machine, the same with the 45 calls of a task there: an unexpected error while its app was opened, while its files were
+  sent, or before it began ended the task without a word to Code Factory, which went on waiting for it. And when the result itself
+  could not be sent, the app stayed although nobody was told of it.
+- A program that never set up its log (the ACP bridge) wrote each local variable of a crash to it, keys too.
 
 **Decision** (`runner.py`).
 - What is only a record beside the work is written if it can be. The diff and the bundle still have to be: nobody can approve what
   they cannot see.
+- A machine reports every end, and keeps an app only once Code Factory has its link.
+- Without a set-up, the log is written as with one: redacted, and without local variables.
 - A clean-up is waited for, also when the cancellation comes in the middle of it. A second cancellation does not wait.
 
-**How it is checked.** `test_each_call_fails.py`. With `CF_FAULTS_ALL=5` each call fails in five ways instead of one.
+**How it is checked.** `test_each_call_fails.py` (runner) and `test_executor_faults.py` (machine), `test_logging.py`. With `CF_FAULTS_ALL=5` each call fails in five ways instead of one.

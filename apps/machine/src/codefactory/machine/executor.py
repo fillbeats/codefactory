@@ -20,7 +20,7 @@ from pathlib import Path
 from codefactory.agent import AgentEngine
 from codefactory.contracts import PREVIEWS_ARTIFACT_DIR, ErrorInfo, LiveApp, RunMetrics, RunResult, TaskStatus
 from codefactory.contracts.machines import TASK_ID_PATTERN, CancelJob, Finished, MachineMode, RunJob, sandbox_owner
-from codefactory.core import ConfigError, Settings, get_logger, log_context
+from codefactory.core import ConfigError, Settings, get_logger, log_context, printable
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.remote import (
@@ -176,8 +176,9 @@ class MachineExecutor:
         try:
             if self._able is not None:
                 await self._able()
-        except ConfigError as error:
-            log.warning("task_given_back", task_id=job.task_id, reason=error.message)
+        except Exception as error:
+            reason = error.message if isinstance(error, ConfigError) else type(error).__name__
+            log.warning("task_given_back", task_id=job.task_id, reason=reason)
             await self._give_back(job)
             if self._connection is not None and not any(run.began for run in self._running.values()):
                 await self._connection.close()
@@ -197,7 +198,7 @@ class MachineExecutor:
         with log_context(task_id=job.task_id):
             log.info("task_started", profile=job.profile.name, mode=self._mode)
             watcher = asyncio.create_task(_cancel_when_closed(connection, cancel))
-            reported = False
+            app_told = False  # Code Factory knows of the app the task left running
             try:
                 refusal = refuse(job, share_cli_logins=self._share_cli_logins)
                 if refusal is not None:
@@ -222,8 +223,11 @@ class MachineExecutor:
                     return
                 try:
                     await self._upload(connection, job.task_id, result)
-                except CallFailed as error:  # reported anyway: Code Factory drops a delivery whose bundle is missing
-                    log.warning("task_upload_refused", code=error.code, reason=error.message)
+                except ConnectError:
+                    raise
+                except Exception as error:  # reported anyway: Code Factory drops a delivery whose bundle is missing
+                    code = error.code if isinstance(error, CallFailed) else type(error).__name__
+                    log.warning("task_upload_failed", code=code, reason=printable(str(error))[:200])
                 try:
                     await connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
                 except ConnectError:
@@ -232,16 +236,16 @@ class MachineExecutor:
                     log.error("task_result_not_sendable", error=type(error).__name__)
                     result = failed_result(job.task_id, UNREPORTABLE, self._artifacts.location(job.task_id))
                     await connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
-                reported = True
+                app_told = result.local_app is not None
                 log.info("task_finished", status=result.status.value)
                 await self.finished.put(result)
-            except (ConnectError, CallFailed) as error:
+            except ConnectError as error:
                 log.warning("task_not_reported", reason=str(error))
             finally:
                 watcher.cancel()
                 if self._apps is not None:
                     self._apps.ended(job.task_id)
-                    if not reported:  # the task runs again; nobody was told of its app
+                    if not app_told:  # nobody has its link; or the task runs again
                         await self._apps.stop(job.task_id)
                 if not self._keep_runs:
                     remove_run_folder(self._runs_dir, job.task_id)
@@ -273,7 +277,11 @@ class MachineExecutor:
         """The app the agent left running, opened on this computer. Code Factory gets its link and nothing else: the
         sandbox and its address mean nothing there."""
         assert self._apps is not None  # noqa: S101 - the runner keeps an app only then
-        app = await self._apps.keep(job.task_id, live, seconds=job.keep_app_s)
+        try:
+            app = await self._apps.keep(job.task_id, live, seconds=job.keep_app_s)
+        except Exception as error:  # the work is done all the same; ``LocalApps`` removes the sandbox
+            log.warning("app_not_kept", error=type(error).__name__)
+            app = None
         return result.model_copy(update={"live": None, "local_app": app})
 
     async def _upload(self, connection: GatewayConnection, task_id: str, result: RunResult) -> None:
