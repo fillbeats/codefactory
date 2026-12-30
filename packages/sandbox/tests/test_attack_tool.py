@@ -91,8 +91,9 @@ async def test_what_took_the_port_while_the_app_started_is_not_attacked(
     theirs, port = Theirs(), free_port()
     started = tmp_path / "started"
     attacking = asyncio.create_task(attack(str(port), "--", f"touch {started}; exec sleep 60", cwd=tmp_path))
-    while not started.exists():
-        await asyncio.sleep(0.02)
+    async with asyncio.timeout(20):
+        while not started.exists():  # noqa: ASYNC110 - another program makes it
+            await asyncio.sleep(0.02)
     async with await asyncio.start_server(theirs, "127.0.0.1", port):
         code, said = await attacking
     assert code == 2 and "not started by this command" in said

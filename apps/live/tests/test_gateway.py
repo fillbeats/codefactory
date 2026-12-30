@@ -740,7 +740,8 @@ async def test_visitors_cannot_choose_whose_memory_they_use(live: Live) -> None:
         reader, writer = await asyncio.open_connection("127.0.0.1", live.gateway_port)
         writer.write(
             f"GET /hmr HTTP/1.1\r\nHost: {live.host.partition(':')[0]}:{1000 + port}\r\n"
-            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
         )
         assert b" 101 " in await reader.readuntil(b"\r\n\r\n")
         writers.append(writer)

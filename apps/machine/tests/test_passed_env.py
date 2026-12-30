@@ -1,6 +1,7 @@
 """``--pass-env``: a task gets what the user named, and nobody else sees it."""
 
 import base64
+import json
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any, cast
@@ -103,6 +104,42 @@ def test_the_usual_ways_a_tool_shows_a_token(name: str, value: str, shown: str) 
         assert secret not in after
 
 
+PULL = "Winter2024!pull"
+BASIC = base64.b64encode(f"ci:{PULL}".encode()).decode()
+LETTERS = "kfjwqpzmxnvbtyrueiwo"
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "secrets"),
+    [
+        ("COMPOSER_AUTH", {"http-basic": {"repo.example": {"username": "ci", "password": PULL}}}, [PULL]),
+        ("COMPOSER_AUTH", {"github-oauth": {"github.com": LETTERS}}, [LETTERS]),
+        ("DOCKER_AUTH_CONFIG", {"auths": {"https://r.example": {"auth": BASIC}}}, [BASIC, PULL]),
+        ("GOOGLE_CREDENTIALS", {"client_id": "77.apps", "refresh_token": TOKEN}, [TOKEN]),
+        ("JSON_IN_JSON", {"credentials": json.dumps({"password": PULL})}, [PULL]),
+        ("NEXUS_AUTH", f"ci:{PULL}", [PULL]),
+        ("REGISTRY_LOGIN", f"ci:{PULL}", [PULL]),
+        ("NPM_AUTH", BASIC, [BASIC, PULL]),
+        ("GEM_SOURCE", f"https://{TOKEN}:x-oauth-basic@gems.example/", [TOKEN]),
+        ("NUGET_PAT", LETTERS, [LETTERS]),
+        ("CONN", f"Server=db;User Id=app;Password={PULL};Encrypt=true", [PULL]),
+        ("AZURE", "AccountName=acme;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlC==;X=y", ["Eby8vdM02xNOcqFlqUwJPLlmEtlC=="]),
+        ("NPMRC", f"registry=https://npm.example\n//npm.example/:_auth={BASIC}", [BASIC, PULL]),
+        ("NETRC", f"machine x.example\nlogin ci\npassword {PULL}", [PULL]),
+        ("NETRC", f"machine x.example login ci password {PULL}", [PULL]),
+        ("PGPASS", f"db.example:5432:app:ci:{PULL}", [PULL]),
+        ("SERVICE_AUTH", f"user=x token={PULL}", [PULL]),
+        ("EXTRA_HEADERS", f"Authorization: Basic {BASIC}", [BASIC, PULL]),
+    ],
+)
+def test_each_secret_inside_a_value_is_hidden(name: str, value: object, secrets: list[str]) -> None:
+    """A program says "login ci Winter2024! failed", not the whole COMPOSER_AUTH, and only that was hidden."""
+    passed_env([name], {name: value if isinstance(value, str) else json.dumps(value)})
+    for secret in secrets:
+        assert secret not in redact_text(f"the server says {secret} is wrong")
+        assert secret not in redact_patch(f"--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n a\n+{secret}\n")
+
+
 @pytest.mark.parametrize("before", ["", "c", "ci:", "x:y", "user:"])
 @pytest.mark.parametrize("after", ["", ":", "\n!"])
 def test_base64_of_a_token_and_what_stands_next_to_it(before: str, after: str) -> None:
@@ -132,6 +169,13 @@ def test_what_is_no_secret_stays_readable() -> None:
     assert "p%40ss-word" in secrets_in("DATABASE_URL", "postgres://app:p%40ss-word@db/app")
     assert "p@ss-word" in secrets_in("DATABASE_URL", "postgres://app:p%40ss-word@db/app")
     assert secrets_in("REGISTRY", "http://[::1") == []
+    assert secrets_in("IMAGE", "postgres:16.2-alpine") == []
+    assert secrets_in("SETTINGS", "debug=true\nregion=eu-west-1") == []
+    assert secrets_in("FEATURES", '{"title": "checkout.step2.title", "color": "#ff00aa"}') == []
+    account = {"type": "service_account", "project_id": "acme-prod-7", "token_uri": "https://oauth2.example/token"}
+    whole = json.dumps(account)
+    assert secrets_in("GOOGLE_CREDENTIALS", whole) == [whole], "no part of it"
+    assert secrets_in("DEEP_SECRET", "[" * 20_000) == ["[" * 20_000]
     assert secrets_in("MAILHOST", "8f3a9b2c4d5e6f708192a3b4") == ["8f3a9b2c4d5e6f708192a3b4"]
 
 
