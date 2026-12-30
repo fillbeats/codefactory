@@ -8,7 +8,8 @@ What works, what is needed before it goes live, and what is known to be open. Re
 - **Works on one computer from start to end:** a request in Superfill, the agent in a sandbox, checks, a card to approve, a branch
   or pull request, the running app to open.
 - **New: machines.** A user runs their tasks on their own computer or server: `install.sh`, `codefactory login`, `codefactory up`,
-  in Docker or directly on the host. Guide: [`MACHINES.md`](MACHINES.md).
+  in Docker or directly on the host. Guide: [`MACHINES.md`](MACHINES.md); to show it to others, open
+  [`machines-overview.html`](machines-overview.html) in a browser.
 - **Not live yet.** It needs addresses with TLS, images in a registry and the matching Superfill version: see "Needed".
 
 ## Completed
@@ -21,26 +22,22 @@ What works, what is needed before it goes live, and what is known to be open. Re
 | **Machines** | Install with one command, login by approving in the browser (no token to copy), Docker or host mode, one task with `codefactory run --id`, list, logs, approve, cancel, revoke; apps open on the user's own computer; `--pass-env` for registry tokens (D-44, D-59, D-61 to D-66). A lost connection ends nothing for good (D-81) |
 | **WebSocket and network security** | Each connection signs a one-time challenge with the machine's key and the server's address; browsers are refused; limits on connections, size, frames, memory and idle time; what a removed machine still does is cut off; no user can use up what others need (D-44, D-54, D-56, D-60, D-69) |
 | **Sandbox security** | No credentials inside, no way to the private network, limits on disk, memory, processes and time, an egress allow-list that checks the name too, IPv6 included; a task's budget holds for every kind of call (D-16, D-45, D-46, D-58, D-80) |
-| **Keys and secrets** | Keys a user writes in a request do not reach commit messages, pull requests or logs; the whole change is searched and a key in it is named before approval (D-55, D-62, D-64, D-67); what other servers answer reaches no log or page with a key in it (D-72) |
+| **Keys and secrets** | Keys a user writes in a request do not reach commit messages, pull requests or logs; the whole change is searched and a key in it is named before approval (D-55, D-62, D-64, D-67) |
 | **What the agent builds** | It attacks its own servers with `cf-attack` before it finishes; the same tool runs against our own services (D-48). It attacks nothing else (D-70) |
 | **A user's own computer** | A task never fills the disk (D-65) and ends nothing but what it started (D-66, D-71, D-74) |
-| **Finished work is kept** | when the database goes away (D-68), when a file beside it cannot be written (D-73), byte for byte in any language (D-77). A push GitHub refuses says why (D-76) |
+| **Finished work is kept** | when the database goes away (D-68), when a file beside it cannot be written (D-73), byte for byte in any language (D-77). A push GitHub refuses says why (D-76), and a wrong answer of another server is one of our errors, tried again where that helps (D-72) |
 | **Deployment** | Compose for one server, Kubernetes manifests with autoscaling (D-49, D-50) |
 
 ## How it was checked
 
 | Check | Last result |
 |---|---|
-| Unit tests, types, lint, import rules | 2,211 pass, 0 type errors (2026-12-30, this version) |
-| `cf-attack` against our four services | 1,474 attacks, no problem (2026-12-30) |
-| Fuzzing, 12 targets | no finding (2026-12-29) |
-| `evals/deployments`: Compose 17, Kubernetes 14 scenarios | all pass (2026-12-29) |
-| `evals/machines` with real agents, a browser and outages | 34 of 35, and the one that failed (S1) passed when run again after its fix (2026-12-29), before D-64 to D-66 |
-| Projects built by the agent and judged by tests of our own (testfactory N1 to N5) | all pass, N5 only at the third try (2026-12-29) |
-
-**Still to run on this exact version** (the parts changed by D-64 to D-66 have their own tests, and the application case of D-66 was
-tried by hand): the machines harness with real agents, scenario W3 with its larger disk, both deployment harnesses, all fuzz
-targets together, and the CI job on Linux (its last run had two failing tests, both corrected since).
+| Unit tests, types, lint, import rules | 2,884 pass on macOS and on Linux, 0 type errors (2026-12-30) |
+| Tests with a real Docker | 104 pass (2026-12-30) |
+| `evals/machines` with real agents, a browser, attacks and outages | 43 of 43 in one run (2026-12-30). New since the last status: a machine that loses its network in the middle of a task |
+| Fuzzing, 13 targets, `cf-attack` against our four services among them (1,474 attacks) | no finding (2026-12-30) |
+| `evals/deployments`: Compose 17, Kubernetes 14 scenarios | all pass (2026-12-30) |
+| Projects built by the agent and judged by tests of our own (testfactory N1 to N6) | all pass; N2 at the second try, N5 at the third, N6 after the fix of D-79 and a correction of its own tests (2026-12-29 and 30) |
 
 ## Needed before it goes live
 
@@ -49,7 +46,8 @@ targets together, and the CI job on Linux (its last run had two failing tests, b
    `TRUSTED_PROXIES=2`.
 2. **Database.** Run Code Factory's migrations (up to `0004_machines`).
 3. **An address for machines**, with TLS and WebSockets: `CF_MACHINE_PUBLIC_URL`, for example `https://machines.<domain>`. It must be
-   exactly the address machines use, because they sign it. Behind a proxy also `CF_MACHINE_TRUST_FORWARDED=true`.
+   exactly the address machines use, because they sign it. Behind a proxy also `CF_MACHINE_TRUST_FORWARDED=true`. What is in
+   front must allow an answer to take 14 minutes in all: Google Cloud's load balancer ends each after 30 s until that is raised.
 4. **A domain of its own for live apps**, with a wildcard certificate: `CF_LIVE_URL_TEMPLATE`. Never below Superfill's domain, or an
    app the agent built could reach its cookies.
 5. **Images in a registry users can pull from:** API, worker, sandbox and `codefactory-machine`; then `CF_MACHINE_IMAGE` and
@@ -72,7 +70,11 @@ Steps: [`deploy/README.md`](../deploy/README.md).
 - A page of one live app can set a cookie that the browser also sends to the other live apps (it can never read theirs). Browsers stop
   that for domains on the [Public Suffix List](https://publicsuffix.org/): put the domain for live apps on it.
 - The egress allow-list cannot see a name that is encrypted (ECH).
-- Dependencies without a fixed version yet: `orjson`, `pillow`; packages of the base images (Trivy: API 53, worker 81, high).
+- When the connection ends, a task's agent is stopped. Its work is kept, its conversation is not. A crash or a power cut keeps
+  only what an earlier interruption had saved.
+- Some passwords in a request stay readable: four digits, a sentence that is a passphrase, `password word-word-word`.
+- Git LFS files are neither fetched nor uploaded; the agent is told (D-78).
+- Dependencies without a fixed version yet: `orjson`, `pillow`, and in Superfill `linkedom` (npm audit: 3 high, 1 moderate); packages of the base images (Trivy: API 53, worker 81, high).
 
 **Not tested**
 - A managed Kubernetes cluster with several nodes, gVisor or Kata, KEDA, real TLS proxies in front.

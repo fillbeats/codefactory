@@ -5,7 +5,8 @@ Superfill, approve the change there, and Code Factory still pushes it. The codin
 builds and the tests run on your side.
 
 This page is for two readers: whoever uses a machine (the first half), and whoever deploys Code Factory for others (from
-[Setting it up](#setting-it-up)). Why things are as they are: [DECISIONS.md](DECISIONS.md) D-44 and D-59 to D-63.
+[Setting it up](#setting-it-up)). Why things are as they are: [DECISIONS.md](DECISIONS.md) D-44 and D-59 to D-82.
+[`machines-overview.html`](machines-overview.html) shows it on one page, with pictures.
 
 ## Start
 
