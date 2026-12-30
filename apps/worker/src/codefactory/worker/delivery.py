@@ -135,6 +135,7 @@ class GitHubDeliverer:
                 expected_sha=delivery.commit_sha,  # exactly the commit the user approved (review finding 1)
                 updates_existing=delivery.updates_existing,
                 expected_files=stats.files if stats is not None else None,  # what the card said would change
+                base_branch=delivery.base_branch,
             )
         branch = outcome.branch or delivery.branch
         pushed = delivery.model_copy(

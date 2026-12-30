@@ -1726,3 +1726,24 @@ nothing tells them from "password reset-mail-is-sent-twice". A four-digit PIN st
 
 **How it is checked.** Each has a test that failed before. The rules for keys are also compared with the ones before on 60,000 paragraphs
 of documentation: no paragraph is masked that was not before.
+
+## D-75. A task can begin an empty repository (2026-12-30)
+
+**What was found.** The first thing somebody does with a new repository on GitHub is to ask for an app in it. It has no commit and no
+branch. The task failed with "Could not read the cloned commit", or, with a base branch named, "Could not clone".
+
+**Decision.**
+- Such a repository gets a first commit in the sandbox, without files, on the branch the user named or the one GitHub has for it. The
+  agent's change is measured against it, as against any other. The agent is told that it begins the repository, and to add a README
+  and a `.gitignore`.
+- That commit is always the same: author, date and message are fixed, and so is its id. After the approval, the server makes it once
+  more by itself and pushes it to the base branch, then the change. Nothing is pushed before the approval, and nothing has to be
+  believed about what came out of the sandbox.
+- If somebody has begun the repository meanwhile, the change goes on top of their commit. If both have written the same file
+  differently, the push stops, as for any other branch that moved (D-18).
+
+**What we did not do.** Put the whole app straight on the main branch: a pull request shows it first, as every other change.
+
+**How it is checked.** `test_github_source.py`, `test_delivery.py` (a pull request, straight to main, two tasks at once, begun meanwhile
+by somebody else, tried again), `test_delivery_stage.py` from the clone to the branch, and `test_delivery_docker.py` with the
+sandbox's own git.

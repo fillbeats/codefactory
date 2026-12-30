@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Mapping
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -22,6 +23,19 @@ GIT = (
     "GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c tag.gpgsign=false"
     " -c credential.helper= -c core.pager=cat"
 )
+
+AUTHOR_NAME = "Code Factory"
+AUTHOR_EMAIL = "codefactory@users.noreply.github.com"
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+FIRST_COMMIT_ENV: Mapping[str, str] = {
+    f"GIT_{who}_{what}": value
+    for who in ("AUTHOR", "COMMITTER")
+    for what, value in (("NAME", AUTHOR_NAME), ("EMAIL", AUTHOR_EMAIL), ("DATE", "2026-01-01T00:00:00Z"))
+}
+FIRST_COMMIT_ARGS = ("commit-tree", "--no-gpg-sign", EMPTY_TREE, "-m", "Initial commit")
+FIRST_COMMIT = "509b0ecdf19c152bc9e9a6a037036a864031db55"
+"""What a task on an empty repository starts from: a commit without files (D-75). It is the same everywhere, so it is
+made once more where the change is pushed, and nothing has to be believed about it."""
 
 
 def check_branch(branch: str) -> str:

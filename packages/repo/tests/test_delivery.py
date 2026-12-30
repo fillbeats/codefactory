@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -22,7 +23,13 @@ from codefactory.repo import (
     merged_parent,
     push_bundle,
 )
-from codefactory.repo.delivery import _git_env, bundle_prerequisites  # pyright: ignore[reportPrivateUsage]
+from codefactory.repo.delivery import (
+    PushOutcome,
+    _git_env,  # pyright: ignore[reportPrivateUsage]
+    bundle_prerequisites,
+)
+from codefactory.repo.github import _begin  # pyright: ignore[reportPrivateUsage]
+from codefactory.repo.gitutil import FIRST_COMMIT
 
 from .fake_files import LocalFiles
 
@@ -689,3 +696,108 @@ def test_bundle_prerequisites_refuses_a_broken_header(tmp_path: Path) -> None:
     assert caught.value.code == "bundle_invalid"
     with pytest.raises(RepoError):
         bundle_prerequisites(tmp_path / "missing.bundle")
+
+
+# ------------------------------------------------------------------------------------------ an empty repository (D-75)
+
+
+@dataclass
+class New:
+    """A repository without a commit, and what a task made for it."""
+
+    root: Path
+    tmp_path: Path
+
+    @property
+    def remote(self) -> Path:
+        return self.root / "acme" / "web.git"
+
+    async def change(self, branch: str, files: dict[str, str]) -> Path:
+        work = Path(tempfile.mkdtemp(dir=self.tmp_path))
+        git(work, "init", "-q", "-b", "main")
+        target = LocalFiles(work)
+        await _begin(target, str(work), "main")
+        for name, text in files.items():
+            (work / name).write_text(text)
+        git(work, "add", "-A")
+        await commit_change(target, workdir=str(work), branch=branch, message="Add it", base_sha=FIRST_COMMIT)
+        data = await bundle_change(
+            target, workdir=str(work), base_sha=FIRST_COMMIT, branch=branch, staging_dir=str(self.tmp_path)
+        )
+        path = work / "delivery.bundle"
+        path.write_bytes(data)
+        return path
+
+    async def push(self, bundle: Path, branch: str, base: str = "main", **more: Any) -> PushOutcome:
+        return await push_bundle(
+            bundle, repository="acme/web", base_sha=FIRST_COMMIT, branch=branch, base_branch=base,
+            token=None, git_url=str(self.root), **more,
+        )  # fmt: skip
+
+    def begun_by_someone(self, files: dict[str, str], branch: str = "main") -> str:
+        work = Path(tempfile.mkdtemp(dir=self.tmp_path))
+        git(work, "init", "-q", "-b", branch)
+        for name, text in files.items():
+            (work / name).write_text(text)
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "their first")
+        git(work, "push", "-q", str(self.remote), branch)
+        return git(work, "rev-parse", "HEAD")
+
+    def files(self, ref: str) -> list[str]:
+        return git(self.remote, "ls-tree", "-r", "--name-only", ref).split()
+
+
+@pytest.fixture
+def new(tmp_path: Path) -> New:
+    (tmp_path / "remote" / "acme").mkdir(parents=True)
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(tmp_path / "remote" / "acme" / "web.git"))
+    return New(tmp_path / "remote", tmp_path)
+
+
+async def test_the_first_change_of_an_empty_repository_can_be_a_pull_request(new: New) -> None:
+    bundle = await new.change("codefactory/shop-1", {"README.md": "# shop\n", "app.py": "print(1)\n"})
+    done = await new.push(bundle, "codefactory/shop-1", expected_files=["README.md", "app.py"])
+    assert not done.already_there and done.rebased_onto is None
+    assert git(new.remote, "rev-parse", "main") == FIRST_COMMIT and new.files("main") == []
+    assert git(new.remote, "rev-parse", "codefactory/shop-1^") == FIRST_COMMIT
+    assert new.files("codefactory/shop-1") == ["README.md", "app.py"]
+    again = await new.push(bundle, "codefactory/shop-1")
+    assert again.already_there and again.commit_sha == done.commit_sha
+    # A second task that started while it was empty.
+    other = await new.change("codefactory/blog-2", {"blog.py": "print(2)\n"})
+    await new.push(other, "codefactory/blog-2")
+    assert git(new.remote, "rev-parse", "codefactory/blog-2^") == FIRST_COMMIT
+
+
+async def test_the_first_change_can_go_straight_to_the_main_branch(new: New) -> None:
+    bundle = await new.change("main", {"app.py": "print(1)\n"})
+    await new.push(bundle, "main", updates_existing=True)
+    assert new.files("main") == ["app.py"] and git(new.remote, "rev-list", "--count", "main") == "2"
+    assert (await new.push(bundle, "main", updates_existing=True)).already_there
+
+
+async def test_somebody_began_the_repository_meanwhile(new: New) -> None:
+    bundle = await new.change("codefactory/shop-1", {"app.py": "print(1)\n"})
+    theirs = new.begun_by_someone({"LICENSE": "MIT\n"})
+    done = await new.push(bundle, "codefactory/shop-1")
+    assert done.rebased_onto == theirs and git(new.remote, "rev-parse", "codefactory/shop-1^") == theirs
+    assert new.files("codefactory/shop-1") == ["LICENSE", "app.py"] and git(new.remote, "rev-parse", "main") == theirs
+    assert (await new.push(bundle, "codefactory/shop-1")).already_there, "tried again, it is the same commit"
+
+    clash = await new.change("codefactory/shop-2", {"LICENSE": "all rights reserved\n"})
+    with pytest.raises(RepoError, match="Someone pushed to main") as refused:
+        await new.push(clash, "codefactory/shop-2")
+    assert refused.value.code == "branch_conflict"
+    same = await new.change("codefactory/shop-3", {"LICENSE": "MIT\n"})
+    with pytest.raises(RepoError, match="exactly this change"):
+        await new.push(same, "codefactory/shop-3")
+    assert git(new.remote, "branch", "--format=%(refname:short)").split() == ["codefactory/shop-1", "main"]
+
+
+async def test_a_repository_that_was_begun_on_another_branch(new: New) -> None:
+    bundle = await new.change("codefactory/shop-1", {"app.py": "print(1)\n"})
+    new.begun_by_someone({"a": "b\n"}, branch="trunk")
+    with pytest.raises(RepoError, match="no main"):
+        await new.push(bundle, "codefactory/shop-1")
+    assert git(new.remote, "branch", "--format=%(refname:short)").split() == ["trunk"]

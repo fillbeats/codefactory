@@ -65,6 +65,8 @@ class RepoBaseline:
     ``origin/<base_branch>``; None otherwise or when it could not be fetched."""
     base_tip: str | None = None
     """The commit ``origin/<base_branch>`` was at when fetched: a merge of it becomes the commit's second parent."""
+    empty: bool = False
+    """The repository had nothing in it: the baseline is a first commit without files (D-75)."""
 
 
 class RepoSource(Protocol):

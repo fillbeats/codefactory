@@ -20,6 +20,7 @@ from codefactory.runner import (
     LocalArtifactStore,
     ProfileStore,
     RepoBaseline,
+    RepoSourceFactory,
     TaskRunner,
 )
 from codefactory.sandbox.base import DiskUse, StoppedBy
@@ -192,6 +193,7 @@ def make_rig(
     base_branch: str | None = None,
     disk_check_s: float = 60.0,
     explain_after_s: tuple[float, ...] = (0.0,),
+    repo_sources: RepoSourceFactory | None = None,
 ) -> Rig:
     profiles = tmp_path / "profiles"
     profiles.mkdir(exist_ok=True)
@@ -213,7 +215,7 @@ def make_rig(
     runner = TaskRunner(
         sandboxes=sandboxes,
         engine=engine,
-        repo_sources=repo_factory,
+        repo_sources=repo_sources or repo_factory,
         profiles=ProfileStore(profiles),
         sinks=[sink, JsonlSink(artifacts), *(extra_sinks or [])],
         artifacts=artifacts,

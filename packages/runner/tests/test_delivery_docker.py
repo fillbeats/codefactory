@@ -27,6 +27,7 @@ from codefactory.agent import mock_model as mock_llm
 from codefactory.contracts import Delivery, GitHubRepoSource, TaskSpec, TaskStatus
 from codefactory.core import Settings
 from codefactory.repo import AUTHOR_EMAIL, GitToken, RepoSources, push_bundle
+from codefactory.repo.gitutil import FIRST_COMMIT
 from codefactory.runner import build_task_runner
 from codefactory.sandbox import DockerSandboxProvider
 
@@ -116,11 +117,15 @@ def daemon(git_root: Path) -> Iterator[int]:
             process.kill()
 
 
+@pytest.mark.parametrize("empty", [False, True], ids=["with a commit", "just made"])
 async def test_clone_commit_bundle_and_push(
-    tmp_path: Path, git_root: Path, daemon: int, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, git_root: Path, daemon: int, monkeypatch: pytest.MonkeyPatch, empty: bool
 ) -> None:
     remote = git_root / "acme" / "web.git"
-    base_sha = git(remote, "rev-parse", "main")
+    if empty:  # D-75
+        shutil.rmtree(remote)
+        git(git_root, "init", "-q", "--bare", "-b", "main", str(remote))
+    base_sha = FIRST_COMMIT if empty else git(remote, "rev-parse", "main")
     owner = f"test-{secrets.token_hex(4)}"
     provider = DockerSandboxProvider(extra_hosts={"host.docker.internal": "host-gateway"})
     tokens = DummyTokens()
@@ -171,8 +176,9 @@ async def test_clone_commit_bundle_and_push(
 
     # Later, after approval, without any sandbox: push the bundle into the repository (a path remote here).
     outcome = await push_bundle(
-        bundle, repository="acme/web", base_sha=d.base_sha, branch=d.branch, token=None, git_url=str(git_root)
-    )
+        bundle, repository="acme/web", base_sha=d.base_sha, branch=d.branch, token=None, git_url=str(git_root),
+        base_branch=d.base_branch,
+    )  # fmt: skip
     assert outcome.commit_sha == d.commit_sha and not outcome.already_there
     assert git(remote, "rev-parse", f"refs/heads/{d.branch}") == d.commit_sha
     assert git(remote, "rev-parse", f"{d.commit_sha}~1") == base_sha

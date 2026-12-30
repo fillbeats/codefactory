@@ -11,7 +11,9 @@ Like a developer, a push builds on whatever is on GitHub (contracts 1.7.0, D-18)
 - a branch the task continued on that moved since (someone pushed) gets the change replayed on top of its new tip
   (``git merge-tree`` and ``git commit-tree`` in the bare repository: three-way, nothing checked out, built-in merge
   drivers only); if both changed the same lines the push stops with ``branch_conflict``;
-- a new branch whose name was taken meanwhile is pushed under the next free name (``<branch>-2``, ``-3``…).
+- a new branch whose name was taken meanwhile is pushed under the next free name (``<branch>-2``, ``-3``…);
+- a repository that was empty gets its first commit, without files, on the base branch first: a pull request needs a
+  branch to go into (D-75). If somebody has begun it meanwhile, the change goes on top of that.
 Nobody's commits are ever overwritten.
 """
 
@@ -34,12 +36,25 @@ from pydantic import SecretStr
 from codefactory.contracts import HIDDEN_CHECKS_DIRNAME
 from codefactory.core import RepoError, get_logger, mask_keys
 from codefactory.repo.base import SandboxFiles
-from codefactory.repo.gitutil import GIT, check_branch, check_repository, check_sha, failure, ok, q, remote_url, scrub
+from codefactory.repo.gitutil import (
+    AUTHOR_EMAIL,
+    AUTHOR_NAME,
+    FIRST_COMMIT,
+    FIRST_COMMIT_ARGS,
+    FIRST_COMMIT_ENV,
+    GIT,
+    check_branch,
+    check_repository,
+    check_sha,
+    failure,
+    ok,
+    q,
+    remote_url,
+    scrub,
+)
 
 log = get_logger(__name__)
 
-AUTHOR_NAME = "Code Factory"
-AUTHOR_EMAIL = "codefactory@users.noreply.github.com"
 BRANCH_PREFIX = "codefactory/"
 SLUG_CHARS = 30
 MAX_BUNDLE_BYTES = 100 * 1024 * 1024
@@ -238,6 +253,7 @@ async def push_bundle(
     expected_sha: str | None = None,
     updates_existing: bool = False,
     expected_files: Sequence[str] | None = None,
+    base_branch: str | None = None,
 ) -> PushOutcome:
     """Push ``branch`` from ``bundle`` to ``<git_url>/<repository>.git`` without a sandbox (D-15, D-18).
 
@@ -247,7 +263,8 @@ async def push_bundle(
     name for a new branch whose name was taken. Never forces. A retried push of the same change succeeds without
     sending anything. ``expected_files``: the changed files the user was shown; the commit's own are worked out here,
     outside the sandbox, and must be the same (``change_modified``). ``token`` may be None only for remotes that need
-    no authentication (tests, local mirrors). The temporary repository is always removed.
+    no authentication (tests, local mirrors). ``base_branch``: where the first commit of an empty repository goes. The
+    temporary repository is always removed.
     """
     check_repository(repository)
     check_sha(base_sha)
@@ -267,6 +284,7 @@ async def push_bundle(
         expected_sha,
         updates_existing,
         None if expected_files is None else frozenset(expected_files),
+        check_branch(base_branch) if base_branch is not None else None,
     )
 
 
@@ -359,6 +377,7 @@ def _push(
     expected_sha: str | None = None,
     updates_existing: bool = False,
     expected_files: frozenset[str] | None = None,
+    base_branch: str | None = None,
 ) -> PushOutcome:
     if not bundle.is_file():
         raise RepoError("bundle_missing", "The change's bundle is missing.")
@@ -396,18 +415,18 @@ def _push(
         at = ("-C", str(repo))
         git("init", "-q", "--bare", str(repo), code="push_failed", message="Could not prepare the push.")
         git(*at, "remote", "add", "origin", remote, code="push_failed", message="Could not prepare the push.")
-        git(
-            *at,
-            "fetch",
-            "-q",
-            "--no-tags",
-            "--depth",
-            "1",
-            "origin",
-            base_sha,
-            code="push_fetch_failed",
-            message="Could not fetch the base commit from the repository.",
-        )
+        first = base_sha == FIRST_COMMIT  # the repository was empty when the task started
+        if first:
+            env.update(FIRST_COMMIT_ENV)
+            git(*at, "mktree", stdin="", code="push_failed", message="Could not prepare the push.")
+            git(*at, *FIRST_COMMIT_ARGS, code="push_failed", message="Could not prepare the push.")
+            for name in FIRST_COMMIT_ENV:
+                del env[name]
+        else:
+            git(
+                *at, "fetch", "-q", "--no-tags", "--depth", "1", "origin", base_sha,
+                code="push_fetch_failed", message="Could not fetch the base commit from the repository.",
+            )  # fmt: skip
         extra = [sha for sha in bundle_prerequisites(bundle) if sha != base_sha]
         if len(extra) > 1:
             raise RepoError("bundle_invalid", "The bundle needs more than the base and one merged commit.")
@@ -485,7 +504,7 @@ def _push(
                 *at, "rev-parse", "--verify", f"{rev}^{{tree}}", code="push_failed", message="Could not read a commit."
             ).strip()
 
-        def replay_onto(tip: str) -> str | None:
+        def replay_onto(tip: str, where: str) -> str | None:
             """The bundle's change (base_sha..commit) replayed on top of ``tip``; None when ``tip`` already holds it."""
             git(
                 *at, "fetch", "-q", "--no-tags", "--depth", "1", "origin", tip,
@@ -495,7 +514,7 @@ def _push(
             if merged.returncode == 1:
                 raise RepoError(
                     "branch_conflict",
-                    f"Someone pushed to {branch} after the task started and changed the same lines. Nothing was pushed "
+                    f"Someone pushed to {where} after the task started and changed the same lines. Nothing was pushed "
                     "and nothing was overwritten: ask Code Factory to redo the change on the branch as it is now.",
                 )
             if merged.returncode != 0:  # git before 2.40 does not know --merge-base
@@ -509,10 +528,8 @@ def _push(
                 code="push_failed", message="Could not read the change's commit.",
             ).split("\x00", 3)  # fmt: skip
             name, email, date, body = [*meta, "", "", "", ""][:4]
-            env_names = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME")
-            for key, value in zip(env_names, (name, email, date, name), strict=True):
-                env[key] = value
-            env["GIT_COMMITTER_EMAIL"] = email
+            for who in ("AUTHOR", "COMMITTER"):  # the date too: tried again, it is the same commit
+                env.update({f"GIT_{who}_NAME": name, f"GIT_{who}_EMAIL": email, f"GIT_{who}_DATE": date})
             second = [arg for sha in merged_in for arg in ("-p", sha)]
             replayed = git(
                 *at, "commit-tree", check_sha(tree), "-p", tip, *second, "-F", "-",
@@ -520,17 +537,42 @@ def _push(
             ).strip()  # fmt: skip
             return check_sha(replayed)
 
+        begun_on: str | None = None
+        if first and base_branch is not None and base_branch != branch:
+            base_ref = f"refs/heads/{base_branch}"
+            for _ in range(2):  # the second time when somebody was faster
+                heads = git(
+                    *at, "ls-remote", "--heads", "origin", code="push_failed", message="Could not list branches."
+                )
+                if heads.strip():
+                    break
+                sent = run(*at, "push", "-q", "--no-verify", "origin", f"{base_sha}:{base_ref}")
+                if sent.returncode != 0 and _transient(sent.stderr):
+                    raise RepoError("push_failed", "Could not begin the empty repository.", retryable=True)
+            tip = tips(base_ref).get(base_ref)
+            if tip is None:
+                raise RepoError(
+                    "push_failed",
+                    f"The repository was empty when the task started. Now it has other branches, but no {base_branch}: "
+                    "start the task again.",
+                )
+            if tip != base_sha:
+                replayed = replay_onto(tip, base_branch)
+                if replayed is None:
+                    raise RepoError("nothing_to_push", f"{base_branch} holds exactly this change already.")
+                commit, base_sha, begun_on = replayed, tip, tip
+
         target_branch = branch
         for attempt in range(MAX_PUSH_TRIES):
             target_ref = f"refs/heads/{target_branch}"
             existing = tips(target_ref).get(target_ref)
-            to_push, onto = commit, None
+            to_push, onto = commit, begun_on
             if existing == commit:
                 log.info("push_already_done", branch=target_branch, sha=commit)
                 return PushOutcome(commit_sha=commit, already_there=True, branch=target_branch)
             if existing is not None and existing != base_sha:
                 if updates_existing:
-                    replayed = replay_onto(existing)
+                    replayed = replay_onto(existing, target_branch)
                     if replayed is None:
                         log.info("push_already_done", branch=target_branch, sha=existing)
                         return PushOutcome(commit_sha=existing, already_there=True, branch=target_branch)

@@ -159,6 +159,12 @@ class _Cancelled(Exception):
     """The caller set the cancel event before the agent started."""
 
 
+EMPTY_NOTE = (
+    "The repository is empty: what you write is its beginning. Give it a README that says what it is and how to run "
+    "it, and a .gitignore for what its tools produce."
+)
+
+
 def continuing_note(branch: str, base_branch: str | None = None) -> str:
     """Told to the agent when the work continues on an existing branch (contracts 1.7.0), with how to merge its base
     when that was fetched too."""
@@ -467,6 +473,13 @@ class TaskRunner:
             await exclude_build_output(state.opened.workspace)
             if spec.resume_from:
                 state.resume_note = await self._resume(spec.resume_from, state.opened.workspace, emitter)
+            if baseline.empty:
+                await emitter.emit(
+                    TaskEventKind.status,
+                    f"The repository is empty: this task begins it, on {baseline.branch}",
+                    {"stage": "empty_repository", "branch": baseline.branch},
+                )
+                state.resume_note = "\n\n".join(p for p in (state.resume_note, EMPTY_NOTE) if p)
             work_branch = getattr(spec.repo, "work_branch", None)
             if work_branch and baseline.branch == work_branch:
                 await emitter.emit(

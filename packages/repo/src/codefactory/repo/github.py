@@ -4,7 +4,8 @@ The clone token reaches the sandbox only as a 0600 file in a 0700 directory, rea
 are deleted right after the clone, whether it worked or not, and before the agent starts. The remote URL never holds
 credentials, and the token never appears in a command line (only the paths of the files do).
 
-The baseline is the cloned ``HEAD``: no extra commit, ``had_git=True``.
+The baseline is the cloned ``HEAD``: no extra commit, ``had_git=True``. A repository without any commit gets a first one
+without files, always the same (D-75).
 
 With ``work_branch`` (contracts 1.7.0) the clone starts from that branch when it exists on GitHub (work continues on
 a pull request's branch, as a developer would); otherwise from ``base_branch``. The baseline's ``branch`` says which.
@@ -21,8 +22,19 @@ from codefactory.contracts import GitHubRepoSource as GitHubRepoSourceSpec
 from codefactory.contracts import LocalRepoSource as LocalRepoSourceSpec
 from codefactory.contracts import RepoSourceSpec
 from codefactory.core import RepoError, get_logger
-from codefactory.repo.base import GitTokenProvider, RepoBaseline, RepoSource, SandboxFiles
-from codefactory.repo.gitutil import GIT, check_branch, check_sha, failure, ok, q, remote_url
+from codefactory.repo.base import CommandOutcome, GitTokenProvider, RepoBaseline, RepoSource, SandboxFiles
+from codefactory.repo.gitutil import (
+    FIRST_COMMIT,
+    FIRST_COMMIT_ARGS,
+    FIRST_COMMIT_ENV,
+    GIT,
+    check_branch,
+    check_sha,
+    failure,
+    ok,
+    q,
+    remote_url,
+)
 from codefactory.repo.local import LocalRepoSource
 
 log = get_logger(__name__)
@@ -97,13 +109,10 @@ class GitHubRepoSource:
             work = spec.work_branch
             if work and work != spec.base_branch and await self._branch_exists(target, auth, work, token):
                 wanted = work
-            branch = f"--branch {q(wanted)} " if wanted else ""
-            cloned = await target.execute(
-                f"{auth}{GIT} clone --quiet --no-tags --single-branch --depth {self._depth} {branch}"
-                f"-- {q(self._remote)} {q(workdir)}",
-                cwd="/",
-                timeout_s=CLONE_TIMEOUT_S,
-            )
+            cloned = await self._clone(target, auth, workdir, wanted)
+            empty = await self._is_empty(target, auth, workdir, cloned=ok(cloned))
+            if empty and not ok(cloned):  # there is no branch of that name, nor any other
+                cloned = await self._clone(target, auth, workdir, None)
             if not ok(cloned):
                 raise failure(cloned, "clone_failed", f"Could not clone {spec.repository}.", token)
             base_tip: str | None = None
@@ -117,6 +126,8 @@ class GitHubRepoSource:
         finally:
             await _remove_secrets(target, secret_dir)
 
+        if empty:
+            await _begin(target, workdir, spec.base_branch)
         head = await target.execute(f"{GIT} rev-parse HEAD && {GIT} symbolic-ref --short HEAD", cwd=workdir)
         lines = head.stdout.split()
         if not ok(head) or len(lines) != 2:
@@ -125,7 +136,7 @@ class GitHubRepoSource:
         if wanted and base_branch != wanted:
             raise RepoError("baseline_failed", "The clone is not on the requested branch.")
         check_branch(base_branch)
-        log.info("repo_cloned", repository=spec.repository, branch=base_branch, sha=sha, base_tip=base_tip)
+        log.info("repo_cloned", repository=spec.repository, branch=base_branch, sha=sha, base_tip=base_tip, empty=empty)
         return RepoBaseline(
             workdir=workdir,
             baseline_sha=sha,
@@ -133,7 +144,24 @@ class GitHubRepoSource:
             branch=base_branch,
             base_branch=base_name if base_tip is not None else None,
             base_tip=base_tip,
+            empty=empty,
         )
+
+    async def _clone(self, target: SandboxFiles, auth: str, workdir: str, branch: str | None) -> CommandOutcome:
+        named = f"--branch {q(branch)} " if branch else ""
+        return await target.execute(
+            f"{auth}{GIT} -c init.defaultBranch=main clone --quiet --no-tags --single-branch --depth {self._depth} "
+            f"{named}-- {q(self._remote)} {q(workdir)}",
+            cwd="/",
+            timeout_s=CLONE_TIMEOUT_S,
+        )
+
+    async def _is_empty(self, target: SandboxFiles, auth: str, workdir: str, *, cloned: bool) -> bool:
+        """Whether the repository has no commit at all, as one that was just made on GitHub (D-75)."""
+        if cloned and ok(await target.execute(f"{GIT} rev-parse -q --verify HEAD", cwd=workdir, timeout_s=60)):
+            return False
+        listed = await target.execute(f"{auth}{GIT} ls-remote -- {q(self._remote)}", cwd="/", timeout_s=120)
+        return ok(listed) and not listed.stdout.strip()
 
     async def _default_branch(self, target: SandboxFiles, auth: str) -> str | None:
         """The repository's default branch (``git ls-remote --symref``), or None when it cannot be told."""
@@ -197,6 +225,21 @@ class GitHubRepoSource:
         if listed.exit_code == 2:
             return False
         raise failure(listed, "clone_failed", f"Could not list the branches of {self.spec.repository}.", token)
+
+
+async def _begin(target: SandboxFiles, workdir: str, branch: str | None) -> None:
+    """Give an empty repository a first commit, on the branch the user named or the one GitHub has for it."""
+    who = " ".join(f"{name}={q(value)}" for name, value in FIRST_COMMIT_ENV.items())
+    named = f"{GIT} symbolic-ref HEAD {q('refs/heads/' + branch)} && " if branch else ""
+    begun = await target.execute(
+        f"{named}{GIT} mktree </dev/null >/dev/null && "
+        f"cf_first=$({who} {GIT} {' '.join(map(q, FIRST_COMMIT_ARGS))}) && "
+        f'test "$cf_first" = {FIRST_COMMIT} && {GIT} update-ref HEAD "$cf_first"',
+        cwd=workdir,
+        timeout_s=60,
+    )
+    if not ok(begun):
+        raise failure(begun, "baseline_failed", "Could not begin the empty repository.")
 
 
 async def _remove_secrets(target: SandboxFiles, secret_dir: str) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from pydantic import SecretStr
@@ -11,7 +12,7 @@ from codefactory.agent import AgentWorkspace
 from codefactory.agent.testing import Script
 from codefactory.contracts import Delivery, GitHubRepoSource, TaskEventKind, TaskSpec, TaskStatus
 from codefactory.core import Settings, new_id
-from codefactory.repo import AUTHOR_EMAIL, RepoSources, repo_source_for
+from codefactory.repo import AUTHOR_EMAIL, GitToken, RepoSources, push_bundle, repo_source_for
 from codefactory.runner.composition import default_repo_sources
 from codefactory.runner.runner import continuing_note
 
@@ -79,6 +80,33 @@ async def test_succeeded_run_commits_and_bundles(tmp_path: Path) -> None:
     assert d.commit_sha in stored
     seqs = [e.seq for e in rig.sink.events]
     assert seqs == list(range(1, len(seqs) + 1))
+
+
+async def test_a_task_begins_an_empty_repository(tmp_path: Path) -> None:
+    """A repository that was just made on GitHub: from the clone to the pull request's branch (D-75)."""
+    remote = tmp_path / "remote" / "acme" / "web.git"
+    remote.parent.mkdir(parents=True)
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+
+    class Tokens:
+        async def repo_token(self, **_: object) -> GitToken:
+            return GitToken(token=SecretStr("ghs_x"), expires_at=datetime.now(UTC) + timedelta(hours=1))
+
+    script = Script(act=write_hello)
+    rig = make_rig(tmp_path, script, repo_sources=RepoSources(Tokens(), git_url=f"file://{tmp_path}/remote"))
+    result = await rig.runner.run(gh_spec())
+    assert result.status is TaskStatus.succeeded, result.error
+    assert "empty_repository" in stages(rig) and "what you write is its beginning" in rig.engine.sessions[0].prompts[0]
+    made = result.delivery
+    assert made is not None and made.base_branch == "main" and not made.updates_existing
+    assert result.diff_stats is not None and result.diff_stats.files == ["HELLO.md"]
+    pushed = await push_bundle(
+        rig.artifacts_root / result.task_id / made.bundle_artifact, repository="acme/web", base_sha=made.base_sha,
+        branch=made.branch, base_branch=made.base_branch, token=None, git_url=str(tmp_path / "remote"),
+        expected_sha=made.commit_sha, expected_files=result.diff_stats.files,
+    )  # fmt: skip
+    assert git(remote, "rev-parse", f"{pushed.branch}^") == git(remote, "rev-parse", "main") == made.base_sha
+    assert git(remote, "ls-tree", "--name-only", pushed.branch) == "HELLO.md" and git(remote, "ls-tree", "main") == ""
 
 
 async def test_failed_checks_block_delivery(tmp_path: Path) -> None:
