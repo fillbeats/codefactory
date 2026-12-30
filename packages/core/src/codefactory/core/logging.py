@@ -272,7 +272,8 @@ def _wrapped_private_keys(lines: Sequence[str]) -> list[tuple[int, int, int]]:
         size = len(run.text)
         fits = run.bare and (not width or size <= width) and (len(block) < 2 or run.before == block[-1].before)
         if block and fits:
-            if size >= width:  # after "key: " the first line is shorter: the second one says how long they are
+            # After "key: " the first line may be shorter: then the second one says how long they are.
+            if size >= (width or max(MIN_WRAPPED_AT, len(block[0].text))):
                 block.append(run)
                 width, empty = size, 0
                 continue
