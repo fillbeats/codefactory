@@ -217,6 +217,8 @@ async def install_login_revoke(database_url: str, forget: Callable[[str], None],
             row = await laptop.browser("machines", user.token, "ada-laptop", "5-online")
             check("online" in row.lower(), f"it runs, but the page says: {row}")
             await laptop.browser("machines-on-a-phone", user.token, "ada-laptop", "5-online-phone")
+            row = await laptop.browser("do-not-revoke-on-a-phone", user.token, "ada-laptop", "5-still-online-phone")
+            check("online" in row.lower(), f"it was not revoked, but the page says: {row}")
 
             # A second login, whose name is markup, and which is refused.
             await laptop.starts(f"CODEFACTORY_HOME=/tmp/other {login} {shlex.quote(ODD_NAME)}", "odd.log")

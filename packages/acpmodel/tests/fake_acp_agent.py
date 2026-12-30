@@ -8,6 +8,7 @@ asks the client for a permission first and reports the outcome) or ``CRASH`` (th
 import json
 import os
 import sys
+import time
 from typing import Any
 
 LOG = os.environ.get("FAKE_ACP_LOG")
@@ -66,6 +67,16 @@ while True:
         if "ODD_LINES" in text:
             for line in ("[" * 300_000, '{"id": %s}' % ("9" * 5_000), "not json", "[]", '"text"', "null"):
                 sys.stdout.write(line + "\n")
+        if "THINK" in text:  # what a long think looks like: only the model's own stream says anything
+            for _ in range(8):
+                time.sleep(0.15)
+                message = {"type": "stream_event", "event": {"type": "content_block_delta"}}
+                raw = {"sessionId": sid, "message": message}
+                send({"jsonrpc": "2.0", "method": "_claude/sdkMessage", "params": raw})
+        if "REFUSE" in text:
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "API Error: no."}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "refusal"}})
+            continue
         if "HANG" in text:
             continue  # never answers this prompt (and streams nothing)
         if "ASK_PERMISSION" in text:

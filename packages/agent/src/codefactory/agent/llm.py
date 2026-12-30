@@ -29,6 +29,11 @@ CONDENSE_KEEP_FIRST = 4  # the system prompt and the task message are never summ
 # on it again.
 TERMINAL_MAX_WAIT_SECONDS = 60.0
 
+# How long the agent's client waits for one answer of the model. The SDK's own 300 s was the shortest limit on the way:
+# a model that thought and wrote for longer was cut off here while its answer was still being made, and asked again. The
+# model proxy (840 s) and the endpoint behind it give up earlier, and say why.
+MODEL_CALL_TIMEOUT_S = 870
+
 _TOOL_NAMES = {
     "terminal": TerminalTool.name,
     "file_editor": FileEditorTool.name,
@@ -92,6 +97,7 @@ def build_llm(
         native_tool_calling=True,
         temperature=ref.temperature,
         max_output_tokens=ref.max_output_tokens,
+        timeout=MODEL_CALL_TIMEOUT_S,
         input_cost_per_token=cost_in,
         output_cost_per_token=cost_out,
         extra_headers={"X-Vizhi-Tags": vizhi_tags(task_id=task_id, profile=profile.name)},

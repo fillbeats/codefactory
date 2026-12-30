@@ -6,11 +6,12 @@ the whole reply as one server-sent event chunk, then a usage chunk and ``[DONE]`
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import math
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from typing import Any, cast
 
 from starlette.applications import Starlette
@@ -18,19 +19,21 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from codefactory.acpmodel.bridge import MODEL_ALIASES, Bridge, BridgeError
+from codefactory.acpmodel.bridge import MODEL_ALIASES, REFUSED, Bridge, BridgeError
 from codefactory.core import get_logger
 from codefactory.core.text import json_bytes, parse_json
 
 log = get_logger(__name__)
 
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
+HUNG_UP_CHECK_S = 1.0
 
 
 def _error(status: int, code: str, message: str, *, retry_after_s: float | None = None) -> JSONResponse:
     headers = {"Retry-After": str(math.ceil(retry_after_s))} if retry_after_s else None
+    kind = "invalid_request_error" if code == REFUSED else code  # the pair that clients take for a refusal
     return JSONResponse(
-        {"error": {"message": message, "type": code, "code": code}}, status_code=status, headers=headers
+        {"error": {"message": message, "type": kind, "code": code}}, status_code=status, headers=headers
     )
 
 
@@ -57,6 +60,22 @@ def _chunks(completion: dict[str, Any]) -> AsyncIterator[bytes]:
     return gen()
 
 
+async def _unless_hung_up(request: Request, work: Coroutine[Any, Any, dict[str, Any]]) -> dict[str, Any]:
+    """The reply; ``ClientDisconnect`` when the caller hung up meanwhile (a cancelled task, a closed chat). The model is
+    stopped then: it would go on for minutes, at the expense of the login behind this bridge."""
+    making = asyncio.create_task(work)
+    try:
+        while not making.done():
+            await asyncio.wait({making}, timeout=HUNG_UP_CHECK_S)
+            if not making.done() and await request.is_disconnected():
+                raise ClientDisconnect
+        return making.result()
+    finally:
+        if not making.done():
+            making.cancel()
+            await asyncio.wait({making})
+
+
 def create_app(bridge: Bridge, *, api_key: str) -> Starlette:
     if not api_key:
         raise ValueError("the bridge needs an API key")
@@ -81,11 +100,17 @@ def create_app(bridge: Bridge, *, api_key: str) -> Starlette:
         payload = cast(dict[str, Any], body)
         started = time.monotonic()
         try:
-            completion = await bridge.complete(
-                payload,
-                tags=request.headers.get("x-vizhi-tags"),
-                conversation=request.headers.get("x-vizhi-conversation-id"),
+            completion = await _unless_hung_up(
+                request,
+                bridge.complete(
+                    payload,
+                    tags=request.headers.get("x-vizhi-tags"),
+                    conversation=request.headers.get("x-vizhi-conversation-id"),
+                ),
             )
+        except ClientDisconnect:
+            log.info("acp completion stopped: nobody waits for it", seconds=round(time.monotonic() - started, 2))
+            return Response(status_code=499)
         except BridgeError as error:
             log.warning("acp completion failed", code=error.code, status=error.status, reason=str(error)[:300])
             return _error(error.status, error.code, str(error), retry_after_s=error.retry_after_s)

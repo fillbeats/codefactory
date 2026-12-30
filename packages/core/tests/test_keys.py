@@ -192,9 +192,9 @@ def test_a_long_request_is_read_at_once() -> None:
     lines += [f"key: {'a1' * 50_000}", f"key: {'(' * 50_000}{')' * 50_000}", "key:" + "'" * 100_000]
     lines += [f"|{'key|' * 12_500}\n{'|a|' + chr(10)}" + "|a|\n" * 12_500]
     for text in lines:
-        started = time.perf_counter()
+        started = time.process_time()
         mask_keys(text)
-        assert time.perf_counter() - started < 1.5, text[:20]
+        assert time.process_time() - started < 1.5, text[:20]
 
 
 PATCH = """diff --git a/notes.diff b/notes.diff

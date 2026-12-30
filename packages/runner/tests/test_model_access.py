@@ -320,3 +320,22 @@ async def test_native_cli_steps_have_their_own_limits(tmp_path: Path) -> None:
         settings.native_change_max_iterations,
     ]
     assert settings.native_answer_max_iterations > settings.answer_max_iterations
+
+
+def test_whoever_makes_the_models_answer_gives_up_before_whoever_waits_for_it() -> None:
+    """The agent's client gave up after 300 s, the proxy after 600 s and the bridge after 900 s: an answer that took
+    long was thrown away while it was still being written, and asked again from the start."""
+    import re
+    from pathlib import Path
+
+    from codefactory.acpmodel.bridge import PROMPT_TIMEOUT_S
+    from codefactory.acpmodel.client import IDLE_TIMEOUT_QUIET_S, IDLE_TIMEOUT_S
+    from codefactory.agent.llm import MODEL_CALL_TIMEOUT_S
+    from codefactory.modelproxy.app import SLOT_MAX_AGE_S, UPSTREAM_TIMEOUT
+
+    egress = Path(__file__).parents[3] / "sandbox-image/egress-proxy/proxy.py"
+    found = re.search(r"^IDLE_TIMEOUT_S = ([\d.]+)", egress.read_text(), re.M)
+    assert found and UPSTREAM_TIMEOUT.read
+    # A hung try, and the whole second one.
+    assert max(IDLE_TIMEOUT_S, IDLE_TIMEOUT_QUIET_S) + PROMPT_TIMEOUT_S <= UPSTREAM_TIMEOUT.read
+    assert UPSTREAM_TIMEOUT.read < MODEL_CALL_TIMEOUT_S < min(SLOT_MAX_AGE_S, float(found[1]))

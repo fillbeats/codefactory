@@ -65,21 +65,31 @@ def for_provider(body: dict[str, Any], model: ModelRef) -> tuple[dict[str, Any],
 
 
 def least_tokens(body: dict[str, Any]) -> int:
-    """Tokens the messages have at least: one for eight bytes, half of what text usually has. A picture's data is not
-    counted: it is long, and costs about as much as a page."""
+    """Tokens a call has at least: one for eight bytes of what goes on to the provider, half of what text usually has.
+    Every field counts, not only the messages (an answer's schema is read by the model too), and names like values: a
+    tool's parameters are mostly names. A picture's data does not: it is long, and costs about as much as a page."""
     count = 0
-    left: list[object] = [body.get("messages"), body.get("tools")]
+    left: list[tuple[object, bool]] = [(value, False) for key, value in body.items() if key in FIELDS]
     while left:
-        value = left.pop()
+        value, picture = left.pop()
         if isinstance(value, str):
-            count += 0 if value.startswith("data:") else len(value)
+            count += 3  # its quotes and comma
+            if not (picture and value.startswith("data:")):
+                count += _bytes(value)
         elif isinstance(value, dict):
-            left.extend(cast(dict[str, object], value).values())
+            inside = cast(dict[str, object], value)
+            count += 3 + sum(3 + _bytes(name) for name in inside)
+            left.extend((each, name == "image_url" or (picture and name == "url")) for name, each in inside.items())
         elif isinstance(value, list):
-            left.extend(cast(list[object], value))
+            count += 3
+            left.extend((each, False) for each in cast(list[object], value))
         elif value is not None:
             count += 2  # a number and its comma
     return count // 8
+
+
+def _bytes(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("utf-8", "surrogatepass"))
 
 
 def _is_function(tool: object) -> bool:

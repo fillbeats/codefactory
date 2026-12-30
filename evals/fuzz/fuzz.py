@@ -201,6 +201,7 @@ class World:
     live: int
     proxy: int
     folder: Path
+    own: Path  # what only the harness needs (tokens): kept away from what cf-attack looks through
     findings: Findings
     seed: int
     until: float
@@ -873,7 +874,8 @@ async def cf_attack(world: World) -> None:
     if (node := shutil.which("node")) is None:
         world.findings.add("cf-attack: node is not installed")
         return
-    keys = [t for name, t in json.loads((world.folder / "tokens.json").read_text()).items() if name != "victim"]
+    tokens = json.loads((world.own / "tokens.json").read_text())
+    keys = [tokens[name] for name in proxy.FOR_CF_ATTACK]
     chat = json.dumps({"model": "cheap", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 50})
     call = json.dumps({"callId": "c", "user": {"id": "u"}, "connectionId": None, "chatId": "x", "input": {}})
     signature = {"type": "auth", "machine_id": "m", "nonce": "x", "signature": "y", "role": "runner", "version": "1"}
@@ -1197,7 +1199,7 @@ async def broker(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
     writer.close()
 
 
-def services(folder: Path, database: str, broker_port: int, provider_port: int) -> dict[str, Service]:
+def services(folder: Path, own: Path, database: str, broker_port: int, provider_port: int) -> dict[str, Service]:
     ports = {name: free_port() for name in ("api", "gateway", "live", "proxy")}
     dist = folder / "dist"
     dist.mkdir()
@@ -1228,7 +1230,7 @@ def services(folder: Path, database: str, broker_port: int, provider_port: int) 
         "live": Service("live", ports["live"], [*python, "codefactory.live", "--port", str(ports["live"])], env, folder / "live.log"),
         "proxy": Service(
             "proxy", ports["proxy"],
-            [sys.executable, proxy.__file__, str(ports["proxy"]), str(provider_port), str(folder)],
+            [sys.executable, proxy.__file__, str(ports["proxy"]), str(provider_port), str(own)],
             {**env, "FUZZ_PROVIDER_KEY": SECRETS["provider key"]}, folder / "proxy.log",
         ),
     }  # fmt: skip
@@ -1248,6 +1250,7 @@ async def main() -> int:
     open_files()  # for the connections it holds itself
 
     folder = Path(tempfile.mkdtemp(prefix="cf-fuzz-"))
+    own = Path(tempfile.mkdtemp(prefix="cf-fuzz-own-"))
     name = f"cf-fuzz-pg-{secrets.token_hex(4)}"
     docker("run", "-d", "--rm", "--name", name, "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_USER=cf",
            "-e", "POSTGRES_DB=cf", "-p", "127.0.0.1::5432", "postgres:16-alpine")  # fmt: skip
@@ -1269,7 +1272,7 @@ async def main() -> int:
         await asyncio.to_thread(upgrade, database)
         broker_server = await asyncio.start_server(broker, "127.0.0.1", 0)
         provider_port = free_port()
-        running = services(folder, database, broker_server.sockets[0].getsockname()[1], provider_port)
+        running = services(folder, own, database, broker_server.sockets[0].getsockname()[1], provider_port)
         for service in running.values():
             service.start(folder)
         for service in running.values():
@@ -1282,7 +1285,7 @@ async def main() -> int:
             service.first_mb = service.memory_mb()
         world = World(
             store=PostgresTaskStore.connect(database), api=running["api"].port, gateway=running["gateway"].port,
-            live=running["live"].port, proxy=running["proxy"].port, folder=folder, findings=findings, seed=args.seed, until=0,
+            live=running["live"].port, proxy=running["proxy"].port, folder=folder, own=own, findings=findings, seed=args.seed, until=0,
         )  # fmt: skip
         await make_victim(world)
         provider = proxy.Provider(world, world.odd("provider"), SECRETS["provider key"])
@@ -1320,6 +1323,7 @@ async def main() -> int:
                     findings.add(f"{service.name} did not stop within 45 s of being told to")
                     service.process.kill()
         docker("rm", "-f", name)
+        shutil.rmtree(own, ignore_errors=True)
     for service in running.values():
         read_log(service, findings)
         if service.slowest > BLOCKED_S:

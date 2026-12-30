@@ -5,7 +5,7 @@ const SITE = "http://localhost:3000";
 const [what, token, word = "", other = ""] = process.argv.slice(2);
 const phone = what.endsWith("-on-a-phone");
 const browser = await chromium.launch({ executablePath: "/usr/bin/chromium", args: ["--no-sandbox"] });
-const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 900 } });
+const context = await browser.newContext({ viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 900 }, deviceScaleFactor: phone ? 2 : 1 });
 if (token) await context.addCookies([{ name: "sf_session", value: token, domain: "localhost", path: "/", httpOnly: true, sameSite: "Lax" }]);
 const page = await context.newPage();
 page.setDefaultTimeout(20_000);
@@ -37,6 +37,16 @@ try {
     await machines();
     if (word) await row(word).first().scrollIntoViewIfNeeded();
     said = word ? (await row(word).first().innerText()).replace(/\s+/g, " ") : "";
+  } else if (what === "do-not-revoke-on-a-phone") { // asks, and thinks better of it
+    await machines();
+    await row(word).getByRole("button", { name: "Revoke" }).click();
+    const question = page.getByRole("alertdialog");
+    await question.waitFor();
+    await question.evaluate((e) => e.closest(".mem").scrollIntoView({ block: "center" }));
+    await shot("revoke-question-phone");
+    await question.getByRole("button", { name: "Cancel" }).click();
+    await question.waitFor({ state: "detached" });
+    said = (await row(word).first().innerText()).replace(/\s+/g, " ");
   } else if (what === "revoke") {
     await machines();
     await row(word).getByRole("button", { name: "Revoke" }).click();

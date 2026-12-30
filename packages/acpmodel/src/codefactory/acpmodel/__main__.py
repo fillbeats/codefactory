@@ -21,7 +21,7 @@ from pathlib import Path
 import uvicorn
 
 from codefactory.acpmodel.app import create_app
-from codefactory.acpmodel.bridge import COMPACT_AT_TOKENS, Bridge
+from codefactory.acpmodel.bridge import COMPACT_AT_TOKENS, PROMPT_TIMEOUT_S, Bridge
 from codefactory.acpmodel.client import AcpClient
 from codefactory.core import Settings, configure_logging
 from codefactory.core.servers import limited_http
@@ -36,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8791)
     parser.add_argument("--key-env", default="CF_ACP_BRIDGE_KEY", help="environment variable holding the bearer key")
     parser.add_argument("--max-sessions", type=int, default=32)
-    parser.add_argument("--timeout", type=float, default=900.0, help="seconds per model reply")
+    parser.add_argument("--timeout", type=float, default=PROMPT_TIMEOUT_S, help="seconds per model reply")
     parser.add_argument(
         "--compact-at",
         type=int,

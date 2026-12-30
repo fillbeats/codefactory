@@ -578,3 +578,105 @@ async def test_an_answer_about_limits_is_still_an_answer() -> None:
     for text in ("We should add a usage limit to the API.", long_answer):
         reply = await Bridge(FakeBackend([text])).complete(body(START))
         assert reply["choices"][0]["message"]["content"] == text.strip()
+
+
+def refusing() -> FakeBackend:
+    backend = FakeBackend([])
+    said = "API Error: Opus's safeguards flagged this message (https://www.anthropic.com/legal/aup)."
+
+    async def refuse(session_id: str, text: Any, **_: Any) -> PromptOutcome:
+        backend.prompts.append((session_id, str(text)))
+        return PromptOutcome(text=said, stop_reason="refusal")
+
+    backend.prompt = refuse  # type: ignore[method-assign]
+    return backend
+
+
+async def test_a_refusal_is_an_error_and_not_the_models_answer() -> None:
+    """The agent's notice about a refusal came through as the reply: the task then ended well, with an "API Error" as
+    its summary. It is not asked again, and its session is not used any more."""
+    backend = refusing()
+    with pytest.raises(BridgeError) as caught:
+        await Bridge(backend).complete(body(START))
+    assert (caught.value.status, caught.value.code) == (400, "content_policy_violation")
+    assert len(backend.prompts) == 1 and backend.closed == ["s1"]
+
+
+def test_the_agents_client_knows_the_bridges_refusal() -> None:
+    """Over real HTTP with the client the agent uses: it must arrive as a refusal (``model_refused`` in the task), not
+    as a broken gateway, and must not be tried again."""
+    import socket
+    import threading
+
+    import uvicorn
+    from openhands.sdk.llm import Message, TextContent
+    from openhands.sdk.llm.exceptions import LLMContentPolicyViolationError
+    from pydantic import SecretStr
+
+    from codefactory.agent.llm import build_llm
+    from codefactory.contracts import AgentProfile, ModelRef
+
+    backend = refusing()
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(create_app(Bridge(backend), api_key="k1"), host="127.0.0.1", port=port, log_level="error")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        while not server.started:
+            assert thread.is_alive()
+        profile = AgentProfile(name="p", model=ModelRef(model="acp-opus"))
+        llm = build_llm(profile, task_id="t", base_url=f"http://127.0.0.1:{port}", api_key=SecretStr("k1"))
+        with pytest.raises(LLMContentPolicyViolationError):
+            llm.completion([Message(role="user", content=[TextContent(text="hi")])])  # pyright: ignore[reportUnknownMemberType]
+    finally:
+        server.should_exit = True
+        thread.join(10)
+    assert len(backend.prompts) == 1
+
+
+async def test_the_model_stops_when_the_caller_hangs_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A task cancelled while the model thought left it thinking, at the expense of the login behind the bridge."""
+    from codefactory.acpmodel import app as app_module
+
+    monkeypatch.setattr(app_module, "HUNG_UP_CHECK_S", 0.02)
+    backend = FakeBackend([])
+    stopped = asyncio.Event()
+
+    async def think(session_id: str, text: Any, **_: Any) -> PromptOutcome:
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+        raise AssertionError
+
+    backend.prompt = think  # type: ignore[method-assign]
+    raw = json.dumps(body(START)).encode()
+    inbox = [{"type": "http.request", "body": raw, "more_body": False}]
+    sent: list[Any] = []
+    gone = asyncio.Event()
+
+    async def receive() -> Any:
+        if inbox:
+            return inbox.pop(0)
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "query_string": b"",
+        "headers": [(b"authorization", b"Bearer k1")],
+    }
+    asyncio.get_running_loop().call_later(0.1, gone.set)
+    await asyncio.wait_for(create_app(Bridge(backend), api_key="k1")(scope, receive, send), 5)
+    assert stopped.is_set() and backend.closed == ["s1"]
+    assert sent[0]["status"] == 499
