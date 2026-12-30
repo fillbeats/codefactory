@@ -48,7 +48,7 @@ EXTRA_CASES: dict[str, list[dict[str, Any]]] = {
         {"repository": "acme/web"},
         {"repository": "acme/web", "branch": "codefactory/phase-2"},
         {"repository": "acme/web", "branch": None, "instructions": None},
-        {"repository": "acme/web", "instructions": "It is in UcsCrm/; npm run dev"},
+        {"repository": "acme/web", "instructions": "It is in DemoCrm/; npm run dev"},
         {"repository": "acme/web", "instructions": "x" * 2000},
         {"repository": "acme/web", "instructions": "x" * 2001},
         {"repository": "acme/web", "branch": "a..b"},

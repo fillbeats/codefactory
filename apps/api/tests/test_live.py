@@ -88,7 +88,7 @@ async def test_the_summary_says_the_card_shows_the_screenshots(superfill: Superf
     assert "screenshot" not in (await superfill.ok("get_task", {"task_id": plain}))["summary"]
 
 
-RUN = {"repository": "acme/web", "branch": "codefactory/phase-2", "instructions": "It's in UcsCrm/, use npm run dev"}
+RUN = {"repository": "acme/web", "branch": "codefactory/phase-2", "instructions": "It's in DemoCrm/, use npm run dev"}
 
 
 async def test_run_app_starts_a_question_task_that_runs_the_branch_live(
@@ -100,7 +100,7 @@ async def test_run_app_starts_a_question_task_that_runs_the_branch_live(
     assert record.spec.delivery.mode == "none"
     assert record.spec.repo.kind == "github" and record.spec.repo.base_branch == "codefactory/phase-2"
     assert "cf-live" in record.spec.prompt and "Do not change" in record.spec.prompt
-    assert "It's in UcsCrm/, use npm run dev" in record.spec.prompt
+    assert "It's in DemoCrm/, use npm run dev" in record.spec.prompt
     assert record.title == "Run acme/web (codefactory/phase-2) live"
     assert got["card"]["kind"] == "task" and got["card"]["status"] == "queued"
 
@@ -109,14 +109,14 @@ async def test_a_finished_run_app_shows_the_link_with_the_agents_notes(
     superfill: Superfill, store: MemoryTaskStore, clock: FakeClock
 ) -> None:
     task_id = (await superfill.ok("run_app", {"repository": "acme/web"}))["data"]["task_id"]
-    notes = result(task_id).model_copy(update={"summary": "UcsCrm is running. Open /login; demo admin@ucs.test."})
+    notes = result(task_id).model_copy(update={"summary": "DemoCrm is running. Open /login; demo admin@demo.test."})
     await store.update_task(task_id, status=TaskStatus.succeeded, result=notes)
     without = await superfill.ok("get_task", {"task_id": task_id})
     assert without["card"]["kind"] == "text"  # no live app: the notes, as for any question
     await store.set_live(task_id, live_state(clock))
     got = await superfill.ok("get_task", {"task_id": task_id})
     assert got["card"]["kind"] == "task" and got["card"]["live"]["url"] == f"http://{TOKEN}.live.localhost:8781/"
-    assert got["card"]["detail"].startswith("UcsCrm is running")
+    assert got["card"]["detail"].startswith("DemoCrm is running")
 
 
 async def test_run_app_says_when_live_apps_have_no_address(store: MemoryTaskStore, clock: FakeClock) -> None:

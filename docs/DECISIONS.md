@@ -624,12 +624,12 @@ stopped); runner (kept and reported; not without `keep_live`; not for a failed t
 garbage output gives none); worker and reaper (link and expiry, per-user limit, cut short, the sweep); API (card,
 data, summary, gone once expired or stopped); the gateway's 22 tests; Superfill's card and poller tests.
 
-## D-37. What building UcsCrm from Superfill showed, and what changed (2026-12-25)
+## D-37. What building DemoCrm from Superfill showed, and what changed (2026-12-25)
 
-The user built UcsCrm in phases from Superfill on claude-acp (Phase 0: 52 steps, $2.72; Phase 1: 73 steps, $3.88;
+The user built DemoCrm in phases from Superfill on claude-acp (Phase 0: 52 steps, $2.72; Phase 1: 73 steps, $3.88;
 Phase 2: 87 steps, $5.00). The bridge was clean (one ACP session per task, no errors in 158 requests). Found:
 
-- **Run the app without changing it.** "Show me UcsCrm running" had no tool: a change task with no change fails. New
+- **Run the app without changing it.** "Show me DemoCrm running" had no tool: a change task with no change fails. New
   tool `run_app` (repository, branch, instructions; risk read, long-running): a question task whose agent installs
   and starts the app with `cf-live` and says how to use it. The runner keeps a question's live app too (only when the
   agent answered). Its card is the task card with the live link and the agent's notes as detail.
@@ -686,7 +686,7 @@ using the settings, the model's choice winning, questions and live runs, a resum
 
 ## D-39. Where a task's time goes, and three optimizations (2026-12-25)
 
-Measured on the UcsCrm phases (events.jsonl): a task takes 6-17 minutes, and 95% of it is the agent; of that, the
+Measured on the DemoCrm phases (events.jsonl): a task takes 6-17 minutes, and 95% of it is the agent; of that, the
 model writes (about 70%) far more than commands run. Sandbox start 5-11 s, repository copy 3 s, checks 16-20 s.
 Each sandbox uses about 0.6 GB at rest (limit 4 GB), so memory is not the constraint; Docker Desktop's 8 GB is, for
 more than two builds at once. Changed:
@@ -699,7 +699,7 @@ more than two builds at once. Changed:
   second run. Only an image labelled `codefactory.package_cache=1` (which makes /opt/cf-cache for the sandbox user)
   gets the mount: on an older image the mount is root-owned and every install would fail, which the new worker on the
   old image nearly did. Local runs (`cf run`, evals) get none. `CF_PACKAGE_CACHE=false` turns it off.
-- **A restart that loses nothing.** A worker restart sent UcsCrm Phase 3 back to the queue, and it started over. The
+- **A restart that loses nothing.** A worker restart sent DemoCrm Phase 3 back to the queue, and it started over. The
   first SIGTERM now finishes: no new task, running ones end as they would (at most `CF_WORKER_FINISH_S`, 45 min),
   then exit. A second signal stops at once, as before.
 - **A faster model to choose.** `claude-acp-fast` (Sonnet) next to `claude-acp` (Opus), chosen in the user's settings.

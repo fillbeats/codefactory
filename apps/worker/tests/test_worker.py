@@ -228,7 +228,7 @@ async def test_bundles_are_dropped_after_delivery() -> None:
 
 async def test_finishing_lets_running_tasks_end_and_starts_no_new_one() -> None:
     """A restart (first SIGTERM) must never put a running task back in the queue: on 2026-12-25 a restart sent
-    UcsCrm Phase 3 back to the queue, and it started over."""
+    DemoCrm Phase 3 back to the queue, and it started over."""
     gate = asyncio.Event()
     factory = RunnerFactory(gate=gate)
     worker, store, _, _, _ = rig(factory=factory)

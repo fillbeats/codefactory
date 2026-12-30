@@ -693,9 +693,9 @@ async def test_an_app_the_agent_was_asked_to_run_stays_running_for_a_question_to
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """run_app (1.9.0) is a question task: nothing changes, and the app the agent started is the result."""
-    fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":3000,"title":"UcsCrm"}')
+    fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":3000,"title":"DemoCrm"}')
     rig = make_rig(
-        tmp_path, Script(events=AGENT_EVENTS, summary="Running: open /login, demo admin@ucs.test"), keep_live=True
+        tmp_path, Script(events=AGENT_EVENTS, summary="Running: open /login, demo admin@demo.test"), keep_live=True
     )
     result = await rig.runner.run(spec(checks=[]).model_copy(update={"expect": "answer"}))
     assert result.status is TaskStatus.succeeded, result.error
@@ -704,7 +704,7 @@ async def test_an_app_the_agent_was_asked_to_run_stays_running_for_a_question_to
 
 
 async def test_a_question_without_an_answer_keeps_no_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":3000,"title":"UcsCrm"}')
+    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":3000,"title":"DemoCrm"}')
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary=""), keep_live=True)
     result = await rig.runner.run(spec(checks=[]).model_copy(update={"expect": "answer"}))
     assert result.status is TaskStatus.failed and result.live is None
