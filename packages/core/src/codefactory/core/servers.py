@@ -23,6 +23,7 @@ import logging
 import resource
 import time
 from collections.abc import Sequence
+from functools import partial
 from typing import Any, ClassVar
 
 import h11
@@ -119,6 +120,16 @@ class Places:
             self._noted, self._ended = now, {}
 
 
+async def _without_tunnels(app: Any, scope: Any, receive: Any, send: Any) -> None:
+    """``CONNECT`` asks for a tunnel, which none of our servers is. An application that answers it as any other request
+    has said that the tunnel is open, and what it sends then is an error for the library."""
+    if scope["type"] == "http" and scope["method"] == "CONNECT":
+        await send({"type": "http.response.start", "status": 405, "headers": [(b"content-length", b"0")]})
+        await send({"type": "http.response.body", "body": b""})
+        return
+    await app(scope, receive, send)
+
+
 class LimitedHTTP(H11Protocol):
     """uvicorn's protocol with a time for everything the other side has to do. Made by ``limited_http``."""
 
@@ -126,6 +137,7 @@ class LimitedHTTP(H11Protocol):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self.app = partial(_without_tunnels, self.app)
         self.address = ""
         self._timer: asyncio.TimerHandle | None = None
         self._waits_since = 0.0
@@ -169,7 +181,10 @@ class LimitedHTTP(H11Protocol):
             if self._busy:  # the application is still at it: its own answer would meet a connection that has ended
                 self.cycle.disconnected = True
                 self.cycle.message_event.set()
-            super().send_400_response(msg)
+            try:
+                super().send_400_response(msg)
+            except h11.LocalProtocolError:  # HEAD: what was sent is all of the answer, a text may not follow
+                self.transport.close()
         else:  # it has its answer (a 404, before all of the request was here): there is nothing more to say
             self.transport.close()
 

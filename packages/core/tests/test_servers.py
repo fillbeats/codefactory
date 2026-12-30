@@ -194,8 +194,19 @@ async def test_a_flood_is_one_line_in_the_log(capsys: pytest.CaptureFixture[str]
         [b"POST /early HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", b"ZZ\r\nabc\r\n"],
         [b"POST /late HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", b"ZZ\r\nabc\r\n"],
         [b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", b"\0\1\r\n\r\n"],
+        [b"HEAD / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n"],
+        [b"CONNECT x:1 HTTP/1.1\r\nHost: x\r\n\r\n\x16\x03\x01 not http\r\n\r\n"],
+        [b"CONNECT x:1 HTTP/1.1\r\nHost: x\r\n\r\n", b"abc"],
     ],
-    ids=["breaks off", "invalid after its answer", "invalid before its answer", "goes on after the end"],
+    ids=[
+        "breaks off",
+        "invalid after its answer",
+        "invalid before its answer",
+        "goes on after the end",
+        "invalid, and its answer has no body",
+        "a tunnel",
+        "a tunnel, and later something in it",
+    ],
 )
 async def test_a_broken_request_is_no_error_of_ours(sent: list[bytes], capsys: pytest.CaptureFixture[str]) -> None:
     """Each of them wrote a traceback: anyone could fill the log with what looked like crashes."""
