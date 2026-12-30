@@ -136,6 +136,14 @@ PREVIEW_MAX_BYTES = 3 * 1024 * 1024
 LIVE_ENSURE_TIMEOUT_S = 210
 LIVE_STATE_NAME = ".cf-live/state.json"  # cf-live records the app it shares here, under the sandbox root
 PREVIEWS_NAME = posixpath.basename(PREVIEWS_DIR)  # cf-preview's screenshots, under the sandbox root
+STOPPED_EARLY = (
+    "An earlier attempt at this task stopped before it finished (for example at a usage, time or step limit, or "
+    "because the branch moved)."
+)
+INTERRUPTED = (
+    "An earlier attempt at this task was interrupted from outside (the computer it ran on restarted or lost its "
+    "connection), not because of anything in the work."
+)
 DIFF_ARTIFACT = "diff.patch"  # the agent's change, saved even when a run stops early (resume_from reads it)
 
 T = TypeVar("T")
@@ -373,7 +381,7 @@ class TaskRunner:
         with log_context(task_id=spec.id):
             try:
                 await self._keep(spec.id, "task.json", spec.model_dump(mode="json"))
-                await self._execute(spec, state, emitter, cancel, files, dict(check_env or {}))
+                await self._execute(spec, state, emitter, cancel, files, dict(check_env or {}), first_seq)
             except _Cancelled:
                 state.cancelled = True
             except CodeFactoryError as e:
@@ -419,6 +427,7 @@ class TaskRunner:
         cancel: asyncio.Event,
         check_files: Mapping[str, str | bytes],
         check_env: Mapping[str, str],
+        first_seq: int,
     ) -> None:
         await emitter.status(TaskStatus.provisioning, "Starting a sandbox")
         state.profile = profile = self._profiles.get(spec.profile)
@@ -472,8 +481,8 @@ class TaskRunner:
                 self._repo_sources(spec.repo).materialize(state.opened.workspace, workdir=workdir), cancel
             )
             await exclude_build_output(state.opened.workspace)
-            if spec.resume_from:
-                state.resume_note = await self._resume(spec.resume_from, state.opened.workspace, emitter)
+            if not state.expects_answer:
+                state.resume_note = await self._earlier_work(spec, state.opened.workspace, emitter, first_seq)
             if baseline.empty:
                 await emitter.emit(
                     TaskEventKind.status,
@@ -499,8 +508,11 @@ class TaskRunner:
             # The agent is done: its model token ends now, before the checks run (agent-written code runs there).
             await self._revoke_model(spec, state)
             state.previews = await self._collect_previews(spec, state.opened.workspace)
-            if not state.previews and await self._screenshot_live_app(state.opened.workspace, emitter):
-                state.previews = await self._collect_previews(spec, state.opened.workspace)
+            if not state.previews:
+                # It can take minutes. Whoever stops the task waits for its change to be saved, which comes next.
+                with contextlib.suppress(_Cancelled):
+                    if await self._unless_cancelled(self._screenshot_live_app(state.opened.workspace, emitter), cancel):
+                        state.previews = await self._collect_previews(spec, state.opened.workspace)
             if state.expects_answer:
                 # A question: the answer is the result. No change is collected, checked or delivered. An app the agent
                 # was asked to run (run_app, 1.9.0) stays running for the user like a change task's.
@@ -602,14 +614,30 @@ class TaskRunner:
             if self._keep_live and self._verdict(state)[0] is TaskStatus.succeeded:
                 state.live = await self._find_live(state, ws, emitter)
 
-    async def _resume(self, previous: str, ws: AgentWorkspace, emitter: _Emitter) -> str:
+    async def _earlier_work(self, spec: TaskSpec, ws: AgentWorkspace, emitter: _Emitter, first_seq: int) -> str:
+        """What was done before: by this very task, when it started already and was interrupted (its worker restarted,
+        the computer it ran on lost its connection), else by the attempt it is to resume. The interrupted start's work
+        contains the resumed one's."""
+        if first_seq > 1 and (patch := await self._saved_work(spec.id)):
+            note = await self._resume(spec.id, patch, ws, emitter, INTERRUPTED)
+            if note:
+                return note
+        if spec.resume_from:
+            return await self._resume(
+                spec.resume_from, await self._saved_work(spec.resume_from), ws, emitter, STOPPED_EARLY
+            )
+        return ""
+
+    async def _saved_work(self, task_id: str) -> str:
+        try:
+            return (await self._artifacts.read_bytes(task_id, DIFF_ARTIFACT)).decode("utf-8")
+        except Exception:
+            return ""
+
+    async def _resume(self, previous: str, patch: str, ws: AgentWorkspace, emitter: _Emitter, why: str) -> str:
         """Puts an earlier attempt's saved work into the fresh checkout; returns what to tell the agent ("" when the
         task starts fresh because there was nothing usable)."""
         await emitter.emit(TaskEventKind.status, "Restoring the earlier attempt's work", {"stage": "resuming"})
-        try:
-            patch = (await self._artifacts.read_bytes(previous, DIFF_ARTIFACT)).decode("utf-8")
-        except Exception:
-            patch = ""
         applied = await apply_previous_work(ws, patch) if patch else None
         if applied is None or not applied.files:
             await emitter.emit(
@@ -635,8 +663,7 @@ class TaskRunner:
             },
         )
         note = (
-            "An earlier attempt at this task stopped before it finished (for example at a usage, time or step limit, "
-            f"or because the branch moved). Its work is already in the working tree: {shown}. Do not start over: first "
+            f"{why} Its work is already in the working tree: {shown}. Do not start over: first "
             "check what is there and whether it works, then finish what is missing, fix what is broken, and verify."
         )
         if applied.conflicts:

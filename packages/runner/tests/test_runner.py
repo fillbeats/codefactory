@@ -172,9 +172,12 @@ async def test_timeout_stops_the_agent_and_cleans_up(tmp_path: Path) -> None:
 
 
 async def test_cancel_during_the_agent(tmp_path: Path) -> None:
-    rig = make_rig(tmp_path, Script(hang=True))
     cancel = asyncio.Event()
-    asyncio.get_running_loop().call_later(0.3, cancel.set)
+
+    async def cancelled_now(_ws: AgentWorkspace) -> None:
+        cancel.set()
+
+    rig = make_rig(tmp_path, Script(act=cancelled_now, hang=True))
     result = await rig.runner.run(spec(), cancel=cancel)
     assert result.status is TaskStatus.cancelled
     assert rig.engine.sessions[0].cancelled
@@ -734,6 +737,37 @@ async def test_a_github_task_gets_its_users_package_cache_and_a_local_one_none(t
     )
     await off.runner.run(gh("user-a"))
     assert off.sandboxes.specs[-1].cache_volume is None
+
+
+async def test_the_change_of_a_stopped_task_is_saved_before_anything_that_takes_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A machine whose connection ended waits two minutes for its tasks. Starting the app again, for screenshots nobody
+    needs, could take longer: the change was lost with the task."""
+    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":8081,"title":"Shop"}')
+    preview = tmp_path / "bin" / "cf-preview"
+    preview.write_text(f"#!/bin/bash\ntouch {tmp_path}/taking\nsleep 8\n")
+    preview.chmod(0o755)
+    cancel = asyncio.Event()
+
+    async def start_app(ws: AgentWorkspace) -> None:
+        await write_hello(ws)
+        await ws.upload(b'{"port": 8081}', "/workspace/.cf-live/state.json")
+
+    async def stop_when_taking() -> None:
+        while not (tmp_path / "taking").exists():  # noqa: ASYNC110
+            await asyncio.sleep(0.02)
+        cancel.set()
+
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=start_app, summary="Added HELLO.md"))
+    stopper = asyncio.create_task(stop_when_taking())
+    running = asyncio.create_task(rig.runner.run(spec(), cancel=cancel))
+    await stopper
+    stopped = time.monotonic()
+    result = await running
+    assert time.monotonic() - stopped < 6 and calls.exists()
+    assert result.previews == []
+    assert result.diff_stats is not None and result.diff_stats.files == ["HELLO.md"]
 
 
 async def test_code_factory_screenshots_a_running_app_when_the_agent_took_none(

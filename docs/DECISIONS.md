@@ -1861,3 +1861,27 @@ tool's parameters), and nothing that began with `data:`, picture or not. Letters
 That is still half of what text usually has, so no honest call is refused for it.
 
 **How it is checked.** `test_hostile_sandbox.py`, and the target `model-proxy` of the fuzzer on six seeds.
+
+## D-81. An interrupted task goes on from what was done (2026-12-30)
+
+**What was found.** A task whose computer lost its connection, for a moment or because the lid was closed, went back to the queue
+(D-44) and began from nothing: an hour's work gone, up to five times. The same after every restart of a worker. The change was even
+saved each time, by the step that collects it when a run is stopped, and nobody read it. `codefactory logs -f` ended at the first
+lost connection too.
+
+**Decision.**
+
+- A task that starts again puts its own saved change into the fresh checkout, and the agent is told what is there and that the
+  interruption had nothing to do with the work. It uses what `resume_from` uses, so a branch that moved is merged. When a task
+  resumes another and was itself interrupted, its own change is used: it contains the other one.
+- On a machine the change waits on that computer, in the task's folder, readable by its user only; the rest of the folder is
+  removed as before. It goes when the task ends, when the machine is removed, on logout, or after seven days (the task was
+  cancelled meanwhile).
+- The task is still stopped when the connection ends. Keeping it alive without Code Factory would mean an agent without a model,
+  and nobody who could stop it. The agent's conversation is lost, its work is not.
+- A crash of the worker or a power cut saves nothing; what an earlier start saved is still used.
+- `logs -f` connects again and goes on after the last step it showed, as long as the error can pass.
+
+**How it is checked.** `test_executor_faults.py` breaks the connection at every call a task makes after its agent began, starts it
+again and looks at what the second agent finds; `test_resume.py`, `test_logs.py`; L10 of the machines harness takes a
+machine off the network in the middle of a task.

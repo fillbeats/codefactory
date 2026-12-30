@@ -289,6 +289,21 @@ async def test_a_command_that_was_connected_waits_until_its_broken_connection_is
     assert output.err.count("has not noticed yet") == 2 and output.out.count("Connected to Code Factory") == 2
 
 
+async def test_a_change_that_waits_here_goes_only_when_the_machine_is_removed(
+    home: MachineHome, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def soon(*_: float) -> float:
+        return 0.01
+
+    monkeypatch.setattr("codefactory.machine.cli.random.uniform", soon)
+    waits = home.runs_dir / "01a2be15-0846-72f1-9734-b0f3bbe01729" / "diff.patch"
+    waits.parent.mkdir(parents=True)
+    waits.write_text("diff --git a/a b/a")
+    assert (await take_tasks(home, Turns("in", "in", "auth_failed"))).code == "auth_failed" and waits.exists()
+    assert (await take_tasks(home, Turns("in", "revoked"))).code == "revoked"
+    assert not waits.parent.exists()
+
+
 async def test_docker_that_restarts_does_not_end_the_command(
     home: MachineHome, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

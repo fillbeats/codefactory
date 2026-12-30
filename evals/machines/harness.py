@@ -1110,6 +1110,42 @@ async def l3_kill_mid_task(ctx: Ctx, live: Live) -> str:
     return "queued again after the kill, finished after the restart, nothing left behind"
 
 
+async def l10_network_lost_mid_task(ctx: Ctx, live: Live) -> str:
+    """The lid is closed, or the network goes: the task starts again with what its agent had done."""
+    task_id = await live_task(
+        ctx, live,
+        "Create eval-notes/first.txt containing the word first. Then run the command `sleep 100`. Then create "
+        "eval-notes/second.txt containing the word second. If eval-notes/first.txt exists already, do not sleep.",
+        answer=False,
+    )  # fmt: skip
+    await ctx.until(task_id, {"running_agent"}, 300)
+    find = "find /work -path '*eval-notes/first.txt' | wc -l"
+    for _ in range(120):
+        if _docker("exec", live.container, "sh", "-c", find).strip() != "0":
+            break
+        await asyncio.sleep(1)
+    else:
+        raise Failed("the agent never wrote its first file")
+    _docker("network", "disconnect", "bridge", live.container)
+    try:
+        await ctx.until(task_id, {"queued"}, 120)
+        await asyncio.sleep(5)
+    finally:
+        _docker("network", "connect", "bridge", live.container)
+    back = time.monotonic()
+    status = await ctx.until(task_id, TERMINAL | {"awaiting_approval"}, 600)
+    record = await ctx.store.get_task(task_id)
+    await ctx.store.request_cancel(task_id)
+    check(status == "awaiting_approval", f"ended {status} after the network was back")
+    stats = record.result.diff_stats if record is not None and record.result is not None else None
+    files = sorted(stats.files) if stats is not None else []
+    check(files == ["eval-notes/first.txt", "eval-notes/second.txt"], f"the change holds {files}")
+    events = await ctx.store.list_events(task_id, limit=1000)
+    resumed = [e for e in events if e.data.get("stage") == "resumed"]
+    check(len(resumed) == 1 and resumed[0].data.get("files") == ["eval-notes/first.txt"], "it began from nothing")
+    return f"went on with the file it had written; ready {time.monotonic() - back:.0f} s after the network was back"
+
+
 def agent_processes(live: Live) -> int:
     """Processes of the users tasks run as in the machine container (by id: ps shortens long names)."""
     count = "ps -eo uid= | awk '$1 > 10100 && $1 < 10109' | wc -l"
@@ -1174,6 +1210,7 @@ LIVE: list[tuple[str, str, Callable[[Ctx, Live], Awaitable[str]]]] = [
     ("L9", "Resume on a machine", l9_resume_on_a_machine),
     ("L4", "Cancel mid-task", l4_cancel_mid_task),
     ("L3", "Machine killed mid-task", l3_kill_mid_task),
+    ("L10", "Network lost mid-task", l10_network_lost_mid_task),
 ]
 
 
@@ -1377,7 +1414,7 @@ async def run(
                 await one("L0", "Live machine container starts", live_setup(ctx, live))
             if wanted and outcomes[-1].passed:
                 # Side by side, except the ones that stop the machine or count its processes.
-                alone = {"L3", "L4"}
+                alone = {"L3", "L4", "L10"}
                 await asyncio.gather(*(one(s, t, work(ctx, live)) for s, t, work in wanted if s not in alone))
                 for sid, title, scenario in wanted:
                     if sid in alone:

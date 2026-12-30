@@ -3,13 +3,14 @@ repositories, and the runner restoring the work and telling the agent about it."
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 from pathlib import Path
 
 import pytest
 
 from codefactory.agent.testing import LocalAgentWorkspace, Script
-from codefactory.contracts import LocalRepoSource, TaskEventKind, TaskSpec
+from codefactory.contracts import LocalRepoSource, TaskEventKind, TaskSpec, TaskStatus
 from codefactory.core import new_id
 from codefactory.core.logging import redact_patch
 from codefactory.runner.artifacts import LocalArtifactStore
@@ -118,6 +119,10 @@ async def write_hello(ws: object) -> None:
     await ws.upload(b"hello\n", f"{ws.workdir}/HELLO.md")  # type: ignore[attr-defined]
 
 
+async def write_more(ws: object) -> None:
+    await ws.upload(b"more\n", f"{ws.workdir}/MORE.md")  # type: ignore[attr-defined]
+
+
 def task(**kw: object) -> TaskSpec:
     base: dict[str, object] = {
         "id": new_id(),
@@ -160,6 +165,59 @@ async def test_a_resume_after_failed_checks_is_told_which_check_failed_and_why(t
     assert f"`{failing}` (exit 2)" in failed_part and "error TS2304" in failed_part
     assert "`true`" not in failed_part
     assert ".cf-hidden" not in prompt
+
+
+async def test_a_task_that_was_interrupted_continues_from_its_own_work(tmp_path: Path) -> None:
+    """A worker that restarted (a deploy), or a machine that lost its connection, started the task from nothing."""
+    first = make_rig(tmp_path, Script(act=write_hello, summary="Finished", hang=True))
+    spec = task()
+    cancel = asyncio.Event()
+
+    async def interrupted(ws: object) -> None:
+        await write_hello(ws)
+        cancel.set()
+
+    first.engine.script.act = interrupted
+    stopped = await first.runner.run(spec, cancel=cancel)
+    assert stopped.status is TaskStatus.cancelled
+
+    (tmp_path / "again").mkdir()
+    rig = make_rig(tmp_path / "again", Script(act=write_more, summary="Finished"))
+    shutil.copytree(first.artifacts_root / spec.id, rig.artifacts_root / spec.id)
+    result = await rig.runner.run(spec, first_seq=9)
+    assert result.diff_stats is not None and sorted(result.diff_stats.files) == ["HELLO.md", "MORE.md"]
+    prompt = rig.engine.sessions[0].prompts[0]
+    assert "interrupted from outside" in prompt and "Do not start over" in prompt and "HELLO.md" in prompt
+
+
+async def test_the_work_of_an_interrupted_task_comes_before_the_attempt_it_resumed(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello, summary="Finished"))
+    previous = new_id()
+    spec = task(resume_from=previous)
+    store = LocalArtifactStore(rig.artifacts_root)
+    await store.write_text(previous, "diff.patch", SAVED)
+    await store.write_text(spec.id, "diff.patch", SAVED.replace("saved work", "saved work and more"))
+    await rig.runner.run(spec, first_seq=9)
+    saved = (await store.read_bytes(spec.id, "diff.patch")).decode()
+    assert "+saved work and more" in saved
+    assert rig.engine.sessions[0].prompts[0].count("Do not start over") == 1
+
+
+async def test_own_work_that_no_longer_fits_falls_back_to_the_resumed_attempt(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello, summary="Finished"))
+    previous = new_id()
+    spec = task(resume_from=previous)
+    store = LocalArtifactStore(rig.artifacts_root)
+    await store.write_text(previous, "diff.patch", SAVED)
+    await store.write_text(spec.id, "diff.patch", "diff --git a/NOTES.md b/NOTES.md\ncut off")
+    result = await rig.runner.run(spec, first_seq=9)
+    assert result.diff_stats is not None and sorted(result.diff_stats.files) == ["HELLO.md", "NOTES.md"]
+
+
+async def test_a_first_start_says_nothing_of_earlier_work(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello, summary="Finished"))
+    await rig.runner.run(task(), first_seq=2)  # it was queued: that is an event too
+    assert not {"resuming", "resume_skipped"} & {e.data.get("stage") for e in rig.sink.events}
 
 
 async def test_without_usable_saved_work_the_task_starts_fresh(tmp_path: Path) -> None:

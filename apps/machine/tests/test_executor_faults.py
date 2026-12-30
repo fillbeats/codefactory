@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -135,9 +136,9 @@ class Machine:
     apps: LocalApps
     runs: Path
 
-    async def run(self) -> None:
+    async def run(self, first_seq: int = 1) -> None:
         self.executor.bind(cast(Any, self.gateway))
-        await self.executor.on_run(job())
+        await self.executor.on_run(job().model_copy(update={"first_seq": first_seq}))
         async with asyncio.timeout(30):
             while self.executor.busy:  # noqa: ASYNC110
                 await asyncio.sleep(0.01)
@@ -155,10 +156,10 @@ def job() -> RunJob:
     return RunJob(task_id=TASK, run_id=RUN, first_seq=1, spec=spec, profile=profile, keep_app_s=600)
 
 
-def machine(root: Path, trap: Trap) -> Machine:
+def machine(root: Path, trap: Trap, act: Callable[[AgentWorkspace], Awaitable[None]] = write_hello) -> Machine:
     sandboxes, gateway = Sandboxes(), Gateway(trap)
     engine = ScriptedAgentEngine(
-        Script(act=write_hello, summary="Added HELLO.md"),
+        Script(act=act, summary="Added HELLO.md"),
         workspace_factory=lambda wd: LocalAgentWorkspace(root / "sandbox", workdir=wd),
     )
     apps = LocalApps(
@@ -265,7 +266,7 @@ async def test_code_factory_is_told_once_whatever_fails(tmp_path: Path, error: C
     await each(len(calls), run, calls)
 
 
-async def test_a_connection_that_breaks_at_any_call_leaves_nothing_here(tmp_path: Path) -> None:
+async def test_a_connection_that_breaks_at_any_call_leaves_only_the_change_here(tmp_path: Path) -> None:
     calls = await calls_of_a_task(tmp_path / "right")
 
     async def run(n: int) -> None:
@@ -274,12 +275,55 @@ async def test_a_connection_that_breaks_at_any_call_leaves_nothing_here(tmp_path
         trap.then = one.gateway.closed.set
         await one.run()
         assert len(one.gateway.finished) <= 1
-        assert not (one.runs / TASK).exists() and not one.apps.tasks, "the task runs again: its app is nobody's"
+        assert not one.apps.tasks, "the task runs again: its app is nobody's"
+        left = [path.name for path in (one.runs / TASK).glob("*")]
+        assert left == ["diff.patch"] or not (one.runs / TASK).exists(), left
+        assert not (left and one.gateway.finished), "it was told of: nobody needs it"
         await one.executor.stop_all()
         await one.apps.stop_all()
         assert not one.sandboxes.active
 
     await each(len(calls), run, calls)
+
+
+async def test_a_task_continues_from_what_it_had_done_when_the_connection_broke(tmp_path: Path) -> None:
+    """A laptop that slept, or lost its network for a moment, cost the task everything its agent had done."""
+    calls = await calls_of_a_task(tmp_path / "right")
+    done = [n for n in range(len(calls)) if n > calls.index("session.start") and not calls[n].startswith("apps.")]
+    assert len(done) > 10
+    continued: list[int] = []
+
+    async def run(n: int) -> None:
+        root = tmp_path / str(n)
+        trap = Trap(n)
+        before = machine(root, trap)
+        trap.then = before.gateway.closed.set
+        await before.run()
+        await before.executor.stop_all()
+        await before.apps.stop_all()
+        if before.gateway.finished:  # it broke when all was said
+            return
+        shutil.rmtree(root / "sandbox")
+        seen: list[bool] = []
+
+        async def look(ws: AgentWorkspace) -> None:
+            seen.append((await ws.execute("test -f HELLO.md")).exit_code == 0)
+            await ws.upload(b"more\n", f"{ws.workdir}/MORE.md")
+
+        after = machine(root, Trap(), act=look)
+        await after.run(first_seq=20)
+        (told,) = after.gateway.finished
+        assert told.result.status is TaskStatus.succeeded, told.result.error
+        assert not (after.runs / TASK).exists()
+        await after.executor.stop_all()
+        await after.apps.stop_all()
+        assert seen == [True], "the agent began from nothing"
+        assert told.result.diff_stats is not None
+        assert sorted(told.result.diff_stats.files) == ["HELLO.md", "MORE.md"]
+        continued.append(n)
+
+    await each(len(calls), lambda n: run(n) if n in done else asyncio.sleep(0), calls)
+    assert len(continued) > 5
 
 
 async def test_a_task_can_be_cancelled_at_any_call(tmp_path: Path) -> None:

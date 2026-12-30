@@ -51,6 +51,7 @@ from codefactory.machine.runtime import (
     in_isolated_container,
     local_apps,
     pick_mode,
+    remove_runs,
     sweep_leftovers,
 )
 from codefactory.sandbox.images import has_image, pull_image
@@ -586,7 +587,10 @@ async def _take_tasks(
             await _close_sandboxes(runtime.sandboxes)
             if connection.bye is not None and connection.bye.code in ("revoked", "replaced"):
                 warn(connection.bye.message)
-                return EXIT_CONFIG if connection.bye.code == "revoked" else 0
+                if connection.bye.code == "revoked":
+                    await asyncio.to_thread(remove_runs, home.runs_dir)
+                    return EXIT_CONFIG
+                return 0
             if not stop.is_set():
                 warn(f"Disconnected from Code Factory ({_now()}); reconnecting.")
         except ConnectError as error:
@@ -595,6 +599,8 @@ async def _take_tasks(
                 turned_away -= 1
                 warn("Code Factory has not noticed yet that the earlier connection of this command is gone.")
             elif error.permanent:
+                if error.code == "revoked":  # no task of this machine will ever continue here
+                    await asyncio.to_thread(remove_runs, home.runs_dir)
                 raise
             else:
                 warn(error.message)
@@ -811,25 +817,46 @@ def logs(
 
 
 async def _logs(task_id: str, follow: bool) -> int:
+    """With ``follow`` a connection that breaks (Code Factory restarts, the computer slept) is made again, and the steps
+    go on after the last one shown."""
     task_id = _task_id(task_id)
     config, key = MachineHome.default().load()
     after = 0
-    async with _client(config, key) as connection:
-        while True:
-            data = await connection.call("task_get", {"task_id": task_id, "after_seq": after})
-            events = cast(list[dict[str, Any]], data.get("events") or [])
-            for event in events:
-                after = max(after, int(event["seq"]))
-                at = datetime.fromisoformat(event["at"]).astimezone()  # the reader's own time
-                say(f"{at:%H:%M:%S}  {event['kind']:<14} {event['summary']}")
-            if events and (not follow or len(events) >= 100):
-                continue  # they come in parts: there may be more
-            task = data["task"]
-            done = task["status"] in {s.value for s in TaskStatus if s.is_terminal} | {"awaiting_approval"}
-            if not follow or done:
-                say(f"Status: {task['status']}" + (f" · {task['pr_url']}" if task.get("pr_url") else ""))
-                return 0
-            await asyncio.sleep(2)
+    delay, worked, lost = 1.0, False, False
+    while True:
+        try:
+            async with _client(config, key) as connection:
+                while True:
+                    data = await connection.call("task_get", {"task_id": task_id, "after_seq": after})
+                    if lost:
+                        warn("Connected again.")
+                    delay, worked, lost = 1.0, True, False
+                    events = cast(list[dict[str, Any]], data.get("events") or [])
+                    for event in events:
+                        after = max(after, int(event["seq"]))
+                        at = datetime.fromisoformat(event["at"]).astimezone()  # the reader's own time
+                        say(f"{at:%H:%M:%S}  {event['kind']:<14} {event['summary']}")
+                    if events and (not follow or len(events) >= 100):
+                        continue  # they come in parts: there may be more
+                    task = data["task"]
+                    done = task["status"] in {s.value for s in TaskStatus if s.is_terminal} | {"awaiting_approval"}
+                    if not follow or done:
+                        say(f"Status: {task['status']}" + (f" · {task['pr_url']}" if task.get("pr_url") else ""))
+                        return 0
+                    await asyncio.sleep(2)
+        except (ConnectError, CallFailed) as error:
+            passing = error.code in _PASSING_FAILURES if isinstance(error, CallFailed) else not error.permanent
+            if not (follow and worked and passing):
+                raise
+            if not lost:
+                warn(f"{error.message} Trying again; Ctrl-C ends it.")
+            lost = True
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, RECONNECT_MAX_S)
+
+
+_PASSING_FAILURES = frozenset({"timeout", "internal_error", "busy"})
+"""A call the gateway did not answer now, its database being away for example."""
 
 
 @app.command()

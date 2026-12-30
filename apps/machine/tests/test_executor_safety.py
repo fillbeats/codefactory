@@ -4,6 +4,8 @@ user's files through a task."""
 from __future__ import annotations
 
 import asyncio
+import os
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,7 +15,13 @@ from pydantic import ValidationError
 from codefactory.contracts import AgentProfile, GitHubRepoSource, LocalRepoSource, ModelRef, TaskSpec
 from codefactory.contracts.machines import ArtifactPut, CancelJob, Events, Finished, RunJob, Welcome
 from codefactory.core import ConfigError, Settings
-from codefactory.machine.executor import MachineExecutor, refuse, remove_run_folder
+from codefactory.machine.executor import (
+    UNFINISHED_KEEP_S,
+    MachineExecutor,
+    keep_unfinished,
+    refuse,
+    remove_run_folder,
+)
 from codefactory.machine.runtime import build_runtime, sweep_leftovers
 from codefactory.runner.safety import sandbox_network_policy
 
@@ -101,6 +109,46 @@ async def test_what_the_tasks_of_a_killed_command_wrote_down_is_removed(tmp_path
     assert await sweep_leftovers(runtime, owner="machine-1", runs_dir=tmp_path / "runs") >= 1
     assert not (tmp_path / "runs" / TASK).exists()
     assert (tmp_path / "runs" / "notes of the user").exists() and outside.exists()
+
+
+def test_of_an_interrupted_task_only_its_change_waits_here_and_not_for_ever(tmp_path: Path) -> None:
+    folder = tmp_path / TASK
+    (folder / "checks").mkdir(parents=True)
+    (folder / "checks" / "1.log").write_text("output")
+    (folder / "raw-events.jsonl").write_text("what the agent saw")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("the user's")
+    (folder / "linked").symlink_to(outside)
+    (folder / "diff.patch").write_text("diff --git a/a b/a")
+    assert keep_unfinished(tmp_path, TASK)
+    assert [path.name for path in folder.iterdir()] == ["diff.patch"] and outside.exists()
+
+    week = time.time() - UNFINISHED_KEEP_S - 60
+    os.utime(folder / "diff.patch", (week, week))
+    assert not keep_unfinished(tmp_path, TASK) and not folder.exists()
+
+    folder.mkdir()
+    (folder / "diff.patch").write_text("")
+    assert not keep_unfinished(tmp_path, TASK) and not folder.exists(), "it had changed nothing"
+    folder.mkdir()
+    (folder / "diff.patch").symlink_to(outside)
+    assert not keep_unfinished(tmp_path, TASK) and not folder.exists() and outside.exists()
+    assert not keep_unfinished(tmp_path, "../precious")
+
+
+async def test_a_command_that_starts_again_keeps_the_change_of_an_interrupted_task(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    (runs / TASK).mkdir(parents=True)
+    (runs / TASK / "diff.patch").write_text("diff --git a/a b/a")
+    runtime = build_runtime(
+        mode="host",
+        sandbox_image="i:1",
+        runs_dir=runs,
+        sandboxes_dir=tmp_path / "sandboxes",
+        gateway_url="https://machines.example.com",
+    )
+    assert await sweep_leftovers(runtime, owner="machine-1", runs_dir=runs) == 0
+    assert (runs / TASK / "diff.patch").exists()
 
 
 def test_a_cli_login_is_used_only_when_the_machine_shares_it() -> None:

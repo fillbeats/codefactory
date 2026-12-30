@@ -332,8 +332,11 @@ class Worker:
             raise _LeaseLost
         if self._shutdown.is_set() and not user_cancel.is_set() and result.status is TaskStatus.cancelled:
             # A deploy stopped it, not the user: put it back in the queue as it was.
+            why = "The connection to the machine ended" if self.count_interrupted else "Code Factory is restarting"
             await events.emit(
-                TaskEventKind.status, "Worker restarting; the task will start again", {"status": "queued"}
+                TaskEventKind.status,
+                f"{why}; the task starts again and continues from the work done so far",
+                {"status": "queued"},
             )
             await self._give_back(job, counted=self.count_interrupted)
             return

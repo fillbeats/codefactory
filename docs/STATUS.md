@@ -15,15 +15,16 @@ What works, what is needed before it goes live, and what is known to be open. Re
 
 | Area | What is there |
 |---|---|
-| **Tasks** | Build, change, explain, run an app; follow-ups on the same branch or pull request; resume what was not finished; budget and time limits; approval before every push (D-18, D-21, D-22, D-41) |
-| **Models and agents** | Vizhi; Claude, OpenCode, Codex and Antigravity over ACP; Codex as the whole agent with the server's login (D-19, D-23, D-40, D-42). Each user chooses on the plugin page (D-38) |
+| **Tasks** | Build, change, explain, run an app; follow-ups on the same branch or pull request; begin an empty repository; resume what was not finished; an interrupted task goes on from what was done; budget and time limits; approval before every push (D-18, D-21, D-22, D-41, D-75, D-81) |
+| **Models and agents** | Vizhi; Claude, OpenCode, Codex and Antigravity over ACP; Codex as the whole agent with the server's login (D-19, D-23, D-40, D-42). Each user chooses on the plugin page (D-38). A model may think for minutes (D-79) |
 | **Seeing the result** | Screenshots on the task card (D-24); the app itself, running, at a link of its own (D-36, D-47) |
-| **Machines** | Install with one command, login by approving in the browser (no token to copy), Docker or host mode, one task with `codefactory run --id`, list, logs, approve, cancel, revoke; apps open on the user's own computer; `--pass-env` for registry tokens (D-44, D-59, D-61 to D-66) |
-| **WebSocket and network security** | Each connection signs a one-time challenge with the machine's key and the server's address; browsers are refused; limits on connections, size, frames, memory and idle time; what a removed machine still does is cut off (D-44, D-54, D-56, D-60) |
-| **Sandbox security** | No credentials inside, no way to the private network, limits on disk, memory, processes and time, an egress allow-list that checks the name too (D-16, D-45, D-46, D-58) |
-| **Keys and secrets** | Keys a user writes in a request do not reach commit messages, pull requests or logs; the whole change is searched and a key in it is named before approval (D-55, D-62, D-64, D-67) |
-| **What the agent builds** | It attacks its own servers with `cf-attack` before it finishes; the same tool runs against our own services (D-48) |
-| **A user's own computer** | A task never fills the disk (D-65) and ends nothing but what it started (D-66) |
+| **Machines** | Install with one command, login by approving in the browser (no token to copy), Docker or host mode, one task with `codefactory run --id`, list, logs, approve, cancel, revoke; apps open on the user's own computer; `--pass-env` for registry tokens (D-44, D-59, D-61 to D-66). A lost connection ends nothing for good (D-81) |
+| **WebSocket and network security** | Each connection signs a one-time challenge with the machine's key and the server's address; browsers are refused; limits on connections, size, frames, memory and idle time; what a removed machine still does is cut off; no user can use up what others need (D-44, D-54, D-56, D-60, D-69) |
+| **Sandbox security** | No credentials inside, no way to the private network, limits on disk, memory, processes and time, an egress allow-list that checks the name too, IPv6 included; a task's budget holds for every kind of call (D-16, D-45, D-46, D-58, D-80) |
+| **Keys and secrets** | Keys a user writes in a request do not reach commit messages, pull requests or logs; the whole change is searched and a key in it is named before approval (D-55, D-62, D-64, D-67); what other servers answer reaches no log or page with a key in it (D-72) |
+| **What the agent builds** | It attacks its own servers with `cf-attack` before it finishes; the same tool runs against our own services (D-48). It attacks nothing else (D-70) |
+| **A user's own computer** | A task never fills the disk (D-65) and ends nothing but what it started (D-66, D-71, D-74) |
+| **Finished work is kept** | when the database goes away (D-68), when a file beside it cannot be written (D-73), byte for byte in any language (D-77). A push GitHub refuses says why (D-76) |
 | **Deployment** | Compose for one server, Kubernetes manifests with autoscaling (D-49, D-50) |
 
 ## How it was checked

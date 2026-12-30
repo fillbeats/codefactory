@@ -12,7 +12,7 @@ from pathlib import Path
 from codefactory.agent import AgentEngine
 from codefactory.contracts.machines import MachineMode
 from codefactory.core import ConfigError, Settings
-from codefactory.machine.executor import TASK_ID, remove_run_folder
+from codefactory.machine.executor import TASK_ID, keep_unfinished, remove_run_folder
 from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.remote import sandbox_side_url
 from codefactory.machine.room import Room
@@ -204,9 +204,10 @@ def disk_folders(home: Path) -> tuple[Path, ...]:
 
 async def sweep_leftovers(runtime: MachineRuntime, *, owner: str, runs_dir: Path) -> int:
     """Remove what an earlier run of this machine left when it stopped abruptly: what its tasks wrote down (their
-    changes and steps), its sandbox containers (Docker mode) or its task folders (host mode). Returns how many. Only
-    once Code Factory has let this command in, which it does for one at a time."""
-    removed = await asyncio.to_thread(_remove_runs, runs_dir)
+    steps, screenshots and logs; the change of a task that will start again stays), its sandbox containers (Docker mode)
+    or its task folders (host mode). Returns how many. Only once Code Factory has let this command in, which it does for
+    one at a time."""
+    removed = await asyncio.to_thread(_tidy_runs, runs_dir)
     sandboxes = runtime.sandboxes
     if isinstance(sandboxes, ProcessSandboxProvider):
         removed += len(await asyncio.to_thread(sandboxes.sweep_stale))
@@ -217,8 +218,15 @@ async def sweep_leftovers(runtime: MachineRuntime, *, owner: str, runs_dir: Path
     return removed
 
 
-def _remove_runs(runs_dir: Path) -> int:
-    left = [path for path in runs_dir.glob("*") if path.is_dir() and TASK_ID.fullmatch(path.name)]
-    for path in left:
-        remove_run_folder(runs_dir, path.name)
-    return len(left)
+def _runs(runs_dir: Path) -> list[str]:
+    return [path.name for path in runs_dir.glob("*") if path.is_dir() and TASK_ID.fullmatch(path.name)]
+
+
+def _tidy_runs(runs_dir: Path) -> int:
+    return sum(not keep_unfinished(runs_dir, task_id) for task_id in _runs(runs_dir))
+
+
+def remove_runs(runs_dir: Path) -> None:
+    """All that tasks wrote down here, the changes that wait for a next start included."""
+    for task_id in _runs(runs_dir):
+        remove_run_folder(runs_dir, task_id)

@@ -72,8 +72,9 @@ through Code Factory.
 
 - **The app a task builds opens on your computer.** In Docker mode it stays up after the task, at a link like
   `http://app-3f9c….localhost:55012/`, for you only. It ends with the command, after its time, or when a third one comes.
-- **The connection breaks, the computer sleeps, the server is updated:** the command reconnects by itself. A task that was
-  running goes back to the queue and starts again, here when it is this machine's.
+- **The connection breaks, the computer sleeps, the server is updated:** the command reconnects by itself, and so does
+  `logs -f`. A task that was running starts again, with what its agent had changed so far already in place. After five
+  such starts it is stopped, and you are told.
 - **Ctrl-C** stops the running task and removes its containers. What a killed command left is removed by its next start.
 - **Logging in again** gives this computer a new key. Its earlier login works until the new one is saved, then it is removed.
 - **To update,** run the install command again, then start `codefactory up` again. With the machine image: `docker pull`

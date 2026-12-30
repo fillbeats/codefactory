@@ -4,7 +4,8 @@ Each task runs through the same ``TaskRunner`` as on Code Factory's own workers,
 (Docker containers, or folders and processes in host mode) and with everything else coming from the gateway: the
 GitHub token, the model token, an earlier attempt's work. When the run ends, what Code Factory shows or pushes (the
 bundle, screenshots, check logs, the diff) is uploaded, then the result is sent. If the connection drops, every
-running task is stopped and its sandbox removed; Code Factory puts the task back in the queue.
+running task is stopped and its sandbox removed; Code Factory puts the task back in the queue. What the agent had
+changed stays here (``keep_unfinished``), and the task continues from it when it starts again (D-81).
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ import asyncio
 import contextlib
 import re
 import shutil
+import stat
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +51,9 @@ log = get_logger(__name__)
 DIFF_ARTIFACT = "diff.patch"
 TASK_ID = re.compile(TASK_ID_PATTERN)
 CHECK_LOGS_DIR = "checks"
+UNFINISHED_KEEP_S = 7 * 24 * 3600.0
+"""How long the change of an interrupted task waits here for its next start. A task that was cancelled meanwhile, or
+ran in the cloud instead, never comes back for it."""
 
 
 @dataclass(slots=True)
@@ -199,6 +205,7 @@ class MachineExecutor:
             log.info("task_started", profile=job.profile.name, mode=self._mode)
             watcher = asyncio.create_task(_cancel_when_closed(connection, cancel))
             app_told = False  # Code Factory knows of the app the task left running
+            told = False  # Code Factory knows how the task ended
             try:
                 refusal = refuse(job, share_cli_logins=self._share_cli_logins)
                 if refusal is not None:
@@ -230,6 +237,7 @@ class MachineExecutor:
                     log.error("task_result_not_sendable", error=type(error).__name__)
                     result = failed_result(job.task_id, UNREPORTABLE, self._artifacts.location(job.task_id))
                     await connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
+                told = True
                 app_told = result.local_app is not None
                 log.info("task_finished", status=result.status.value)
                 await self.finished.put(result)
@@ -242,7 +250,10 @@ class MachineExecutor:
                     if not app_told:  # nobody has its link; or the task runs again
                         await self._apps.stop(job.task_id)
                 if not self._keep_runs:
-                    remove_run_folder(self._runs_dir, job.task_id)
+                    if told:
+                        remove_run_folder(self._runs_dir, job.task_id)
+                    else:
+                        keep_unfinished(self._runs_dir, job.task_id)
 
     def _runner(self, connection: GatewayConnection, job: RunJob) -> TaskRunner:
         sinks: list[EventSink] = [GatewaySink(connection, job.run_id), JsonlSink(self._artifacts)]
@@ -436,9 +447,41 @@ def remove_run_folder(runs_dir: Path, task_id: str) -> None:
     shutil.rmtree(folder, ignore_errors=True)
 
 
+def keep_unfinished(runs_dir: Path, task_id: str) -> bool:
+    """Of an interrupted task only the change its agent had made so far is kept, for its next start; the rest (steps,
+    screenshots, logs) is written again then. False: there was none, or it waited too long."""
+    folder = runs_dir / task_id
+    diff = folder / DIFF_ARTIFACT
+    try:
+        about = diff.lstat()
+        usable = stat.S_ISREG(about.st_mode) and about.st_size > 0 and time.time() - about.st_mtime < UNFINISHED_KEEP_S
+    except OSError:
+        usable = False
+    if not usable or not TASK_ID.fullmatch(task_id) or folder.is_symlink():
+        remove_run_folder(runs_dir, task_id)
+        return False
+    for path in folder.iterdir():
+        if path == diff:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                path.unlink()
+    return True
+
+
 def ensure_runs_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     return path
 
 
-__all__ = ["ExecutorSlot", "MachineExecutor", "ensure_runs_dir", "failed_result", "refuse", "remove_run_folder"]
+__all__ = [
+    "ExecutorSlot",
+    "MachineExecutor",
+    "ensure_runs_dir",
+    "failed_result",
+    "keep_unfinished",
+    "refuse",
+    "remove_run_folder",
+]
