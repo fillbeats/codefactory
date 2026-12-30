@@ -41,7 +41,7 @@ def run(*args: str, stdin: bytes | str | None = None, ok: bool = True, timeout: 
     done = subprocess.run(args, input=data, capture_output=True, timeout=timeout, check=False)  # noqa: S603
     text = done.stdout.decode(errors="replace")
     if ok and done.returncode != 0:
-        raise Failed(f"{' '.join(args)[:300]}: {done.stderr.decode(errors="replace")[-600:]}{text[-300:]}")
+        raise Failed(f"{' '.join(args)[:300]}: {done.stderr.decode(errors='replace')[-600:]}{text[-300:]}")
     return text if ok else text + done.stderr.decode(errors="replace")
 
 
