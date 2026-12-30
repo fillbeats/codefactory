@@ -1,4 +1,0 @@
-{"logger": "codefactory.api.main", "note": "tasks are kept in memory and lost on exit; no worker can see them", "event": "api.memory_store", "level": "warning", "timestamp": "2026-12-29T03:08:29.708339Z"}
-{"logger": "codefactory.api.main", "host": "127.0.0.1", "port": 60108, "event": "api.listening", "level": "info", "timestamp": "2026-12-29T03:08:29.725795Z"}
-{"logger": "codefactory.core.servers", "last_address": "127.0.0.1", "most": 448, "made room": 1, "event": "connections_ended", "level": "warning", "timestamp": "2026-12-29T03:08:29.968148Z"}
-{"logger": "codefactory.core.servers", "last_address": "127.0.0.1", "most": 448, "made room": 1052, "no request": 1, "event": "connections_ended", "level": "warning", "timestamp": "2026-12-29T03:08:50.004950Z"}
