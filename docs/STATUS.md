@@ -38,6 +38,7 @@ What works, what is needed before it goes live, and what is known to be open. Re
 | `evals/machines` with real agents, a browser, attacks and outages | 43 of 43 in one run (2026-12-30). New since the last status: a machine that loses its network in the middle of a task |
 | Fuzzing, 13 targets, `cf-attack` against our four services among them (1,474 attacks) | no finding (2026-12-30) |
 | `evals/deployments`: Compose 17, Kubernetes 14 scenarios | all pass (2026-12-30) |
+| Since smart routing was merged in (`a4778cb`): real tasks on a machine and on the worker, with cancel and resume | 7 of 7 (2026-12-30). The unit tests above are of this version; the other rows are of `6229e57`, before the merge |
 | Projects built by the agent and judged by tests of our own (testfactory N1 to N6) | all pass; N2 at the second try, N5 at the third, N6 after the fix of D-79 and a correction of its own tests (2026-12-29 and 30) |
 
 ## Needed before it goes live

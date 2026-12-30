@@ -113,7 +113,7 @@ table{border-collapse:collapse;width:100%;font-size:15px}th,td{text-align:start;
 
 <section class="band dark"><div class="in">
   <h2>How it was tested</h2>
-  <div class="nums"><div><strong>2,884</strong>unit tests, no type errors</div><div><strong>43</strong>scenarios on a running gateway, more than half with real agents, a browser or an outage</div><div><strong>1,474</strong>attacks of cf-attack on our own services, no finding</div><div><strong>6</strong>projects built by the agent and judged by hidden tests</div></div>
+  <div class="nums"><div><strong>2,920</strong>unit tests, no type errors</div><div><strong>43</strong>scenarios on a running gateway, more than half with real agents, a browser or an outage</div><div><strong>1,474</strong>attacks of cf-attack on our own services, no finding</div><div><strong>6</strong>projects built by the agent and judged by hidden tests</div></div>
   <table class="stack"><thead><tr><th style="width:32%">What was run</th><th>Result</th></tr></thead><tbody>
   <tr><td>Machines, with real agents</td><td>Login in a browser, tasks up to approval, cancel, kill and network loss in the middle, 150 machines that come back at once, repositories that try to steal secrets: 43 of 43 pass in one run</td></tr>
   <tr><td>Fuzzing, 13 targets</td><td>Random and mutated messages at every service and at the machine's own side: no finding</td></tr>
