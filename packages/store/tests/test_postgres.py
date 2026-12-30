@@ -6,18 +6,25 @@ Runs under ``-m docker`` against the throwaway container from ``conftest.py``.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 from collections.abc import AsyncIterator
+from datetime import timedelta
 
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import Connection, inspect, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from codefactory.contracts import Delivery, GitHubRepoSource, TaskSpec, TaskStatus
-from codefactory.core import new_id
+from codefactory.contracts import Delivery, GitHubRepoSource, LiveState, TaskSpec, TaskStatus
+from codefactory.core import ConfigError, new_id
 from codefactory.core.testing import FakeClock
-from codefactory.store import Job, PostgresTaskStore
+from codefactory.store import Job, LiveLink, PostgresTaskStore
+from codefactory.store.live_role import grant_live_role
 from codefactory.store.migrate import downgrade, main, upgrade
 from codefactory.store.schema import metadata
 
@@ -113,3 +120,94 @@ async def test_migrations_downgrade_and_upgrade_cleanly(postgres_url: str) -> No
         async with admin.connect() as conn:
             await conn.execute(text(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)'))
         await admin.dispose()
+
+
+# ------------------------------------------------------------------ the live gateway's own account (D-51)
+
+
+def as_user(url: str, name: str, password: str) -> str:
+    return make_url(url).set(username=name, password=password).render_as_string(hide_password=False)
+
+
+async def test_the_live_gateways_account_can_do_what_it_does_and_nothing_else(
+    pg: PostgresTaskStore, postgres_url: str, clock: FakeClock
+) -> None:
+    record = await pg.create_task(spec("user-a"), owner="user-a", title="t")
+    live = LiveState.model_validate(
+        {
+            "token": "a" * 32,
+            "app": {"sandbox_id": "s", "port": 3000, "title": "App", "upstream_url": "http://127.0.0.1:1"},
+            "started_at": clock.now(),
+            "expires_at": clock.now() + timedelta(minutes=30),
+            "ends_at": clock.now() + timedelta(hours=3),
+        }
+    )
+    await pg.set_live(record.id, live)
+    await pg.put_user_settings("user-a", {"live_idle_minutes": 10})
+    live_url = as_user(postgres_url, "codefactory_live", "not 'only' %L letters\\")
+    for _ in range(2):  # each migration run sets it again
+        assert await grant_live_role(postgres_url, live_url) == "codefactory_live"
+
+    gateway = PostgresTaskStore.connect(live_url, clock=clock)
+    try:
+        assert await gateway.live_link("a" * 32) == LiveLink(task_id=record.id, owner="user-a", live=live)
+        assert await gateway.keep_live("a" * 32, live.expires_at + timedelta(minutes=5))
+        assert (await gateway.get_user_settings("user-a"))[0] == {"live_idle_minutes": 10}
+        tables = [*metadata.tables, "alembic_version"]
+        forbidden = [
+            "SELECT spec FROM tasks",
+            "SELECT * FROM tasks",
+            "SELECT result FROM tasks",
+            *(f"TABLE {table}" for table in tables if table != "user_settings"),
+            "UPDATE tasks SET owner = 'me'",
+            "UPDATE tasks SET status = 'pushing'",
+            "UPDATE tasks SET live_token = 'x'",
+            """UPDATE user_settings SET "values" = '{}'""",
+            *(f"TRUNCATE {table}" for table in tables),
+            *(f"DROP TABLE {table}" for table in tables),
+            "DELETE FROM tasks",
+            "DELETE FROM user_settings",
+            "INSERT INTO jobs SELECT * FROM jobs",
+            "CREATE TABLE mine (a int)",
+            "CREATE ROLE more",
+            "ALTER ROLE codefactory_live SUPERUSER",
+            f"SET ROLE {make_url(postgres_url).username}",
+            "SELECT pg_read_file('/etc/passwd')",
+            "COPY user_settings TO PROGRAM 'id'",
+            "SELECT rolpassword FROM pg_authid",
+        ]
+        for statement in forbidden:
+            with pytest.raises(DBAPIError, match=r"(?i)permission denied|must be owner|denied to"):
+                async with gateway.engine.begin() as conn:
+                    await conn.exec_driver_sql(statement)
+    finally:
+        await gateway.close()
+    assert (await pg.get_task(record.id)) is not None
+
+
+async def test_its_rights_shrink_to_these_and_its_password_is_in_no_statement(postgres_url: str) -> None:
+    await grant_live_role(postgres_url, as_user(postgres_url, "live_two", "first"))
+    engine = create_async_engine(postgres_url)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("GRANT SELECT ON workspace_secrets TO live_two"))
+            await conn.execute(text("GRANT UPDATE (owner) ON tasks TO live_two"))
+        await grant_live_role(postgres_url, as_user(postgres_url, "live_two", "second"))
+        async with engine.connect() as conn:
+            query = "SELECT has_table_privilege('live_two', 'workspace_secrets', 'SELECT') OR has_column_privilege('live_two', 'tasks', 'owner', 'UPDATE')"  # noqa: E501
+            assert (await conn.scalar(text(query))) is False
+            stored = await conn.scalar(text("SELECT rolpassword FROM pg_authid WHERE rolname = 'live_two'"))
+    finally:
+        await engine.dispose()
+    assert isinstance(stored, str) and stored.startswith("SCRAM-SHA-256$4096:")
+    salt = base64.b64decode(stored.split(":")[1].split("$")[0])
+    client = hmac.digest(hashlib.pbkdf2_hmac("sha256", b"second", salt, 4096), b"Client Key", "sha256")
+    assert stored.split("$")[2].split(":")[0] == base64.b64encode(hashlib.sha256(client).digest()).decode()
+
+
+async def test_an_account_that_would_take_away_the_owners_rights_is_refused(postgres_url: str) -> None:
+    owner = make_url(postgres_url).username or ""
+    for name, code in ((owner, "live_database_same_user"), ("Live; DROP", "live_database_url_invalid")):
+        with pytest.raises(ConfigError) as raised:
+            await grant_live_role(postgres_url, as_user(postgres_url, name, "x"))
+        assert raised.value.code == code

@@ -107,3 +107,25 @@ def test_lookup_secret_wraps_value(tmp_path: Path) -> None:
     assert secret is not None
     assert secret.get_secret_value() == "file-key"
     assert lookup_secret("CF_MISSING") is None
+
+
+@pytest.mark.parametrize(
+    ("superfill", "live", "on", "one_site"),
+    [
+        ("http://localhost:3000", None, True, False),  # a developer's computer
+        (None, None, True, False),
+        ("https://superfill.acme.com", None, False, False),  # the links would lead to the visitor's own computer
+        ("https://superfill.acme.com", "https://{token}.acme-apps.dev/", True, False),
+        ("https://superfill.acme.com", "https://{token}.live.acme.com/", True, True),
+        ("https://acme.com", "https://{token}.acme.com/", True, True),
+    ],
+)
+def test_live_apps_need_an_address_and_better_a_site_of_their_own(
+    superfill: str | None, live: str | None, on: bool, one_site: bool
+) -> None:
+    template = live or str(Settings.model_fields["live_url_template"].default)
+    settings = Settings(superfill_url=superfill, live_url_template=template)
+    assert (settings.live_off_reason() is None) is on
+    assert settings.live_shares_a_site() is one_site
+    off = Settings(superfill_url=superfill, live_url_template=template, live_enabled=False)
+    assert off.live_off_reason() is not None

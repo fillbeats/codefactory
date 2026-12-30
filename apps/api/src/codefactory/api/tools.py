@@ -33,6 +33,7 @@ from codefactory.contracts import (
     TaskSpec,
     TaskStatus,
 )
+from codefactory.contracts.machines import Machine
 from codefactory.contracts.tools import (
     SIGNATURE_HEADER,
     TIMESTAMP_HEADER,
@@ -161,22 +162,25 @@ class ToolContext:
 
     async def respond(self, record: TaskRecord, summary: str | None = None) -> ToolSuccess:
         """``success`` with the name of the machine the task runs on (D-44)."""
-        machine = None
-        if record.machine_id is not None:
-            found = await self.store.get_machine(record.machine_id)
-            machine = found.name if found is not None else None
-        return self.success(record, summary, machine=machine)
+        found = await self.store.get_machine(record.machine_id) if record.machine_id is not None else None
+        return self.success(record, summary, runs_on=found)
 
-    def success(self, record: TaskRecord, summary: str | None = None, *, machine: str | None = None) -> ToolSuccess:
+    def success(self, record: TaskRecord, summary: str | None = None, *, runs_on: Machine | None = None) -> ToolSuccess:
         now = (self.clock or SystemClock()).now()
+        machine = runs_on.name if runs_on is not None else None
         live = cards.live_card(record, template=self.live_url_template, now=now)
+        if runs_on is not None and self.settings is not None:
+            online = machine_tools.is_online(runs_on, settings=self.settings, now=now)
+            live = cards.local_app_card(record, machine=runs_on.name, now=now) if online else None
         text = summary or cards.summary(record, git_url=self.git_url)
         if machine is not None and record.status is TaskStatus.queued and not record.cancel_requested:
             text = (
                 f'"{cards.clip(record.title, 120)}" waits for the machine "{machine}": it starts as soon as that '
                 "computer runs codefactory up."
             )
-        if live is not None:
+        if live is not None and live.machine is not None:
+            text += f' The app is running on the user\'s computer "{live.machine}": {live.url} opens only there.'
+        elif live is not None:
             text += f" The app is running live at {live.url} (it stops after a while unused)."
         card = cards.card(record, git_url=self.git_url, live=live)
         label = self.agent_label(record.spec.profile)
@@ -329,6 +333,21 @@ async def run_app(ctx: ToolContext, request: ToolRequest, payload: BaseModel) ->
     leaves the app running with cf-live; the worker keeps its sandbox and the card shows the link."""
     if not isinstance(payload, RunAppInput):
         raise TypeError("run_app needs RunAppInput")
+    machine, refused = await machine_tools.choose_machine(
+        ctx.store,
+        ctx.settings,
+        owner=request.user.id,
+        asked=payload.machine,
+        prefs=await ctx.preferences(request.user.id),
+    )
+    if refused is not None:
+        return refused
+    if machine is not None and (why_not := machine_tools.no_apps(machine, settings=ctx.settings)) is not None:
+        if payload.machine is not None:
+            return why_not
+        machine = None
+    if machine is None and ctx.settings is not None and (off := ctx.settings.live_off_reason()) is not None:
+        return ToolFailure(code="live_apps_off", message=off)
     if not request.connection_id:
         return ToolFailure(code="github_not_connected", message="Connect GitHub in Superfill first, then ask again.")
     told = f"\nThe user says: {printable(payload.instructions).strip()}\n" if payload.instructions else ""
@@ -345,6 +364,7 @@ async def run_app(ctx: ToolContext, request: ToolRequest, payload: BaseModel) ->
         expect="answer",  # nothing is committed, pushed or delivered; the live app and the notes are the result
         profile=profile,
         limits=limits,
+        runs_on=machine.id if machine is not None else None,
     )
     where = f"{payload.repository} ({payload.branch})" if payload.branch else payload.repository
     record = await ctx.store.create_task(
@@ -409,10 +429,10 @@ async def get_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel) -
     record = await ctx.own_task(payload.task_id, request.user.id)
     if record is None:
         return _not_found()
-    outcome = ctx.success(record)
+    outcome = await ctx.respond(record)
     if payload.after_seq is not None:
         # Superfill follows the task: the steps since the last read, newest last (at most PROGRESS_MAX_STEPS).
-        events = await ctx.store.list_events(record.id, after_seq=payload.after_seq, limit=500)
+        events = await ctx.store.list_events(record.id, after_seq=payload.after_seq, limit=500, with_data=False)
         steps = [
             {"seq": e.seq, "kind": e.kind.value, "text": cards.clip(printable(e.summary), PROGRESS_STEP_CHARS)}
             for e in events

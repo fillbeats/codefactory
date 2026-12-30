@@ -14,7 +14,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from codefactory.core import ConfigError
+from codefactory.core import ConfigError, write_all
 from codefactory.core.machine_keys import MachineKey
 
 DEFAULT_SERVER = "https://superfill.fillbeats.com"
@@ -63,8 +63,29 @@ class MachineHome:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.root, 0o700)
 
+    def check_writable(self) -> None:
+        """Before a login is asked for: an approval whose key cannot be saved would leave a machine nobody can use."""
+        try:
+            self.ensure()
+            probe = self.root / ".write-check"
+            probe.write_text("")
+            probe.unlink()
+        except OSError as error:
+            raise ConfigError(
+                "machine_home_not_writable",
+                f"Cannot write to {self.root} ({error.strerror or type(error).__name__}). Fix that, or choose another "
+                f"folder with {HOME_ENV}.",
+            ) from None
+
     def logged_in(self) -> bool:
         return self.config_path.is_file() and self.key_path.is_file()
+
+    def mark(self) -> bytes:
+        """Another one for each login; empty without one."""
+        try:
+            return self.config_path.read_bytes() if self.logged_in() else b""
+        except OSError:
+            return b""
 
     def load(self) -> tuple[MachineConfig, MachineKey]:
         if not self.logged_in():
@@ -83,7 +104,7 @@ class MachineHome:
         tmp = self.config_path.with_name("machine.json.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, json.dumps(config.model_dump(), indent=2).encode() + b"\n")
+            write_all(fd, json.dumps(config.model_dump(), indent=2).encode() + b"\n")
         finally:
             os.close(fd)
         os.replace(tmp, self.config_path)

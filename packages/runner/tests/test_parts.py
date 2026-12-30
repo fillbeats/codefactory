@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -10,7 +11,13 @@ from codefactory.agent.testing import LocalAgentWorkspace
 from codefactory.contracts import TaskEvent, TaskEventKind
 from codefactory.core import ConfigError, RepoError
 from codefactory.runner import ConsoleSink, LocalArtifactStore, ProfileStore
-from codefactory.runner.workspace_ops import apply_previous_work, collect_diff, exclude_build_output, run_check
+from codefactory.runner.workspace_ops import (
+    apply_previous_work,
+    collect_diff,
+    exclude_build_output,
+    missing_parts,
+    run_check,
+)
 
 REPO_PROFILES = Path(__file__).resolve().parents[3] / "profiles"
 
@@ -84,6 +91,17 @@ async def test_artifact_paths_stay_inside_the_task_directory(tmp_path: Path) -> 
         store.location("../x")
 
 
+async def test_a_part_of_an_artifact_is_read_on_its_own(tmp_path: Path) -> None:
+    store = LocalArtifactStore(tmp_path)
+    await store.write_bytes("t", "diff.patch", b"0123456789")
+    assert await store.read_part("t", "diff.patch", offset=0, size=4) == (b"0123", 10)
+    assert await store.read_part("t", "diff.patch", offset=8, size=4) == (b"89", 10)
+    assert await store.read_part("t", "diff.patch", offset=99, size=4) == (b"", 10)
+    assert await store.exists("t", "diff.patch")
+    for name in ("missing", "", "../other/diff.patch", "a\0b", "x" * 5000):
+        assert not await store.exists("t", name)
+
+
 async def test_artifacts_are_redacted(tmp_path: Path) -> None:
     store = LocalArtifactStore(tmp_path)
     token = "ghp_" + "c" * 36
@@ -97,15 +115,23 @@ async def test_artifacts_are_redacted(tmp_path: Path) -> None:
 # ------------------------------------------------------------------------------------------------ console
 
 
-async def test_console_sink_hides_other_unless_verbose() -> None:
+async def test_console_sink_hides_other_unless_verbose_and_shows_the_readers_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def event(kind: TaskEventKind) -> TaskEvent:
         return TaskEvent(task_id="t", seq=1, at=datetime(2026, 1, 1, 12, 0, tzinfo=UTC), kind=kind, summary="hi")
 
     out = io.StringIO()
     sink = ConsoleSink(out, colour=False)
-    await sink.emit(event(TaskEventKind.command))
-    await sink.emit(event(TaskEventKind.other))
-    assert out.getvalue() == "12:00:00      $ hi\n"
+    monkeypatch.setenv("TZ", "Asia/Kolkata")
+    time.tzset()
+    try:
+        await sink.emit(event(TaskEventKind.command))
+        await sink.emit(event(TaskEventKind.other))
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert out.getvalue() == "17:30:00      $ hi\n"
     verbose = io.StringIO()
     await ConsoleSink(verbose, colour=False, verbose=True).emit(event(TaskEventKind.other))
     assert "hi" in verbose.getvalue()
@@ -131,6 +157,44 @@ async def test_diff_counts_new_changed_deleted_and_binary_files(tmp_path: Path) 
     assert (diff.stats.insertions, diff.stats.deletions) == (2, 0)
     assert "GIT binary patch" in diff.patch  # the bytes themselves, so the saved work can be restored
     assert not diff.truncated
+
+
+async def test_the_agent_is_told_what_a_clone_does_not_bring(tmp_path: Path) -> None:
+    ws, base = await _repo(tmp_path)
+    assert await missing_parts(ws) == []
+    attributes = "# *.zip filter=lfs\n*.txt text\n*.png filter=lfs diff=lfs merge=lfs -text\n"
+    await ws.upload(attributes.encode(), f"{ws.workdir}/.gitattributes")
+    await ws.upload(b"*.ttf filter=lfs -text\n", f"{ws.workdir}/fonts/.gitattributes")
+    module = f"git update-index --add --cacheinfo 160000,{base},vendor/விலை"
+    await ws.execute(f"git add -A && {module}")
+    submodules, lfs = await missing_parts(ws)
+    assert "vendor/விலை" in submodules and "git submodule update --init" in submodules
+    assert "(*.png, *.ttf)" in lfs
+
+
+async def test_many_missing_parts_are_not_all_listed(tmp_path: Path) -> None:
+    ws, base = await _repo(tmp_path)
+    for n in range(12):
+        await ws.execute(f"git update-index --add --cacheinfo 160000,{base},m{n:02}")
+    (note,) = await missing_parts(ws)
+    assert "m09 and 2 more" in note and "m10" not in note
+
+
+async def test_the_diff_is_of_a_tree_and_names_every_file_as_git_does(tmp_path: Path) -> None:
+    ws, base = await _repo(tmp_path)
+    root = ws.local_path(ws.workdir)
+    names = ["with space.txt", "line\u2028separator.txt", "ünï.txt", 'quo"te.txt']
+    for name in names:
+        (root / name).write_text("x\n")
+    (root / ".cf-hidden").mkdir()
+    (root / ".cf-hidden" / "answer.txt").write_text("x\n")
+    diff = await collect_diff(ws, base)
+    listed = await ws.execute(f"git -c core.quotepath=off diff --no-renames --name-only {base} {diff.tree}")
+    assert sorted(diff.stats.files) == sorted(n for n in listed.stdout.split("\n") if n)
+    assert len(diff.stats.files) == len(names), "hidden checks are not part of a change"
+    await ws.execute("echo later > later.txt && git add -A")
+    same = await ws.execute(f"git diff --name-only {base} {diff.tree}")
+    assert "later.txt" not in same.stdout
 
 
 async def test_saved_work_with_a_binary_file_can_be_restored(tmp_path: Path) -> None:
@@ -163,6 +227,31 @@ async def test_build_output_never_becomes_part_of_the_change(tmp_path: Path) -> 
     )
     diff = await collect_diff(ws, base)
     assert sorted(diff.stats.files) == ["pkg/m.py", "vendor/node_modules/x/index.js"]
+
+
+async def test_the_users_own_git_settings_change_nothing_about_the_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Directly on a user's computer: their ignore file hid files of the change, and ``diff.noprefix`` or colours made
+    a patch that nothing can apply."""
+    settings = tmp_path / "gitconfig"
+    ignored = tmp_path / "ignore"
+    ignored.write_text("*.sql\n")
+    settings.write_text(
+        f"[core]\n\texcludesFile = {ignored}\n[color]\n\tui = always\n\tdiff = always\n"
+        "[diff]\n\tnoprefix = true\n\texternal = echo\n\tmnemonicPrefix = true\n"
+    )
+    root = tmp_path / "project"
+    root.mkdir()
+    ws, base = await _repo(root)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
+    await ws.execute("echo b >> a.txt && echo 'create table t();' > schema.sql")
+    diff = await collect_diff(ws, base)
+    assert sorted(diff.stats.files) == ["a.txt", "schema.sql"]
+    assert "diff --git a/a.txt b/a.txt\n" in diff.patch and "\x1b" not in diff.patch
+    await ws.execute("git reset -q --hard HEAD && git clean -fdqx")
+    applied = await apply_previous_work(ws, diff.patch)
+    assert applied is not None and sorted(applied.files) == ["a.txt", "schema.sql"]
 
 
 async def test_diff_rejects_a_bad_baseline(tmp_path: Path) -> None:

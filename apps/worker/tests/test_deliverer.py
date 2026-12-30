@@ -15,8 +15,10 @@ import pytest
 from pydantic import SecretStr
 
 from codefactory.contracts import (
+    CheckResult,
     Delivery,
     DeliveryResult,
+    DiffStats,
     GitHubRepoSource,
     TaskEventKind,
     TaskRecord,
@@ -28,7 +30,7 @@ from codefactory.repo.delivery import PushOutcome
 from codefactory.repo.github_api import GitHubApi
 from codefactory.runner import LocalArtifactStore
 from codefactory.worker import delivery as delivery_module
-from codefactory.worker.delivery import GitHubDeliverer
+from codefactory.worker.delivery import GitHubDeliverer, quoted
 
 from .fakes import NOW, run_result
 
@@ -153,6 +155,35 @@ async def test_an_open_pull_request_is_updated_and_told_what_changed(
     assert "Pull request #12 updated" in events
 
 
+async def test_a_key_the_user_gave_is_not_told_on_github(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pull request repeats the request and what the agent said about it: the key in them was public with it."""
+    secret = "8f3a9b2c4d5e6f708192a3b4c5d6e7f8"  # noqa: S105 - made up
+    for open_pr, updates in ((None, False), (12, True)):
+        github = FakeGitHub(open_pr=open_pr)
+        task = record(branch="codefactory/mail", updates_existing=updates)
+        assert task.result is not None
+        stats = DiffStats(files_changed=1, insertions=1, deletions=0, files=["a.ts"], keys=["src/`mail`.ts:3"])
+        stats = stats.model_copy(update={"keys_unsearched": updates})
+        command = f"MAIL_KEY={secret} npm test `x`"
+        check = CheckResult(command=command, exit_code=0, duration_s=1, output_tail="", timed_out=False)
+        task = task.model_copy(
+            update={
+                "title": f"Our key is {secret}",
+                "spec": task.spec.model_copy(update={"prompt": f"Send mails.\nOur key is {secret}"}),
+                "result": task.result.model_copy(
+                    update={"summary": f"Set MAIL={secret} there", "diff_stats": stats, "checks": [check]}
+                ),
+            }
+        )
+        outcome = PushOutcome(commit_sha="b" * 40, already_there=False, branch="codefactory/mail")
+        await deliver(tmp_path, monkeypatch, github, task, outcome)
+        sent = [body for method, _, body in github.requests if method == "POST"]
+        assert len(sent) == 1 and secret not in str(sent) and "[REDACTED]" in str(sent)
+        assert "`src/mail.ts:3`" in str(sent), "also in the note on a pull request that is open already"
+        assert ("could be searched" in str(sent)) is updates
+        assert "`MAIL_KEY=[REDACTED] npm test 'x'`" in str(sent[0]["body"])
+
+
 async def test_a_replayed_push_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     github = FakeGitHub(open_pr=12)
     task = record(branch="feature/login", updates_existing=True)
@@ -197,3 +228,14 @@ async def test_a_renamed_new_branch_opens_its_pull_request_from_the_new_name(
     assert created[0]["head"] == "codefactory/fix-login-01a2b3c4-2" and created[0]["base"] == "main"
     assert result.branch == "codefactory/fix-login-01a2b3c4-2"
     assert any("was taken by other work" in e for e in events)
+
+
+def test_the_agents_words_in_a_pull_request_are_a_quote_that_does_nothing() -> None:
+    """The summary comes from a model that read the repository: it must not notify people or close issues."""
+    text = "Done, @octocat and @acme/team.\n\n# Heading\nFixes #12, closes acme/web#3. See a@b.com, `@app.route`, #7."
+    lines = quoted(text)
+    body = "\n".join(lines)
+    assert all(line.startswith("> ") for line in lines)
+    assert "@octocat" not in body and "@acme" not in body and "octocat" in body
+    assert "Fixes #12" not in body and "closes acme/web#3" not in body and "#7" in body
+    assert "a@b.com" in body and "`@app.route`" in body

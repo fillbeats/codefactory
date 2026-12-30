@@ -502,9 +502,9 @@ async def test_a_chats_next_turn_continues_its_session_with_only_the_new_message
     backend = FakeBackend(replies)
     bridge = Bridge(backend)
     turn1, turn2 = superfill_turns("works on the vedo app")
-    first = await bridge.complete(body(turn1))
-    await bridge.complete(body(next_step(turn1, first, 1)))
-    third = await bridge.complete(body(turn2))
+    first = await bridge.complete(body(turn1), conversation="chat-1")
+    await bridge.complete(body(next_step(turn1, first, 1)), conversation="chat-1")
+    third = await bridge.complete(body(turn2), conversation="chat-1")
 
     assert third["choices"][0]["message"]["content"] == "vedo is a Next.js app."
     assert [p[0] for p in backend.prompts] == ["s1", "s1", "s1"] and len(backend.sessions) == 1
@@ -514,21 +514,49 @@ async def test_a_chats_next_turn_continues_its_session_with_only_the_new_message
     assert bridge.stats["untagged"].chat_continued == 1
 
 
+@pytest.mark.parametrize(("mine", "theirs"), [("chat-a", "chat-b"), (None, None), ("chat-a", None)])
+async def test_two_people_who_say_the_same_never_share_a_session(mine: str | None, theirs: str | None) -> None:
+    """A session holds its first system message: the first person's memories. The second person's turn, equal in
+    every visible word, must not continue there."""
+    backend = FakeBackend(["Hello!", "Hello!", "They like tea."])
+    bridge = Bridge(backend)
+
+    def chat(memory: str, *more: dict[str, Any]) -> dict[str, Any]:
+        return body([{"role": "system", "content": f"Memory: {memory}"}, {"role": "user", "content": "hi"}, *more])
+
+    await bridge.complete(chat("Ann's salary is 90k"), conversation=mine)
+    await bridge.complete(chat("Bob likes tea"), conversation=theirs)
+    again = [{"role": "assistant", "content": "Hello!"}, {"role": "user", "content": "what do you know about me?"}]
+    await bridge.complete(chat("Bob likes tea and cake", *again), conversation=theirs)
+    anns = backend.prompts[0][0]
+    assert backend.prompts[-1][0] != anns
+    assert not any("90k" in s["system"] for s in backend.sessions if s["id"] == backend.prompts[-1][0])
+
+
+async def test_a_task_never_continues_another_tasks_session() -> None:
+    backend = FakeBackend(["Done.", "Done."])
+    bridge = Bridge(backend)
+    first = await bridge.complete(body(START), tags="codefactory,task-1")
+    more = [*START, first["choices"][0]["message"], {"role": "user", "content": "And now?"}]
+    await bridge.complete(body(more), tags="codefactory,task-2")
+    assert [p[0] for p in backend.prompts] == ["s1", "s2"]
+
+
 async def test_a_chat_turn_with_a_large_system_change_or_another_model_starts_fresh() -> None:
     backend = FakeBackend(["Hello.", "Hi again."])
     bridge = Bridge(backend)
     turn1, _ = superfill_turns("x")
-    await bridge.complete(body(turn1))
+    await bridge.complete(body(turn1), conversation="chat-1")
     huge = [{"role": "system", "content": "\n".join(f"fact {i} " + "x" * 80 for i in range(200))},
             turn1[1], {"role": "assistant", "content": "Hello."}, {"role": "user", "content": "and now?"}]  # fmt: skip
-    await bridge.complete(body(huge))
+    await bridge.complete(body(huge), conversation="chat-1")
     assert len(backend.sessions) == 2, "too much changed to send as a note"
 
     other = FakeBackend(["Hello.", "Hi again."])
     bridge = Bridge(other)
-    await bridge.complete(body(turn1, model="acp-sonnet"))
+    await bridge.complete(body(turn1, model="acp-sonnet"), conversation="chat-1")
     nxt = [turn1[0], turn1[1], {"role": "assistant", "content": "Hello."}, {"role": "user", "content": "and now?"}]
-    await bridge.complete(body(nxt, model="acp-opus"))
+    await bridge.complete(body(nxt, model="acp-opus"), conversation="chat-1")
     assert len(other.sessions) == 2, "a session belongs to one model"
 
 

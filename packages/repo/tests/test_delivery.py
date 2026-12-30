@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -22,16 +23,26 @@ from codefactory.repo import (
     merged_parent,
     push_bundle,
 )
-from codefactory.repo.delivery import bundle_prerequisites
+from codefactory.repo.delivery import (
+    PushOutcome,
+    _git_env,  # pyright: ignore[reportPrivateUsage]
+    bundle_prerequisites,
+    refusal,
+)
+from codefactory.repo.github import _begin  # pyright: ignore[reportPrivateUsage]
+from codefactory.repo.gitutil import FIRST_COMMIT
 
 from .fake_files import LocalFiles
 
 TOKEN = "ghs_pushtokenfortestsonly000000000000"  # noqa: S105 - test value
 
 
+IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@t")
+
+
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(  # noqa: S603
-        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],  # noqa: S607
+        ["git", *IDENTITY, "-c", "commit.gpgsign=false", *args],  # noqa: S607
         cwd=cwd,
         capture_output=True,
         text=True,
@@ -91,6 +102,13 @@ def test_default_branch_and_message() -> None:
     assert len(long) <= 72
 
 
+def test_a_key_in_the_request_stays_out_of_the_history() -> None:
+    secret = "8f3a9b2c4d5e6f708192a3b4c5d6e7f8"  # noqa: S105 - made up
+    for prompt in (f"Key {secret} is for the mails", f"Send mails\n\nThe key is {secret}"):
+        assert "8f3a" not in default_commit_message(prompt, "t-1")
+        assert "8f3a" not in default_branch(prompt, "t-1")
+
+
 async def test_commit_change_makes_one_clean_commit(origin: tuple[Path, Path, str], tmp_path: Path) -> None:
     _, work, base = origin
     files = LocalFiles(work)
@@ -117,6 +135,59 @@ async def test_commit_change_rebases_agent_commits_onto_the_base(origin: tuple[P
     )
     assert git(work, "rev-parse", f"{sha}~1") == base, "exactly one commit on top of the base"
     assert "MORE.md" in git(work, "show", "--name-only", "--format=", sha)
+
+
+async def test_the_commit_is_the_reviewed_tree_whatever_the_index_holds_by_then(
+    origin: tuple[Path, Path, str],
+) -> None:
+    """A process the agent left running stages a file between the diff the user reviews and the commit."""
+    _, work, base = origin
+    reviewed = git(work, "write-tree")
+    (work / ".github" / "workflows").mkdir(parents=True)
+    (work / ".github" / "workflows" / "x.yml").write_text("on: push\n")
+    git(work, "add", "-A")
+    sha = await commit_change(
+        LocalFiles(work), workdir=str(work), branch="codefactory/x-1", message="Change", base_sha=base, tree=reviewed
+    )
+    assert git(work, "rev-parse", f"{sha}^{{tree}}") == reviewed and git(work, "rev-parse", f"{sha}~1") == base
+    assert "x.yml" not in git(work, "show", "--name-only", "--format=", sha)
+    assert git(work, "log", "-1", "--format=%an|%cn|%s", sha) == f"{AUTHOR_NAME}|{AUTHOR_NAME}|Change"
+
+
+@pytest.mark.parametrize(
+    ("shown", "pushed"),
+    [
+        (["HELLO.md", "app.py"], True),
+        (["HELLO.md"], False),
+        (["HELLO.md", "app.py", "README.md"], False),
+        ([], False),
+    ],
+)
+async def test_push_refuses_other_files_than_the_user_was_shown(
+    origin: tuple[Path, Path, str], tmp_path: Path, shown: list[str], pushed: bool
+) -> None:
+    """What the sandbox said it changed is only what it said: the server reads the commit itself."""
+    root, _, base = origin
+    path = await bundle(origin, tmp_path)
+
+    async def push() -> None:
+        await push_bundle(
+            path,
+            repository="acme/web",
+            base_sha=base,
+            branch="codefactory/hello-1",
+            token=None,
+            git_url=str(root),
+            expected_files=shown,
+        )
+
+    if pushed:
+        await push()
+        return
+    with pytest.raises(RepoError) as caught:
+        await push()
+    assert caught.value.code == "change_modified"
+    assert "codefactory/hello-1" not in git(root / "acme" / "web.git", "branch", "--list")
 
 
 async def test_commit_change_refuses_bad_input(origin: tuple[Path, Path, str]) -> None:
@@ -329,6 +400,106 @@ async def test_a_protected_branch_says_so(origin: tuple[Path, Path, str], tmp_pa
     assert git(root / "acme" / "web.git", "rev-parse", "refs/heads/main") == base
 
 
+GITHUB_FOUND_A_KEY = """\
+remote: error: GH013: Repository rule violations found for refs/heads/codefactory/x.
+remote:
+remote: - GITHUB PUSH PROTECTION
+remote:   ------------------------------------------
+remote:     Resolve the following violations before pushing again
+remote:
+remote:     - Push cannot contain secrets
+remote:
+remote:      (?) Learn how to resolve a blocked push
+remote:      https://docs.github.com/code-security/secret-scanning/working-with-push-protection
+remote:
+remote:       -- Stripe API Key ------------------------
+remote:        locations:
+remote:          - commit: 8c3e0d9f0a1b2c3d4e5f60718293a4b5c6d7e8f9
+remote:            path: src/pay.ts:3
+remote:          - commit: 8c3e0d9f0a1b2c3d4e5f60718293a4b5c6d7e8f9
+remote:            path: .env:1
+remote:
+remote:        (?) To push, remove secret from commit(s) or follow this URL to allow the secret.
+remote:        https://github.com/acme/web/security/secret-scanning/unblock-secret/2abcDEF
+remote:
+To https://github.com/acme/web.git
+ ! [remote rejected] codefactory/x -> codefactory/x (push declined due to repository rule violations)
+error: failed to push some refs to 'https://github.com/acme/web.git'
+"""
+
+
+@pytest.mark.parametrize(
+    ("stderr", "code", "says"),
+    [
+        (GITHUB_FOUND_A_KEY, "push_has_key", ["src/pay.ts:3, .env:1", "unblock-secret/2abcDEF", "Nothing was pushed"]),
+        (
+            " ! [remote rejected] x -> x (refusing to allow a GitHub App to create or update workflow "
+            "`.github/workflows/ci.yml` without `workflows` permission)\nerror: failed to push some refs\n",
+            "workflows_not_allowed",
+            [".github/workflows", "resume the task"],
+        ),
+        (
+            "remote: This repository was archived so it is read-only.\nfatal: unable to access "
+            "'https://github.com/a/b/': The requested URL returned error: 403\n",
+            "repository_archived",
+            ["archived"],
+        ),
+        (
+            "remote: error: File data/dump.sql is 123.45 MB; this exceeds GitHub's file size limit of 100.00 MB\n"
+            "remote: error: GH001: Large files detected.\n ! [remote rejected] x -> x (pre-receive hook declined)\n",
+            "file_too_large",
+            ["data/dump.sql", "123.45 MB"],
+        ),
+        (
+            "remote: error: GH013: Repository rule violations found for refs/heads/x.\nremote:\n"
+            "remote: - Commits must have verified signatures.\nremote:   Found 1 violation:\n"
+            " ! [remote rejected] x -> x (push declined due to repository rule violations)\n",
+            "push_against_rules",
+            ["Commits must have verified signatures."],
+        ),
+        (
+            "remote: Permission to acme/web.git denied to code-factory[bot].\nfatal: unable to access "
+            "'https://github.com/acme/web.git/': The requested URL returned error: 403\n",
+            "push_forbidden",
+            ["may not write"],
+        ),
+    ],
+)
+def test_what_github_refuses_is_told_in_words(stderr: str, code: str, says: list[str]) -> None:
+    refused = refusal(stderr, "x")
+    assert refused is not None and (refused.code, refused.retryable) == (code, False)
+    assert all(words in refused.message for words in says) and len(refused.message) <= 500
+
+
+def test_other_failures_of_a_push_are_not_a_refusal() -> None:
+    for stderr in ("", "fatal: unable to access: Could not resolve host", "! [rejected] x -> x (non-fast-forward)"):
+        assert refusal(stderr, "x") is None
+
+
+async def test_a_push_with_a_key_in_it_says_where(origin: tuple[Path, Path, str], tmp_path: Path) -> None:
+    root, _, base = origin
+    path = await bundle(origin, tmp_path)
+    hook = root / "acme" / "web.git" / "hooks" / "pre-receive"
+    said = "\n".join(
+        line.removeprefix("remote: ").removeprefix("remote:") for line in GITHUB_FOUND_A_KEY.splitlines()[:-3]
+    )
+    hook.write_text(f"#!/bin/sh\ncat >&2 <<'E'\n{said}\nE\nexit 1\n")
+    hook.chmod(0o755)
+    with pytest.raises(RepoError) as caught:
+        await push_bundle(
+            path, repository="acme/web", base_sha=base, branch="codefactory/hello-1", token=None, git_url=str(root)
+        )
+    assert caught.value.code == "push_has_key" and "src/pay.ts:3" in caught.value.message
+
+
+def test_the_servers_git_streams_big_files_instead_of_loading_them(tmp_path: Path) -> None:
+    """A 0.5 MB bundle can hold a 500 MB file; git took 505 MB of memory for it, and takes 5 MB with these."""
+    env = _git_env(tmp_path, "https://github.com/", "")
+    config = {env[f"GIT_CONFIG_KEY_{n}"]: env[f"GIT_CONFIG_VALUE_{n}"] for n in range(int(env["GIT_CONFIG_COUNT"]))}
+    assert config["core.bigFileThreshold"] == "16m"
+    assert config["pack.threads"] == "1"
+
+
 async def test_push_rejects_wrong_base_and_missing_bundle(origin: tuple[Path, Path, str], tmp_path: Path) -> None:
     root, _, _ = origin
     path = await bundle(origin, tmp_path)
@@ -501,7 +672,11 @@ def pr_origin(tmp_path: Path) -> tuple[Path, Path, str, str]:
     url = f"file://{remote}"
     git(tmp_path, "clone", "-q", "--single-branch", "--depth", "50", "--branch", "feature/pr", url, str(work))
     git(work, "fetch", "-q", "--depth", "50", "origin", "+refs/heads/main:refs/remotes/origin/main")
-    merged = subprocess.run(["git", "merge", "--no-commit", "origin/main"], cwd=work, capture_output=True)  # noqa: S607
+    merged = subprocess.run(  # noqa: S603
+        ["git", *IDENTITY, "merge", "--no-commit", "origin/main"],  # noqa: S607
+        cwd=work,
+        capture_output=True,
+    )
     assert merged.returncode == 1, "the fixture is a real conflict"
     (work / "app.py").write_text("print('phase 6')\nprint('phase 7')\n")  # both sides kept
     git(work, "add", "-A")
@@ -614,3 +789,108 @@ def test_bundle_prerequisites_refuses_a_broken_header(tmp_path: Path) -> None:
     assert caught.value.code == "bundle_invalid"
     with pytest.raises(RepoError):
         bundle_prerequisites(tmp_path / "missing.bundle")
+
+
+# ------------------------------------------------------------------------------------------ an empty repository (D-75)
+
+
+@dataclass
+class New:
+    """A repository without a commit, and what a task made for it."""
+
+    root: Path
+    tmp_path: Path
+
+    @property
+    def remote(self) -> Path:
+        return self.root / "acme" / "web.git"
+
+    async def change(self, branch: str, files: dict[str, str]) -> Path:
+        work = Path(tempfile.mkdtemp(dir=self.tmp_path))
+        git(work, "init", "-q", "-b", "main")
+        target = LocalFiles(work)
+        await _begin(target, str(work), "main")
+        for name, text in files.items():
+            (work / name).write_text(text)
+        git(work, "add", "-A")
+        await commit_change(target, workdir=str(work), branch=branch, message="Add it", base_sha=FIRST_COMMIT)
+        data = await bundle_change(
+            target, workdir=str(work), base_sha=FIRST_COMMIT, branch=branch, staging_dir=str(self.tmp_path)
+        )
+        path = work / "delivery.bundle"
+        path.write_bytes(data)
+        return path
+
+    async def push(self, bundle: Path, branch: str, base: str = "main", **more: Any) -> PushOutcome:
+        return await push_bundle(
+            bundle, repository="acme/web", base_sha=FIRST_COMMIT, branch=branch, base_branch=base,
+            token=None, git_url=str(self.root), **more,
+        )  # fmt: skip
+
+    def begun_by_someone(self, files: dict[str, str], branch: str = "main") -> str:
+        work = Path(tempfile.mkdtemp(dir=self.tmp_path))
+        git(work, "init", "-q", "-b", branch)
+        for name, text in files.items():
+            (work / name).write_text(text)
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "their first")
+        git(work, "push", "-q", str(self.remote), branch)
+        return git(work, "rev-parse", "HEAD")
+
+    def files(self, ref: str) -> list[str]:
+        return git(self.remote, "ls-tree", "-r", "--name-only", ref).split()
+
+
+@pytest.fixture
+def new(tmp_path: Path) -> New:
+    (tmp_path / "remote" / "acme").mkdir(parents=True)
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(tmp_path / "remote" / "acme" / "web.git"))
+    return New(tmp_path / "remote", tmp_path)
+
+
+async def test_the_first_change_of_an_empty_repository_can_be_a_pull_request(new: New) -> None:
+    bundle = await new.change("codefactory/shop-1", {"README.md": "# shop\n", "app.py": "print(1)\n"})
+    done = await new.push(bundle, "codefactory/shop-1", expected_files=["README.md", "app.py"])
+    assert not done.already_there and done.rebased_onto is None
+    assert git(new.remote, "rev-parse", "main") == FIRST_COMMIT and new.files("main") == []
+    assert git(new.remote, "rev-parse", "codefactory/shop-1^") == FIRST_COMMIT
+    assert new.files("codefactory/shop-1") == ["README.md", "app.py"]
+    again = await new.push(bundle, "codefactory/shop-1")
+    assert again.already_there and again.commit_sha == done.commit_sha
+    # A second task that started while it was empty.
+    other = await new.change("codefactory/blog-2", {"blog.py": "print(2)\n"})
+    await new.push(other, "codefactory/blog-2")
+    assert git(new.remote, "rev-parse", "codefactory/blog-2^") == FIRST_COMMIT
+
+
+async def test_the_first_change_can_go_straight_to_the_main_branch(new: New) -> None:
+    bundle = await new.change("main", {"app.py": "print(1)\n"})
+    await new.push(bundle, "main", updates_existing=True)
+    assert new.files("main") == ["app.py"] and git(new.remote, "rev-list", "--count", "main") == "2"
+    assert (await new.push(bundle, "main", updates_existing=True)).already_there
+
+
+async def test_somebody_began_the_repository_meanwhile(new: New) -> None:
+    bundle = await new.change("codefactory/shop-1", {"app.py": "print(1)\n"})
+    theirs = new.begun_by_someone({"LICENSE": "MIT\n"})
+    done = await new.push(bundle, "codefactory/shop-1")
+    assert done.rebased_onto == theirs and git(new.remote, "rev-parse", "codefactory/shop-1^") == theirs
+    assert new.files("codefactory/shop-1") == ["LICENSE", "app.py"] and git(new.remote, "rev-parse", "main") == theirs
+    assert (await new.push(bundle, "codefactory/shop-1")).already_there, "tried again, it is the same commit"
+
+    clash = await new.change("codefactory/shop-2", {"LICENSE": "all rights reserved\n"})
+    with pytest.raises(RepoError, match="Someone pushed to main") as refused:
+        await new.push(clash, "codefactory/shop-2")
+    assert refused.value.code == "branch_conflict"
+    same = await new.change("codefactory/shop-3", {"LICENSE": "MIT\n"})
+    with pytest.raises(RepoError, match="exactly this change"):
+        await new.push(same, "codefactory/shop-3")
+    assert git(new.remote, "branch", "--format=%(refname:short)").split() == ["codefactory/shop-1", "main"]
+
+
+async def test_a_repository_that_was_begun_on_another_branch(new: New) -> None:
+    bundle = await new.change("codefactory/shop-1", {"app.py": "print(1)\n"})
+    new.begun_by_someone({"a": "b\n"}, branch="trunk")
+    with pytest.raises(RepoError, match="no main"):
+        await new.push(bundle, "codefactory/shop-1")
+    assert git(new.remote, "branch", "--format=%(refname:short)").split() == ["trunk"]

@@ -28,6 +28,10 @@ from codefactory.store import TaskStore
 _log = get_logger("codefactory.api.v1")
 
 
+BATCH = 50
+"""Events a stream reads at once: each can be 32 KB, and every open stream holds a batch."""
+
+
 @dataclass(frozen=True, slots=True)
 class StreamSettings:
     poll_s: float = 1.0
@@ -53,9 +57,8 @@ def _sse(*, data: str, event: str | None = None, event_id: int | None = None) ->
 
 
 def _resume_from(last_event_id: str | None, after: int) -> int:
-    if last_event_id and last_event_id.strip().isdigit():
-        return int(last_event_id.strip())
-    return after
+    text = (last_event_id or "").strip()
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 10 else after
 
 
 def v1_router(*, store: TaskStore, secret: str, clock: Clock, stream: StreamSettings) -> APIRouter:
@@ -101,7 +104,7 @@ def v1_router(*, store: TaskStore, secret: str, clock: Clock, stream: StreamSett
     async def list_events(  # pyright: ignore[reportUnusedFunction]
         task_id: str,
         user_id: Annotated[str, Depends(signed_user)],
-        after: Annotated[int, Query(ge=0)] = 0,
+        after: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
         limit: Annotated[int, Query(ge=1, le=500)] = 500,
     ) -> dict[str, Any]:
         record = await own_task(task_id, user_id)
@@ -118,7 +121,7 @@ def v1_router(*, store: TaskStore, secret: str, clock: Clock, stream: StreamSett
         task_id: str,
         request: Request,
         user_id: Annotated[str, Depends(signed_user)],
-        after: Annotated[int, Query(ge=0)] = 0,
+        after: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
     ) -> StreamingResponse:
         await own_task(task_id, user_id)
         cursor = _resume_from(request.headers.get("last-event-id"), after)
@@ -127,7 +130,7 @@ def v1_router(*, store: TaskStore, secret: str, clock: Clock, stream: StreamSett
             nonlocal cursor
             started = idle_since = clock.monotonic()
             while True:
-                batch = await store.list_events(task_id, after_seq=cursor, limit=500)
+                batch = await store.list_events(task_id, after_seq=cursor, limit=BATCH)
                 for event in batch:
                     cursor = event.seq
                     yield _sse(data=json.dumps(event.model_dump(mode="json")), event_id=event.seq)
@@ -137,9 +140,10 @@ def v1_router(*, store: TaskStore, secret: str, clock: Clock, stream: StreamSett
                 record = await store.get_task(task_id)
                 if record is None or record.status.is_terminal:
                     # Events are written before the final status: one more read catches the last of them.
-                    for event in await store.list_events(task_id, after_seq=cursor, limit=500):
-                        cursor = event.seq
-                        yield _sse(data=json.dumps(event.model_dump(mode="json")), event_id=event.seq)
+                    while batch := await store.list_events(task_id, after_seq=cursor, limit=BATCH):
+                        for event in batch:
+                            cursor = event.seq
+                            yield _sse(data=json.dumps(event.model_dump(mode="json")), event_id=event.seq)
                     final = record.status.value if record else "unknown"
                     yield _sse(event="end", data=json.dumps({"status": final, "last_event_seq": cursor}))
                     return

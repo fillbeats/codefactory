@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import os
+import time
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
 
-from codefactory.contracts import SandboxSpec, TaskStatus
+from codefactory.contracts import LiveApp, LiveState, SandboxSpec, TaskStatus
+from codefactory.contracts.machines import sandbox_owner
 from codefactory.core import ConfigError
 from codefactory.core.testing import FakeClock
 from codefactory.sandbox.testing import FakeSandboxProvider
@@ -59,6 +62,72 @@ async def test_a_failing_step_does_not_skip_the_rest_of_the_sweep() -> None:
     assert report.jobs_requeued == ["t-dead"]
 
 
+async def test_a_dead_workers_sandbox_goes_before_its_task_is_tried_again() -> None:
+    """evals/deployments K13: it held its memory until its time was over, and the next attempt may not fit beside it."""
+    clock = FakeClock(NOW)
+    store = MemoryTaskStore(clock=clock)
+    sandboxes = FakeSandboxProvider(clock=clock)
+    await store.create_task(github_spec("t-dead"), owner="u1", title="t")
+    await store.claim_job(worker_id="gone", lease_s=30, per_user_running=1)
+    await store.update_task("t-dead", status=TaskStatus.running_agent)
+    left = await sandboxes.create(SandboxSpec(image="i"), owner="gone", task_id="t-dead")
+    other = await sandboxes.create(SandboxSpec(image="i"), owner="w2", task_id="t-other")
+    clock.advance(20)
+    assert (await reaper(store, clock, sandboxes).sweep()).sandboxes_destroyed == [], "its worker may still live"
+    clock.advance(40)
+    report = await reaper(store, clock, sandboxes).sweep()
+    assert report.jobs_requeued == ["t-dead"]
+    assert sandboxes.destroyed == [left.id]
+    assert other.id in sandboxes.sandboxes
+
+
+async def test_a_sandbox_goes_when_its_task_is_over_but_not_one_that_is_used_or_unknown() -> None:
+    clock = FakeClock(NOW)
+    store = MemoryTaskStore(clock=clock)
+    sandboxes = FakeSandboxProvider(clock=clock)
+    boxes: dict[str, str] = {}
+    for task in ("t-over", "t-runs", "t-live", "cf-run-by-hand"):
+        boxes[task] = (await sandboxes.create(SandboxSpec(image="i"), owner="w1", task_id=task)).id
+        if task != "cf-run-by-hand":
+            await store.create_task(github_spec(task), owner="u1", title="t")
+    await store.update_task("t-over", status=TaskStatus.failed)
+    await store.update_task("t-runs", status=TaskStatus.running_agent)
+    await store.update_task("t-live", status=TaskStatus.succeeded)
+    await store.set_live(
+        "t-live",
+        LiveState(
+            token="t" * 24,
+            app=LiveApp(sandbox_id=boxes["t-live"], port=3000, title="App", upstream_url="http://127.0.0.1:5"),
+            started_at=NOW,
+            expires_at=NOW + timedelta(hours=1),
+            ends_at=NOW + timedelta(hours=3),
+        ),
+    )
+    clock.advance(60)
+    await reaper(store, clock, sandboxes).sweep()
+    assert sandboxes.destroyed == [], "the run is being wound up"
+    clock.advance(120)
+    await reaper(store, clock, sandboxes).sweep()
+    assert sandboxes.destroyed == [boxes["t-over"]]
+
+
+async def test_a_worker_leaves_the_sandboxes_of_a_machine_on_the_same_computer_alone() -> None:
+    """``codefactory up`` beside a worker: the app it keeps for its user after the task was removed two minutes later,
+    and one kept past its sandbox's expiry would have been as well."""
+    clock = FakeClock(NOW)
+    store = MemoryTaskStore(clock=clock)
+    sandboxes = FakeSandboxProvider(clock=clock)
+    await store.create_task(github_spec("t-app"), owner="u1", title="t")
+    await store.update_task("t-app", status=TaskStatus.succeeded)
+    kept = await sandboxes.create(SandboxSpec(image="i", ttl_seconds=3600), owner=sandbox_owner("m-1"), task_id="t-app")
+    for hours in (0.1, 1, 11):
+        clock.advance(hours * 3600)
+        await reaper(store, clock, sandboxes).sweep()
+    assert sandboxes.destroyed == []
+    clock.advance(2 * 3600)  # nobody looks after it any more
+    assert (await reaper(store, clock, sandboxes).sweep()).sandboxes_destroyed == [kept.id]
+
+
 async def test_a_dead_workers_job_is_retried_then_failed() -> None:
     clock = FakeClock(NOW)
     store = MemoryTaskStore(clock=clock)
@@ -75,7 +144,7 @@ async def test_a_dead_workers_job_is_retried_then_failed() -> None:
             assert report.jobs_requeued == ["t-dead"]
             record = await store.get_task("t-dead")
             assert record is not None and record.status is TaskStatus.queued
-            clock.advance(15)
+            clock.advance(25)
         else:
             assert report.tasks_failed == ["t-dead"]
     record = await store.get_task("t-dead")
@@ -155,3 +224,23 @@ async def test_bundles_of_finished_tasks_are_deleted(tmp_path: Path) -> None:
     assert report.bundles_deleted == ["t-done"]
     assert (tmp_path / "t-live" / "delivery.bundle").exists()
     assert not (tmp_path / "t-done" / "delivery.bundle").exists()
+
+
+async def test_a_bundle_whose_task_is_unknown_is_kept_as_long_as_an_approval_may_take(tmp_path: Path) -> None:
+    """A worker on the wrong database, or on one restored from a backup, knows none of the changes that wait."""
+    store = MemoryTaskStore()
+    bundle = tmp_path / "t-unknown" / "delivery.bundle"
+    bundle.parent.mkdir()
+    bundle.write_bytes(b"bundle")
+
+    def reaper() -> Reaper:
+        ttl = timedelta(hours=72)
+        return Reaper(store=store, sandboxes=None, deliverer=None, approval_ttl=ttl, artifacts_root=tmp_path)
+
+    assert (await reaper().sweep()).bundles_deleted == []
+    assert bundle.exists()
+
+    old = time.time() - timedelta(hours=73).total_seconds()
+    os.utime(bundle, (old, old))
+    assert (await reaper().sweep()).bundles_deleted == ["t-unknown"]
+    assert not bundle.exists()

@@ -15,6 +15,7 @@ from codefactory.contracts import LocalRepoSource as LocalRepoSourceSpec
 from codefactory.core import RepoError
 from codefactory.repo import GitHubRepoSource, GitToken, LocalRepoSource, RepoSources
 from codefactory.repo.github import askpass_script
+from codefactory.repo.gitutil import EMPTY_TREE, FIRST_COMMIT
 
 from .fake_files import LocalFiles
 
@@ -262,3 +263,48 @@ async def test_starting_from_the_base_fetches_nothing_more(remote_root: Path, tm
     )
     assert (baseline.base_branch, baseline.base_tip) == (None, None)
     assert not any(" fetch " in c for c in files.commands)
+
+
+@pytest.fixture
+def new_repository(tmp_path: Path) -> Path:
+    """``<root>/acme/web.git`` as GitHub makes it: no branch, no commit."""
+    root = tmp_path / "remote"
+    (root / "acme").mkdir(parents=True)
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(root / "acme" / "web.git"))
+    return root
+
+
+@pytest.mark.parametrize(
+    ("asked", "branch"),
+    [
+        ({}, "main"),
+        ({"base_branch": "main"}, "main"),
+        ({"base_branch": "trunk"}, "trunk"),
+        ({"work_branch": "x"}, "main"),
+    ],
+)
+async def test_an_empty_repository_gets_a_first_commit(
+    new_repository: Path, tmp_path: Path, asked: dict[str, str], branch: str
+) -> None:
+    """The first thing somebody does with a new repository: "build me ... in it". It failed with "Could not read the
+    cloned commit"."""
+    work = tmp_path / "project"
+    files = LocalFiles(work)
+    baseline = await source(new_repository, tmp_path, Tokens(), **asked).materialize(files, workdir=str(work))
+    assert (baseline.baseline_sha, baseline.branch, baseline.empty) == (FIRST_COMMIT, branch, True)
+    assert git(work, "status", "--porcelain") == "" and git(work, "ls-files") == ""
+    assert git(work, "log", "--format=%H %an %s") == f"{FIRST_COMMIT} Code Factory Initial commit"
+    assert git(work, "show", "-s", "--format=%T", "HEAD") == EMPTY_TREE
+    assert list((tmp_path / "sbx-tmp").iterdir()) == [], "the token is gone"
+
+
+async def test_a_repository_whose_default_branch_is_gone_is_not_empty(remote_root: Path, tmp_path: Path) -> None:
+    remote = remote_root / "acme" / "web.git"
+    git(remote, "symbolic-ref", "HEAD", "refs/heads/gone")
+    work = tmp_path / "project"
+    with pytest.raises(RepoError, match="cloned commit"):
+        await source(remote_root, tmp_path, Tokens()).materialize(LocalFiles(work), workdir=str(work))
+    with pytest.raises(RepoError, match="Could not clone acme/web"):
+        await source(remote_root, tmp_path, Tokens(), base_branch="nope").materialize(
+            LocalFiles(work), workdir=str(tmp_path / "other")
+        )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import time
 import urllib.request
 from collections.abc import AsyncIterator
@@ -16,13 +17,15 @@ import pytest
 from codefactory.contracts import SandboxSpec
 from codefactory.core import new_id
 from codefactory.sandbox import LABEL_MANAGED, LABEL_OWNER, LABEL_TASK_ID, DockerSandboxProvider
+from codefactory.sandbox.base import DiskUse
 from codefactory.sandbox.connection import connect
 from codefactory.sandbox.testing import AgentServerFiles
 
 pytestmark = pytest.mark.docker
 
 IMAGE = os.environ.get("CF_SANDBOX_IMAGE", "codefactory-sandbox:local")
-OWNER = "pytest-docker"
+# of this run only: the cleanup removes every container of its owner, so runs side by side need their own
+OWNER = f"pytest-docker-{os.getpid()}"
 
 
 @pytest.fixture
@@ -185,3 +188,67 @@ async def test_agent_commands_run_without_the_preload(provider: DockerSandboxPro
         assert not any(line.startswith("readable") for line in lines), environ.stdout
     finally:
         await provider.destroy(handle.id)
+
+
+MANY_WORKERS = """
+pids=
+for i in $(seq 1 20); do
+    python3 -c 'import time; b = b"x" * (150 << 20); time.sleep(8)' &
+    pids="$pids $!"
+done
+killed=0
+for pid in $pids; do wait $pid || killed=$((killed + 1)); done
+echo "killed=$killed server=$(cat /proc/1/oom_score_adj) command=$(cat /proc/self/oom_score_adj)"
+"""
+
+
+async def test_when_memory_runs_out_commands_die_not_the_agent_server(provider: DockerSandboxProvider) -> None:
+    """D-49. Twenty workers, each smaller than the agent-server, need twice the memory: the kernel would choose the
+    largest process, which is the agent-server, and the task would end with it."""
+    handle = await provider.create(SandboxSpec(image=IMAGE, cpus=2, memory_mb=1536), owner=OWNER, task_id=new_id())
+    try:
+        await provider.wait_ready(handle, timeout_s=120)
+        files = AgentServerFiles(handle)
+        done = await files.execute(MANY_WORKERS)
+        assert done.exit_code == 0, done.stdout + done.stderr
+        said = dict(word.split("=") for word in done.stdout.split() if "=" in word)
+        assert int(said["killed"]) > 0, "the test must run out of memory"
+        assert (said["server"], said["command"]) == ("0", "500")
+        assert await provider.stopped_by(handle.id) is None
+    finally:
+        await provider.destroy(handle.id)
+
+
+async def test_disk_use_of_a_sandbox_and_its_cache_even_when_it_hides_files(provider: DockerSandboxProvider) -> None:
+    """D-46. The cache is measured from outside: closing its folders to everyone hides nothing."""
+    volume = f"cf-cache-{secrets.token_hex(8)}"
+    handle = await provider.create(
+        SandboxSpec(image=IMAGE, cache_volume=volume, disk_mb=1024), owner=OWNER, task_id="t-disk"
+    )
+    try:
+        await provider.wait_ready(handle)
+        files = AgentServerFiles(handle)
+        before = await provider.disk_used(handle.id)
+        assert before is not None and before.cache is not None
+        made = await files.execute(
+            "fallocate -l 60M /tmp/own && mkdir -p /opt/cf-cache/npm/x && fallocate -l 90M /opt/cf-cache/npm/x/y && "
+            "chmod 000 /opt/cf-cache/npm/x /opt/cf-cache/npm"
+        )
+        assert made.exit_code == 0, made.stderr
+        started = time.monotonic()
+        used = await provider.disk_used(handle.id)
+        print(f"measured in {time.monotonic() - started:.2f}s: {used}")
+        assert used is not None and used.cache is not None
+        assert 60 <= (used.written - before.written) / 1024**2 < 70
+        assert 90 <= (used.cache - before.cache) / 1024**2 < 91
+        assert await provider.disk_used(handle.id, with_cache=False) == DiskUse(used.written)
+        assert await provider.drop_cache(volume) is False, "in use"
+    finally:
+        await provider.destroy(handle.id)
+    for _ in range(50):
+        if await provider.drop_cache(volume):
+            break
+        await asyncio.sleep(0.1)
+    else:
+        pytest.fail("the cache volume could not be removed")
+    assert await provider.disk_used(handle.id) is None

@@ -12,7 +12,10 @@ attached to that network. That is why ``open`` stays the default for local devel
 
 Known limits: sandboxes on the internal network can reach each other's agent-server port (each is protected by its
 own ``SESSION_API_KEY``), and every proxy on the network is reachable from every sandbox, so all allow-lists in use
-are effectively shared. Allowed hosts are allowed on any port.
+are effectively shared.
+
+An entry allows ports 80 and 443 of a public address; ``host:port`` allows that port, on a private address too. The
+model proxy is listed that way: allowing its host must not open everything else that computer serves (D-45).
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ from typing import Any
 
 import docker
 import docker.errors
-from docker.types import Ulimit
+from docker.types import LogConfig, Ulimit
 
 from codefactory.core import SandboxError, get_logger
 
@@ -46,7 +49,12 @@ COMPONENT_EGRESS = "egress-proxy"
 COMPONENT_NETWORK = "sandbox-network"
 NO_PROXY = "localhost,127.0.0.1,::1"
 SANDBOX_PORT = 8000
-READY_MARKER = b"egress proxy on"  # what sandbox-image/egress-proxy/proxy.py logs once it listens
+EGRESS_VERSION = "v3"  # v2: ports, no private addresses behind a bare name; v3: names in TLS, limits per sandbox
+READY_MARKER = b"egress proxy v3 on"  # what sandbox-image/egress-proxy/proxy.py logs once it listens
+OLD_MARKER = b"egress proxy "  # what an image from before EGRESS_VERSION logs
+WEB_PORTS = (80, 443)
+EGRESS_MEMORY = "512m"  # what CONNECTIONS_MAX of the proxy needs at worst
+LOG_LIMIT = {"max-size": "10m", "max-file": "2"}
 
 _HOST_NAME = re.compile(r"^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 
@@ -61,16 +69,40 @@ def normalize_host(host: str) -> str:
     return name
 
 
+def split_entry(raw: str) -> tuple[str, int | None] | None:
+    """``host``, ``host:port`` or an IP address (``[v6]:port``) of the allow-list: its name and port. None when it is
+    malformed."""
+    text = raw.strip()
+    port: int | None = None
+    if text.startswith("["):
+        name, bracket, rest = text[1:].partition("]")
+        if not bracket or (rest and not rest.startswith(":")):
+            return None
+        port_text = rest[1:] if rest else None
+    elif text.count(":") == 1:
+        name, port_text = text.split(":")
+    else:
+        name, port_text = text, None
+    if port_text is not None:
+        if not re.fullmatch(r"[0-9]{1,5}", port_text) or not 0 < int(port_text) < 65536:
+            return None
+        port = int(port_text)
+    name = normalize_host(name)
+    return (name, port) if _HOST_NAME.match(name) or _is_ip(name) else None
+
+
 def validate_allowlist(hosts: Iterable[str]) -> tuple[str, ...]:
-    """Normalised, de-duplicated and sorted entries. Each is a host name, ``*.domain`` or an IP literal."""
+    """Normalised, de-duplicated and sorted entries. Each is a host name, ``*.domain`` or an IP literal, with or
+    without a port."""
     entries: set[str] = set()
     for raw in hosts:
-        entry = normalize_host(raw)
-        if not entry:
+        if not raw.strip():
             continue
-        if not _HOST_NAME.match(entry) and not _is_ip(entry):
+        found = split_entry(raw)
+        if found is None:
             raise SandboxError("network_allowlist_invalid", f"Not a host name for the network allow-list: {raw!r}.")
-        entries.add(entry)
+        name, port = found
+        entries.add(name if port is None else f"[{name}]:{port}" if ":" in name else f"{name}:{port}")
     return tuple(sorted(entries))
 
 
@@ -82,24 +114,24 @@ def _is_ip(text: str) -> bool:
     return True
 
 
-def host_allowed(host: str, allow: Iterable[str]) -> bool:
-    """Exact match, or a subdomain of a ``*.domain`` entry (not the domain itself). Mirrors the egress proxy."""
+def host_allowed(host: str, allow: Iterable[str], port: int = 443) -> bool:
+    """Exact match, or a subdomain of a ``*.domain`` entry (not the domain itself); on the entry's port, or a web port
+    when it names none. Mirrors the egress proxy."""
     name = normalize_host(host)
-    if not name:
-        return False
     for raw in allow:
-        entry = normalize_host(raw)
-        if entry.startswith("*."):
-            suffix = entry[1:]
-            if name.endswith(suffix) and len(name) > len(suffix):
-                return True
-        elif name == entry:
+        found = split_entry(raw)
+        if found is None or not name:
+            continue
+        entry, only = found
+        named = name == entry or (entry.startswith("*.") and name.endswith(entry[1:]) and name != entry[1:])
+        if named and (port == only if only is not None else port in WEB_PORTS):
             return True
     return False
 
 
 def allow_hash(allow: Iterable[str]) -> str:
-    return hashlib.sha256(",".join(sorted(allow)).encode()).hexdigest()[:12]
+    """Names the proxy of a list. The version is part of it: a proxy started before an upgrade is not used on."""
+    return hashlib.sha256(",".join([EGRESS_VERSION, *sorted(allow)]).encode()).hexdigest()[:12]
 
 
 def proxy_env(proxy_url: str) -> dict[str, str]:
@@ -165,8 +197,8 @@ class EgressManager:
             "network": self.outside_network,
             "environment": {"ALLOW_HOSTS": ",".join(allow), "PORT": str(EGRESS_PORT)},
             "labels": {**self.labels, LABEL_COMPONENT: COMPONENT_EGRESS, LABEL_ALLOW_HASH: allow_hash(allow)},
-            "mem_limit": "64m",
-            "memswap_limit": "64m",
+            "mem_limit": EGRESS_MEMORY,
+            "memswap_limit": EGRESS_MEMORY,
             "nano_cpus": 500_000_000,
             "pids_limit": 64,
             "ulimits": [Ulimit(name="nofile", soft=4096, hard=4096)],
@@ -174,6 +206,7 @@ class EgressManager:
             "security_opt": ["no-new-privileges"],
             "cap_drop": ["ALL"],
             "restart_policy": {"Name": "unless-stopped"},
+            "log_config": LogConfig(type="local", config=dict(LOG_LIMIT)),
         }
         if self.extra_hosts:
             kwargs["extra_hosts"] = dict(self.extra_hosts)
@@ -242,8 +275,15 @@ class EgressManager:
             container.reload()
             if container.status not in {"created", "running"}:
                 raise SandboxError("egress_proxy_failed", "The egress proxy stopped right after starting.")
-            if READY_MARKER in container.logs(tail=20):
+            logs = container.logs(tail=20)
+            if READY_MARKER in logs:
                 return
+            if OLD_MARKER in logs:
+                raise SandboxError(
+                    "egress_proxy_old",
+                    f"The egress proxy image {self.image} is from an older version. "
+                    "Build it again: sandbox-image/egress-proxy/build.sh",
+                )
             if time.monotonic() >= deadline:
                 raise SandboxError("egress_proxy_failed", "The egress proxy did not start listening in time.")
             time.sleep(0.1)

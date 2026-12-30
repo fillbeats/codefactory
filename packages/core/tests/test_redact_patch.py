@@ -1,5 +1,9 @@
 """The saved diff is the agent's code and must still apply (resume): only token shapes in added lines are replaced."""
 
+import base64
+import random
+import time
+
 import pytest
 
 from codefactory.core import REDACTED
@@ -79,3 +83,52 @@ def test_context_lines_with_a_token_shape_are_kept_verbatim() -> None:
     """A context line is the repository's own text: changing it makes `git apply` refuse the whole patch."""
     patch = PATCH.replace(" def get(token):", " def get(token):  # e.g. ghp_abcdefghijklmnopqrstuvwxyz0123456789")
     assert " def get(token):  # e.g. ghp_abcdefghijklmnopqrstuvwxyz0123456789\n" in redact_patch(patch)
+
+
+def pem(kind: str) -> str:
+    body = base64.b64encode(random.Random(4).randbytes(900)).decode()  # noqa: S311
+    lines = "\n".join(body[at : at + 64] for at in range(0, len(body), 64))
+    return f"-----BEGIN {kind}-----\n{lines}\n-----END {kind}-----\n"
+
+
+KEY = pem("PRIVATE KEY")
+IN_BASE64 = {
+    "alone": KEY,
+    "after a certificate": pem("CERTIFICATE") + KEY,
+    "after the curve": "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n" + KEY,
+    "after an empty line": "\n" + KEY,
+    "after two": "\n\n" + KEY,
+}
+
+
+@pytest.mark.parametrize("before", IN_BASE64)
+@pytest.mark.parametrize("width", [0, 64, 76])
+@pytest.mark.parametrize("line", ["{}", "    {}", "tls.key: {}", 'KEY="{}"'])
+def test_a_private_key_in_base64_is_masked_wherever_it_begins(before: str, width: int, line: str) -> None:
+    """Only one at the very beginning was, and of one that ``base64`` had wrapped only the first line."""
+    text = base64.b64encode(IN_BASE64[before].encode()).decode()
+    wrapped = [text[at : at + width] for at in range(0, len(text), width)] if width else [text]
+    indented = "\n" + line[: len(line) - len(line.lstrip())]
+    lines = [*line.format(indented.join(wrapped)).split("\n"), "EOF", "the end"]
+    patch = "\n".join(["--- /dev/null", "+++ b/a", f"@@ -0,0 +1,{len(lines)} @@", *(f"+{one}" for one in lines), ""])
+    for masked in (redact_text("\n".join(lines)), redact_patch(patch)):
+        assert not any(part in masked for part in wrapped)
+        assert masked.count("\n") == ("\n".join(lines) if masked[0] != "-" else patch).count("\n")
+        assert "EOF" in masked and "the end" in masked, "what comes after it is not a part of it"
+
+
+def test_other_base64_stays() -> None:
+    for kind in ("CERTIFICATE", "PUBLIC KEY"):
+        text = base64.encodebytes(pem(kind).encode()).decode()
+        assert redact_text(text) == text == redact_tokens(text)
+    shown = f"a\n{KEY.splitlines()[1]}\nkey\n"
+    assert redact_tokens(shown) == shown
+
+
+def test_a_large_change_is_masked_at_once() -> None:
+    word = base64.b64encode(random.Random(5).randbytes(57)).decode()  # noqa: S311
+    for line in (word, "x", "a" * 5000, "UFJJVkFURSBLRV" + "a" * 60):
+        lines = [f"+{line}"] * (5_000_000 // (len(line) + 2))
+        started = time.perf_counter()
+        redact_patch("\n".join([f"--- /dev/null\n+++ b/a\n@@ -0,0 +1,{len(lines)} @@", *lines]))
+        assert time.perf_counter() - started < 12, line[:20]

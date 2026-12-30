@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -24,16 +24,18 @@ from codefactory.contracts import (
     TaskStatus,
 )
 from codefactory.contracts.machines import Machine
-from codefactory.core import Clock, SystemClock, new_id
-from codefactory.store.base import RUNNING_STATUSES, Job, JobKind
+from codefactory.core import Clock, SystemClock, new_id, storable_text
+from codefactory.store.base import RUN_STATUSES, RUNNING_STATUSES, Job, JobKind, LiveLink
 from codefactory.store.common import (
     CANCEL_AT_ONCE,
     CANCELLED_BY_USER,
     MACHINE_REVOKED,
     TAKE_NOT_QUEUED,
     TAKE_OTHER_MACHINE,
+    TAKE_REMOVED,
     TAKE_STARTING,
     repository_of,
+    storable,
 )
 
 
@@ -68,6 +70,7 @@ class _JobRow:
             kind=self.kind,
             attempts=self.attempts,
             lease_until=self.lease_until,
+            machine_id=self.machine_id,
         )
 
 
@@ -84,6 +87,7 @@ class MemoryTaskStore:
         self._secrets: dict[tuple[str, str], dict[str, bytes]] = {}
         self._user_settings: dict[str, tuple[dict[str, Any], datetime]] = {}
         self._machines: dict[str, Machine] = {}
+        self._revocation_watchers: list[Callable[[str], None]] = []
 
     # ------------------------------------------------------------------------------------------------ tasks
 
@@ -99,9 +103,9 @@ class MemoryTaskStore:
             record = TaskRecord(
                 id=spec.id,
                 owner=owner,
-                title=title,
+                title=storable_text(title),
                 status=TaskStatus.queued,
-                spec=spec,
+                spec=storable(spec),
                 created_at=now,
                 updated_at=now,
                 machine_id=spec.runs_on,
@@ -151,26 +155,38 @@ class MemoryTaskStore:
                 if status.is_terminal and old.finished_at is None:
                     changes["finished_at"] = now
             if result is not None:
-                changes["result"] = result
+                changes["result"] = storable(result)
             if delivery is not None:
-                changes["delivery"] = delivery
+                changes["delivery"] = storable(delivery)
             if clear_error:
                 changes["error"] = None
             if error is not None:
-                changes["error"] = error
+                changes["error"] = storable(error)
             row.record = old.model_copy(update=changes)
             return row.record
 
     async def set_live(self, task_id: str, live: LiveState) -> TaskRecord:
         async with self._lock:
             row = self._row(task_id)
-            row.record = row.record.model_copy(update={"live": live})
+            row.record = row.record.model_copy(update={"live": storable(live)})
             return row.record
 
-    async def get_task_by_live_token(self, token: str) -> TaskRecord | None:
+    async def live_link(self, token: str) -> LiveLink | None:
         async with self._lock:
-            found = (r.record for r in self._tasks.values() if r.record.live and r.record.live.token == token)
-            return next(found, None)
+            for row in self._tasks.values():
+                if row.record.live is not None and row.record.live.token == token:
+                    return LiveLink(task_id=row.record.id, owner=row.record.owner, live=row.record.live)
+        return None
+
+    async def keep_live(self, token: str, until: datetime) -> bool:
+        async with self._lock:
+            for row in self._tasks.values():
+                live = row.record.live
+                if live is None or live.token != token or live.stopped_at is not None or until <= live.expires_at:
+                    continue
+                row.record = row.record.model_copy(update={"live": live.model_copy(update={"expires_at": until})})
+                return True
+        return False
 
     async def list_live_tasks(self) -> list[TaskRecord]:
         async with self._lock:
@@ -226,16 +242,19 @@ class MemoryTaskStore:
             for event in events:
                 if event.task_id != task_id:
                     raise ValueError("event belongs to another task")
-                stored.setdefault(event.seq, event)
+                stored.setdefault(event.seq, storable(event))
             if events:
                 highest = max(max(event.seq for event in events), row.record.last_event_seq)
                 row.record = row.record.model_copy(update={"last_event_seq": highest})
 
-    async def list_events(self, task_id: str, *, after_seq: int = 0, limit: int = 500) -> list[TaskEvent]:
+    async def list_events(
+        self, task_id: str, *, after_seq: int = 0, limit: int = 500, with_data: bool = True
+    ) -> list[TaskEvent]:
         async with self._lock:
             stored = self._events.get(task_id, {})
             seqs = sorted(seq for seq in stored if seq > after_seq)[: max(limit, 0)]
-            return [stored[seq] for seq in seqs]
+            found = [stored[seq] for seq in seqs]
+            return found if with_data else [event.model_copy(update={"data": {}}) for event in found]
 
     # ------------------------------------------------------------------------------------------------ queue
 
@@ -275,7 +294,7 @@ class MemoryTaskStore:
         async with self._lock:
             now = self._clock.now()
             job = self._jobs.get(job_id)
-            if job is None or job.worker_id != worker_id or job.lease_until is None or job.lease_until <= now:
+            if job is None or job.worker_id != worker_id:
                 return False
             self._jobs[job_id] = replace(job, lease_until=now + timedelta(seconds=lease_s))
             return True
@@ -286,11 +305,12 @@ class MemoryTaskStore:
             if job is not None and job.worker_id == worker_id:
                 del self._jobs[job_id]
 
-    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0) -> None:
+    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0, counted: bool = True) -> None:
         async with self._lock:
             job = self._jobs.get(job_id)
             if job is not None and job.worker_id == worker_id:
-                self._jobs[job_id] = self._unclaimed(job, retry_in_s)
+                attempts = job.attempts if counted else max(job.attempts - 1, 0)
+                self._jobs[job_id] = replace(self._unclaimed(job, retry_in_s), attempts=attempts)
 
     async def expired_jobs(self, *, limit: int = 50) -> list[Job]:
         async with self._lock:
@@ -301,11 +321,13 @@ class MemoryTaskStore:
             )
             return [j.to_job() for j in expired[: max(limit, 0)]]
 
-    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> None:
+    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> bool:
         async with self._lock:
             job = self._jobs.get(job_id)
-            if job is not None:
-                self._jobs[job_id] = self._unclaimed(job, retry_in_s)
+            if job is None or job.lease_until is None or job.lease_until > self._clock.now():
+                return False
+            self._jobs[job_id] = self._unclaimed(job, retry_in_s)
+            return True
 
     async def drop_job(self, job_id: str) -> None:
         async with self._lock:
@@ -363,6 +385,9 @@ class MemoryTaskStore:
             row = self._tasks.get(task_id)
             if row is None or row.record.owner != owner:
                 raise KeyError(task_id)
+            machine = self._machines.get(machine_id)
+            if machine is not None and machine.revoked:
+                raise ValueError(TAKE_REMOVED)
             if row.record.status is not TaskStatus.queued or row.record.cancel_requested:
                 raise ValueError(TAKE_NOT_QUEUED)
             if row.record.machine_id not in (None, machine_id):
@@ -412,6 +437,19 @@ class MemoryTaskStore:
                 }
             )
 
+    async def end_local_apps(self, machine_id: str, *, except_for: Collection[str], before: datetime) -> int:
+        async with self._lock:
+            ended = 0
+            for row in self._tasks.values():
+                record = row.record
+                if record.machine_id != machine_id or record.id in except_for or record.updated_at >= before:
+                    continue
+                if record.result is None or record.result.local_app is None:
+                    continue
+                row.record = record.model_copy(update={"result": record.result.model_copy(update={"local_app": None})})
+                ended += 1
+            return ended
+
     async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
         async with self._lock:
             machine = self._machines.get(machine_id)
@@ -422,19 +460,56 @@ class MemoryTaskStore:
             now = self._clock.now()
             machine = machine.model_copy(update={"revoked_at": now})
             self._machines[machine_id] = machine
-            for job in [j for j in self._jobs.values() if j.machine_id == machine_id and j.worker_id is None]:
-                del self._jobs[job.id]
-                row = self._tasks.get(job.task_id)
-                if row is not None and not row.record.status.is_terminal:
-                    row.record = row.record.model_copy(
-                        update={
-                            "status": TaskStatus.failed,
-                            "error": MACHINE_REVOKED,
-                            "updated_at": now,
-                            "finished_at": row.record.finished_at or now,
-                        }
-                    )
+            for watcher in list(self._revocation_watchers):
+                watcher(machine_id)
+            self._fail_waiting_on({machine_id})
             return machine
+
+    async def fail_jobs_of_removed_machines(self) -> list[str]:
+        async with self._lock:
+            return self._fail_waiting_on({m.id for m in self._machines.values() if m.revoked_at is not None})
+
+    def _fail_waiting_on(self, machine_ids: set[str]) -> list[str]:
+        now = self._clock.now()
+        failed: list[str] = []
+        for job in [j for j in self._jobs.values() if j.machine_id in machine_ids and j.worker_id is None]:
+            del self._jobs[job.id]
+            row = self._tasks.get(job.task_id)
+            if row is not None and not row.record.status.is_terminal:
+                failed.append(job.task_id)
+                row.record = row.record.model_copy(
+                    update={
+                        "status": TaskStatus.failed,
+                        "error": MACHINE_REVOKED,
+                        "updated_at": now,
+                        "finished_at": row.record.finished_at or now,
+                    }
+                )
+        return failed
+
+    async def release_machine_jobs(self, machine_id: str) -> list[str]:
+        async with self._lock:
+            released: list[str] = []
+            for job in list(self._jobs.values()):
+                if job.machine_id != machine_id or job.worker_id is None or job.kind != "run":
+                    continue
+                row = self._tasks.get(job.task_id)
+                if row is None or row.record.status not in RUN_STATUSES:
+                    del self._jobs[job.id]  # the run was over; only its job was left
+                    continue
+                self._jobs[job.id] = self._unclaimed(job, 0)
+                row.record = row.record.model_copy(
+                    update={"status": TaskStatus.queued, "updated_at": self._clock.now()}
+                )
+                released.append(job.task_id)
+            return released
+
+    async def watch_revocations(self, on_revoked: Callable[[str], None], stop: asyncio.Event) -> None:
+        self._revocation_watchers.append(on_revoked)
+        try:
+            await stop.wait()
+        finally:
+            self._revocation_watchers.remove(on_revoked)
 
     async def close(self) -> None:
         return None

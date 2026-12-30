@@ -11,17 +11,24 @@ from pathlib import Path
 
 import pytest
 
+import codefactory.runner.runner as runner_mod
 from codefactory.agent import ANSWER_WRAP_UP, CHANGE_WRAP_UP, AgentEvent, AgentWorkspace, OutcomeKind
 from codefactory.agent.testing import LocalAgentWorkspace, Script
 from codefactory.contracts import (
     ErrorInfo,
+    GitHubRepoSource,
     LimitOverrides,
     LocalRepoSource,
     TaskEventKind,
     TaskSpec,
     TaskStatus,
 )
-from codefactory.core import AgentError, Settings, new_id
+from codefactory.core import AgentError, SandboxError, Settings, new_id
+from codefactory.runner import ProfileStore
+from codefactory.runner.safety import pool_spec
+from codefactory.sandbox.base import DiskUse, StoppedBy
+from codefactory.sandbox.testing import FakeSandboxProvider as PoolSandboxes
+from codefactory.sandbox.warm_pool import WarmPoolProvider
 
 from .fakes import RecordingSink, make_rig
 
@@ -54,6 +61,28 @@ AGENT_EVENTS = [
 
 def statuses(sink: RecordingSink) -> list[str]:
     return [e.data["status"] for e in sink.events if e.kind is TaskEventKind.status and "status" in e.data]
+
+
+async def test_a_key_in_the_change_is_told(tmp_path: Path) -> None:
+    secret = "8f3a9b2c4d5e6f708192a3b4c5d6e7f8"  # noqa: S105 - made up
+
+    async def write(ws: AgentWorkspace) -> None:
+        await ws.upload(f"import os\nKEY = '{secret}'\n".encode(), f"{ws.workdir}/mail.py")
+
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write))
+    result = await rig.runner.run(spec(prompt=f"Send mails. Our key is {secret}"))
+    assert result.status is TaskStatus.succeeded, result.error
+    assert result.diff_stats is not None and result.diff_stats.keys == ["mail.py:2"]
+    (told,) = [e for e in rig.sink.events if e.data.get("stage") == "keys_in_change"]
+    assert "mail.py:2" in told.summary and secret not in told.model_dump_json()
+
+
+async def test_the_sandbox_gets_the_users_variables_but_not_instead_of_ours(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello))
+    rig.runner._sandbox_env = {"NPM_TOKEN": "t", "CI": "false"}  # pyright: ignore[reportPrivateUsage]
+    await rig.runner.run(spec())
+    asked = rig.sandboxes.specs[0].env
+    assert (asked["NPM_TOKEN"], asked["CI"]) == ("t", "true")
 
 
 async def test_happy_path(tmp_path: Path) -> None:
@@ -322,6 +351,13 @@ async def test_workspace_secrets_are_withheld_without_the_network_allowlist(tmp_
     assert any(e.data.get("stage") == "secrets_withheld" for e in rig.sink.events)
 
 
+async def test_a_setting_kept_with_the_secrets_does_not_blank_out_what_a_check_says(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), settings=Settings(sandbox_network="allowlist"))
+    env = {"NODE_ENV": "test", "DB_PASSWORD": "fake-value-1"}
+    result = await rig.runner.run(spec(checks=['echo "1 test failed: $NODE_ENV $DB_PASSWORD"']), check_env=env)
+    assert result.checks[0].output_tail.strip() == "1 test failed: test [REDACTED]"
+
+
 async def test_workspace_secrets_reach_the_checks_only_and_never_the_output(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(act=write_hello), settings=Settings(sandbox_network="allowlist"))
     secret = "s3cret-value-for-db"  # noqa: S105 - a fake value for the test
@@ -447,6 +483,29 @@ async def test_the_agent_is_told_the_checks_but_not_the_hidden_ones(tmp_path: Pa
     assert ".cf-hidden" not in prompt
 
 
+async def test_the_agent_is_told_only_of_commands_that_are_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In host mode the prompt named cf-live and cf-preview, which only Code Factory's image has."""
+    programs = tmp_path / "programs"
+    programs.mkdir()
+    for folder in ("without", "with"):
+        (tmp_path / folder).mkdir()
+    monkeypatch.setenv("PATH", f"{programs}:/usr/bin:/bin")
+    rig = make_rig(tmp_path / "without", Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
+    await rig.runner.run(spec(checks=[]))
+    prompt = rig.engine.sessions[0].prompts[0]
+    assert "cf-live" not in prompt and "what you start ends with the task" in prompt
+
+    for name in ("cf-live", "cf-preview"):
+        (programs / name).write_text("#!/bin/sh\nexit 1\n")
+        (programs / name).chmod(0o755)
+    rig = make_rig(tmp_path / "with", Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
+    await rig.runner.run(spec(checks=[]))
+    prompt = rig.engine.sessions[0].prompts[0]
+    assert "`cf-live 3000" in prompt and "Here it ends with the task" in prompt and "`cf-attack" not in prompt
+
+
 async def test_a_question_is_not_told_about_checks(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, summary="## Overview"))
     await rig.runner.run(spec(checks=["npm test"]).model_copy(update={"expect": "answer"}))
@@ -530,7 +589,6 @@ async def test_the_agents_last_screenshots_are_kept_with_the_task(tmp_path: Path
     assert result.previews == ["home-desktop.jpg", "home-mobile.png"]  # only real images, by name
     assert (rig.artifacts_root / s.id / "previews" / "home-desktop.jpg").read_bytes() == b"\xff\xd8\xff\xe0desktop"
     assert result.diff_stats is not None and result.diff_stats.files == ["HELLO.md"]  # outside the repository
-    assert "cf-preview http://localhost:3000" in rig.engine.sessions[0].prompts[0]
 
 
 async def write_hello_and_awkward_previews(ws: AgentWorkspace) -> None:
@@ -654,14 +712,16 @@ async def test_a_github_task_gets_its_users_package_cache_and_a_local_one_none(t
     from codefactory.contracts import GitHubRepoSource
     from codefactory.runner.runner import cache_volume_for
 
-    def gh(user: str) -> TaskSpec:
+    def gh(user: str, repository: str = "acme/web") -> TaskSpec:
         return spec(checks=[]).model_copy(
-            update={"repo": GitHubRepoSource(repository="acme/web", user_id=user, connection_id="conn-1")}
+            update={"repo": GitHubRepoSource(repository=repository, user_id=user, connection_id="conn-1")}
         )
 
     a, b = cache_volume_for(gh("user-a")), cache_volume_for(gh("user-b"))
     assert a is not None and a.startswith("cf-cache-") and len(a) == len("cf-cache-") + 16
     assert a == cache_volume_for(gh("user-a")) and a != b  # the same for one user, never shared between users
+    # A hostile repository's code can write to its cache: the next repository must not install from it.
+    assert cache_volume_for(gh("user-a", "evil/repo")) != a and cache_volume_for(gh("user-a", "Acme/Web")) == a
     assert cache_volume_for(spec()) is None  # local runs (cf run, the evals) leave no volumes behind
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
     await rig.runner.run(gh("user-a"))
@@ -707,3 +767,168 @@ async def test_no_app_recorded_means_no_screenshots_are_taken(tmp_path: Path, mo
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
     result = await rig.runner.run(spec())
     assert result.previews == [] and not calls.exists()
+
+
+async def test_what_an_agent_may_report_has_a_limit_and_the_run_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner_mod, "MAX_EVENTS_PER_RUN", 10)
+    monkeypatch.setattr(runner_mod, "MAX_RAW_BYTES_PER_RUN", 300)
+    steps = [ev(TaskEventKind.command, f"step {n}") for n in range(50)]
+    rig = make_rig(tmp_path, Script(events=steps, act=write_hello, summary="Added HELLO.md"))
+    result = await rig.runner.run(spec(checks=["true"]))
+
+    assert result.status is TaskStatus.succeeded
+    commands = [e.summary for e in rig.sink.events if e.kind is TaskEventKind.command]
+    assert commands == [f"step {n}" for n in range(10)]
+    notes = [e for e in rig.sink.events if "not recorded" in e.summary]
+    assert len(notes) == 1, "said once"
+    assert statuses(rig.sink)[-1] == "succeeded", "Code Factory's own events are always kept"
+    seqs = [e.seq for e in rig.sink.events]
+    assert seqs == list(range(1, len(seqs) + 1))
+    assert 0 < len(rig.sink.raws) < 10
+
+
+# ------------------------------------------------------------------------------------------------- disk limit (D-46)
+
+GB = 1024**3
+
+
+async def test_a_sandbox_over_its_disk_limit_is_removed_and_the_task_says_why(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello, hang=True), disk_check_s=0.05)
+    rig.sandboxes.disk = [DiskUse(1 * GB), SandboxError("docker_error", "busy"), DiskUse(20 * GB), DiskUse(21 * GB)]
+    result = await asyncio.wait_for(rig.runner.run(spec(checks=["true"])), 10)
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "sandbox_disk_limit"
+    assert "more than 20 GB" in result.error.message
+    assert result.diff_stats is None and result.checks == [], "the sandbox is gone: nothing was read from it"
+    assert rig.sandboxes.alive == set()
+    assert "disk_limit" in [e.data.get("stage") for e in rig.sink.events]
+
+
+async def test_a_disk_that_is_almost_full_stops_the_task_whoever_fills_it(tmp_path: Path) -> None:
+    """A user's own computer (D-65). In host mode nothing kept a task from filling it."""
+    looks: list[int] = []
+
+    def no_room() -> ErrorInfo | None:
+        looks.append(1)
+        return ErrorInfo(code="computer_disk_full", message="0.9 GB left") if len(looks) > 3 else None
+
+    rig = make_rig(tmp_path, Script(act=write_hello, hang=True))  # what it wrote is looked at every 15 s only
+    rig.runner._no_room, rig.runner._room_check_s = no_room, 0.02  # pyright: ignore[reportPrivateUsage]
+    result = await asyncio.wait_for(rig.runner.run(spec(checks=["true"])), 10)
+    assert result.status is TaskStatus.failed and result.checks == []
+    assert result.error is not None and result.error.code == "computer_disk_full"
+    assert rig.sandboxes.alive == set(), "what it wrote is gone, and there is room again"
+    assert "disk_limit" in [e.data.get("stage") for e in rig.sink.events]
+
+
+async def test_the_package_cache_counts_between_the_times_it_is_measured(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello, hang=True), disk_check_s=0.05)
+    rig.sandboxes.disk = [DiskUse(1 * GB, cache=15 * GB), DiskUse(6 * GB)]
+    result = await asyncio.wait_for(rig.runner.run(spec()), 10)
+    assert result.error is not None and result.error.code == "sandbox_disk_limit"
+
+
+async def test_a_check_over_the_disk_limit_fails_for_that_reason(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), disk_check_s=0.2)
+    rig.sandboxes.disk = [DiskUse(30 * GB)]
+    result = await asyncio.wait_for(rig.runner.run(spec(checks=["sleep 1; exit 1"])), 15)
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == "sandbox_disk_limit"
+
+
+@pytest.mark.parametrize(
+    ("by", "code", "says"),
+    [
+        ("disk", "sandbox_disk_limit", "more than 20 GB"),
+        ("memory", "sandbox_memory_limit", "more than 4 GB of memory"),
+        ("other", "sandbox_stopped", "Start the task again"),
+        ("gone", "sandbox_stopped", "Start the task again"),
+    ],
+)
+async def test_a_sandbox_that_ends_under_the_agent_ends_the_task_and_says_why(
+    tmp_path: Path, by: StoppedBy, code: str, says: str
+) -> None:
+    """D-49: Kubernetes ends a pod over its limits itself; the agent would wait for a server that is gone."""
+    rig = make_rig(tmp_path, Script(act=write_hello, hang=True), disk_check_s=0.05)
+    rig.sandboxes.stopped = [None, None, by]
+    result = await asyncio.wait_for(rig.runner.run(spec(checks=["true"])), 10)
+    assert result.status is TaskStatus.failed
+    assert result.error is not None and result.error.code == code and says in result.error.message
+    assert rig.sandboxes.alive == set()
+    assert "log of" in (tmp_path / "runs" / result.task_id / "sandbox.log").read_text(), "kept before the sandbox went"
+
+
+async def test_a_lost_connection_is_explained_by_the_sandbox_that_ended(tmp_path: Path) -> None:
+    """The connection breaks before the watch looks again, and Kubernetes notes why a moment later."""
+    lost = Script(start_error=AgentError("workspace_failed", "The connection was lost."))
+    rig = make_rig(tmp_path, lost, explain_after_s=(0.0, 0.01, 0.01))
+    rig.sandboxes.stopped = [None, "memory"]
+    result = await asyncio.wait_for(rig.runner.run(spec()), 10)
+    assert result.error is not None and result.error.code == "sandbox_memory_limit"
+
+
+async def test_a_failure_with_its_sandbox_still_there_keeps_its_own_reason(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), explain_after_s=(0.0, 0.01))
+    result = await asyncio.wait_for(rig.runner.run(spec(checks=["false"])), 10)
+    assert result.error is not None and result.error.code == "checks_failed"
+
+
+async def test_normal_disk_use_changes_nothing_and_the_watch_ends_with_the_run(tmp_path: Path) -> None:
+    before = asyncio.all_tasks()
+    rig = make_rig(tmp_path, Script(act=write_hello), disk_check_s=0.01)
+    rig.sandboxes.disk = [DiskUse(2 * GB, cache=1 * GB)]
+    result = await rig.runner.run(spec(checks=["sleep 0.2"]))
+    assert result.status is TaskStatus.succeeded
+    assert asyncio.all_tasks() == before
+    assert rig.sandboxes.dropped_caches == []
+
+
+async def test_a_package_cache_that_grew_too_big_is_dropped_after_the_run(tmp_path: Path) -> None:
+    rig = make_rig(tmp_path, Script(act=write_hello), disk_check_s=0.01)
+    rig.sandboxes.disk = [DiskUse(1 * GB, cache=11 * GB)]
+    repo = GitHubRepoSource(repository="acme/app", user_id="u1", connection_id="c1")
+    result = await rig.runner.run(spec(repo=repo, checks=["sleep 0.2"]))
+    assert result.status is TaskStatus.succeeded
+    assert rig.sandboxes.dropped_caches == [rig.sandboxes.specs[0].cache_volume]
+    assert rig.sandboxes.dropped_caches[0] is not None
+
+
+# ------------------------------------------------------------------------------------------------------- warm pool
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"sandbox_provider": "kubernetes"},
+        {"package_cache": False, "model_proxy": True},
+        {"package_cache": False, "sandbox_network": "allowlist", "sandbox_block": ["203.0.113.7"]},
+    ],
+)
+async def test_a_task_gets_the_sandbox_that_waits_for_it(tmp_path: Path, changes: dict[str, object]) -> None:
+    """The pool once held a sandbox no task asked for (another environment, no way to the model proxy): it cost memory
+    and never saved a start."""
+    settings = Settings.model_validate({"warm_pool_size": 1, **changes})
+    rig = make_rig(tmp_path, Script(act=write_hello), settings=settings)
+    profile = ProfileStore(tmp_path / "profiles").get("test")
+    waits = pool_spec(settings, profile)
+    assert waits is not None
+    inner = PoolSandboxes()
+    async with WarmPoolProvider(inner, 1, spec=waits) as pool:
+        for _ in range(200):
+            if pool.ready_ids:
+                break
+            await asyncio.sleep(0.01)
+        (waiting,) = pool.ready_ids
+        rig.runner._sandboxes = pool  # pyright: ignore[reportPrivateUsage]
+        repo = GitHubRepoSource(repository="acme/app", user_id="u1", connection_id="c1")
+        result = await rig.runner.run(spec(repo=repo))
+        assert result.status is TaskStatus.succeeded
+        assert waiting in inner.destroyed, "the task ran in the sandbox that waited"
+
+
+def test_no_pool_where_every_task_brings_a_cache_volume() -> None:
+    profile = ProfileStore(Path(__file__).resolve().parents[3] / "profiles").get("mock")
+    assert pool_spec(Settings(warm_pool_size=2), profile) is None
+    assert pool_spec(Settings(package_cache=False), profile) is None

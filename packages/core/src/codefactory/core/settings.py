@@ -9,6 +9,7 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from codefactory.core.errors import ConfigError
+from codefactory.core.urls import split_url
 
 DEFAULT_ENV_FILE = Path(".env")
 
@@ -44,6 +45,11 @@ class Settings(BaseSettings):
     # --- step 3: API, store, queue, worker ---------------------------------------------------------------------------
     database_url: SecretStr | None = Field(
         default=None, description="Postgres URL, e.g. postgresql+asyncpg://user:pass@host:5432/codefactory."
+    )
+    live_database_url: SecretStr | None = Field(
+        default=None,
+        description="The same database for the live gateway, with a user of its own that the migrations make and give "
+        "only the rights it needs (D-51). Without it the live gateway uses database_url.",
     )
     superfill_secret: SecretStr | None = Field(
         default=None,
@@ -128,6 +134,11 @@ class Settings(BaseSettings):
         default="ghcr.io/fillbeats/codefactory-machine:latest",
         description="The Code Factory machine image shown to users who run a machine in Docker.",
     )
+    machine_sandbox_image: str | None = Field(
+        default=None,
+        description="The sandbox image users' own machines download (docker mode), as they can reach it. Unset: "
+        "CF_SANDBOX_IMAGE. Each machine downloads it once, about 2 GB.",
+    )
     machine_max_slots: int = Field(default=4, ge=1, le=8, description="Tasks at once one machine may take.")
     machine_heartbeat_s: float = Field(
         default=20.0, ge=1, le=120, description="Ping interval on machine connections; two missed pongs close one."
@@ -152,12 +163,45 @@ class Settings(BaseSettings):
     model_proxy: bool = Field(
         default=False, description="Give sandboxes a per-task model token through Code Factory's model proxy (D-8)."
     )
-    model_proxy_bind: str = Field(default="0.0.0.0:8790", description="host:port the model proxy listens on.")
+    model_proxy_bind: str | None = Field(
+        default=None,
+        description="host:port the model proxy listens on. Not set: port 8790 on the one address of this host that "
+        "sandboxes use (127.0.0.1 with Docker Desktop, Docker's bridge on Linux), so nobody on the network reaches it; "
+        "on Kubernetes every address of the pod, which a NetworkPolicy closes (D-50).",
+    )
     model_proxy_url: str = Field(
         default="http://host.docker.internal:8790", description="The model proxy's base URL as sandboxes reach it."
     )
     sandbox_network: Literal["open", "allowlist"] = Field(
         default="open", description="open, or allowlist: sandboxes reach only network_allowlist via the egress proxy."
+    )
+    sandbox_private_network: Literal["blocked", "open"] = Field(
+        default="blocked",
+        description="Whether sandboxes may reach private addresses: this host, its network, a cloud's metadata service "
+        "(D-45). blocked: only the model endpoint and sandbox_private_allow. Docker sandboxes in open network mode; on "
+        "Kubernetes they are always blocked, by a NetworkPolicy.",
+    )
+    sandbox_private_allow: list[str] = Field(
+        default_factory=lambda: [],
+        description='host:port pairs on private addresses sandboxes may reach, e.g. ["npm.internal.example:443"].',
+    )
+    sandbox_block: list[str] = Field(
+        default_factory=lambda: [],
+        description="Further addresses or networks sandboxes may not reach: public addresses of your own servers, for "
+        "example. The Docker host's own addresses are blocked by themselves when the worker can see them.",
+    )
+    sandbox_cpus: float = Field(default=2.0, gt=0, le=64, description="CPU cores one sandbox may use.")
+    sandbox_memory_mb: int = Field(
+        default=4096,
+        ge=512,
+        description="Memory one sandbox may use, in MiB. On Kubernetes it is reserved for it, and one command over it "
+        "ends the whole sandbox; on Docker only that command.",
+    )
+    sandbox_disk_mb: int = Field(
+        default=20480,
+        ge=1024,
+        description="Disk one sandbox may write, in MiB, with its package cache (D-46). One over it is removed and its "
+        "task fails; without a limit one task could fill the disk every task, and Docker itself, needs.",
     )
     network_allowlist: list[str] = Field(
         default_factory=lambda: [
@@ -168,7 +212,8 @@ class Settings(BaseSettings):
             "pypi.org",
             "files.pythonhosted.org",
         ],
-        description="Hosts sandboxes may reach in allowlist mode (plus the model proxy).",
+        description="Hosts sandboxes may reach in allowlist mode (plus the model proxy): a name for ports 80 and 443 "
+        "on public addresses, host:port for another port or a private address.",
     )
     native_logins: bool = Field(
         default=False,
@@ -201,6 +246,24 @@ class Settings(BaseSettings):
     def _upper_level(cls, value: object) -> object:
         return value.upper() if isinstance(value, str) else value
 
+    def live_off_reason(self) -> str | None:
+        """Why no app may be shared (D-36, D-47), or None when live apps work here. A deployment whose links would lead
+        to ``localhost`` gives users links into their own computer: better none."""
+        if not self.live_enabled:
+            return "Live apps are turned off (CF_LIVE_ENABLED)."
+        if _is_local(_host(self.live_url_template)) and not _is_local(_host(self.superfill_url or "")):
+            return (
+                "Live apps have no address here: set CF_LIVE_URL_TEMPLATE to https://{token}.<a domain of their own>/."
+            )
+        return None
+
+    def live_shares_a_site(self) -> bool:
+        """Whether live apps are served below Superfill's own domain (``x.live.acme.com`` and ``superfill.acme.com``).
+        Browsers treat such pages as one site: code an agent wrote could then set cookies for Superfill and send
+        requests that carry the user's session. Judged by the last two labels, which is right for most domains."""
+        ours, theirs = _host(self.superfill_url or ""), _host(self.live_url_template)
+        return not _is_local(ours) and ours.split(".")[-2:] == theirs.split(".")[-2:]
+
     def require_vizhi(self) -> tuple[str, SecretStr]:
         """Return the Vizhi base URL and key, or raise ``ConfigError`` naming what is missing."""
         missing = [
@@ -214,6 +277,14 @@ class Settings(BaseSettings):
                 f"Set {' and '.join(missing)} in the environment or in .env (see README, Setup).",
             )
         return self.vizhi_base_url, self.vizhi_api_key
+
+
+def _host(url: str) -> str:
+    return (split_url(url.replace("{token}", "token")).hostname or "").lower()
+
+
+def _is_local(host: str) -> bool:
+    return host in ("", "localhost", "::1", "host.docker.internal") or host.endswith(".localhost") or host[:4] == "127."
 
 
 def lookup_env(name: str, *, env_file: Path | None = DEFAULT_ENV_FILE) -> str | None:

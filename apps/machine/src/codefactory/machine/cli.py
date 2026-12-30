@@ -14,23 +14,28 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import random
 import signal
 import sys
+import time
 import webbrowser
+from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from typing import Annotated, Any, cast
 
 import typer
 
 from codefactory.contracts import TaskStatus
-from codefactory.contracts.machines import MAX_SLOTS, MachineMode, clean_label
-from codefactory.core import CodeFactoryError, ConfigError, Settings, configure_logging
+from codefactory.contracts.machines import MAX_SLOTS, MachineMode, Welcome, clean_label, sandbox_owner
+from codefactory.core import CodeFactoryError, ConfigError, SandboxError, Settings, configure_logging, printable
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import DEFAULT_SERVER, SERVER_ENV, MachineConfig, MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
-from codefactory.machine.executor import MachineExecutor, ensure_runs_dir
+from codefactory.machine.executor import TASK_ID, ExecutorSlot, MachineExecutor, ensure_runs_dir
+from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.login import (
     DeviceLogin,
     LoginError,
@@ -38,12 +43,29 @@ from codefactory.machine.login import (
     default_machine_name,
     machine_platform,
 )
-from codefactory.machine.runtime import build_runtime, in_isolated_container, pick_mode
+from codefactory.machine.passed_env import passed_env
+from codefactory.machine.room import Room, room_for
+from codefactory.machine.runtime import (
+    build_runtime,
+    disk_folders,
+    in_isolated_container,
+    local_apps,
+    pick_mode,
+    sweep_leftovers,
+)
+from codefactory.sandbox.images import has_image, pull_image
 
 EXIT_FAILED = 1
 EXIT_CONFIG = 2
 EXIT_INTERRUPTED = 130
+NO_LOGIN = {"machine_not_logged_in", "machine_config_invalid", "machine_key_exposed", "machine_key_invalid"}
+LOGIN_POLL_S = 2.0
+LOOK_AGAIN_S = 3600.0
+ROOM_POLL_S = 30.0
+DEBUG_ENV = "CODEFACTORY_DEBUG"
 RECONNECT_MAX_S = 60.0
+TURNED_AWAY_MAX = 8
+"""How often a command that was connected tries again when it is told that it still is: about four minutes."""
 
 app = typer.Typer(
     name="codefactory",
@@ -62,18 +84,27 @@ def cli_version() -> str:
 
 
 def say(text: str = "") -> None:
-    typer.echo(text)
+    """Print, without control characters: task titles, summaries and events come from the agent and the repository
+    (a prompt-injected one could put terminal escape sequences there). A terminal that was closed is no error: what
+    is running still has to be stopped."""
+    with contextlib.suppress(OSError):
+        typer.echo(printable(text))
 
 
 def warn(text: str) -> None:
-    typer.echo(text, err=True)
+    with contextlib.suppress(OSError):
+        typer.echo(printable(text), err=True)
 
 
-def _execute(work: Any) -> None:
-    """Run a coroutine with the command's error handling and exit code."""
+Work = Coroutine[Any, Any, int]
+
+
+def _execute(work: Work | Callable[[], Work]) -> None:
+    """Run a coroutine (or what makes one, after asking the user something) with the command's error handling and exit
+    code."""
     try:
-        code = asyncio.run(work)
-    except KeyboardInterrupt:
+        code = asyncio.run(work() if callable(work) else work)
+    except (KeyboardInterrupt, typer.Abort):  # Ctrl-C while it runs; Ctrl-C or Ctrl-D at a question
         warn("Interrupted.")
         code = EXIT_INTERRUPTED
     except ConfigError as error:
@@ -85,11 +116,26 @@ def _execute(work: Any) -> None:
     except ConnectError as error:
         warn(error.message)
         code = EXIT_CONFIG if error.permanent else EXIT_FAILED
+    except typer.Exit:
+        raise
+    except OSError as error:  # a full disk, a folder that cannot be read: the user's to fix, so what and where
+        if os.environ.get(DEBUG_ENV):
+            raise
+        where = f" ({error.filename})" if error.filename else ""
+        warn(f"{error.strerror or type(error).__name__}{where}")
+        code = EXIT_FAILED
+    except Exception as error:  # never a traceback for the user; with CODEFACTORY_DEBUG=1 for whoever looks into it
+        if os.environ.get(DEBUG_ENV):
+            raise
+        warn(f"codefactory hit an error it did not expect: {type(error).__name__}: {str(error)[:300]}")
+        warn(f"Run it again with {DEBUG_ENV}=1 to see where.")
+        code = EXIT_FAILED
     raise typer.Exit(code)
 
 
 def _logging() -> None:
-    configure_logging(Settings(_env_file=None, log_level="WARNING"))  # pyright: ignore[reportCallIssue]
+    settings = Settings(_env_file=None, log_level="WARNING")  # pyright: ignore[reportCallIssue]
+    configure_logging(settings, tracebacks=bool(os.environ.get(DEBUG_ENV)))
 
 
 @app.callback()
@@ -107,7 +153,11 @@ def main_callback(
             say(ctx.get_help())
             raise typer.Exit(0)
         _logging()
-        _execute(_run_one(task_id, mode=None, gateway=None))
+        _execute(
+            _ask_first(
+                None, False, lambda m: _run_one(task_id, mode=m, gateway=None, share=False, private=False, passed={})
+            )
+        )
 
 
 # ---------------------------------------------------------------------------------------------------------- login
@@ -127,8 +177,6 @@ def login(
     ] = False,
 ) -> None:
     """Connect this computer to your Code Factory account (approve it in the browser)."""
-    import os
-
     _logging()
     chosen = server or os.environ.get(SERVER_ENV) or DEFAULT_SERVER
     _execute(_login(chosen, name, open_browser=not no_browser and not in_isolated_container()))
@@ -136,15 +184,12 @@ def login(
 
 async def _login(server: str, name: str | None, *, open_browser: bool) -> int:
     home = MachineHome.default()
-    if home.logged_in():
-        with contextlib.suppress(Exception):
-            config, key = home.load()
-            async with _client(config, key) as connection:
-                await connection.call("revoke_self")
-            say(f"The earlier login of this computer ({config.machine_name}) was removed.")
-        home.forget()
-    key = MachineKey.generate()
+    earlier: tuple[MachineConfig, MachineKey] | None = None
+    with contextlib.suppress(ConfigError, OSError):  # none, or a damaged one: replaced by the new one
+        earlier = home.load() if home.logged_in() else None
     device = DeviceLogin(server)
+    home.check_writable()
+    key = MachineKey.generate()
     label = clean_label(name or default_machine_name())[:64] or "my-computer"
     code = await device.start(
         key=key, name=label, platform_label=machine_platform(in_container=in_isolated_container())
@@ -164,6 +209,14 @@ async def _login(server: str, name: str | None, *, open_browser: bool) -> int:
     config = config_from_approval(device.server, approved, key)
     home.save(config, key)
     say(f'Logged in. This computer is "{config.machine_name}" in Code Factory.')
+    if earlier is not None:  # only now: until here it still worked
+        old = earlier[0].machine_name
+        try:
+            await _remove_from_account(*earlier)
+            say(f'Its earlier login ("{old}") was removed from your account.')
+        except (ConnectError, CallFailed) as error:
+            if not (isinstance(error, ConnectError) and error.code == "auth_failed"):  # that one was removed before
+                warn(f'Its earlier login ("{old}") may still be on your account: remove it on the plugin page.')
     try:
         async with _client(config, key) as connection:
             await connection.call("whoami")
@@ -180,20 +233,28 @@ def logout() -> None:
     _execute(_logout())
 
 
+async def _remove_from_account(config: MachineConfig, key: MachineKey) -> None:
+    """A machine that is removed is cut off at once, in the middle of this very call: being told so is the answer."""
+    async with _client(config, key) as connection:
+        try:
+            await connection.call("revoke_self")
+        except ConnectError as error:
+            if error.code != "revoked":
+                raise
+
+
 async def _logout() -> int:
     home = MachineHome.default()
     if not home.logged_in():
         say("This computer is not logged in.")
         return 0
-    config, key = home.load()
     try:
-        async with _client(config, key) as connection:
-            await connection.call("revoke_self")
+        config, key = home.load()
+        await _remove_from_account(config, key)
         say(f'Removed "{config.machine_name}" from your account.')
-    except (ConnectError, CallFailed) as error:
-        warn(
-            f"Could not reach Code Factory ({getattr(error, 'message', error)}); remove the machine on the plugin page."
-        )
+    except (ConnectError, CallFailed, ConfigError) as error:
+        warn(error.message)
+        warn("The machine is still on your account: remove it on the Code Factory plugin page.")
     home.forget()
     say("Deleted this computer's key.")
     return 0
@@ -240,21 +301,95 @@ def up(
     gateway: Annotated[
         str | None, typer.Option("--gateway", help="Testing: reach the gateway at this local address.", hidden=True)
     ] = None,
+    share_cli_logins: Annotated[
+        bool,
+        typer.Option(
+            "--share-cli-logins",
+            help="Let tasks whose agent is a CLI (Codex) use this computer's own login for it. Off: such tasks fail.",
+        ),
+    ] = False,
+    allow_private_network: Annotated[
+        bool,
+        typer.Option(
+            "--allow-private-network",
+            help="Let tasks reach this computer and its network (blocked by default; the internet stays open).",
+        ),
+    ] = False,
+    pass_env: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--pass-env",
+            metavar="NAME",
+            help="Give tasks this variable of your shell, e.g. NPM_TOKEN (repeatable). The agent can read it.",
+        ),
+    ] = None,
 ) -> None:
     """Run your Code Factory tasks on this computer until stopped (Ctrl-C)."""
     _logging()
-    _execute(_up(_mode(mode), slots=slots, yes=yes, gateway=gateway))
+    passed = _passed(pass_env)
+
+    def work(chosen: MachineMode) -> Work:
+        return _up(
+            chosen,
+            slots=slots,
+            gateway=gateway,
+            share=share_cli_logins,
+            private=allow_private_network,
+            passed=passed,
+        )
+
+    chosen = _mode(mode)
+    _execute(_up_and_stay(chosen, work) if in_isolated_container() else _ask_first(chosen, yes, work))
 
 
 @app.command()
 def run(
     task_id: Annotated[str, typer.Option("--id", help="The task to run (its id from Superfill or codefactory tasks).")],
     mode: Annotated[str | None, typer.Option("--mode", help="docker or host (see codefactory up).")] = None,
+    yes: Annotated[
+        bool, typer.Option("--yes", help="Do not ask before running the task directly on this computer.")
+    ] = False,
     gateway: Annotated[str | None, typer.Option("--gateway", hidden=True)] = None,
+    share_cli_logins: Annotated[
+        bool, typer.Option("--share-cli-logins", help="See codefactory up --share-cli-logins.")
+    ] = False,
+    allow_private_network: Annotated[
+        bool,
+        typer.Option(
+            "--allow-private-network",
+            help="Let tasks reach this computer and its network (blocked by default; the internet stays open).",
+        ),
+    ] = False,
+    pass_env: Annotated[
+        list[str] | None, typer.Option("--pass-env", metavar="NAME", help="See codefactory up --pass-env.")
+    ] = None,
 ) -> None:
     """Run one queued task on this computer now, and show its progress."""
     _logging()
-    _execute(_run_one(task_id, mode=_mode(mode), gateway=gateway))
+    passed = _passed(pass_env)
+
+    def work(chosen: MachineMode) -> Work:
+        return _run_one(
+            task_id,
+            mode=chosen,
+            gateway=gateway,
+            share=share_cli_logins,
+            private=allow_private_network,
+            passed=passed,
+        )
+
+    _execute(_ask_first(_mode(mode), yes, work))
+
+
+def _passed(names: list[str] | None) -> dict[str, str]:
+    try:
+        passed = passed_env(names or [], os.environ)
+    except ConfigError as error:
+        warn(error.message)
+        raise typer.Exit(EXIT_CONFIG) from None
+    if passed:
+        say(f"Tasks get {', '.join(passed)} from your shell. The agent can read them, and so can the code it runs.")
+    return passed
 
 
 def _mode(value: str | None) -> MachineMode | None:
@@ -265,66 +400,184 @@ def _mode(value: str | None) -> MachineMode | None:
     return "docker" if value == "docker" else "host"
 
 
+def _ask_first(requested: MachineMode | None, yes: bool, work: Callable[[MachineMode], Work]) -> Callable[[], Work]:
+    """The question comes before anything runs: in the middle of it, Ctrl-C would not be heard."""
+
+    def ask() -> Work:
+        MachineHome.default().load()  # not logged in: said before anything is asked
+        mode = asyncio.run(pick_mode(requested))
+        _confirm_host(mode, yes)
+        return work(mode)
+
+    return ask
+
+
 def _confirm_host(mode: MachineMode, yes: bool) -> None:
     if mode != "host" or in_isolated_container() or yes:
         return
     warn("Host mode: the coding agent will run commands directly on this computer, as you, in a folder of its own.")
-    warn("Use Docker mode to keep tasks in containers. Run tasks here anyway?")
+    warn("Whatever you can read, it can read: your files, your credentials, this computer's Code Factory key. A")
+    warn("repository's content can steer an agent. Use Docker mode (or the codefactory-machine image) to keep tasks")
+    warn("in containers. Run tasks directly on this computer anyway?")
     if not sys.stdin.isatty() or not typer.confirm("Continue", default=False):
         raise ConfigError("host_not_confirmed", "Not confirmed. Pass --yes to run in host mode without asking.")
 
 
-async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: str | None) -> int:
+async def _up_and_stay(requested: MachineMode | None, work: Callable[[MachineMode], Work]) -> int:
+    """``up`` in the machine image. Docker is told to start that container again whenever it ends (``--restart
+    unless-stopped``), so one that nobody is logged in to would start and knock on Code Factory for ever. It stays
+    instead, and goes on when ``codefactory login`` puts a login into its volume."""
     home = MachineHome.default()
-    config, key = home.load()
-    mode = await pick_mode(requested)
-    _confirm_host(mode, yes)
-    say(f"codefactory {cli_version()} · {config.machine_name} · {mode} mode · {slots} task(s) at a time")
+    while True:
+        login = home.mark()
+        try:
+            home.load()
+            code = await work(await pick_mode(requested))
+            if code != EXIT_CONFIG:
+                return code
+        except ConfigError as error:
+            if error.code not in NO_LOGIN:
+                raise
+            warn(error.message)
+        except ConnectError as error:
+            if error.code not in ("revoked", "auth_failed"):
+                raise
+            warn(error.message)
+        say(
+            "Waiting for a login: run this container's image with `login` and the same volume. Or remove the container."
+        )
+        if not await _another_login(home, login):
+            return 0
+
+
+async def _another_login(home: MachineHome, before: bytes) -> bool:
+    """Wait until there is a login other than this one, or for an hour. False: told to stop."""
     stop = asyncio.Event()
     _on_signals(stop)
-    holder: dict[str, MachineExecutor] = {}
+    until = time.monotonic() + LOOK_AGAIN_S
+    while not stop.is_set():
+        now = home.mark()
+        if (now and now != before) or time.monotonic() > until:
+            return True
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=LOGIN_POLL_S)
+    return False
 
-    async def on_run(job: Any) -> None:
-        await holder["executor"].on_run(job)
 
-    async def on_cancel(task_id: str) -> None:
-        await holder["executor"].on_cancel(task_id)
+async def _up(
+    mode: MachineMode, *, slots: int, gateway: str | None, share: bool, private: bool, passed: Mapping[str, str]
+) -> int:
+    home = MachineHome.default()
+    config, key = home.load()
+    say(f"codefactory {cli_version()} · {config.machine_name} · {mode} mode · {slots} task(s) at a time")
+    room = await asyncio.to_thread(room_for, mode, disk_folders(home.root))
+    apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say, room=room)
+    try:
+        return await _take_tasks(
+            home,
+            config,
+            key,
+            mode,
+            slots=slots,
+            gateway=gateway,
+            share=share,
+            private=private,
+            passed=passed,
+            apps=apps,
+            room=room,
+        )
+    finally:
+        if apps is not None:
+            await apps.stop_all()
 
+
+async def _take_tasks(
+    home: MachineHome,
+    config: MachineConfig,
+    key: MachineKey,
+    mode: MachineMode,
+    *,
+    slots: int,
+    gateway: str | None,
+    share: bool,
+    private: bool,
+    passed: Mapping[str, str],
+    apps: LocalApps | None,
+    room: Room,
+) -> int:
+    """Connected, and again after each break, until stopped. The apps of finished tasks outlive a connection."""
+    stop = asyncio.Event()
+    _on_signals(stop)
+    slot = ExecutorSlot()
     delay = 1.0
+    swept = worked = False
+    turned_away = 0
+    if not await _wait_for_room(room, stop):
+        return 0
+    with contextlib.suppress(ConnectError):  # not reachable now: tried again below, with this
+        await _get_image(config, key, mode, gateway=gateway, stop=stop)
     while not stop.is_set():
         executor: MachineExecutor | None = None
+        slot.clear()
+        connection = GatewayConnection(
+            config,
+            key,
+            role="runner",
+            version=cli_version(),
+            platform=machine_platform(in_container=in_isolated_container()),
+            mode=mode,
+            slots=slots,
+            connect_url=gateway,
+            on_run=slot.on_run,
+            on_cancel=slot.on_cancel,
+            on_unreadable=slot.on_unreadable,
+        )
         try:
-            connection = GatewayConnection(
-                config,
-                key,
-                role="runner",
-                version=cli_version(),
-                platform=machine_platform(in_container=in_isolated_container()),
-                mode=mode,
-                slots=slots,
-                connect_url=gateway,
-                on_run=on_run,
-                on_cancel=on_cancel,
-            )
-            welcome = await connection.open()
+            if worked:
+                await _able(mode, room)  # else a task could be sent here in the moment before it is missed
+            welcome = await _open(connection, stop)
+            if welcome is None:
+                break
+            if mode == "docker" and not await has_image(welcome.sandbox_image):
+                await connection.close()  # no task is sent here meanwhile
+                await _download(welcome.sandbox_image, stop)
+                continue
             runtime = build_runtime(
                 mode=mode,
                 sandbox_image=welcome.sandbox_image,
                 runs_dir=ensure_runs_dir(home.runs_dir),
                 sandboxes_dir=home.sandboxes_dir,
+                gateway_url=config.gateway_url,
+                slots=slots,
+                native_logins=share,
+                allow_private_network=private,
             )
+            if not swept:
+                with contextlib.suppress(Exception):
+                    if await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_id), runs_dir=home.runs_dir):
+                        say("Removed what an earlier run left behind.")
+                swept = True
             executor = MachineExecutor(
                 settings=runtime.settings,
                 sandboxes=runtime.sandboxes,
                 engine=runtime.engine,
                 mode=mode,
                 runs_dir=home.runs_dir,
-                machine_name=config.machine_name,
+                machine_id=config.machine_id,
+                git_url=welcome.git_url,
+                share_cli_logins=share,
+                slots=slots,
+                apps=apps,
+                pass_env=passed,
+                able=partial(_able, mode, room),
+                no_room=room.runs_out,
             )
             executor.bind(connection)
-            holder["executor"] = executor
+            slot.set(executor)
             say(f"Connected to Code Factory. Waiting for tasks ({_now()}).")
             delay = 1.0
+            worked = True
+            turned_away = TURNED_AWAY_MAX
             await _first(connection.closed, stop)
             if stop.is_set():
                 say("Stopping: running tasks go back to the queue.")
@@ -337,9 +590,22 @@ async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: 
             if not stop.is_set():
                 warn(f"Disconnected from Code Factory ({_now()}); reconnecting.")
         except ConnectError as error:
-            if error.permanent:
+            if error.code == "already_connected" and turned_away > 0:
+                # This very command was connected before. Its connection broke, and Code Factory still waits for it.
+                turned_away -= 1
+                warn("Code Factory has not noticed yet that the earlier connection of this command is gone.")
+            elif error.permanent:
                 raise
-            warn(f"{error.message} Retrying in {delay:.0f}s.")
+            else:
+                warn(error.message)
+            warn(f"Trying again in {delay:.0f}s.")
+        except (SandboxError, ConfigError, OSError) as error:
+            # Docker restarts for an update, or wakes up later than this command; a new image cannot be downloaded now.
+            await connection.close()  # no task is sent here meanwhile
+            if not worked:
+                raise
+            warn(error.message if isinstance(error, CodeFactoryError) else f"{type(error).__name__}: {error}"[:300])
+            warn(f"Trying again in {delay:.0f}s.")
         if executor is not None:
             await executor.stop_all()
         if not stop.is_set():
@@ -349,18 +615,46 @@ async def _up(requested: MachineMode | None, *, slots: int, yes: bool, gateway: 
     return 0
 
 
-async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | None) -> int:
+async def _able(mode: MachineMode, room: Room) -> None:
+    """Whether a task can run here now: Docker is there, and room on the disk."""
+    await pick_mode(mode)
+    await asyncio.to_thread(room.check)
+
+
+async def _wait_for_room(room: Room, stop: asyncio.Event) -> bool:
+    """A command somebody typed ends and says why. In the machine image it waits: Docker would start it again and again.
+    False: told to stop."""
+    said = False
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(room.check)
+        except ConfigError as error:
+            if not in_isolated_container():
+                raise
+            if not said:
+                warn(error.message)
+            said = True
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=ROOM_POLL_S)
+            continue
+        return True
+    return False
+
+
+async def _run_one(
+    task_id: str, *, mode: MachineMode, gateway: str | None, share: bool, private: bool, passed: Mapping[str, str]
+) -> int:
+    task_id = _task_id(task_id)
     home = MachineHome.default()
     config, key = home.load()
-    chosen = await pick_mode(mode)
-    _confirm_host(chosen, yes=False)
-    holder: dict[str, MachineExecutor] = {}
-
-    async def on_run(job: Any) -> None:
-        await holder["executor"].on_run(job)
-
-    async def on_cancel(task: str) -> None:
-        await holder["executor"].on_cancel(task)
+    slot = ExecutorSlot()
+    stop = asyncio.Event()
+    _on_signals(stop)
+    room = await asyncio.to_thread(room_for, mode, disk_folders(home.root))
+    room.check()
+    await _get_image(config, key, mode, gateway=gateway, stop=stop)
+    if stop.is_set():
+        return EXIT_INTERRUPTED
 
     connection = GatewayConnection(
         config,
@@ -368,36 +662,50 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
         role="runner",
         version=cli_version(),
         platform=machine_platform(in_container=in_isolated_container()),
-        mode=chosen,
+        mode=mode,
         slots=1,
         only_task=task_id,
         connect_url=gateway,
-        on_run=on_run,
-        on_cancel=on_cancel,
+        on_run=slot.on_run,
+        on_cancel=slot.on_cancel,
+        on_unreadable=slot.on_unreadable,
     )
-    welcome = await connection.open()
+    welcome = await _open(connection, stop)
+    if welcome is None:
+        return EXIT_INTERRUPTED
     runtime = build_runtime(
-        mode=chosen,
+        mode=mode,
         sandbox_image=welcome.sandbox_image,
         runs_dir=ensure_runs_dir(home.runs_dir),
         sandboxes_dir=home.sandboxes_dir,
+        gateway_url=config.gateway_url,
+        native_logins=share,
+        allow_private_network=private,
     )
+    with contextlib.suppress(Exception):
+        await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_id), runs_dir=home.runs_dir)
+    # Somebody who watches can open the task's app and end it with Ctrl-C; a script waits for the task only.
+    apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say, room=room, keeps=sys.stdout.isatty())
     executor = MachineExecutor(
         settings=runtime.settings,
         sandboxes=runtime.sandboxes,
         engine=runtime.engine,
-        mode=chosen,
+        mode=mode,
         runs_dir=home.runs_dir,
-        machine_name=config.machine_name,
+        machine_id=config.machine_id,
+        git_url=welcome.git_url,
         console=True,
+        share_cli_logins=share,
+        slots=1,
+        apps=apps,
+        pass_env=passed,
+        no_room=room.runs_out,
     )
     executor.bind(connection)
-    holder["executor"] = executor
-    stop = asyncio.Event()
-    _on_signals(stop)
+    slot.set(executor)
     try:
         taken = await connection.call("task_take", {"task_id": task_id})
-        say(f'Running "{taken["task"]["title"]}" on {config.machine_name} ({chosen} mode).')
+        say(f'Running "{taken["task"]["title"]}" on {config.machine_name} ({mode} mode).')
         waiting = asyncio.create_task(executor.finished.get())
         await _first(waiting, connection.closed, stop)
         if waiting.done():
@@ -406,6 +714,10 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
             if result.summary:
                 say("")
                 say(result.summary)
+            if apps is not None and apps.running:
+                say("")
+                say("Press Ctrl-C to stop the app.")
+                await _first(apps.none_running, stop)
             return 0 if result.status is TaskStatus.succeeded else EXIT_FAILED
         waiting.cancel()
         if stop.is_set():
@@ -416,7 +728,41 @@ async def _run_one(task_id: str, *, mode: MachineMode | None, gateway: str | Non
     finally:
         await connection.close()
         await executor.stop_all()
+        if apps is not None:
+            await apps.stop_all()
         await _close_sandboxes(runtime.sandboxes)
+
+
+async def _open(connection: GatewayConnection, stop: asyncio.Event) -> Welcome | None:
+    """Connected, or None when the user stopped it first: a server that accepts a connection and then says nothing
+    would hold Ctrl-C up."""
+    opening = asyncio.create_task(connection.open())
+    await _first(opening, stop)
+    if opening.done():
+        return await opening
+    opening.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await opening
+    return None
+
+
+async def _get_image(
+    config: MachineConfig, key: MachineKey, mode: MachineMode, *, gateway: str | None, stop: asyncio.Event
+) -> None:
+    """Before this computer says that it takes tasks: the image they run in (Docker mode)."""
+    if mode != "docker":
+        return
+    connection = _client(config, key, gateway=gateway)
+    welcome = await _open(connection, stop)
+    await connection.close()
+    if welcome is not None and not await has_image(welcome.sandbox_image):
+        await _download(welcome.sandbox_image, stop)
+
+
+async def _download(image: str, stop: asyncio.Event) -> None:
+    say(f"Downloading {image}, which tasks run in. This happens once and can take a while.")
+    if await pull_image(image, say=say, stop=stop):
+        say("Downloaded.")
 
 
 async def _close_sandboxes(sandboxes: Any) -> None:
@@ -465,14 +811,19 @@ def logs(
 
 
 async def _logs(task_id: str, follow: bool) -> int:
+    task_id = _task_id(task_id)
     config, key = MachineHome.default().load()
     after = 0
     async with _client(config, key) as connection:
         while True:
             data = await connection.call("task_get", {"task_id": task_id, "after_seq": after})
-            for event in cast(list[dict[str, Any]], data.get("events") or []):
+            events = cast(list[dict[str, Any]], data.get("events") or [])
+            for event in events:
                 after = max(after, int(event["seq"]))
-                say(f"{event['at'][11:19]}  {event['kind']:<14} {event['summary']}")
+                at = datetime.fromisoformat(event["at"]).astimezone()  # the reader's own time
+                say(f"{at:%H:%M:%S}  {event['kind']:<14} {event['summary']}")
+            if events and (not follow or len(events) >= 100):
+                continue  # they come in parts: there may be more
             task = data["task"]
             done = task["status"] in {s.value for s in TaskStatus if s.is_terminal} | {"awaiting_approval"}
             if not follow or done:
@@ -482,10 +833,41 @@ async def _logs(task_id: str, follow: bool) -> int:
 
 
 @app.command()
-def approve(task_id: Annotated[str, typer.Option("--id", help="The task waiting for approval.")]) -> None:
+def approve(
+    task_id: Annotated[str, typer.Option("--id", help="The task waiting for approval.")],
+    yes: Annotated[bool, typer.Option("--yes", help="Also when the change seems to contain a key.")] = False,
+) -> None:
     """Approve a finished task: Code Factory pushes it."""
     _logging()
-    _execute(_simple("task_approve", task_id, "Approved; pushing."))
+    _execute(_approve_after_a_look(task_id, yes))
+
+
+def _approve_after_a_look(task_id: str, yes: bool) -> Callable[[], Work]:
+    """The question comes when no connection is open: it can stay on the screen for as long as it likes."""
+
+    def ask() -> Work:
+        task = asyncio.run(_call("task_get", {"task_id": _task_id(task_id)}))["task"]
+        keys = cast(list[str], task.get("keys") or [])
+        named = bool(keys or task.get("keys_unsearched"))
+        if task["status"] == "awaiting_approval" and named:
+            if keys:
+                warn("The change seems to contain a key or password:")
+                for place in keys:
+                    warn(f"  {place}")
+                warn("Everyone who can read the repository will see it.")
+            if task.get("keys_unsearched"):
+                warn("Not all of the change could be searched for keys and passwords.")
+            if not yes and (not sys.stdin.isatty() or not typer.confirm("Push it all the same", default=False)):
+                raise ConfigError("keys_not_confirmed", "Not approved. Pass --yes to approve it without being asked.")
+        return _simple("task_approve", task_id, "Approved; pushing.", **({"keys_shown": True} if named else {}))
+
+    return ask
+
+
+async def _call(method: str, params: dict[str, Any]) -> dict[str, Any]:
+    config, key = MachineHome.default().load()
+    async with _client(config, key) as connection:
+        return await connection.call(method, params)
 
 
 @app.command()
@@ -495,10 +877,8 @@ def cancel(task_id: Annotated[str, typer.Option("--id", help="The task.")]) -> N
     _execute(_simple("task_cancel", task_id, "Cancel requested."))
 
 
-async def _simple(method: str, task_id: str, done: str) -> int:
-    config, key = MachineHome.default().load()
-    async with _client(config, key) as connection:
-        data = await connection.call(method, {"task_id": task_id})
+async def _simple(method: str, task_id: str, done: str, **more: Any) -> int:
+    data = await _call(method, {"task_id": _task_id(task_id), **more})
     say(f"{done} ({data['task']['status']})")
     return 0
 
@@ -506,22 +886,30 @@ async def _simple(method: str, task_id: str, done: str) -> int:
 # ---------------------------------------------------------------------------------------------------------- helpers
 
 
-def _client(config: MachineConfig, key: MachineKey) -> GatewayConnection:
-    import os
+def _task_id(text: str) -> str:
+    text = text.strip()
+    if not TASK_ID.fullmatch(text):
+        raise ConfigError("bad_task_id", "That is no task id. Copy it from Superfill or from: codefactory tasks")
+    return text
 
+
+def _client(config: MachineConfig, key: MachineKey, *, gateway: str | None = None) -> GatewayConnection:
     return GatewayConnection(
         config,
         key,
         role="client",
         version=cli_version(),
         platform=machine_platform(in_container=in_isolated_container()),
-        connect_url=os.environ.get("CODEFACTORY_GATEWAY") or None,
+        connect_url=gateway or os.environ.get("CODEFACTORY_GATEWAY") or None,
     )
 
 
 def _on_signals(stop: asyncio.Event) -> None:
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:  # the terminal was closed; nohup ignores that
+        signals.append(signal.SIGHUP)
+    for sig in signals:
         with contextlib.suppress(NotImplementedError, RuntimeError):
             loop.add_signal_handler(sig, stop.set)
 

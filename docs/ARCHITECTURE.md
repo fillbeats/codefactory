@@ -203,6 +203,9 @@ Sandbox rules from step 1: runs as the image's non-root user; no host directory 
 CPU, memory and process limits; the agent server's port is published on `127.0.0.1` only; labels identify owner,
 task and expiry so the reaper can find it.
 
+Since D-45 a Docker sandbox reaches the internet but no private address (its host, the host's network, a cloud's
+metadata service) except its model endpoint.
+
 Planned for step 5: outbound network allow-list (GitHub, package registries, model access only), secret redaction
 on all stored events, and treating repository content as untrusted input (prompt injection).
 

@@ -42,7 +42,8 @@ docker compose -f deploy/docker-compose.yml config   # check the file without st
 ```
 
 Services: `postgres` (port 5432 on 127.0.0.1), `migrate` (runs once, then exits), `api` (127.0.0.1:8080), `worker`,
-and `egress-proxy` (only with `--profile allowlist`).
+`machine-gateway` (127.0.0.1:8782, only with `--profile machines`), `live-gateway` (127.0.0.1:8781, only with `--profile
+live`) and `egress-proxy` (only with `--profile allowlist`).
 
 The worker's constraints follow from the Docker driver:
 
@@ -52,9 +53,27 @@ The worker's constraints follow from the Docker driver:
   host's `127.0.0.1` and hands that URL to the runner, so the worker must share the host's network to reach it. This
   needs a Linux host (or Docker Desktop with host networking turned on). That is also why Postgres is published on
   127.0.0.1 and the worker connects to `127.0.0.1:5432`.
-- **The model proxy** (when `CF_MODEL_PROXY=true`) listens on the host's 8790. Sandboxes reach it at
-  `CF_MODEL_PROXY_URL` (default `http://host.docker.internal:8790`). Linux needs the sandbox to get a
-  `host.docker.internal:host-gateway` entry (`DockerSandboxProvider(extra_hosts=...)`).
+- **The model proxy** (when `CF_MODEL_PROXY=true`) listens on port 8790 of Docker's bridge address (`172.17.0.1` as a
+  rule), which only this host and its containers reach. Sandboxes find it as `host.docker.internal`
+  (`CF_MODEL_PROXY_URL`). Where the worker cannot learn that address it listens on all of them and says so
+  (`model_proxy_on_every_address`): close the port in the firewall then, or set `CF_MODEL_PROXY_BIND`.
+- **Give Docker's data its own disk** (`/var/lib/docker` on a separate volume). A sandbox may write
+  `CF_SANDBOX_DISK_MB` (20 GB, D-46), but that is measured every 15 seconds: until then a hostile command can use more.
+  On its own disk that hurts only other sandboxes, not Postgres, the artifacts or the host. Plan at least
+  `CF_WORKER_SLOTS` plus the live apps, times that limit.
+- **List the host's public addresses in `CF_SANDBOX_BLOCK`** (`["203.0.113.7"]`) when the host is behind NAT or the
+  worker cannot see them: a sandbox reaches a public address of its own host from inside, past your provider's
+  firewall. The addresses of your other servers can go there too.
+- **Live apps** (links to the web apps agents built, still running) need a wildcard domain **of their own**, for example
+  `*.codefactory-apps.example`: set `CF_LIVE_URL_TEMPLATE=https://{token}.codefactory-apps.example/`, point the DNS
+  record at the host, put TLS in front of 127.0.0.1:8781 (Caddy with the DNS challenge, or a Cloudflare Tunnel) and start
+  with `--profile live`. Not a domain below Superfill's: the apps are code agents wrote, and browsers let pages below one
+  domain set each other's cookies and send each other's sessions along (the worker logs `live.shares_a_site`). Without a
+  domain the worker shares no apps (`live.off`), since the default links lead to the visitor's own computer.
+- **The live gateway has a database user of its own** (D-51), since it faces the internet in front of code an agent wrote:
+  it can look up live apps and move their end forward, and read no task, answer or secret. The migrations make that user
+  each time they run, from `LIVE_POSTGRES_PASSWORD` (Kubernetes: `CF_LIVE_DATABASE_URL` in the Secret). When the
+  database does not let its owner create users, create `codefactory_live` by hand once; the migrations then set its rights.
 - **The allowlist mode** needs the egress proxy (`--profile allowlist`, built from `sandbox-image/egress-proxy/`) and
   the internal network `codefactory-sandboxes`. See WS-P's notes for the worker-side constraints.
 
@@ -74,6 +93,8 @@ The manifests in `k8s/`:
 | `migrations-job.yaml` | Alembic migrations, one Job per release (**not** in kustomize; Jobs are immutable) |
 | `autoscaling/keda-scaledobject.yaml` | KEDA ScaledObject for the worker, on the job queue |
 | `autoscaling/hpa.yaml` | The same with a plain HPA on an external metric (needs a metrics adapter) |
+| `live-gateway.yaml` | The links to live apps: 2 replicas, and a NetworkPolicy that lets it reach only the database and the sandboxes' live port |
+| `optional/live-gateway-ingress.yaml` | An example TLS ingress for it, on a wildcard domain of its own |
 | `optional/egress-proxy.yaml` | The egress proxy for `CF_SANDBOX_NETWORK=allowlist` |
 
 ### Steps
@@ -107,14 +128,15 @@ On every release: build and push, delete and re-apply the migrations Job, then `
 `KubernetesSandboxProvider` (`packages/sandbox/src/codefactory/sandbox/kubernetes.py`) makes four objects per task,
 all named `cf-<task>-<random>` in `CF_K8S_NAMESPACE`:
 
-1. a **NetworkPolicy**: ingress only from worker Pods on 8000. Egress to DNS and the worker's model proxy (8790), plus
-   either the internet without private and link-local ranges (`open`; this also blocks the cloud metadata endpoint and
-   other in-cluster services) or only the egress proxy (`allowlist`);
+1. a **NetworkPolicy**: ingress only from worker Pods on 8000 and from the live gateway on 9000. Egress to DNS and the
+   worker's model proxy (8790), plus either the internet without private and link-local ranges (`open`; this also blocks
+   the cloud metadata endpoint and other in-cluster services) or only the egress proxy (`allowlist`);
 2. a **Secret** with `SESSION_API_KEY`;
 3. the **Pod**: UID 10001, `runAsNonRoot`, `allowPrivilegeEscalation: false`, all capabilities dropped, seccomp
-   `RuntimeDefault`, no service-account token, no service links, no volumes, CPU and memory limits from the task's
-   `SandboxSpec` (memory request = limit; CPU request = half the limit), 20 GiB ephemeral storage, optional
-   `runtimeClassName`, and `activeDeadlineSeconds` = TTL + 10 minutes as a backstop for the reaper;
+   `RuntimeDefault`, no service-account token, no service links, no volumes, `CF_SANDBOX_CPUS` (2, half of it
+   requested), `CF_SANDBOX_MEMORY_MB` (4 GiB, all of it requested), `CF_SANDBOX_DISK_MB` (20 GiB) of ephemeral storage,
+   optional `runtimeClassName`, and `activeDeadlineSeconds` = TTL + 10 minutes (+ `CF_LIVE_MAX_S` for a live app) as a backstop
+   for the reaper;
 4. a ClusterIP **Service**. The runner reaches the agent-server at `http://<name>.<namespace>.svc:8000`, so the worker
    must run inside the cluster.
 
@@ -141,6 +163,9 @@ kubectl -n codefactory-sandboxes delete pod <name>          # owner references r
   (e.g. 1024) on the sandbox nodes. Likewise, the `nofile` ulimit comes from the container runtime's default.
 - **A ReadWriteMany storage class** for the worker's artifacts (`worker.yaml`). Delivery bundles are pushed after
   approval, possibly from another worker (D-15).
+- **`singleProcessOOMKill: true`** in the kubelet configuration of the sandbox nodes (Kubernetes 1.32 or newer, cgroup
+  v2). Without it one command over `CF_SANDBOX_MEMORY_MB`, a large build for example, ends the whole sandbox and the task
+  fails with `sandbox_memory_limit`. With it only that command is killed, as on Docker, and the agent tries another way.
 - Sandbox nodes big enough for a sandbox (default 2 CPU, 4 GiB) plus overhead. A dedicated node pool with a taint
   works with `KubernetesOptions(node_selector=..., tolerations=...)`.
 
@@ -164,7 +189,9 @@ whatever the number of workers.
 
 `CF_WARM_POOL_SIZE=N` keeps N ready sandboxes per worker (`codefactory.sandbox.warm_pool.WarmPoolProvider`). A task
 whose sandbox spec matches the pool's (same image, resources, network, env) gets one immediately; the pool then refills
-in the background. Pooled sandboxes have the owner label `pool` until handed over; on Kubernetes their labels are then
+in the background. They are made for the default profile (a native CLI profile in allow-list mode needs other hosts). With
+Docker sandboxes it needs `CF_PACKAGE_CACHE=false`: a task with a package cache of its own cannot use a sandbox that
+already runs, so the worker keeps no pool then and says so (`warm_pool_off`). Pooled sandboxes have the owner label `pool` until handed over; on Kubernetes their labels are then
 rewritten to the real owner and task. The pool's sandboxes count against the ResourceQuota: size the quota for
 `workers × (CF_WORKER_SLOTS + CF_WARM_POOL_SIZE)`.
 
@@ -176,16 +203,20 @@ Users' own computers connect to it, so it is the one part that faces the interne
   artifacts volume with the workers (a machine's bundle lands there and a worker pushes it after approval).
 - Publish it only over TLS (`k8s/optional/machine-gateway-ingress.yaml`; WebSockets with long read timeouts) and set
   `CF_MACHINE_PUBLIC_URL` to exactly that `https://` address: machines sign every connection to it and refuse others.
-  Set `CF_MACHINE_TRUST_FORWARDED=true` only behind a proxy that replaces `X-Forwarded-For`.
+  Set `CF_MACHINE_TRUST_FORWARDED=true` behind a proxy that sets `X-Forwarded-For` or adds to it (the last entry counts),
+  with Compose too: otherwise all machines share the proxy's address and its limits.
+- With Compose it is off until it has that address: set it in `deploy/.env` and start with `--profile machines`.
 - It needs what a worker needs for a task (database, `CF_SUPERFILL_URL` + `CF_INTERNAL_SERVICE_TOKEN` for GitHub
-  tokens, the profiles' model settings for its model proxy, `CF_VAULT_KEY` for check secrets), but no Docker or
-  Kubernetes access.
+  tokens, the profiles' model settings for its model proxy), but no Docker or Kubernetes access, and not
+  `CF_VAULT_KEY`: users' workspace secrets never go to a machine.
 - One replica (`Recreate`): during a rollout machines reconnect by themselves and their tasks continue.
 - Push `codefactory-machine` (`machine.Dockerfile`) where users can pull it and set `CF_MACHINE_IMAGE`; the plugin
-  page shows the commands with it.
+  page shows the commands with it. The same for the sandbox image and `CF_MACHINE_SANDBOX_IMAGE`: a machine in Docker mode
+  downloads it (about 2 GB, once). Unset, it is `CF_SANDBOX_IMAGE`, which users often cannot reach.
 
 ## Status
 
-The Kubernetes driver and manifests are **not yet verified on a real cluster**. They were tested against a fake API
-server and by parsing the manifests. Run a smoke task on a staging cluster before relying on them. See
-`docs/handoffs/ws-k.md`.
+Both deployments are proven on throwaway hosts by `evals/deployments/` (D-49, D-50): Compose on a Linux server with a
+Docker of its own, Kubernetes on a k3s cluster. Each harness follows this file's steps, runs tasks with a scripted model
+and attacks the deployment from inside and outside; run them after changing anything here. Not proven yet: a managed
+cluster with several nodes and a ReadWriteMany volume, gVisor or Kata, KEDA, and the TLS proxies in front.

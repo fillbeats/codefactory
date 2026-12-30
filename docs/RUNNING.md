@@ -94,9 +94,9 @@ installer serves and the machine image:
 ```bash
 deploy/build_machine_dist.sh dist/machine
 docker build -f deploy/machine.Dockerfile --build-arg SANDBOX_IMAGE=codefactory-sandbox:local -t codefactory-machine:local .
-docker run -it --rm --add-host=host.docker.internal:host-gateway -v codefactory:/home/openhands/.codefactory \
+docker run -it --rm --add-host=host.docker.internal:host-gateway -v codefactory:/var/lib/codefactory \
   codefactory-machine:local login --server http://host.docker.internal:3000     # approve at localhost:3000/cli/activate
-docker run -d --add-host=host.docker.internal:host-gateway -v codefactory:/home/openhands/.codefactory \
+docker run -d --cap-add NET_ADMIN --add-host=host.docker.internal:host-gateway -v codefactory:/var/lib/codefactory \
   codefactory-machine:local up
 ```
 
@@ -130,5 +130,8 @@ scripted model.
 Verified with real services (2026-12-20): the Vizhi model `meta/muse-spark-1.2` (`cf doctor`, `cf eval`: 17/18), real
 GitHub through Superfill's broker (clone, push, pull request), and Superfill calling the API from chat.
 
+`deploy/k8s` runs on a real cluster (k3s, D-49): `uv run python evals/deployments/k8s.py` starts one in a container,
+deploys, uses and attacks it from inside, and removes it.
+
 Not verified yet: follow-ups (D-18) against real GitHub and a real model (the Vizhi token's quota is used up), Linux
-CI, and the Kubernetes provider on a real cluster.
+CI, and a managed Kubernetes with several nodes, a ReadWriteMany volume and gVisor or Kata.

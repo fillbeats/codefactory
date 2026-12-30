@@ -7,9 +7,10 @@ characters are removed and every string is cut to the card's limit here, before 
 
 from __future__ import annotations
 
+import unicodedata
 from datetime import datetime
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 from codefactory.contracts import TaskRecord, TaskStatus
 from codefactory.contracts.tools import (
@@ -21,7 +22,7 @@ from codefactory.contracts.tools import (
     TaskCard,
     TextCard,
 )
-from codefactory.core import printable
+from codefactory.core import mask_keys, printable, split_url
 
 TITLE_MAX = 80
 """Task titles derived from the user's text (``create_task``)."""
@@ -80,6 +81,7 @@ def clip(text: str, limit: int) -> str:
 
 def title_from_task(task: str) -> str:
     """A short title from the user's request: its first non-empty line, whitespace collapsed, at most 80 characters."""
+    task = mask_keys(task)  # the title names the pull request too
     first = next((line for line in task.splitlines() if line.strip()), task)
     return clip(" ".join(printable(first).split()), TITLE_MAX) or "Coding task"
 
@@ -88,10 +90,7 @@ def https_only(url: str | None) -> str | None:
     """``url`` if it is an absolute https URL, else None (Superfill drops every other link)."""
     if not url:
         return None
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return None
+    parts = split_url(url)
     return url if parts.scheme == "https" and parts.netloc and len(url) <= 2000 else None
 
 
@@ -124,6 +123,57 @@ def _ready_state(record: TaskRecord) -> str:
     else:
         state = "some checks failed"
     return state if files is None else f"{files} file{'s' if files != 1 else ''} changed, {state}"
+
+
+FILES_SHOWN = 4
+# What runs by itself once it is pushed, with the repository's secrets: worth a sentence of its own before approving.
+_AUTOMATION = (".github/workflows/", ".github/actions/", ".gitlab-ci", ".circleci/", "Jenkinsfile", "azure-pipelines")
+
+
+def shown_path(path: str) -> str:
+    """A changed file's name as text on a card: the agent chose it, so nothing invisible or reordering stays in it
+    (a right-to-left mark can make ``x.yml`` read as something else), and a long one keeps its end."""
+    clean = "".join(ch for ch in path if ch.isprintable() and unicodedata.category(ch) != "Cf")
+    return clean if len(clean) <= 60 else "…" + clean[-59:]
+
+
+def _changed_files(record: TaskRecord) -> list[str]:
+    result = record.result
+    return list(result.diff_stats.files) if result is not None and result.diff_stats is not None else []
+
+
+def automation_files(record: TaskRecord) -> list[str]:
+    return [path for path in _changed_files(record) if path.lstrip('"').startswith(_AUTOMATION)]
+
+
+def _review_note(record: TaskRecord) -> str:
+    """The names of the changed files, those that run on push first: what the user approves, not only how much."""
+    risky = automation_files(record)
+    files = risky + [path for path in _changed_files(record) if path not in risky]
+    if not files:
+        return ""
+    names = ", ".join(shown_path(path) for path in files[:FILES_SHOWN])
+    more = f" and {len(files) - FILES_SHOWN} more" if len(files) > FILES_SHOWN else ""
+    warning = " ⚠ Changes automation that runs on GitHub with the repository's secrets." if risky else ""
+    return f" Files: {names}{more}.{warning}{keys_note(record)}"
+
+
+def keys_note(record: TaskRecord) -> str:
+    """Where the change seems to hold a key: in the diff it is masked, and once pushed it is no secret any more."""
+    result = record.result
+    stats = result.diff_stats if result is not None else None
+    if stats is None:
+        return ""
+    places = stats.keys
+    unsearched = " ⚠ Not all of it could be searched for keys and passwords." if stats.keys_unsearched else ""
+    if not places:
+        return unsearched
+    names = ", ".join(shown_path(place) for place in places[:FILES_SHOWN])
+    more = f" and {len(places) - FILES_SHOWN} more" if len(places) > FILES_SHOWN else ""
+    return (
+        f" ⚠ Seems to contain a key or password: {names}{more}. Everyone who can read the repository will see it."
+        + unsearched
+    )
 
 
 def _push_plan(record: TaskRecord) -> str:
@@ -221,7 +271,10 @@ def detail(record: TaskRecord) -> str:
     elif record.cancel_requested:
         text = "Cancelling…"
     elif status is TaskStatus.awaiting_approval:
-        text = f"Ready: {_ready_state(record)}. Approving {_push_plan(record)}. Say 'approve' to push."
+        text = (
+            f"Ready: {_ready_state(record)}.{_review_note(record)} Approving {_push_plan(record)}. "
+            "Say 'approve' to push."
+        )
     elif status is TaskStatus.pushing:
         text = _pushing_detail(record)
     elif status is TaskStatus.running_agent and record.spec.expect == "answer":
@@ -247,6 +300,21 @@ def live_card(record: TaskRecord, *, template: str | None, now: datetime) -> Liv
         title=clip(printable(live.app.title), 80) or "App",
         port=live.app.port,
         expires_at=min(live.expires_at, live.ends_at).isoformat(),
+    )
+
+
+def local_app_card(record: TaskRecord, *, machine: str, now: datetime) -> LiveCard | None:
+    """The app the agent left running on the user's own machine (1.11.0): its link opens only on that computer. Only
+    for a machine that is connected: the app ends with the ``codefactory`` command there."""
+    app = record.result.local_app if record.result is not None else None
+    if app is None or now >= app.ends_at or record.status is TaskStatus.cancelled:
+        return None
+    return LiveCard(
+        url=app.url,
+        title=clip(printable(app.title), 80) or "App",
+        port=app.port,
+        expires_at=app.ends_at.isoformat(),
+        machine=machine[:64],
     )
 
 
@@ -303,6 +371,12 @@ def summary(record: TaskRecord, *, git_url: str) -> str:
         text = (
             f"{head} is ready for review ({_ready_state(record)}). Approving {_push_plan(record)}. "
             "Nothing is pushed until the user approves; call approve_task only after they agree."
+            + (
+                " It changes automation that runs on GitHub with the repository's secrets: tell the user."
+                if automation_files(record)
+                else ""
+            )
+            + (f"{keys_note(record)} Tell the user before they approve." if keys_note(record) else "")
         )
     elif record.cancel_requested and not status.is_terminal:
         text = f"{head} is being cancelled."

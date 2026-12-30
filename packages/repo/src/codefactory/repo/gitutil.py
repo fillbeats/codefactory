@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import re
 import shlex
-from urllib.parse import urlsplit
+from collections.abc import Mapping
 
 from pydantic import TypeAdapter, ValidationError
 
 from codefactory.contracts import REPOSITORY_PATTERN, BranchName
-from codefactory.core import RepoError, redact_text
+from codefactory.core import RepoError, redact_text, split_url
 from codefactory.repo.base import CommandOutcome
 
 SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
@@ -17,11 +17,25 @@ _REPOSITORY = re.compile(REPOSITORY_PATTERN)
 _BRANCH: TypeAdapter[str] = TypeAdapter(BranchName)
 
 # Options for every git command Code Factory runs itself. The repository's own config must not run anything or change
-# what is recorded: no hooks, no signing, no credential helpers, no pager.
+# what is recorded: no hooks, no signing, no credential helpers, no pager. Nor may that of the home it runs in, which
+# on a user's own machine can be theirs.
 GIT = (
-    "git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c tag.gpgsign=false -c credential.helper="
-    " -c core.pager=cat"
+    "GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -c commit.gpgsign=false -c tag.gpgsign=false"
+    " -c credential.helper= -c core.pager=cat"
 )
+
+AUTHOR_NAME = "Code Factory"
+AUTHOR_EMAIL = "codefactory@users.noreply.github.com"
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+FIRST_COMMIT_ENV: Mapping[str, str] = {
+    f"GIT_{who}_{what}": value
+    for who in ("AUTHOR", "COMMITTER")
+    for what, value in (("NAME", AUTHOR_NAME), ("EMAIL", AUTHOR_EMAIL), ("DATE", "2026-01-01T00:00:00Z"))
+}
+FIRST_COMMIT_ARGS = ("commit-tree", "--no-gpg-sign", EMPTY_TREE, "-m", "Initial commit")
+FIRST_COMMIT = "509b0ecdf19c152bc9e9a6a037036a864031db55"
+"""What a task on an empty repository starts from: a commit without files (D-75). It is the same everywhere, so it is
+made once more where the change is pushed, and nothing has to be believed about it."""
 
 
 def check_branch(branch: str) -> str:
@@ -55,7 +69,7 @@ def remote_url(git_url: str, repository: str) -> str:
     base = git_url.rstrip("/")
     if base.startswith("/"):
         return f"{base}/{repository}.git"
-    parts = urlsplit(base)
+    parts = split_url(base)
     if parts.scheme not in ("https", "http", "git", "ssh", "file"):
         raise RepoError("bad_git_url", "The git URL must be https, http, git, ssh, file or an absolute path.")
     if parts.username or parts.password or "@" in parts.netloc:

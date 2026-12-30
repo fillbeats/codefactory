@@ -51,6 +51,16 @@ spec:
             - secretRef:
                 name: codefactory-secrets
           env:
+            # Not for this process: whoever has it can act as any user (the API checks requests with it).
+            - name: CF_SUPERFILL_SECRET
+              value: ""
+            # Users' workspace secrets never go to a machine.
+            - name: CF_VAULT_KEY
+              value: ""
+            - name: KEDA_POSTGRES_CONNECTION
+              value: ""
+            - name: CF_LIVE_DATABASE_URL
+              value: ""
             - name: CF_MACHINE_BIND
               value: "0.0.0.0:8782"
             - name: CF_ARTIFACTS_DIR

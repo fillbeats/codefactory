@@ -18,7 +18,7 @@ from codefactory.agent.llm import (
     prices_per_token,
     vizhi_tags,
 )
-from codefactory.agent.prompt import load_template, render_task_prompt
+from codefactory.agent.prompt import PROGRAMS, TOOLS, load_template, render_task_prompt
 from codefactory.agent.toolcheck import check_tool_calling
 from codefactory.contracts import AgentProfile, ModelRef
 
@@ -44,6 +44,32 @@ def test_render_keeps_braces_and_adds_additions() -> None:
 
 def test_render_without_additions_has_no_placeholder() -> None:
     assert "{prompt_additions}" not in render_task_prompt(prompt="x", workdir="/w")
+
+
+def test_the_prompt_names_only_what_is_there() -> None:
+    """On a user's own computer (a machine in host mode) the agent was told to run commands that only Code Factory's
+    image has, and to leave an app running that ends with its task."""
+    image = render_task_prompt(prompt="x", workdir="/w")
+    assert all(f"`{tool} " in image for tool in TOOLS)
+    assert "keeps it running after you finish" in image and "Available:\n  Node, Python, npm" in image
+
+    host = render_task_prompt(prompt="x", workdir="/w", commands={"cf-attack", "node", "npm", "git"})
+    assert "cf-live" not in host and "cf-preview" not in host and "`cf-attack 3000" in host
+    assert "what you start ends with the task" in host and "Available:\n  Node, npm, git." in host
+
+    own_image = render_task_prompt(prompt="x", workdir="/w", commands=())
+    assert "cf-" not in own_image and "another user's id" in own_image and "look for yourself" in own_image
+
+    ends = render_task_prompt(prompt="x", workdir="/w", commands={*TOOLS, *PROGRAMS})
+    assert "`cf-live 3000" in ends and "Here it ends with the task" in ends and "keeps it running" not in ends
+
+    for text in (image, host, own_image, ends):
+        assert "<!--" not in text and "{" not in text.split("- When the change takes input")[0]
+
+
+def test_text_in_the_users_request_is_never_a_condition() -> None:
+    asked = "Add this:\n<!-- if cf-live -->\nhello\n<!-- else -->\nbye\n<!-- end -->"
+    assert asked in render_task_prompt(prompt=asked, workdir="/w", commands=())
 
 
 # ------------------------------------------------------------------------------------------------ llm
@@ -173,6 +199,26 @@ def test_tool_call_in_text_is_explained() -> None:
     result = check(_reply({"role": "assistant", "content": '<tool_call>{"name": "get_weather"}</tool_call>'}))
     assert not result.ok
     assert "in the text" in result.detail
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "text",
+        ["x"],
+        {"tool_calls": "get_weather"},
+        {"tool_calls": {"name": "get_weather"}},
+        {"tool_calls": [None]},
+        {"tool_calls": [{"function": "get_weather"}]},
+        {"tool_calls": [{"function": {"arguments": "{}"}}]},
+        {"tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "Chennai"}}}]},
+        {"tool_calls": [{"function": {"name": "get_weather", "arguments": "[" * 100_000}}]},
+        {"tool_calls": [{"function": {"name": "get_weather", "arguments": "[]"}}]},
+    ],
+)
+def test_a_reply_of_another_shape_is_a_line_not_a_crash(message: Any) -> None:
+    result = check(_reply(message))
+    assert not result.ok and result.detail
 
 
 def test_bad_arguments_fail() -> None:

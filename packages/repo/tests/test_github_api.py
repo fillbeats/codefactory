@@ -134,3 +134,47 @@ async def test_unexpected_answer_and_validation() -> None:
     assert caught.value.code == "bad_branch"
     with pytest.raises(RepoError):
         GitHubApi(base_url="http://api.github.com")
+
+
+ODD_BODIES = [
+    b"",
+    b"<html>502</html>",
+    b"null",
+    b"[]",
+    b"[null]",
+    b"{}",
+    b'"text"',
+    b"\xff\xfe\x00",
+    b'{"message": 5, "errors": "x"}',
+    b'{"message": null, "errors": [null, 5, {"message": ["already exists"]}]}',
+    b'{"number": true, "html_url": "https://github.com/a/b/pull/1"}',
+    b'{"number": 7, "html_url": "javascript:alert(1)"}',
+    b'{"default_branch": "--upload-pack=x"}',
+    b"[" * 100_000,
+]
+ODD_STATUSES = [200, 201, 204, 301, 307, 400, 401, 403, 404, 409, 418, 422, 429, 500, 502, 503]
+
+
+@pytest.mark.parametrize("status", ODD_STATUSES)
+async def test_whatever_github_answers_is_an_error_of_ours(status: int) -> None:
+    """A page of brackets was a ``RecursionError``, which nobody expected."""
+    for body in ODD_BODIES:
+        github = api(httpx.MockTransport(lambda _r, body=body: httpx.Response(status, content=body)))
+        for ask in (
+            lambda g=github: open_pr(g),
+            lambda g=github: g.open_pull_request_for(TOKEN, "acme/web", "codefactory/x"),
+            lambda g=github: g.default_branch(TOKEN, "acme/web"),
+        ):
+            try:
+                found = await ask()
+            except RepoError as error:
+                assert TOKEN.get_secret_value() not in error.message and "[[" not in error.message
+            else:
+                assert found is None and status == 200, (status, body[:40])
+
+
+async def test_a_repository_that_moved_is_said_to_have_moved() -> None:
+    answer = httpx.Response(307, headers={"location": "https://api.github.test/repositories/5/pulls"})
+    with pytest.raises(RepoError, match="renamed or moved") as moved:
+        await open_pr(api(httpx.MockTransport(lambda _r: answer)))
+    assert moved.value.code == "repo_moved"

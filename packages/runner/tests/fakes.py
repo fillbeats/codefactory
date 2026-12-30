@@ -20,8 +20,10 @@ from codefactory.runner import (
     LocalArtifactStore,
     ProfileStore,
     RepoBaseline,
+    RepoSourceFactory,
     TaskRunner,
 )
+from codefactory.sandbox.base import DiskUse, StoppedBy
 
 
 @dataclass
@@ -33,6 +35,11 @@ class FakeSandboxProvider:
     fail_create: bool = False
     hang_ready: bool = False
     fail_destroy: bool = False
+    disk: list[DiskUse | Exception | None] = field(default_factory=lambda: [])
+    """What ``disk_used`` answers, one after the other; the last one again and again. Empty: nothing written."""
+    stopped: list[StoppedBy | None] = field(default_factory=lambda: [])
+    """What ``stopped_by`` answers, in the same way. Empty: it runs."""
+    dropped_caches: list[str] = field(default_factory=lambda: [])
 
     @property
     def alive(self) -> set[str]:
@@ -68,6 +75,19 @@ class FakeSandboxProvider:
 
     async def live_url(self, sandbox_id: str) -> str | None:
         return "http://127.0.0.1:59000" if sandbox_id in self.alive else None
+
+    async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
+        answer = self.disk.pop(0) if len(self.disk) > 1 else (self.disk[0] if self.disk else DiskUse(0))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
+        return self.stopped.pop(0) if len(self.stopped) > 1 else (self.stopped[0] if self.stopped else None)
+
+    async def drop_cache(self, volume: str) -> bool:
+        self.dropped_caches.append(volume)
+        return True
 
 
 class FakeRepoSource:
@@ -171,6 +191,9 @@ def make_rig(
     settings: Settings | None = None,
     keep_live: bool = False,
     base_branch: str | None = None,
+    disk_check_s: float = 60.0,
+    explain_after_s: tuple[float, ...] = (0.0,),
+    repo_sources: RepoSourceFactory | None = None,
 ) -> Rig:
     profiles = tmp_path / "profiles"
     profiles.mkdir(exist_ok=True)
@@ -192,12 +215,14 @@ def make_rig(
     runner = TaskRunner(
         sandboxes=sandboxes,
         engine=engine,
-        repo_sources=repo_factory,
+        repo_sources=repo_sources or repo_factory,
         profiles=ProfileStore(profiles),
         sinks=[sink, JsonlSink(artifacts), *(extra_sinks or [])],
         artifacts=artifacts,
         settings=settings or Settings(),
         keep_live=keep_live,
+        disk_check_s=disk_check_s,
+        explain_after_s=explain_after_s,
     )
     return Rig(
         runner=runner,

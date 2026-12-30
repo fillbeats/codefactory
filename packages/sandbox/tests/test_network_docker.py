@@ -29,7 +29,8 @@ pytestmark = pytest.mark.docker
 IMAGE = os.environ.get("CF_SANDBOX_IMAGE", "codefactory-sandbox:local")
 TARGET_IMAGE = "python:3.12-alpine"
 EGRESS_CONTEXT = Path(__file__).resolve().parents[3] / "sandbox-image" / "egress-proxy"
-OWNER = "pytest-docker"
+# of this run only: the cleanup removes every container of its owner, so runs side by side need their own
+OWNER = f"pytest-docker-{os.getpid()}"
 
 
 @pytest.fixture
@@ -104,7 +105,7 @@ async def test_allowlist_sandbox_reaches_only_allowed_hosts_through_the_proxy(
         image=IMAGE,
         cpus=1,
         memory_mb=1024,
-        network=NetworkPolicy(mode="allowlist", allow=[allowed]),
+        network=NetworkPolicy(mode="allowlist", allow=[f"{allowed}:8080"]),
         labels={"codefactory.test": run_id},
     )
     handle = None

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import tempfile
 import threading
@@ -27,13 +28,23 @@ from typing import Any
 
 os.environ.setdefault("OPENHANDS_SUPPRESS_BANNER", "1")  # the SDK prints a banner on import otherwise
 
+import httpx
 from openhands.sdk import Agent, Conversation
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
+from codefactory.agent.bounded import bound_client, cut_off, let_go_of_events, run_command
 from codefactory.agent.llm import build_agent, build_llm
 from codefactory.agent.mapping import agent_reply, finish_message, is_agent_step, map_record, slim_raw
-from codefactory.agent.types import AgentEvent, AgentOutcome, CommandResult, ModelEndpoint, OpenedAgent, OutcomeKind
+from codefactory.agent.types import (
+    AgentEvent,
+    AgentOutcome,
+    CommandResult,
+    ModelEndpoint,
+    OpenedAgent,
+    OutcomeKind,
+    as_count,
+)
 from codefactory.contracts import AgentProfile, ErrorInfo, Limits, SandboxHandle
 from codefactory.core import (
     AgentError,
@@ -46,6 +57,7 @@ from codefactory.core import (
     redact_record,
     redact_text,
 )
+from codefactory.core.event_limits import MAX_EVENTS_PER_RUN
 
 log = get_logger(__name__)
 
@@ -110,6 +122,10 @@ NO_FINISH = (
     "verified, call the finish tool with your summary. If not, continue working on it, one step at a time."
 )
 
+# The agent-server is in the sandbox, where the agent can take its place and send events without end. A run that reports
+# this many is ended (its sandbox is then destroyed).
+MAX_SDK_EVENTS = MAX_EVENTS_PER_RUN
+
 # Model errors the SDK reports (its LLM exception class names), as codes and messages a user can act on.
 _MODEL_ERRORS: dict[str, tuple[str, str]] = {
     "LLMAuthenticationError": ("model_auth_failed", "The model gateway rejected the API key."),
@@ -160,7 +176,9 @@ class OpenHandsEngine:
             )
         key = sandbox.session_key.get_secret_value()
         try:
-            remote = await asyncio.to_thread(RemoteWorkspace, host=sandbox.url, api_key=key, working_dir=workdir)
+            remote = bound_client(
+                await asyncio.to_thread(RemoteWorkspace, host=sandbox.url, api_key=key, working_dir=workdir)
+            )
             info: dict[str, Any] = await asyncio.to_thread(remote.get_server_info)
         except Exception as e:
             raise AgentError(
@@ -209,9 +227,13 @@ class RemoteAgentWorkspace:
         return self._workdir
 
     async def upload(self, source: Path | bytes, destination: str) -> None:
-        result = await asyncio.to_thread(self._remote.file_upload, source, destination)
+        failed = AgentError("upload_failed", f"Could not copy a file into the sandbox ({destination}).")
+        try:
+            result = await asyncio.to_thread(self._remote.file_upload, source, destination)
+        except httpx.HTTPError as error:
+            raise failed from error
         if not result.success:
-            raise AgentError("upload_failed", f"Could not copy a file into the sandbox ({destination}).")
+            raise failed
 
     async def download(self, path: str) -> bytes:
         def fetch() -> bytes:
@@ -219,24 +241,24 @@ class RemoteAgentWorkspace:
             handle, name = tempfile.mkstemp(prefix="cf-download-")
             os.close(handle)
             local = Path(name)
+            failed = AgentError("download_failed", f"Could not copy a file out of the sandbox ({path}).")
             try:
                 result = self._remote.file_download(path, local)
                 if not result.success:
-                    raise AgentError("download_failed", f"Could not copy a file out of the sandbox ({path}).")
+                    raise failed
                 return local.read_bytes()
+            except httpx.HTTPError as error:  # not reachable, or larger than anything we copy out (bounded.py)
+                raise failed from error
             finally:
                 local.unlink(missing_ok=True)
 
         return await asyncio.to_thread(fetch)
 
     async def execute(self, command: str, *, cwd: str | None = None, timeout_s: float = 600) -> CommandResult:
-        r = await asyncio.to_thread(self._remote.execute_command, command, cwd or self._workdir, timeout_s)
-        return CommandResult(
-            exit_code=None if r.timeout_occurred else r.exit_code,
-            stdout=r.stdout,
-            stderr=r.stderr,
-            timed_out=bool(r.timeout_occurred),
-        )
+        return await asyncio.to_thread(run_command, self._remote, command, cwd or self._workdir, timeout_s)
+
+    def disconnect(self) -> None:
+        cut_off(self._remote)
 
 
 @dataclass(slots=True)
@@ -288,6 +310,7 @@ class OpenHandsSession:
         self._cancel_requested = False
         self._closed = False
         self._ended = False  # the end-of-events marker was queued
+        self._received = 0  # events from the agent-server, of any kind
 
     # ------------------------------------------------------------------------------------------- lifecycle
 
@@ -474,13 +497,15 @@ class OpenHandsSession:
             await self.cancel()
             await asyncio.to_thread(thread.join, CLOSE_JOIN_SECONDS)
             if thread.is_alive():
-                # Bounded by the SDK's own run timeout; the runner destroys the sandbox either way. Resolve the
-                # outcome now so wait() can never hang on an unresponsive run.
+                # The sandbox does not answer, and the SDK would ask it again until the run's time limit: refuse its
+                # next request, which ends the thread. Resolve the outcome now so wait() can never hang on it.
                 log.warning("agent_run_thread_still_running")
+                cut_off(self._workspace)
                 self._resolve(_RunEnd(failed=True, error_code="run_thread_unresponsive"))
         conv = self._conv
         if conv is not None:
             try:
+                let_go_of_events(conv)
                 await asyncio.to_thread(conv.close)
             except Exception as e:
                 log.warning("agent_close_failed", error=type(e).__name__)
@@ -500,6 +525,14 @@ class OpenHandsSession:
 
     def _on_sdk_event(self, event: object) -> None:
         """SDK callback, on the SDK's thread. Must never raise."""
+        self._received += 1
+        if self._received > MAX_SDK_EVENTS:
+            if self._received == MAX_SDK_EVENTS + 1:
+                log.warning("agent_event_flood", limit=MAX_SDK_EVENTS)
+                loop = self._loop
+                if loop is not None and not loop.is_closed():
+                    loop.call_soon_threadsafe(self._resolve, _RunEnd(failed=True, error_code="EventFlood"))
+            return
         try:
             raw: dict[str, Any] = {"_class": type(event).__name__, **event.model_dump(mode="json")}  # type: ignore[attr-defined]
         except Exception:
@@ -588,6 +621,12 @@ class OpenHandsSession:
                 message="The model kept asking for far too many commands at once and was stopped. The work so far is "
                 "saved.",
             )
+        if end.error_code == "EventFlood":
+            return OutcomeKind.error, ErrorInfo(
+                code="event_flood",
+                message="The sandbox reported far more steps than any task takes and was stopped. The work so far is "
+                "saved.",
+            )
         if end.error_code == "UnverifiedFinish":
             return OutcomeKind.error, ErrorInfo(
                 code="unverified_finish",
@@ -619,10 +658,11 @@ class OpenHandsSession:
         try:
             m = self._conv.conversation_stats.get_combined_metrics()
             usage = m.accumulated_token_usage
+            cost = float(m.accumulated_cost)
             return {
-                "prompt_tokens": int(usage.prompt_tokens) if usage is not None else None,
-                "completion_tokens": int(usage.completion_tokens) if usage is not None else None,
-                "cost_usd": float(m.accumulated_cost),
+                "prompt_tokens": as_count(usage.prompt_tokens) if usage is not None else None,
+                "completion_tokens": as_count(usage.completion_tokens) if usage is not None else None,
+                "cost_usd": cost if math.isfinite(cost) and cost >= 0 else None,
             }
         except Exception:
             return {"prompt_tokens": None, "completion_tokens": None, "cost_usd": None}

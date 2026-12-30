@@ -7,7 +7,6 @@ The fields depend on this server: the profiles it has, the default profile's bud
 
 from __future__ import annotations
 
-import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -21,8 +20,8 @@ from codefactory.contracts import AgentProfile
 from codefactory.contracts.tools import SettingsField, SettingsOption, SettingsValue
 from codefactory.core.settings import Settings
 
-# Profiles that are never offered: test doubles, not models; and a model name still left as a placeholder (the same
-# pattern as `cf doctor`'s check, plus "SET-ME", the README's own placeholder).
+# Profiles that are not offered, unless one is the server's own default: test doubles, not models; and a model name
+# still left as a placeholder (the same pattern as `cf doctor`'s check, plus "SET-ME", the README's own placeholder).
 HIDDEN_PROFILES = frozenset({"mock"})
 _PLACEHOLDER_MODEL = re.compile(r"change[_-]?me|set[_-]?me|placeholder|^<.*>$|^todo$|set[_-]?model", re.IGNORECASE)
 DEFAULT_BUDGET_USD = 5.0
@@ -62,7 +61,7 @@ def profile_facts(settings: Settings) -> ProfileFacts:
     profiles = {
         n: p
         for n, p in read_profiles(settings.profiles_dir).items()
-        if n not in HIDDEN_PROFILES
+        if (n not in HIDDEN_PROFILES or n == settings.default_profile)
         and not _PLACEHOLDER_MODEL.search(p.model.model)
         # The operator's list (CF_USER_PROFILES): only models this deployment can actually run (a Vizhi profile
         # without Vizhi, or OpenCode without its bridge, would fail every task started with it).
@@ -192,6 +191,10 @@ def settings_fields(
     return fields
 
 
+MAX_NUMBER = 1e15
+"""Whole numbers up to here are exact as a float; a longer one from outside may not even fit in one."""
+
+
 def _number(value: float) -> int | float:
     return int(value) if float(value).is_integer() else value
 
@@ -207,8 +210,8 @@ def check_value(field: SettingsField, value: Any) -> SettingsValue:
             raise bad("must be on or off")
         return value
     if field.type == "number":
-        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
-            raise bad("must be a number")
+        if isinstance(value, bool) or not isinstance(value, int | float) or not -MAX_NUMBER <= value <= MAX_NUMBER:
+            raise bad("must be a number")  # (NaN is not between them either)
         if field.min is not None and value < field.min:
             raise bad(f"must be at least {_number(field.min)}")
         if field.max is not None and value > field.max:

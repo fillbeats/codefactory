@@ -14,6 +14,8 @@ class FakeContainer:
     id: str
     labels: dict[str, str]
     status: str = "running"
+    oom_killed: bool = False
+    exit_code: int = 0
     host_port: str | None = "49999"
     live_host_port: str | None = "49998"  # 9000/tcp, cf-live's port (1.9.0), when run() published it
     log_bytes: bytes = b""
@@ -35,7 +37,7 @@ class FakeContainer:
         return {
             "Id": self.id,
             "Config": {"Labels": self.labels, "Image": self.run_kwargs.get("image", "img")},
-            "State": {"Status": self.status},
+            "State": {"Status": self.status, "OOMKilled": self.oom_killed, "ExitCode": self.exit_code},
             "NetworkSettings": {"Ports": ports, "Networks": {n: {"IPAddress": ip} for n, ip in self.networks.items()}},
         }
 
@@ -52,15 +54,69 @@ class FakeContainer:
         return b"\n".join(self.log_bytes.splitlines()[-int(tail) :])
 
 
+class FakeHelper:
+    """A helper container that already exited."""
+
+    def __init__(self, code: int, printed: bytes = b"iptables: not found") -> None:
+        self.code = code
+        self.printed = printed
+
+    def wait(self, timeout: float | None = None) -> dict[str, int]:
+        return {"StatusCode": self.code}
+
+    def logs(self, tail: int = 0, stdout: bool = True, stderr: bool = True) -> bytes:
+        return self.printed
+
+
+class FakeApi:
+    def __init__(self, containers: FakeContainers) -> None:
+        self._made = containers
+        self.sizes: dict[str, int] = {}  # SizeRw by container id
+
+    def containers(self, all: bool = False, size: bool = False, filters: Any = None) -> list[dict[str, Any]]:
+        assert all and size and filters["label"] == "codefactory.managed=true"
+        found = self._made.by_id.get(filters["id"])
+        if found is None or found.removed:
+            return []
+        volumes = found.run_kwargs.get("volumes") or {}
+        return [
+            {
+                "Id": found.id,
+                "Image": found.run_kwargs.get("image"),
+                "SizeRw": self.sizes.get(found.id, 0),
+                "Mounts": [{"Type": "volume", "Name": n, "Destination": v["bind"]} for n, v in volumes.items()],
+            }
+        ]
+
+    def remove_container(self, name: str, force: bool = False) -> None:
+        self._made.helpers.discard(name)
+
+
 class FakeContainers:
     def __init__(self, client: FakeClient) -> None:
         self.client = client
         self.by_id: dict[str, FakeContainer] = {}
         self.run_error: Exception | None = None
+        self.firewalls: list[dict[str, Any]] = []  # the helpers that set a sandbox's network rules
+        self.firewall_error: Exception | None = None
+        self.helpers: set[str] = set()  # helper containers not removed yet
+        self.firewall_exit = 0
+        self.measured: list[dict[str, Any]] = []
+        self.du_prints = b"4096\t/opt/cf-cache\n"
         self.next_status = "running"
         self.next_logs = b""
 
-    def run(self, **kwargs: Any) -> FakeContainer:
+    def run(self, **kwargs: Any) -> Any:
+        if str(kwargs.get("network_mode", "")).startswith("container:"):  # the firewall helper (D-45): runs and exits
+            self.firewalls.append(kwargs)
+            self.helpers.add(str(kwargs["name"]))
+            if self.firewall_error is not None:
+                raise self.firewall_error
+            return FakeHelper(self.firewall_exit)
+        if kwargs.get("entrypoint") == ["du"]:  # measures a package cache (D-46)
+            self.measured.append(kwargs)
+            self.helpers.add(str(kwargs["name"]))
+            return FakeHelper(0, self.du_prints)
         if self.run_error is not None:
             raise self.run_error
         name = kwargs.get("name")
@@ -78,7 +134,7 @@ class FakeContainers:
             host_port=None if internal else "49999",
         )
         if kwargs.get("environment", {}).get("ALLOW_HOSTS") is not None:
-            container.log_bytes = b"egress proxy on :3128"
+            container.log_bytes = b"egress proxy v3 on :3128"
         if kwargs.get("network"):
             container.networks[str(kwargs["network"])] = f"10.0.0.{len(self.by_id) + 2}"
         self.by_id[cid] = container
@@ -157,7 +213,15 @@ class FakeImages:
 class FakeVolume:
     def __init__(self, name: str, labels: dict[str, str]) -> None:
         self.name = name
-        self.attrs = {"Labels": labels}
+        self.attrs: dict[str, Any] = {"Labels": labels, "CreatedAt": "2026-07-12T10:00:00Z"}
+        self.in_use = False
+        self.volumes: dict[str, FakeVolume] | None = None
+
+    def remove(self) -> None:
+        if self.in_use:
+            raise api_error(409, "volume is in use")
+        assert self.volumes is not None
+        del self.volumes[self.name]
 
 
 class FakeVolumes:
@@ -170,8 +234,12 @@ class FakeVolumes:
         return self.by_name[name]
 
     def create(self, name: str, labels: dict[str, str] | None = None) -> FakeVolume:
-        self.by_name.setdefault(name, FakeVolume(name, dict(labels or {})))
+        self.by_name.setdefault(name, FakeVolume(name, dict(labels or {}))).volumes = self.by_name
         return self.by_name[name]
+
+    def list(self, filters: dict[str, str] | None = None) -> list[FakeVolume]:
+        key, value = (filters or {})["label"].split("=", 1)
+        return [v for v in self.by_name.values() if v.attrs["Labels"].get(key) == value]
 
 
 class FakeClient:
@@ -179,6 +247,7 @@ class FakeClient:
         self.volumes = FakeVolumes()
         self.networks = FakeNetworks()
         self.containers = FakeContainers(self)
+        self.api = FakeApi(self.containers)
         self.images = FakeImages()
         self.images.labels["codefactory-sandbox:local"] = {}  # the image the tests' specs use is "built"
         self.closed = False

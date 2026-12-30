@@ -19,10 +19,11 @@ WorkspaceFactory = Callable[[SandboxHandle, str], Awaitable[AgentWorkspace]]
 
 
 def login_home_root(sandbox: SandboxHandle) -> str:
-    """Where the CLI's login copy goes. A container: memory (``/dev/shm``). A machine's host sandbox (D-44): its own
-    0700 task folder, which ``destroy`` deletes (a Mac has no ``/dev/shm``; the copy is of the machine's own login)."""
+    """Where the CLI's login copy goes. A container: memory (``/dev/shm``). A machine's host sandbox (D-44): the
+    task's own 0700 ``home`` folder, which ``destroy`` deletes (a Mac has no ``/dev/shm``; the copy is of the machine's
+    own login)."""
     if sandbox.provider == "process":
-        return posixpath.dirname(sandbox.root.rstrip("/")) or HOME_ROOT
+        return f"{posixpath.dirname(sandbox.root.rstrip('/'))}/home"
     return HOME_ROOT
 
 
@@ -30,11 +31,14 @@ async def remote_workspace(sandbox: SandboxHandle, workdir: str) -> AgentWorkspa
     """The sandbox's agent-server as a workspace (commands and files)."""
     from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
+    from codefactory.agent.bounded import bound_client
     from codefactory.agent.openhands_engine import RemoteAgentWorkspace
 
     key = sandbox.session_key.get_secret_value()
     try:
-        remote = await asyncio.to_thread(RemoteWorkspace, host=sandbox.url, api_key=key, working_dir=workdir)
+        remote = bound_client(
+            await asyncio.to_thread(RemoteWorkspace, host=sandbox.url, api_key=key, working_dir=workdir)
+        )
     except Exception as error:
         raise AgentError(
             "agent_server_unreachable", "Could not reach the agent server in the sandbox.", retryable=True

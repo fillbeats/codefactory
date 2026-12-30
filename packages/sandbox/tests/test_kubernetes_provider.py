@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -18,6 +19,7 @@ from codefactory.core import SandboxError, Settings
 from codefactory.core.testing import FakeClock
 from codefactory.sandbox import LABEL_EXPIRES_AT, LABEL_MANAGED, LABEL_OWNER, LABEL_TASK_ID, SandboxProvider
 from codefactory.sandbox.docker_provider import session_key_hash
+from codefactory.sandbox.firewall import BLOCKED_V4
 from codefactory.sandbox.kubernetes import (
     ANNOTATION_LABELS,
     LABEL_SANDBOX,
@@ -165,8 +167,8 @@ async def test_pod_is_hardened() -> None:
         "seccompProfile": {"type": "RuntimeDefault"},
     }
     assert container["resources"] == {
-        "limits": {"cpu": "1500m", "memory": "2048Mi", "ephemeral-storage": "20Gi"},
-        "requests": {"cpu": "750m", "memory": "2048Mi", "ephemeral-storage": "20Gi"},
+        "limits": {"cpu": "1500m", "memory": "2048Mi", "ephemeral-storage": "20480Mi"},
+        "requests": {"cpu": "750m", "memory": "2048Mi", "ephemeral-storage": "20480Mi"},
     }
     assert container["ports"] == [{"name": "http", "containerPort": 8000, "protocol": "TCP"}]
     assert container["readinessProbe"]["httpGet"] == {"path": "/ready", "port": 8000}
@@ -280,6 +282,29 @@ async def test_open_network_policy_blocks_private_ranges_and_allows_only_workers
     assert "HTTPS_PROXY" not in names
 
 
+async def test_open_network_policy_blocks_what_a_docker_sandbox_cannot_reach_and_the_operators_own() -> None:
+    provider, kube, _ = make()
+    network = {"mode": "open", "block": ["203.0.113.7", "198.51.100.0/24", "2001:db8::/32", "10.0.0.0/8"]}
+    await provider.create(spec(network=network), owner="alice", task_id="task-1")
+    policy = kube.requests_of("POST", "networkpolicies")[0].body
+    assert policy is not None
+    v4, v6 = (peer["ipBlock"]["except"] for peer in policy["spec"]["egress"][2]["to"])
+    assert v4 == [*BLOCKED_V4, "203.0.113.7/32", "198.51.100.0/24"]
+    assert "192.0.0.0/24" in v4 and "168.63.129.16/32" in v4, "Oracle's and Azure's metadata services"
+    assert "64:ff9b::/96" in v6 and "2001:db8::/32" in v6
+    assert not any(net.startswith("::ffff") for net in v6), "Kubernetes refuses IPv4 addresses written as IPv6"
+    for cidr, nets in (("0.0.0.0/0", v4), ("::/0", v6)):  # the API refuses an except outside its cidr
+        assert all(ipaddress.ip_network(n).version == ipaddress.ip_network(cidr).version for n in nets)
+
+
+async def test_a_block_that_is_no_address_stops_the_sandbox() -> None:
+    provider, kube, _ = make()
+    with pytest.raises(SandboxError) as caught:
+        await provider.create(spec(network={"mode": "open", "block": ["my-server"]}), owner="a", task_id="t")
+    assert caught.value.code == "sandbox_block_invalid"
+    assert kube.requests_of("POST", "pods") == []
+
+
 async def test_allowlist_policy_allows_only_dns_model_proxy_and_egress_proxy() -> None:
     provider, kube, _ = make(KubernetesOptions(egress_proxy=PROXY))
     handle = await provider.create(
@@ -316,6 +341,32 @@ async def test_failed_create_removes_what_was_made_and_reports_permissions() -> 
     assert "rbac.yaml" in caught.value.message
     assert not caught.value.retryable
     assert kube.objects == {}  # the Secret and NetworkPolicy made before the Pod are gone
+
+
+@pytest.mark.parametrize("status", [200, 201, 302, 403, 404, 409, 500, 502])
+@pytest.mark.parametrize("body", [b"", b"<html>gateway</html>", b"null", b"[]", b'{"message": [5]}', b"[" * 100_000])
+async def test_whatever_the_api_server_answers_is_an_error_of_ours(status: int, body: bytes) -> None:
+    """The page of a load balancer in front of the API server was a ``JSONDecodeError``, which nobody expected."""
+    provider = KubernetesSandboxProvider(
+        config=KubeConfig(server="https://kube.test:6443", token=SecretStr(TOKEN)),
+        transport=httpx.MockTransport(lambda _r: httpx.Response(status, content=body)),
+        clock=FakeClock(START),
+        probe=Probe(),
+    )
+    name = sandbox_name("task-1")
+    requests: list[Callable[[], Awaitable[Any]]] = [
+        lambda: provider.create(spec(), owner="alice", task_id="task-1"),
+        lambda: provider.destroy(name),
+        lambda: provider.list(),
+        lambda: provider.live_url(name),
+        lambda: provider.logs(name),
+        lambda: provider.relabel(name, owner="bob", task_id="t2", expires_at=START, labels={}),
+    ]
+    for ask in requests:
+        try:
+            await ask()
+        except SandboxError as error:
+            assert TOKEN not in error.message and "[[" not in error.message
 
 
 async def test_server_errors_are_retryable() -> None:
@@ -435,6 +486,56 @@ async def test_wait_ready_timeout_includes_redacted_logs_and_destroys() -> None:
     assert key not in message
     assert "abcdefghijklmnopqrstuvwxyz0123" not in message
     assert kube.objects == {}
+
+
+EVICTED = {
+    "phase": "Failed",
+    "reason": "Evicted",
+    "containerStatuses": [{"state": {"terminated": {"reason": "Error"}}}],
+}
+
+
+@pytest.mark.parametrize(
+    ("status", "by"),
+    [  # as a real cluster (v1.37) writes them
+        ({"phase": "Running", "containerStatuses": [{"state": {"running": {}}}]}, None),
+        ({"phase": "Pending"}, None),
+        ({"phase": "Failed", "containerStatuses": [{"state": {"terminated": {"reason": "OOMKilled"}}}]}, "memory"),
+        (
+            {**EVICTED, "message": "Pod ephemeral local storage usage exceeds the total limit of containers 300Mi. "},
+            "disk",
+        ),
+        ({**EVICTED, "message": 'Container agent-server exceeded its local ephemeral storage limit "300Mi". '}, "disk"),
+        ({**EVICTED, "message": 'Usage of EmptyDir volume "tmp" exceeds the limit "1Gi". '}, "disk"),
+        (
+            {
+                **EVICTED,
+                "message": "The node was low on resource: ephemeral-storage. Container agent-server was using 9Gi, "
+                "which exceeds its request of 1Gi. ",
+            },
+            "other",
+        ),
+        ({**EVICTED, "message": "The node was low on resource: memory. "}, "other"),
+        (
+            {"phase": "Failed", "reason": "Terminated", "message": "Pod was terminated in response to node shutdown."},
+            "other",
+        ),
+        ({"phase": "Succeeded"}, "other"),
+    ],
+)
+async def test_what_ended_a_sandbox(status: dict[str, Any], by: str | None) -> None:
+    provider, kube, _ = make()
+    handle = await provider.create(spec(), owner="alice", task_id="task-1")
+    kube.set_pod_status(handle.id, status)
+    assert await provider.stopped_by(handle.id) == by
+
+
+async def test_a_sandbox_that_is_gone_or_not_ours_is_gone() -> None:
+    provider, _, _ = make()
+    handle = await provider.create(spec(), owner="alice", task_id="task-1")
+    await provider.destroy(handle.id)
+    assert await provider.stopped_by(handle.id) == "gone"
+    assert await provider.stopped_by("../nodes/x") == "gone"
 
 
 async def test_wait_ready_fails_fast_when_the_container_exits() -> None:
@@ -593,3 +694,24 @@ async def test_from_settings() -> None:
     assert provider.options.runtime_class == "kata"
     assert provider.options.egress_proxy == PROXY
     assert provider.options.cpu_request_ratio == 1.0
+
+
+async def test_a_live_app_is_reached_by_the_live_gateway_only() -> None:
+    gateway = PeerSelector("codefactory", {"app.kubernetes.io/name": "codefactory-live-gateway"})
+    provider, kube, _ = make(KubernetesOptions(live_gateway=gateway, live_max_s=3600))
+    handle = await provider.create(spec(), owner="alice", task_id="task-1")
+    policy = kube.requests_of("POST", "networkpolicies")[0].body
+    assert policy is not None
+    worker, live = policy["spec"]["ingress"]
+    assert worker["ports"] == [{"protocol": "TCP", "port": 8000}]
+    assert live == {"from": [gateway.peer()], "ports": [{"protocol": "TCP", "port": 9000}]}
+    service = kube.requests_of("POST", "services")[0].body
+    assert service is not None and [p["port"] for p in service["spec"]["ports"]] == [8000, 9000]
+    assert await provider.live_url(handle.id) == f"http://{handle.id}.codefactory-sandboxes.svc:9000"
+    pod = kube.get("pods", handle.id)
+    assert pod is not None and pod["spec"]["activeDeadlineSeconds"] == spec().ttl_seconds + 600 + 3600
+    assert await provider.live_url("cf-gone-abc123") is None
+
+    without, kube, _ = make()
+    handle = await without.create(spec(), owner="alice", task_id="task-1")
+    assert await without.live_url(handle.id) is None

@@ -15,11 +15,12 @@ import asyncio
 import contextlib
 import dataclasses
 import hashlib
-import json
+import itertools
 import posixpath
 import re
 import shlex
-from collections.abc import Awaitable, Mapping, Sequence
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, TypeVar, cast
@@ -27,7 +28,11 @@ from typing import Any, TypeVar, cast
 from codefactory.agent import (
     ANSWER_WRAP_UP,
     CHANGE_WRAP_UP,
+    KEPT,
+    PROGRAMS,
+    TOOLS,
     AgentEngine,
+    AgentEvent,
     AgentOutcome,
     AgentSession,
     AgentWorkspace,
@@ -45,6 +50,7 @@ from codefactory.contracts import (
     DeliveryResult,
     DiffStats,
     ErrorInfo,
+    GitHubRepoSource,
     Limits,
     LiveApp,
     RunMetrics,
@@ -61,14 +67,20 @@ from codefactory.core import (
     Clock,
     CodeFactoryError,
     RepoError,
+    SandboxError,
     Settings,
     SystemClock,
     get_logger,
     log_context,
+    mask_keys,
     printable,
     redact_patch,
     redact_record,
+    storable_json,
+    storable_text,
 )
+from codefactory.core.event_limits import MAX_EVENTS_PER_RUN, MAX_RAW_BYTES_PER_RUN, fit_event_data, json_size
+from codefactory.core.text import parse_json
 from codefactory.repo import (
     RepoBaseline,
     bundle_change,
@@ -78,20 +90,23 @@ from codefactory.repo import (
     merged_parent,
 )
 from codefactory.runner.artifacts import ArtifactStore
+from codefactory.runner.keys_in_change import find_keys
 from codefactory.runner.ports import ModelAccess, ModelEndpoint, RepoSourceFactory, SandboxProvider
 from codefactory.runner.profiles import ProfileStore
-from codefactory.runner.safety import sandbox_network_policy
+from codefactory.runner.safety import keeps_package_caches, sandbox_spec_for
 from codefactory.runner.sinks import EventSink
 from codefactory.runner.workspace_ops import (
     apply_previous_work,
     collect_diff,
     exclude_build_output,
+    missing_parts,
     read_hidden_checks,
     remove_check_env,
     run_check,
     stage_check_files,
     write_check_env,
 )
+from codefactory.sandbox.base import StoppedBy
 
 log = get_logger(__name__)
 
@@ -103,6 +118,18 @@ CANCEL_GRACE_S = 30.0
 # After the run, how long to wait for the last events to be forwarded.
 EVENT_DRAIN_S = 10.0
 SANDBOX_LOG_TAIL = 500
+MIB = 1024 * 1024
+DISK_CHECK_S = 15.0
+ROOM_CHECK_S = 0.25  # it costs nothing, and a disk is filled in seconds
+# When a run failed, how often it is asked whether its sandbox ended: Kubernetes notes it a second or two later.
+EXPLAIN_AFTER_S = (0.0, 1.0, 2.0)
+STOPPED_EVENTS = {
+    "computer_disk_full": ("This computer's disk is almost full; stopping the agent", "disk_limit"),
+    "sandbox_disk_limit": ("Disk limit reached; stopping the agent", "disk_limit"),
+    "sandbox_memory_limit": ("Memory limit reached; the sandbox is gone", "memory_limit"),
+    "sandbox_stopped": ("The sandbox has stopped", "sandbox_stopped"),
+}
+DISK_CACHE_EVERY = 4
 BUNDLE_ARTIFACT = "delivery.bundle"
 PREVIEW_MAX_BYTES = 3 * 1024 * 1024
 # cf-live --ensure may start the app again (a build can take a while); its own wait is 180 s.
@@ -131,6 +158,12 @@ def _root_of(ws: AgentWorkspace) -> str:
 
 class _Cancelled(Exception):
     """The caller set the cancel event before the agent started."""
+
+
+EMPTY_NOTE = (
+    "The repository is empty: what you write is its beginning. Give it a README that says what it is and how to run "
+    "it, and a .gitignore for what its tools produce."
+)
 
 
 def continuing_note(branch: str, base_branch: str | None = None) -> str:
@@ -181,6 +214,24 @@ class _RunState:
     model_endpoint: ModelEndpoint | None = None
     expects_answer: bool = False  # TaskSpec.expect == "answer": the final message is the result, no change needed
     resume_note: str = ""  # told to the agent when an earlier attempt's work was applied (TaskSpec.resume_from)
+    limit_watch: asyncio.Task[None] | None = None
+    limits: SandboxSpec | None = None
+    stopped: ErrorInfo | None = None  # the sandbox is gone: over a limit (D-46), or ended by something else (D-49)
+    is_stopped: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    cache_bytes: int = 0  # its package cache, when last measured
+
+
+async def to_its_end(work: Awaitable[object]) -> None:
+    """Wait until ``work`` (a clean-up) is done, also when this task is cancelled meanwhile; the cancellation comes
+    after it. ``asyncio.shield`` alone only lets it go on: a worker that ends does not wait for that, and the sandbox
+    stayed. Whoever cancels a second time does not want to wait."""
+    task = asyncio.ensure_future(work)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not task.done():
+            await asyncio.shield(task)
+        raise
 
 
 class _Emitter:
@@ -192,6 +243,8 @@ class _Emitter:
         self._clock = clock
         self._seq = first_seq - 1
         self._lock = asyncio.Lock()
+        self._from_agent = 0
+        self._raw_bytes = 0
 
     async def emit(
         self, kind: TaskEventKind, summary: str, data: Mapping[str, Any] | None = None, at: datetime | None = None
@@ -203,8 +256,9 @@ class _Emitter:
                 seq=self._seq,
                 at=at or self._clock.now(),
                 kind=kind,
-                summary=summary,
-                data=redact_record(dict(data or {})),
+                # What a sandbox says can hold half an emoji: such a text can neither be sent nor stored.
+                summary=storable_text(summary),
+                data=storable_json(fit_event_data(redact_record(dict(data or {})))),
             )
             for sink in self._sinks:
                 try:
@@ -212,7 +266,27 @@ class _Emitter:
                 except Exception as e:
                     log.warning("sink_emit_failed", sink=type(sink).__name__, error=type(e).__name__)
 
+    async def step(self, ev: AgentEvent) -> None:
+        """One step the agent's sandbox reported: kept up to the limits of a run. Code Factory's own events (the
+        status, the checks, the result) go through ``emit`` and are always kept."""
+        if ev.raw is not None:
+            await self.raw(ev.raw)
+        if ev.kind is None:
+            return
+        self._from_agent += 1
+        if self._from_agent <= MAX_EVENTS_PER_RUN:
+            await self.emit(ev.kind, ev.summary, ev.data, at=ev.at)
+        elif self._from_agent == MAX_EVENTS_PER_RUN + 1:
+            log.warning("agent_events_capped", task_id=self.task_id, limit=MAX_EVENTS_PER_RUN)
+            await self.emit(TaskEventKind.other, "Too many steps to show: the rest is not recorded.")
+
     async def raw(self, record: dict[str, Any]) -> None:
+        if self._raw_bytes > MAX_RAW_BYTES_PER_RUN:
+            return
+        self._raw_bytes += json_size(record)
+        if self._raw_bytes > MAX_RAW_BYTES_PER_RUN:
+            log.warning("raw_events_capped", task_id=self.task_id, limit=MAX_RAW_BYTES_PER_RUN)
+            return
         for sink in self._sinks:
             try:
                 await sink.raw(self.task_id, record)
@@ -239,9 +313,19 @@ class TaskRunner:
         keep_sandbox: bool = False,
         model_access: ModelAccess | None = None,
         keep_live: bool = False,
+        disk_check_s: float = DISK_CHECK_S,
+        explain_after_s: Sequence[float] = EXPLAIN_AFTER_S,
+        sandbox_env: Mapping[str, str] | None = None,
+        no_room: Callable[[], ErrorInfo | None] | None = None,
+        room_check_s: float = ROOM_CHECK_S,
     ) -> None:
         """``model_access`` (step 5): when given, the agent gets a per-task model-proxy token instead of the profile's
-        key (D-16)."""
+        key (D-16). ``sandbox_env``: more variables for the sandbox, which the agent can read (a user's own machine,
+        ``--pass-env``). ``no_room`` says why the task must stop when the disk under it is almost full, whoever fills
+        it (a user's own computer has other work to do); asked every ``room_check_s``."""
+        self._no_room = no_room
+        self._room_check_s = room_check_s
+        self._sandbox_env = dict(sandbox_env or {})
         self._sandboxes = sandboxes
         self._engine = engine
         self._repo_sources = repo_sources
@@ -256,6 +340,8 @@ class TaskRunner:
         # that also stops it later (the worker); `cf run` and the evals destroy every sandbox as before.
         self._keep_live = keep_live
         self._model_access = model_access
+        self._disk_check_s = disk_check_s
+        self._explain_after_s = explain_after_s
 
     async def run(
         self,
@@ -286,7 +372,7 @@ class TaskRunner:
         files: dict[str, str | bytes] = dict(check_files or {})
         with log_context(task_id=spec.id):
             try:
-                await self._artifacts.write_json(spec.id, "task.json", spec.model_dump(mode="json"))
+                await self._keep(spec.id, "task.json", spec.model_dump(mode="json"))
                 await self._execute(spec, state, emitter, cancel, files, dict(check_env or {}))
             except _Cancelled:
                 state.cancelled = True
@@ -295,16 +381,33 @@ class TaskRunner:
                 log.warning("task_failed", code=e.code)
             except asyncio.CancelledError:
                 state.cancelled = True
-                await asyncio.shield(self._cleanup(spec, state, emitter, keep_sandbox))
+                state.live = None  # nobody will know of it
+                await to_its_end(self._cleanup(spec, state, emitter, keep_sandbox))
                 raise
             except Exception:
                 log.exception("task_crashed")
                 state.error = ErrorInfo(code="internal_error", message="Something went wrong inside Code Factory.")
-            await asyncio.shield(self._cleanup(spec, state, emitter, keep_sandbox))
-            result = self._result(spec, state, started)
-            await emitter.status(result.status, _final_summary(result))
-            await self._artifacts.write_json(spec.id, "result.json", result.model_dump(mode="json"))
+            try:
+                await to_its_end(self._cleanup(spec, state, emitter, keep_sandbox))
+                result = self._result(spec, state, started)
+                await emitter.status(result.status, _final_summary(result))
+                await self._keep(spec.id, "result.json", result.model_dump(mode="json"))
+            except asyncio.CancelledError:
+                if state.live is not None:  # kept for a user who will never hear of it: the task runs again
+                    await to_its_end(self._sandboxes.destroy(state.live.sandbox_id))
+                raise
             return result
+
+    async def _keep(self, task_id: str, name: str, value: dict[str, Any] | str) -> None:
+        """A record beside the work (the task, a check's output, the result, which is also returned): without it the
+        work is no worse, so a full disk does not lose what was finished."""
+        try:
+            if isinstance(value, str):
+                await self._artifacts.write_text(task_id, name, value)
+            else:
+                await self._artifacts.write_json(task_id, name, value)
+        except Exception as e:
+            log.error("artifact_not_written", artifact=name, error=type(e).__name__)
 
     # ----------------------------------------------------------------------------------------------- stages
 
@@ -332,16 +435,18 @@ class TaskRunner:
             cap = settings.answer_max_iterations if spec.expect == "answer" else settings.change_max_iterations
         if limits.max_iterations > cap:
             limits = limits.model_copy(update={"max_iterations": cap})
-        sandbox_spec = SandboxSpec(
-            image=self._settings.sandbox_image,
-            env=dict(NONINTERACTIVE_ENV),
+        sandbox_spec = sandbox_spec_for(
+            settings,
+            profile,
             ttl_seconds=limits.max_wall_seconds + 1800,
-            labels={"codefactory.profile": profile.name},
-            network=sandbox_network_policy(self._settings, profile),
-            cache_volume=cache_volume_for(spec) if self._settings.package_cache else None,
+            cache_volume=cache_volume_for(spec) if keeps_package_caches(settings) else None,
         )
+        if self._sandbox_env:
+            sandbox_spec = sandbox_spec.model_copy(update={"env": {**self._sandbox_env, **sandbox_spec.env}})
         # Not raced against cancel: an interrupted create could leave a container nobody knows about.
         state.handle = await self._sandboxes.create(sandbox_spec, owner=self._owner, task_id=spec.id)
+        state.limits = sandbox_spec
+        state.limit_watch = asyncio.create_task(self._watch_limits(spec.id, state, state.handle, sandbox_spec))
         workdir = workdir_for(state.handle)
         with log_context(task_id=spec.id, sandbox_id=state.handle.id):
             await self._unless_cancelled(self._sandboxes.wait_ready(state.handle), cancel)
@@ -369,6 +474,16 @@ class TaskRunner:
             await exclude_build_output(state.opened.workspace)
             if spec.resume_from:
                 state.resume_note = await self._resume(spec.resume_from, state.opened.workspace, emitter)
+            if baseline.empty:
+                await emitter.emit(
+                    TaskEventKind.status,
+                    f"The repository is empty: this task begins it, on {baseline.branch}",
+                    {"stage": "empty_repository", "branch": baseline.branch},
+                )
+                state.resume_note = "\n\n".join(p for p in (state.resume_note, EMPTY_NOTE) if p)
+            else:
+                missing = await missing_parts(state.opened.workspace)
+                state.resume_note = "\n\n".join(p for p in (state.resume_note, *missing) if p)
             work_branch = getattr(spec.repo, "work_branch", None)
             if work_branch and baseline.branch == work_branch:
                 await emitter.emit(
@@ -402,10 +517,13 @@ class TaskRunner:
             ws = state.opened.workspace
             await emitter.emit(TaskEventKind.status, "Collecting changes", {"stage": "collecting"})
             diff = await collect_diff(ws, baseline.baseline_sha)
-            state.diff_stats = diff.stats
             # The agent's code, stored so it can be applied again (resume): only token-shaped values in added lines
             # are replaced, so the patch still applies.
-            await self._artifacts.write_bytes(spec.id, DIFF_ARTIFACT, redact_patch(diff.patch).encode("utf-8"))
+            masked = await asyncio.to_thread(redact_patch, diff.patch)
+            await self._artifacts.write_bytes(spec.id, DIFF_ARTIFACT, masked.encode("utf-8"))
+            found = await find_keys(ws, baseline.baseline_sha, diff.tree, diff.stats.files, request=spec.prompt)
+            keys = found.places
+            state.diff_stats = diff.stats.model_copy(update={"keys": keys, "keys_unsearched": not found.complete})
             await emitter.emit(
                 TaskEventKind.metric,
                 _diff_summary(diff.stats, diff.truncated),
@@ -416,6 +534,18 @@ class TaskRunner:
                     "truncated": diff.truncated,
                 },
             )
+            if keys:
+                await emitter.emit(
+                    TaskEventKind.status,
+                    f"The change seems to contain a key or password: {', '.join(keys[:5])}",
+                    {"stage": "keys_in_change", "places": keys},
+                )
+            if not found.complete:
+                await emitter.emit(
+                    TaskEventKind.status,
+                    "Not all of the change could be searched for keys and passwords",
+                    {"stage": "keys_unsearched"},
+                )
 
             # A question for the user (QUESTION:) is not a finished change: nothing is committed or checked.
             finished = (
@@ -425,9 +555,9 @@ class TaskRunner:
                 and question_for_user(state.outcome) is None
             )
             if finished and spec.delivery.mode != "none" and diff.stats.files_changed > 0:
-                # The index holds exactly the agent's change now; the checks run after this and must not add to it.
+                # Exactly the tree the diff was taken of; the checks run after this and must not add to it.
                 await emitter.emit(TaskEventKind.status, "Committing the change", {"stage": "committing"})
-                state.commit = await self._commit(spec, baseline, ws)
+                state.commit = await self._commit(spec, baseline, ws, diff.tree)
 
             if finished:
                 await emitter.status(TaskStatus.checking, f"Running {len(spec.checks)} check(s)")
@@ -579,7 +709,7 @@ class TaskRunner:
                 timeout_s=LIVE_ENSURE_TIMEOUT_S,
             )
             line = next((ln for ln in reversed(out.stdout.splitlines()) if ln.startswith("{")), "")
-            report = cast(dict[str, Any], json.loads(line)) if line else {}
+            report = cast(dict[str, Any], parse_json(line)) if line else {}
             port = report.get("port")
             if report.get("ok") is not True or not isinstance(port, int) or not 0 < port < 65536:
                 return False
@@ -608,7 +738,7 @@ class TaskRunner:
                 "command -v cf-live >/dev/null 2>&1 && cf-live --ensure --json", timeout_s=LIVE_ENSURE_TIMEOUT_S
             )
             line = next((ln for ln in reversed(out.stdout.splitlines()) if ln.startswith("{")), "")
-            report = cast(dict[str, Any], json.loads(line)) if line else {}
+            report = cast(dict[str, Any], parse_json(line)) if line else {}
             if report.get("ok") is not True:
                 reason = str(report.get("reason") or "")
                 if reason and reason != "nothing shared":
@@ -633,7 +763,7 @@ class TaskRunner:
         )
         return app
 
-    async def _commit(self, spec: TaskSpec, baseline: RepoBaseline, ws: AgentWorkspace) -> DeliveryResult:
+    async def _commit(self, spec: TaskSpec, baseline: RepoBaseline, ws: AgentWorkspace, tree: str) -> DeliveryResult:
         delivery = spec.delivery
         base_branch = baseline.branch or getattr(spec.repo, "base_branch", None)
         if not base_branch:
@@ -652,9 +782,11 @@ class TaskRunner:
             ws,
             workdir=ws.workdir,
             branch=branch,
-            message=delivery.commit_message or default_commit_message(spec.prompt, spec.id),
+            message=mask_keys(delivery.commit_message or "", said_in=spec.prompt)
+            or default_commit_message(spec.prompt, spec.id),
             base_sha=baseline.baseline_sha,
             merge_parent=merge_parent,
+            tree=tree,
         )
         return DeliveryResult(
             branch=branch,
@@ -683,7 +815,7 @@ class TaskRunner:
                 break
             result, output = await run_check(ws, command, env_file=env_file, secrets=secrets)
             checks.append(result)
-            await self._artifacts.write_text(spec.id, f"checks/{n}.log", f"$ {command}\n{output}")
+            await self._keep(spec.id, f"checks/{n}.log", f"$ {command}\n{output}")
             verdict = "timed out" if result.timed_out else f"exit {result.exit_code}"
             await emitter.emit(
                 TaskEventKind.check,
@@ -704,12 +836,14 @@ class TaskRunner:
             raise RuntimeError("agent not opened")
         session = state.opened.session
         checks = checks_note(spec.checks) if spec.expect != "answer" else ""
+        commands = None if spec.expect == "answer" else await self._commands(state.opened.workspace)
         prompt = render_task_prompt(
             prompt=spec.prompt,
             workdir=state.opened.workspace.workdir,
             prompt_additions="\n\n".join(p for p in (profile.prompt_additions.strip(), checks, state.resume_note) if p),
             expect=spec.expect,
             max_steps=limits.max_iterations,
+            commands=commands,
         )
         if cancel.is_set():
             raise _Cancelled
@@ -722,12 +856,17 @@ class TaskRunner:
         pump = asyncio.create_task(self._pump(session, emitter))
         waiter = asyncio.create_task(session.wait())
         stop = asyncio.create_task(cancel.wait())
+        gone = asyncio.create_task(state.is_stopped.wait())
         try:
             done, _ = await asyncio.wait(
-                {waiter, stop}, timeout=limits.max_wall_seconds, return_when=asyncio.FIRST_COMPLETED
+                {waiter, stop, gone}, timeout=limits.max_wall_seconds, return_when=asyncio.FIRST_COMPLETED
             )
             if waiter not in done:
-                if stop in done:
+                if gone in done:
+                    code = state.stopped.code if state.stopped is not None else ""
+                    text, stage = STOPPED_EVENTS.get(code, STOPPED_EVENTS["sandbox_stopped"])
+                    await emitter.emit(TaskEventKind.status, text, {"stage": stage})
+                elif stop in done:
                     state.cancelled = True
                     await emitter.emit(TaskEventKind.status, "Stopping the agent", {"stage": "cancelling"})
                 else:
@@ -748,26 +887,124 @@ class TaskRunner:
         finally:
             state.agent_ended_at = self._clock.monotonic()
             stop.cancel()
+            gone.cancel()
             if not waiter.done():
                 # Reached when this task itself is cancelled: stop the agent first, so its event stream ends now
                 # instead of after EVENT_DRAIN_S.
                 with contextlib.suppress(Exception):
                     await asyncio.shield(session.cancel())
                 waiter.cancel()
-            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.shield(pump), EVENT_DRAIN_S)
-            if not pump.done():
+            try:  # a cancellation that comes now is not ours to swallow
+                await asyncio.wait({pump}, timeout=EVENT_DRAIN_S)
+            finally:
                 pump.cancel()
+        if state.stopped is not None:
+            raise SandboxError(state.stopped.code, state.stopped.message)  # it is gone: nothing to collect
+
+    async def _commands(self, ws: AgentWorkspace) -> set[str]:
+        """What the prompt may tell the agent to use: an image of the user's own, or their computer (a machine in host
+        mode), has not all that Code Factory's image has."""
+        names = {*TOOLS, *PROGRAMS}
+        try:
+            found = await ws.execute(
+                f'for c in {" ".join(sorted(names))}; do command -v "$c" >/dev/null 2>&1 && echo "$c"; done; true',
+                timeout_s=30,
+            )
+            there = names & set(found.stdout.split()) if found.exit_code == 0 else names
+        except Exception as e:  # not worth a task: as in the image
+            log.warning("commands_not_listed", error=type(e).__name__)
+            there = names
+        return there | {KEPT} if self._keep_live else there
 
     async def _pump(self, session: AgentSession, emitter: _Emitter) -> None:
         try:
             async for ev in session.events():
-                if ev.raw is not None:
-                    await emitter.raw(ev.raw)
-                if ev.kind is not None:
-                    await emitter.emit(ev.kind, ev.summary, ev.data, at=ev.at)
+                await emitter.step(ev)
         except Exception as e:
             log.warning("event_pump_failed", error=type(e).__name__)
+
+    async def _watch_limits(self, task_id: str, state: _RunState, handle: SandboxHandle, limits: SandboxSpec) -> None:
+        """Notice a sandbox that is over a limit, or gone, while the agent works. One that has written more than it may
+        is removed (D-46): everything it has not finished then fails at once, and the disk is free again for the other
+        tasks. Its package cache, which counts, goes too."""
+        sandbox_id = handle.id
+        for turn in itertools.count():
+            stopped = await self._room_runs_out(self._disk_check_s)
+            if stopped is None:
+                # The cache is measured less often: it takes longer.
+                stopped = await self._why_stopped(state, sandbox_id, limits, with_cache=turn % DISK_CACHE_EVERY == 0)
+            if stopped is None:
+                continue
+            log.warning(stopped.code, sandbox_id=sandbox_id[:12])
+            state.stopped = stopped
+            if state.opened is not None:
+                state.opened.workspace.disconnect()  # nothing waits for its answers any more
+            state.is_stopped.set()
+            await self._keep_log(task_id, handle)
+            try:
+                await self._sandboxes.destroy(sandbox_id)
+            except Exception as e:
+                log.error("sandbox_destroy_failed", sandbox_id=sandbox_id, error=type(e).__name__)
+                continue
+            return
+
+    async def _room_runs_out(self, within_s: float) -> ErrorInfo | None:
+        """Wait this long, or until the disk is almost full."""
+        if self._no_room is None:
+            await asyncio.sleep(within_s)
+            return None
+        until = time.monotonic() + within_s
+        while True:
+            if (full := await asyncio.to_thread(self._no_room)) is not None:
+                return full
+            left = until - time.monotonic()
+            if left <= 0:
+                return None
+            await asyncio.sleep(min(left, self._room_check_s))
+
+    async def _why_stopped(
+        self, state: _RunState, sandbox_id: str, limits: SandboxSpec, *, with_cache: bool
+    ) -> ErrorInfo | None:
+        """Why the sandbox ended or must end; None while all is well, or when it cannot be told now."""
+        try:
+            by = await self._sandboxes.stopped_by(sandbox_id)
+            if by is not None:
+                return _stopped_error(by, limits)
+            used = await self._sandboxes.disk_used(sandbox_id, with_cache=with_cache)
+        except Exception as e:
+            log.warning("sandbox_limits_unknown", error=type(e).__name__)
+            return None
+        if used is None:
+            return None  # kept to its limit by something else, which ``stopped_by`` then tells
+        if used.cache is not None:
+            state.cache_bytes = used.cache
+        written = used.written + state.cache_bytes
+        return _stopped_error("disk", limits) if written > limits.disk_mb * MIB else None
+
+    async def _explain_failure(self, state: _RunState, sandbox_id: str) -> None:
+        """A run that failed because its sandbox ended says so, not that a connection was lost. The watch may not have
+        looked since, and the provider may learn of it a moment after the connection broke."""
+        if state.limits is None or state.stopped is not None or state.cancelled:
+            return
+        outcome = state.outcome
+        failure = state.error or (outcome.error if outcome is not None else None)
+        if failure is None and outcome is not None and all(c.passed for c in state.checks or []):
+            return
+        # Only a failure that may be a lost connection is worth a second look.
+        maybe_lost = (
+            state.error is not None or outcome is None or (failure is not None and failure.code == "agent_error")
+        )
+        for wait_s in self._explain_after_s if maybe_lost else self._explain_after_s[:1]:
+            await asyncio.sleep(wait_s)
+            try:
+                state.stopped = await asyncio.wait_for(
+                    self._why_stopped(state, sandbox_id, state.limits, with_cache=True), 30
+                )
+            except TimeoutError:
+                return
+            if state.stopped is not None:
+                log.warning(state.stopped.code, sandbox_id=sandbox_id[:12])
+                return
 
     async def _unless_cancelled(self, work: Awaitable[T], cancel: asyncio.Event) -> T:
         if cancel.is_set():
@@ -799,6 +1036,16 @@ class TaskRunner:
             except Exception as e:
                 log.error("model_revoke_failed", error=type(e).__name__)
 
+    async def _keep_log(self, task_id: str, handle: SandboxHandle) -> None:
+        try:
+            text = await self._sandboxes.logs(handle.id, tail=SANDBOX_LOG_TAIL)
+            session_key = handle.session_key.get_secret_value()
+            if session_key:  # whatever the provider's redaction missed, this sandbox's own key never reaches disk
+                text = text.replace(session_key, REDACTED)
+            await self._artifacts.write_text(task_id, "sandbox.log", text)
+        except Exception as e:
+            log.warning("sandbox_logs_failed", error=type(e).__name__)
+
     async def _cleanup(self, spec: TaskSpec, state: _RunState, emitter: _Emitter, keep_sandbox: bool) -> None:
         """Close the session, keep the sandbox log, destroy the sandbox. Each step is independent of the others."""
         if state.opened is not None:
@@ -807,17 +1054,15 @@ class TaskRunner:
             except Exception as e:
                 log.warning("session_close_failed", error=type(e).__name__)
         await self._revoke_model(spec, state)
+        if state.limit_watch is not None:
+            state.limit_watch.cancel()
+            await asyncio.wait({state.limit_watch})
         handle, state.handle = state.handle, None  # cleanup runs at most once per sandbox
         if handle is None:
             return
-        try:
-            text = await self._sandboxes.logs(handle.id, tail=SANDBOX_LOG_TAIL)
-            session_key = handle.session_key.get_secret_value()
-            if session_key:  # whatever the provider's redaction missed, this sandbox's own key never reaches disk
-                text = text.replace(session_key, REDACTED)
-            await self._artifacts.write_text(spec.id, "sandbox.log", text)
-        except Exception as e:
-            log.warning("sandbox_logs_failed", error=type(e).__name__)
+        await self._explain_failure(state, handle.id)
+        if state.stopped is None or not state.is_stopped.is_set():  # else the watch kept it, and removed the sandbox
+            await self._keep_log(spec.id, handle)
         if keep_sandbox:
             log.warning("sandbox_kept", sandbox_id=handle.id, url=handle.url)
             return
@@ -835,6 +1080,14 @@ class TaskRunner:
                 "Could not remove the sandbox; it will be cleaned up later.",
                 {"sandbox_id": handle.id},
             )
+            return
+        cache = cache_volume_for(spec)
+        if cache is not None and state.cache_bytes > self._settings.sandbox_disk_mb * MIB // 2:
+            # Half the limit of the next task gone before it starts: better one slow install.
+            try:
+                await self._sandboxes.drop_cache(cache)
+            except Exception as e:
+                log.warning("package_cache_not_dropped", error=type(e).__name__)
 
     # ----------------------------------------------------------------------------------------------- result
 
@@ -873,6 +1126,8 @@ class TaskRunner:
     def _verdict(state: _RunState) -> tuple[TaskStatus, ErrorInfo | None]:
         if state.cancelled:
             return TaskStatus.cancelled, ErrorInfo(code="cancelled", message="The task was stopped.")
+        if state.stopped is not None:  # whatever else then went wrong went wrong because of it
+            return TaskStatus.failed, state.stopped
         if state.timed_out:
             return TaskStatus.timed_out, ErrorInfo(code="timed_out", message="The agent ran out of time.")
         if state.error is not None:
@@ -905,19 +1160,25 @@ class TaskRunner:
         return TaskStatus.succeeded, None
 
 
-# Tools in the sandbox must never wait for a person: a prompt nobody answers holds the agent until its command
-# timeout (harness eval: `npx tsc` waited 240 s at "Ok to proceed?"). npm_config_yes=false makes npx refuse to install
-# a missing package instead of asking; CI=true turns off watch modes and most setup wizards.
-NONINTERACTIVE_ENV: dict[str, str] = {
-    "CI": "true",
-    "npm_config_yes": "false",
-    "npm_config_fund": "false",
-    "npm_config_update_notifier": "false",
-    "NEXT_TELEMETRY_DISABLED": "1",
-    "GIT_TERMINAL_PROMPT": "0",
-    "PIP_NO_INPUT": "1",
-    "DEBIAN_FRONTEND": "noninteractive",
-}
+def _stopped_error(by: StoppedBy, limits: SandboxSpec) -> ErrorInfo:
+    if by == "disk":
+        return ErrorInfo(
+            code="sandbox_disk_limit",
+            message=f"The task wrote more than {_gb(limits.disk_mb)} GB to disk, the most one task may, so it was "
+            "stopped. Usually a command writes without end.",
+        )
+    if by == "memory":
+        return ErrorInfo(
+            code="sandbox_memory_limit",
+            message=f"The task used more than {_gb(limits.memory_mb)} GB of memory, the most one task may, so it was "
+            "stopped. Usually a build or a test run needs less at once: fewer workers, or one part at a time.",
+        )
+    return ErrorInfo(
+        code="sandbox_stopped",
+        message="The task's sandbox stopped before the work was done: the server it ran on restarted or ran short of "
+        "room, or a command in it ended it. Start the task again.",
+    )
+
 
 NEEDS_INPUT = "needs_input"
 QUESTION_PREFIX = "QUESTION:"
@@ -944,13 +1205,19 @@ STEP_LIMIT_UNFINISHED = (
 )
 
 
+def _gb(mb: int) -> str:
+    return f"{mb / 1024:.1f}".removesuffix(".0")
+
+
 def cache_volume_for(spec: TaskSpec) -> str | None:
-    """The user's package cache volume (1.9.0): one per Superfill user, named by a hash of their id, never shared
-    between users. Only GitHub tasks have a user; local runs (`cf run`, the evals) get none."""
-    user = getattr(spec.repo, "user_id", None)
-    if not isinstance(user, str) or not user:
+    """The package cache volume (1.9.0): one per Superfill user and repository, named by a hash of both. Never shared
+    between users, nor between one user's repositories: the code of a repository can write to it, and what a hostile
+    one left there would be installed in the next. Only GitHub tasks have a user; local runs (`cf run`, the evals)
+    get none."""
+    if not isinstance(spec.repo, GitHubRepoSource) or not spec.repo.user_id:
         return None
-    return "cf-cache-" + hashlib.sha256(user.encode()).hexdigest()[:16]
+    whose = f"{spec.repo.user_id}\n{spec.repo.repository.lower()}"
+    return "cf-cache-" + hashlib.sha256(whose.encode()).hexdigest()[:16]
 
 
 def unfinished_at_step_limit(outcome: AgentOutcome, *, expects_answer: bool) -> AgentOutcome:

@@ -201,3 +201,62 @@ async def test_the_condenser_summarizes_older_steps(
     assert summaries, "the condenser asked the model for a summary"
     sizes = [int(str(r["n_messages"])) for r in mock_llm.REQUESTS if r["tool_names"]]
     assert max(sizes) < 2 * 16, sizes  # without condensing the last request would hold every step (~2 per step)
+
+
+async def test_letters_across_the_servers_pieces_are_exact(sandbox: SandboxHandle) -> None:
+    """The real agent-server decodes each 8 KB of a command's output by itself; ``read_exactly`` goes around that."""
+    from codefactory.agent import read_exactly
+    from codefactory.agent.native_engine import remote_workspace
+
+    ws = await remote_workspace(sandbox, "/tmp")  # noqa: S108 - inside the container
+    text = "விலை ₹1,200 — ─── ✓ 🙂\n" * 20_000
+    await ws.upload(text.encode(), "/tmp/a.txt")  # noqa: S108
+    plain = await ws.execute("cat a.txt")
+    assert "\ufffd" in plain.stdout, "the server reads letters whole now: read_exactly is not needed any more"
+    exact = await read_exactly(ws, "cat a.txt", max_bytes=5 * 1024 * 1024)
+    assert exact.ok and exact.text() == (text, True)
+    cut = await read_exactly(ws, "yes 0123456789", max_bytes=5 * 1024 * 1024, timeout_s=60)
+    assert cut.ok and cut.cut and len(cut.data) == 5 * 1024 * 1024
+    assert (await read_exactly(ws, "echo x; (exit 4)", max_bytes=10)).exit_code == 4
+
+
+STUBBORN_CODEX = r"""#!/bin/sh
+echo '{"type":"thread.started"}'
+( trap '' TERM; while :; do echo x >> /tmp/work/child.txt; sleep 0.1; done ) &
+n=0
+while :; do
+  n=$((n+1)); echo x >> /tmp/work/still.txt
+  echo '{"type":"item.completed","item":{"id":"c'$n'","type":"command_execution","command":"true","exit_code":0}}'
+  sleep 0.1
+done
+"""
+
+
+async def test_a_native_cli_is_stopped_in_the_real_sandbox(sandbox: SandboxHandle) -> None:
+    """The sandbox's shell is dash, which refused the way the CLI's process group was named: at the step limit only the
+    shell around the CLI ended, and the CLI worked on beside the checks."""
+    from codefactory.agent.native import NativeCodexSession, StagedLogin
+    from codefactory.agent.native_engine import remote_workspace
+
+    ws = await remote_workspace(sandbox, "/tmp/work")  # noqa: S108 - inside the container
+    await ws.execute("mkdir -p /tmp/work && cd /tmp/work && git init -q", cwd="/")
+    await ws.upload(STUBBORN_CODEX.encode(), "/tmp/codex")  # noqa: S108
+    await ws.execute("chmod 755 /tmp/codex", cwd="/")
+    session = NativeCodexSession(
+        workspace=ws,
+        login=StagedLogin(files={"auth.json": b"{}"}, secrets=("s" * 80,)),
+        model="m",
+        effort=None,
+        limits=Limits(max_iterations=5, max_budget_usd=1, max_wall_seconds=60),
+        codex="/tmp/codex",  # noqa: S108
+        poll_s=0.2,
+    )
+    await session.start(prompt="Work on")
+    outcome = await session.wait()
+    await session.close()
+    assert outcome.kind is OutcomeKind.max_iterations, outcome.error
+    count = "cat /tmp/work/still.txt /tmp/work/child.txt | wc -c"
+    first = (await ws.execute(count)).stdout
+    await asyncio.sleep(1)
+    assert int(first) > 5 and (await ws.execute(count)).stdout == first, "it still writes"
+    assert (await ws.execute("ls /dev/shm")).stdout.strip() == ""

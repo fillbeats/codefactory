@@ -34,6 +34,7 @@ docker run --rm --network none --entrypoint bash "${image}" -c '
     for tool in python3 node npm pnpm yarn git rg jq curl make gcc g++ unzip tar tini; do
         flag=--version; [ "$tool" = unzip ] && flag=-v; if out="$("$tool" $flag 2>&1 | head -n 1)"; then printf "  ok    %-7s %s\n" "$tool" "$out"; else printf "  FAIL  %s missing\n" "$tool"; fi
     done
+    for tool in cf-preview cf-live cf-attack; do command -v "$tool" >/dev/null && echo "  ok    $tool" || echo "  FAIL  $tool missing"; done
     for kv in user.name="Code Factory" user.email=codefactory@localhost init.defaultbranch=main safe.directory=/workspace/project; do
         key="${kv%%=*}"; want="${kv#*=}"
         if git config --system --get-all "$key" | grep -qxF "$want"; then printf "  ok    git %s=%s\n" "$key" "$want"; else printf "  FAIL  git %s is not %s\n" "$key" "$want"; fi

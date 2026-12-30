@@ -100,3 +100,16 @@ checks test something), and that every check passes with the reference solution.
 checks that every check passes with no change.
 
 If you change a fixture, run the verifier for all tasks: other tasks' hidden checks and golden files depend on it.
+
+## Other harnesses here
+
+Not benchmarks of the agent, but of Code Factory itself. Each writes a report into its own `results/`.
+
+| Harness | What it proves | Needs |
+|---|---|---|
+| `fuzz/fuzz.py` | No odd input makes the API, the machine gateway or the live gateway fail, hang, grow, or show another user's data | Docker (a throwaway Postgres), about 1 minute |
+| `machines/harness.py` | Tasks on a user's own machine, attacks on the machine gateway, real agent runs (`--live`) | the running services |
+| `deployments/compose.py`, `deployments/k8s.py` | The deployment as shipped, from nothing, with a scripted model | the built images |
+
+The fuzzer prints its seed: the same seed sends the same odd values. When it finds something, fix it, add a test for it
+next to the code, and run it with new seeds until it finds nothing.

@@ -38,6 +38,7 @@ def read() -> dict[str, Any]:
     return value
 
 
+log({"cwd": os.getcwd(), "files": os.listdir(".")})
 log({"env": {k: v for k, v in os.environ.items() if k.startswith(("CLAUDE", "ANTHROPIC", "CF_", "ENABLE_"))}})
 while True:
     msg = read()
@@ -62,6 +63,9 @@ while True:
         text: str = params["prompt"][0]["text"]
         if "CRASH" in text:
             sys.exit(3)
+        if "ODD_LINES" in text:
+            for line in ("[" * 300_000, '{"id": %s}' % ("9" * 5_000), "not json", "[]", '"text"', "null"):
+                sys.stdout.write(line + "\n")
         if "HANG" in text:
             continue  # never answers this prompt (and streams nothing)
         if "ASK_PERMISSION" in text:

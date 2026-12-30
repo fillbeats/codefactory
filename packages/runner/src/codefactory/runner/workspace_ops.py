@@ -10,16 +10,26 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from codefactory.agent import AgentWorkspace
+from codefactory.agent import AgentWorkspace, read_exactly
 from codefactory.contracts import HIDDEN_CHECKS_DIRNAME, CheckResult, DiffStats
-from codefactory.core import REDACTED, RepoError, redact_text
+from codefactory.core import REDACTED, AgentError, RepoError, redact_text
 
 DIFF_MAX_BYTES = 5 * 1024 * 1024
+NAMES_MAX_BYTES = 5 * 1024 * 1024
 CHECK_TIMEOUT_S = 600.0
 OUTPUT_TAIL_CHARS = 2000
 HIDDEN_CHECKS_MAX_BYTES = 10 * 1024 * 1024
 _SHA = re.compile(r"^[0-9a-f]{7,64}$")
-_GIT = "git -c core.quotepath=off"
+# Without the settings of whoever's home the sandbox has: on a user's own machine, a list of files their git ignores
+# once left a new file out of the change, and their colours made the saved patch useless.
+_GIT = "GIT_CONFIG_GLOBAL=/dev/null git -c core.quotepath=off"
+# As it is, whatever the repository's own settings say: no program that shows it differently (diff.external, a text
+# converter), nothing left out, no list of files that gives the order (one that is not there is an error), and the form
+# ``git apply`` reads.
+DIFF = (
+    f"{_GIT} diff --no-renames --no-ext-diff --no-textconv --no-color --no-relative --submodule=short"
+    " --ignore-submodules=none --src-prefix=a/ --dst-prefix=b/ --inter-hunk-context=0 -O/dev/null"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,21 +37,33 @@ class CollectedDiff:
     stats: DiffStats
     patch: str
     truncated: bool
+    tree: str
+    """The git tree the diff was taken of. Committing exactly this tree is what makes the diff the user reviews and
+    the commit the same thing: the index can still change (a process the agent left running), a tree cannot."""
 
 
 async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
     """Everything the agent changed since the baseline commit, including new files (brief §4.6 step 4)."""
     if not _SHA.match(baseline_sha):
         raise RepoError("bad_baseline", "The repository baseline is not a commit id.")
-    staged = await ws.execute(f"{_GIT} add -A", timeout_s=120)
-    if staged.exit_code != 0:
+    staged = await ws.execute(
+        # .cf-hidden/ (hidden checks) as it is in the base, normally absent: never part of a change.
+        f"{_GIT} add -A && {_GIT} reset -q {baseline_sha} -- {HIDDEN_CHECKS_DIRNAME} && {_GIT} write-tree",
+        timeout_s=120,
+    )
+    tree = staged.stdout.strip().splitlines()[-1].strip() if staged.stdout.strip() else ""
+    if staged.exit_code != 0 or not _SHA.match(tree):
         raise RepoError("diff_failed", "Could not stage the agent's changes for the diff.")
-    numstat = await ws.execute(f"{_GIT} diff --cached --no-renames --numstat {baseline_sha}", timeout_s=120)
-    if numstat.exit_code != 0:
+    numstat = await read_exactly(
+        ws, f"{DIFF} --numstat {baseline_sha} {tree}", max_bytes=NAMES_MAX_BYTES, timeout_s=120
+    )
+    if not numstat.ok:
         raise RepoError("diff_failed", "Could not compute the diff.")
+    if numstat.cut:  # the list of files is what the user reviews: never a part of it
+        raise RepoError("change_too_large", "The change touches too many files to review.")
     insertions = deletions = 0
     files: list[str] = []
-    for line in numstat.stdout.splitlines():
+    for line in numstat.text()[0].split("\n"):  # not splitlines: a name may hold a character it splits at
         parts = line.split("\t", 2)
         if len(parts) != 3:
             continue
@@ -51,12 +73,17 @@ async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
         deletions += int(removed) if removed.isdigit() else 0
     # --binary: the bytes of binary files too, so the saved work can be applied again on resume (a plain diff only
     # says "Binary files differ", and then the whole patch is refused).
-    patch_r = await ws.execute(f"{_GIT} diff --cached --no-renames --binary {baseline_sha}", timeout_s=300)
-    if patch_r.exit_code != 0:
+    # Byte for byte: this is what the user reviews, and what a later attempt starts from.
+    whole = await read_exactly(ws, f"{DIFF} --binary {baseline_sha} {tree}", max_bytes=DIFF_MAX_BYTES, timeout_s=300)
+    if not whole.ok:
         raise RepoError("diff_failed", "Could not produce the patch.")
-    patch, truncated = _cap(patch_r.stdout, DIFF_MAX_BYTES)
+    patch, is_utf8 = whole.text()
+    if whole.cut:
+        patch += f"\n{_TRUNCATED_MARK}\n"
+    elif not is_utf8:
+        patch += f"\n{_NOT_UTF8_MARK}\n"
     stats = DiffStats(files_changed=len(files), insertions=insertions, deletions=deletions, files=files)
-    return CollectedDiff(stats=stats, patch=patch, truncated=truncated)
+    return CollectedDiff(stats=stats, patch=patch, tree=tree, truncated=whole.cut)
 
 
 # Build and tool output that is never part of a change, even in a repository whose .gitignore forgets it (review
@@ -78,6 +105,52 @@ BUILD_OUTPUT_EXCLUDES = (
 )
 
 
+SHOWN_PATHS = 10
+
+
+async def missing_parts(ws: AgentWorkspace) -> list[str]:
+    """What a clone of this repository does not bring, told to the agent: submodules (other repositories, whose
+    folders are empty) and Git LFS files (a few lines of text where the image should be). An agent that does not know
+    it takes them for broken and replaces them. When it cannot be found out, nothing is said."""
+    modules = [
+        line.partition("\t")[2] for line in await _lines(ws, f"{_GIT} ls-files -s") if line.startswith("160000 ")
+    ]
+    rules = [
+        line.split()[0]  # for files that are there, and for files to come
+        for line in await _lines(ws, f"{_GIT} grep -h -I 'filter=lfs' -- .gitattributes '**/.gitattributes'")
+        if not line.lstrip().startswith("#")
+    ]
+    notes: list[str] = []
+    if modules:
+        notes.append(
+            f"These folders are other repositories (git submodules) and are empty here: {_some(modules)}. "
+            "`git submodule update --init <folder>` fetches one that is public. What you change inside them is not "
+            "part of the change you deliver; if the task needs that, say so at the end."
+        )
+    if rules:
+        notes.append(
+            f"This repository keeps some files in Git LFS ({_some(rules)}). Here they are short text files that point "
+            "to the real ones, which are not available. They are not broken: do not replace or edit them, and do not "
+            "add new files with such names (they would be stored in the wrong place). If the task needs that, say so "
+            "at the end."
+        )
+    return notes
+
+
+async def _lines(ws: AgentWorkspace, command: str) -> list[str]:
+    try:
+        out = await read_exactly(ws, command, max_bytes=NAMES_MAX_BYTES, timeout_s=60)
+    except AgentError:
+        return []
+    return [line for line in out.text()[0].split("\n") if line.strip()] if out.ok else []
+
+
+def _some(names: list[str]) -> str:
+    unique = list(dict.fromkeys(short_path(name) for name in names))
+    more = f" and {len(unique) - SHOWN_PATHS} more" if len(unique) > SHOWN_PATHS else ""
+    return ", ".join(unique[:SHOWN_PATHS]) + more
+
+
 async def exclude_build_output(ws: AgentWorkspace) -> None:
     """Keep build and tool output out of the change (see BUILD_OUTPUT_EXCLUDES)."""
     lines = "\n".join(["# Code Factory: build and tool output is never part of a change", *BUILD_OUTPUT_EXCLUDES])
@@ -93,6 +166,8 @@ async def exclude_build_output(ws: AgentWorkspace) -> None:
 # Inside the checkout's .git: in the sandbox, never part of the change, removed after use.
 RESUME_PATCH_NAME = ".git/codefactory-resume.patch"
 _TRUNCATED_MARK = "…[diff truncated]"
+_NOT_UTF8_MARK = "…[not UTF-8]"
+"""The last line of a patch of a file in another encoding: its letters are not in the text, so it is only shown."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,7 +183,7 @@ async def apply_previous_work(ws: AgentWorkspace, patch: str) -> AppliedWork | N
     """Applies an earlier attempt's saved diff to the fresh checkout. None when there is nothing usable (empty or
     truncated patch) or it does not apply: the working tree is then back to the clean checkout, so the task simply
     starts fresh. Never raises for a patch that does not fit."""
-    if not patch.strip() or _TRUNCATED_MARK in patch:
+    if not patch.strip() or patch.rstrip().endswith((f"\n{_TRUNCATED_MARK}", f"\n{_NOT_UTF8_MARK}")):
         return None
     patch_path = f"{ws.workdir}/{RESUME_PATCH_NAME}"
     await ws.upload(patch.encode("utf-8"), patch_path)
@@ -125,23 +200,29 @@ async def apply_previous_work(ws: AgentWorkspace, patch: str) -> AppliedWork | N
                 # Someone changed the same lines on the branch since (a rename pushed while a redesign ran): the merge
                 # applied everything else and left conflict markers in those files. Keep it for the agent to resolve,
                 # instead of throwing the whole earlier attempt away.
-                unmerged = await ws.execute(f"{_GIT} diff --name-only --diff-filter=U", timeout_s=60)
-                conflicts = [ln.strip() for ln in unmerged.stdout.splitlines() if ln.strip()]
-                if unmerged.exit_code == 0 and conflicts:
+                unmerged, conflicts = await _names(ws, f"{_GIT} diff --name-only --diff-filter=U", timeout_s=60)
+                if unmerged and conflicts:
                     applied_with = mode
                     break
             # A failed apply (a 3-way one may leave conflict markers) must not leave anything behind.
             await _clean_checkout(ws)
         if applied_with is None:
             return None
-        listed = await ws.execute(f"{_GIT} add -A && {_GIT} diff --cached --no-renames --name-only HEAD", timeout_s=120)
-        if listed.exit_code != 0:
+        listed, files = await _names(
+            ws, f"{_GIT} add -A && {_GIT} diff --cached --no-renames --name-only HEAD", timeout_s=120
+        )
+        if not listed:
             await _clean_checkout(ws)
             return None
-        files = [line for line in listed.stdout.splitlines() if line.strip()]
         return AppliedWork(files=files, three_way=applied_with == "3way", conflicts=conflicts)
     finally:
         await ws.execute(f"rm -f {RESUME_PATCH_NAME}", timeout_s=30)
+
+
+async def _names(ws: AgentWorkspace, command: str, *, timeout_s: float) -> tuple[bool, list[str]]:
+    """Whether git could list the files, and their names."""
+    listed = await read_exactly(ws, command, max_bytes=NAMES_MAX_BYTES, timeout_s=timeout_s)
+    return listed.ok, [line for line in listed.text()[0].split("\n") if line.strip()]
 
 
 async def _clean_checkout(ws: AgentWorkspace) -> None:
@@ -197,9 +278,19 @@ async def remove_check_env(ws: AgentWorkspace, path: str) -> None:
     await ws.execute(f"rm -f {shlex.quote(path)}", timeout_s=30)
 
 
+PLAIN_VALUES = frozenset(
+    {
+        *("true", "false", "null", "none", "test", "debug", "info", "warn", "error", "local", "localhost"),
+        *("development", "staging", "production", "0.0.0.0", "127.0.0.1", "3000", "5432", "6379", "8000", "8080"),  # noqa: S104
+    }
+)
+"""Settings that users keep with their secrets (``NODE_ENV=test``). Taking them out would hide half of what a check
+says from the agent that has to understand it."""
+
+
 def _scrub(text: str, secrets: tuple[str, ...]) -> str:
     for value in secrets:
-        if len(value) >= 4:
+        if len(value) >= 4 and value.lower() not in PLAIN_VALUES:
             text = text.replace(value, REDACTED)
     return redact_text(text)
 
@@ -231,14 +322,14 @@ async def run_check(
     return result, output
 
 
+PATH_CHARS = 300
+
+
+def short_path(path: str) -> str:
+    return path if len(path) <= PATH_CHARS else "…" + path[1 - PATH_CHARS :]
+
+
 def _join(stdout: str, stderr: str) -> str:
     if stdout and stderr:
         return f"{stdout.rstrip()}\n{stderr}"
     return stdout or stderr
-
-
-def _cap(text: str, max_bytes: int) -> tuple[str, bool]:
-    data = text.encode("utf-8")
-    if len(data) <= max_bytes:
-        return text, False
-    return data[:max_bytes].decode("utf-8", errors="ignore") + "\n…[diff truncated]\n", True

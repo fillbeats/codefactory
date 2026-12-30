@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -18,7 +19,12 @@ record: dict[str, object] = {"argv": sys.argv[1:], "prompt": sys.stdin.read()}
 
 
 def emit(event: dict[str, object]) -> None:
-    print(json.dumps(event), flush=True)
+    print(json.dumps(event, ensure_ascii=False), flush=True)  # as the CLI writes it: letters, not \u20b9
+
+
+def command(n: int, output: str) -> dict[str, object]:
+    done = {"command": "true", "aggregated_output": output, "exit_code": 0, "status": "completed"}
+    return {"type": "item.completed", "item": {"id": f"c{n}", "type": "command_execution", **done}}
 
 
 def save() -> None:
@@ -62,26 +68,48 @@ if scenario == "hang":
 
 if scenario == "loop":
     for n in range(50):
-        emit(
-            {
-                "type": "item.completed",
-                "item": {
-                    "id": f"c{n}",
-                    "type": "command_execution",
-                    "command": "true",
-                    "aggregated_output": "",
-                    "exit_code": 0,
-                    "status": "completed",
-                },
-            }
-        )
+        emit(command(n, ""))
         time.sleep(0.05)
         if not home.exists():
             sys.exit(0)
     sys.exit(0)
 
+if scenario == "stubborn":  # it and a child that does not listen to SIGTERM work on until they are killed
+    subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "for _ in range(600):\n open('child.txt', 'a').write('x'); time.sleep(0.05)",
+        ]
+    )
+    for n in range(600):
+        with Path("still.txt").open("a") as still:
+            still.write("x")
+        emit(command(n, ""))
+        time.sleep(0.05)
+
+if scenario == "letters":  # what a test runner prints: letters of several bytes, more than 8 KB at a time
+    for n in range(40):
+        emit(command(n, "✓ விலை ₹1,200 ───\n" * (900 + n)))
+
+if scenario == "long_line":
+    emit(command(1, "y" * 300_000))
+    emit(command(2, "short"))
+
 if scenario == "leak":
     Path("notes.txt").write_text(f"my token is {token}\n")
+
+if scenario == "leak_in_ignored":  # an ignored folder is part of a change once a file in it is added
+    Path(".gitignore").write_text("node_modules/\n")
+    Path("node_modules").mkdir()
+    Path("node_modules/x.js").write_text(f"// {token}\n")
+    subprocess.run(["git", "add", "-f", "node_modules/x.js"], check=True)  # noqa: S607
+
+if scenario == "ignored_only":  # never part of a change
+    Path(".gitignore").write_text("node_modules/\n")
+    Path("node_modules").mkdir()
+    Path("node_modules/x.js").write_text(f"// {token}\n")
 
 emit({"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "cat hello.txt"}})
 emit({"type": "item.completed", "item": {"id": "x1", "type": "tool_call", "tool": "exec"}})  # Codex's wrapper

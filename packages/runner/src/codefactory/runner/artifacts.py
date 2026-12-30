@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -70,8 +71,44 @@ class LocalArtifactStore:
     async def read_bytes(self, task_id: str, name: str) -> bytes:
         return await asyncio.to_thread(self._path(task_id, name).read_bytes)
 
+    async def read_part(self, task_id: str, name: str, *, offset: int, size: int) -> tuple[bytes, int]:
+        """``size`` bytes from ``offset`` on, and how large the whole is. Only that part is read."""
+        path = self._path(task_id, name)
+
+        def read() -> tuple[bytes, int]:
+            with path.open("rb") as f:
+                f.seek(offset)
+                return f.read(size), os.fstat(f.fileno()).st_size
+
+        return await asyncio.to_thread(read)
+
+    async def exists(self, task_id: str, name: str) -> bool:
+        """Whether there is such an artifact. A name that is none is not there."""
+        try:
+            return await asyncio.to_thread(self._path(task_id, name).is_file)
+        except (OSError, ValueError):
+            return False
+
     async def delete(self, task_id: str, name: str) -> None:
         await asyncio.to_thread(self._path(task_id, name).unlink, missing_ok=True)
+
+    async def move_in(self, task_id: str, name: str, source: Path) -> None:
+        """Make ``source`` (a finished file on the same volume) the artifact, by rename: nothing read into memory."""
+        target = self._path(task_id, name)
+
+        def move() -> None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(source, 0o600)
+            os.replace(source, target)
+
+        await asyncio.to_thread(move)
+
+    async def clear(self, task_id: str, folder: str) -> None:
+        """Remove one sub-folder of the task's artifacts (``previews``, ``checks``), if there is one."""
+        path = self._path(task_id, folder)
+        if path == self._dir(task_id).resolve() or path.is_symlink():
+            raise ValueError("not a sub-folder of the task's artifacts")
+        await asyncio.to_thread(shutil.rmtree, path, True)
 
     @staticmethod
     def _write_bytes(path: Path, data: bytes) -> None:

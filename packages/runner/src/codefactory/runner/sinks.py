@@ -74,7 +74,7 @@ class ConsoleSink:
         if event.kind is TaskEventKind.other and not self._verbose:
             return
         label = _LABELS[event.kind]
-        time = event.at.strftime("%H:%M:%S")
+        time = event.at.astimezone().strftime("%H:%M:%S")  # the reader's own time
         line = f"{time} {label:>6} {printable(event.summary)}"
         if self._colour:
             line = f"{_COLOURS[event.kind]}{line}\x1b[0m"

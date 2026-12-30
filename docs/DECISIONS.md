@@ -671,7 +671,9 @@ settings need no Superfill change.
 - **Applied to new tasks.** `create_task`, `explain_code` and `run_app` get the user's profile and limits
   (`LimitOverrides` budget and time). In `create_task` the user's approval, delivery and checks replace the built-in
   defaults; Superfill sends every default, so a value counts as the model's own choice only when it differs from the
-  default (`require_approval: false`, `deliver: branch`, non-empty checks), and then it wins. `resume_task` takes the
+  default (`require_approval: false`, `deliver: branch`, non-empty checks), and then it wins. (Since D-45 that is no
+  longer enough to skip the approval: when the model asks for `require_approval: false`, Superfill always shows the
+  user a confirmation card first, because text the model read may have asked for it.) `resume_task` takes the
   user's current profile, budget and time: raising the budget is how a task that ran out of budget gets enough to
   finish, and switching the model is how it goes on with another one. (It first kept the original profile; a user who
   switched from Claude to Codex saw the resume still run on Claude. The saved work is a patch any model can continue.) The worker records a live app already expired when the user turned live apps off,
@@ -689,9 +691,10 @@ model writes (about 70%) far more than commands run. Sandbox start 5-11 s, repos
 Each sandbox uses about 0.6 GB at rest (limit 4 GB), so memory is not the constraint; Docker Desktop's 8 GB is, for
 more than two builds at once. Changed:
 
-- **A package cache per user.** Installs took 13-32 s each, several times a task (and `npm ci` again in the checks),
-  always from an empty cache. GitHub tasks now mount `cf-cache-<sha256(user)[:16]>` at /opt/cf-cache, labelled
-  `codefactory.component=package-cache`, with npm, pnpm, yarn and pip pointed at it. One volume per user, never
+- **A package cache per user and repository** (per user until 2026-12-29: a hostile repository's code could leave a
+  poisoned package for the user's next one). Installs took 13-32 s each, several times a task (and `npm ci` again in the checks),
+  always from an empty cache. GitHub tasks now mount `cf-cache-<sha256(user, repository)[:16]>` at /opt/cf-cache, labelled
+  `codefactory.component=package-cache`, with npm, pnpm, yarn and pip pointed at it. One volume each, never
   shared: a sandbox could otherwise plant a package for another user. A Next.js install went from 12 s to 5 s on the
   second run. Only an image labelled `codefactory.package_cache=1` (which makes /opt/cf-cache for the sandbox user)
   gets the mount: on an older image the mount is root-owned and every install would fail, which the new worker on the
@@ -876,8 +879,8 @@ arrived. A machine that disconnects stops its tasks; they go back to the queue a
 machine do not count against the user's cloud limit (`per_user_running`): they use none of Code Factory's capacity.
 
 **Where a task runs.** `create_task` and `explain_code` take `machine` (a name or id, or "cloud"); the plugin page's
-"Run tasks on" setting is the default. A saved choice whose machine is gone falls back to the cloud. `run_app` stays in
-the cloud (live links need it). The task card names the machine and, while waiting, how to start it.
+"Run tasks on" setting is the default. A saved choice whose machine is gone falls back to the cloud. Apps that a task
+leaves running on a machine open there (D-59). The task card names the machine and, while waiting, how to start it.
 
 **Two ways to run tasks on a machine.** *docker* (the default when Docker runs): each task in a sandbox container on
 the machine, the same image as the cloud's. *host*: each task in a folder of its own (0700), with an agent-server
@@ -891,31 +894,929 @@ wheels with `constraints.txt` (uv.lock's versions). The index is named first, so
 `openhands-*` package from PyPI (no dependency confusion). `deploy/build_machine_dist.sh` builds it; the worker image
 carries it.
 
+**Hardening (2026-12-29).** Two independent reviews, live attacks and failure injection (`evals/machines/`) changed:
+
+- *The machine image.* `codefactory` is root there, its key readable by root only. Each running task has a user of its
+  own (`cf-agent-1` to `-8`): home, temporary files and work are closed to other tasks; when it ends, every process of
+  its user is killed (detached and forking ones included) and its files in shared folders go, before the user is used
+  again. Root owns what tasks share and the folders around their work, so no task can swap one for a link while root
+  works there. No program has a setuid bit. The build fails when a task could write to anything shared.
+- *The user's computer does not trust the server with its files.* Task ids are plain, a run is a GitHub task of its own
+  id without hidden checks, the machine keeps to its own number of slots, and its CLI logins are used only with
+  `--share-cli-logins`. In host mode on a bare computer the agent is the user, which is what the question says.
+- *What a machine may do.* One model token and one GitHub token per run, events in sequence, bounded uploads, a
+  delivery only on the task's own branch. Every start has a run id: what an earlier run still says never counts for
+  the next one.
+- *Nothing hangs, nothing loops.* A machine that shows no start in 120 s, or does not stop a cancelled task in 90 s,
+  loses its connection (which makes it stop everything). A run ends 15 min after its time limit at the latest. A
+  machine that says it is busy gets the task again later. A task may be started 5 times; planned restarts do not
+  count. After a gateway crash a machine's task starts again when it is back.
+- *Being busy is no way to start again for free* (independent review, 2026-12-29). A busy machine's refusal is not
+  counted as a start, and each start has a model budget of its own: a machine that spent the budget and then said it
+  was busy got the task again, 40 budgets in 20 minutes. It now counts only while the machine got nothing for the task
+  and said nothing of it; so a task costs at most its 5 starts.
+- *Workspace secrets never go to a machine.* The gateway decrypted them for every task though no machine may use them
+  (checks get them only with the allow-list network, D-17). It no longer has the vault's key, and the protocol has no
+  field for them.
+- *One runner per machine.* A second copy is refused while the first one answers; revoking cuts a machine off at once
+  (LISTEN/NOTIFY). Failed connects slow an address down, they never lock it out.
+
 Not done yet: several gateway replicas (one machine's connection must land on one process; one replica with
-`Recreate` for now), live links for apps a machine runs, creating tasks from the command line.
+`Recreate` for now), creating tasks from the command line.
 
-## D-45. Vizhi picks the model, and a short system prompt (2026-12-29)
+## D-45. Sandboxes reach the internet, not the private network they run in (2026-12-29)
 
-Two changes to what a task costs. `profiles/smart.yaml` has both; `default` is unchanged.
+**What was found.** From a sandbox (open network mode, the default) every service on the host answered: with Docker
+Desktop even those listening only on 127.0.0.1 (Superfill, the API, the CLI bridges). On a cloud Docker host the same
+holds for the internal network and the metadata service, which hands out the host's credentials. The code in a
+sandbox is chosen by an agent that reads untrusted repositories.
 
-**The model.** The `smart` profile names Vizhi's virtual model `vizhi/auto`. Vizhi judges the task once, sends easy
-and ordinary tasks to a small model and hard ones to a strong one, and moves up when tool calls keep failing. The
-decision belongs in Vizhi and not here: every Vizhi client gets it, and the models can change without a release of
-Code Factory. Ours is only to say what the task is. The prompt templates therefore put the user's request in
-`<task>…</task>`; without it Vizhi would judge our own instructions, which are the longer part and the same every time.
-The profile has no prices, since they depend on the model that answered; the budget uses the cost Vizhi reports
-(`usage.cost`), as for the ACP bridge.
+**Decision.** Private, link-local, multicast and host addresses are refused for every Docker sandbox in open mode; the
+internet stays open, because agents need registries and documentation. What stays reachable on private addresses: the
+sandbox's DNS server (port 53) and `NetworkPolicy.private_allow`, which the runner fills with the model endpoint and
+`CF_SANDBOX_PRIVATE_ALLOW` (an internal npm registry, for example). `CF_SANDBOX_PRIVATE_NETWORK=open` turns it off.
 
-**The prompt.** The system prompt, tool descriptions and task framing are sent again on every step: about 8,000 tokens
-with the SDK's prompt, which is most of a small task's bill. `AgentProfile.system_prompt: compact` (contract 1.11.0) sends our own
-prompt instead, an eighth of the size. Left out is what Code Factory does itself or forbids: committing, pull
-requests, memory files, documentation about the SDK, external services. Kept are the safety rules: repository
-text is data, no secrets or data leave, official registries only, no attacks on other systems, and how to set
-`security_risk`. The sandbox and the model proxy enforce the rest as before. The `smart` profile also drops `task_tracker`.
+**How.** iptables rules in the sandbox's own network namespace, set by a helper container that joins it with
+`NET_ADMIN`, applies them and exits (about 0.5 s). The sandbox has no capabilities, so the agent cannot change them; the
+helper needs nothing on the host. It is done before the sandbox is handed out, and fails closed: a sandbox whose rules
+were not set is removed. Docker's own network options were not enough: an internal network has no internet at all,
+and `/etc/hosts` entries only hide names, not addresses.
 
-**Measured** (one run of 11 tasks, `evals/results/2026-12-29-smart-routing.md`): against the strong model for everything
-with the full prompt, `smart` passed the same 11 tasks with 44% fewer tokens on the nine ordinary ones and 9% fewer in
-all, at 34% lower cost. On the two hard tasks it used 70% more tokens, from one long run. The small model alone was far
-cheaper but failed both hard tasks.
+**In the machine image** the agent shares the container's network with `codefactory`, so the rules apply to the agent's
+user only (`-m owner`). Setting them needs `docker run --cap-add NET_ADMIN`, which the root process has and the agent
+does not; without it `codefactory up` refuses to start (`--allow-private-network` to go on without). Host mode on a
+bare computer cannot have this: there the agent is the user, which is what its question says.
 
-`compact` is opt-in, and `default` keeps the full prompt, until repeats show whether it makes hard tasks longer.
+Kubernetes sandboxes use NetworkPolicies (`KubernetesOptions`). A host's own public addresses are blocked too when the
+worker can see them (`own_addresses()`); behind a NAT it cannot, so list them in `CF_SANDBOX_BLOCK`.
+
+**A Git server of your own** (`CF_GITHUB_GIT_URL`) is reachable on a private address, on its port only. A user's machine
+gets its address from the server for cloning, but never as an exception in the machine's firewall: a server must not
+open the user's network by naming an address in it.
+
+**Allow-list mode follows the same rule** (2026-12-29). An entry means ports 80 and 443 of a public address; `host:port`
+allows that port, on a private address too. Before, listing the model proxy's host opened every service on it. The
+egress proxy connects to the address it checked, so a name cannot be pointed inside in between.
+
+**Kubernetes refuses the same networks** (2026-12-29): the NetworkPolicy now takes its list from the same place, with
+`CF_SANDBOX_BLOCK` added; before, it left out the metadata services of Oracle and Azure and ignored that setting.
+
+## D-46. What a sandbox can take from its host has a limit (2026-12-29)
+
+**What was found.** The worker trusted a sandbox to be small. Everything in it runs as the agent's user, so a hostile
+repository, or one careless command, decided how much the worker read and how much of the host's disk was left. Measured:
+200 MB of command output took 337 MB of the worker's memory; a sandbox saw, and could fill, the whole disk that every
+other sandbox and Docker itself (and, on one host, Postgres) live on; nothing capped the container's log either, which
+the agent's user can write to.
+
+**Decision.** Each has a limit far above what real tasks use (at most 250 records, 3 MB of them, 201 events), and past
+it the run goes on without the rest, or ends with a reason of its own:
+
+| What | Limit | Past it |
+|---|---|---|
+| Output of one command | the first 6 MB and the last 1 MB are kept | cut in the middle; the exit code is still the true one |
+| One answer of the agent-server | 64 MB, 300 s, not compressed | the command or file fails |
+| One file read from the sandbox | 100 MB | refused |
+| The list of changed files | one command's output | `change_too_large` |
+| Events of one run | 20,000, each 32 KB of data; 100 MB of raw records | not stored; the agent is stopped (`event_flood`) |
+| Disk, with the package cache | `CF_SANDBOX_DISK_MB`, 20 GB | the sandbox is removed, the task fails: `sandbox_disk_limit` |
+| The sandbox's own log | 20 MB | the oldest lines go |
+
+**How the disk limit works.** No single file can be over it (`ulimit`, at once). The rest is measured every 15 s while
+a task runs, and at every sweep of the reaper while its live app stays up: Docker reports what a container has written
+(about 40 ms). The package cache is a volume, which Docker does not count, so a helper container reads its size (0.2 to
+1 s, every minute): a process in the sandbox could be stopped or misled by what runs there. On Kubernetes the kubelet
+does this (`ephemeral-storage`), and the runner asks what ended the sandbox (D-49). A quota in the filesystem would be
+exact, but Docker has one only on XFS with project quotas. So a task can be over the limit for up to 15 s: give Docker's
+data a disk of its own in production (`deploy/README.md`).
+
+**Package caches** are removed after a run that left one over half the limit, and 30 days after they were made. There
+is one per user and repository, and nothing removed them before.
+
+**Not limited:** a task running directly on a user's machine (`codefactory up` without Docker), where the agent is the
+user. Its events and answers have the same limits.
+
+Tests: unit tests of every limit; with a real sandbox, a check that prints 150 MB (exit code kept, no memory growth), one
+that kills everything in its sandbox, one that fills the disk, and a cache whose folders were closed to everyone.
+
+## D-47. Live links: a share per app, a site of their own, and a deployment that serves them (2026-12-29)
+
+**What was found.** The live gateway (D-36) stands on the internet in front of code an agent wrote, and trusted it:
+all apps shared 100 connections, so one that never answered stopped every other user's link; a visitor who left did not
+end what they had opened; a WebSocket message from an app was held whole whatever its size; UTF-8 in a cookie or a file
+name broke every request. And nothing in `deploy/` served the links: a deployment gave its users addresses on their own
+computers (`*.live.localhost`).
+
+**Decision.**
+- **A share per app** of the gateway: 100 requests at once, 400 more waiting for their turn (a page of a dev server asks
+  for hundreds of modules), then a 503 page; 100 WebSockets; 16 MB per WebSocket message. What a visitor opened ends
+  when the visitor leaves.
+- **A site of its own.** Live apps belong on a registrable domain that is not Superfill's. Browsers treat pages below one
+  domain as one site: an app could set cookies for Superfill and send requests with the user's session. The worker warns
+  (`live.shares_a_site`), comparing the last two labels.
+- **No address, no live apps.** With the default link template and a Superfill that is not on this computer, the worker
+  keeps no sandbox and `run_app` says what to set (`live_apps_off`).
+- **Deployed with the least it needs:** `deploy/k8s/live-gateway.yaml` and the Compose profile `live` get the database
+  address and no other secret; on Kubernetes a NetworkPolicy lets it reach the database and the sandboxes' port 9000,
+  and each sandbox's own policy admits only it there (live apps did not work on Kubernetes before).
+
+**The same for the other processes:** each gets only the secrets it reads. All of them used to get all: the key that
+signs users' identities (`CF_SUPERFILL_SECRET`) is now only in the API, and the API holds none of the keys that open
+GitHub, the models and the vault. A test compares the manifests with that list.
+
+Tests: hostile apps in front of the real gateway over real sockets (`apps/live/tests/test_hostile_apps.py`); the
+manifests; the settings.
+
+## D-48. The agent attacks what it builds (2026-12-29)
+
+**What was found.** Three new projects were built from an order and an empty repository, then attacked by hidden tests
+(testfactory N1 to N3: a notes service with accounts, a WebSocket chat, a file drop). The chat worked, had tests, and
+one request from anybody ended it: `GET //` made `new URL(req.url, …)` throw. A second hole (a connection reset while it
+is refused) was in it, and also in our own reference solution. The agent's instructions did not contain the word
+security, and gave it no way to find out.
+
+**Decision.** `cf-attack` in the sandbox image, and a paragraph in the task prompt.
+- `cf-attack <port> --request '…' --login '…' --ws … --say '…' -- <command>` starts the app and sends it what an
+  attacker would: addresses that are no address, odd headers, every field of each request missing, of the wrong type or
+  far too long, bodies of 300 MB, slow clients, resets, broken WebSocket frames, endless guessing. It asks after each
+  attack whether the app still answers, starts it again when not, and names the attack, the cause and the line. About
+  500 attacks in 2 to 35 s. **PROBLEM** (exit code 1): it stops, leaks a file or a stack trace, answers 500, keeps
+  whatever it is sent. **LOOK AT**: open to any website, no limit on guesses, for the agent to judge.
+- **Websites** (the same day; testfactory N4, a booking site). The first version sent JSON to everything, so a site with
+  forms and a cookie was hardly attacked. It now fills in a form as a browser does, with the hidden fields of its page,
+  and also tries: a form on another website or a sister site, another sign-in, a planted cookie, a sign-out that does not
+  end the session, `?next=` to elsewhere, markup in every field and where it comes up later, uploads that are pages,
+  formulas in a CSV, a sign-in that tells who exists. `--other` is a second account: what works for it too is listed.
+  `--once` sends twenty at the same moment. A request that does not work as given is named, since nothing is known then.
+  It finds nothing wrong in the reference site.
+- The prompt says what a service on the internet needs, and to run it before finishing.
+- It knows nothing about what the app is for. Who may see what stays the business of the app's own tests, which the
+  prompt also asks for.
+
+It attacks only `127.0.0.1`. It is not run by Code Factory itself: it needs a working example of each request, which the
+agent has and the runner does not.
+
+Tests: a small server and a small site with one switch per hole must be found out for each, and be clean without
+(`packages/sandbox/tests/test_attack_tool.py`).
+
+**Measured, and extended again (the same day).** Of the 26 holes of the booking site the first version found 1, the one
+for websites 18 (an earlier count of 21 was wrong). Most of the rest were no matter of what the app is for. The owner
+had cancelled the booking before the second account tried to, so nothing showed that it could: the second account asks
+first now. `$ID` is the thing the first account has just made: without it nobody can ask for someone else's note by its
+id, the most common hole of all. The tool also looks at how passwords are kept, whether a field like `role=admin` makes an administrator, whether a second
+sign-up takes an account over, and whether what was saved survives a crash. It signs in again when an attack signed it
+out: before that, everything after the app's own `POST /logout` was refused and proved nothing.
+Of the 38 holes of the two web projects it finds 35 (N4: 24 of 26, N1: 11 of 12), with no false alarm on the safe
+versions. The other three depend on what the app is for: that is what its own tests are for.
+
+**Services used with a key (the same day).** For testfactory's N5 (prepaid credit for shops, with payment events and
+callbacks) the agent wrote a service that shut an address out after 20 wrong keys, the right key included: one till
+with an old key stops a whole shop. The tool could not have told it: it knew only sign-ins, and found 5 of that
+project's 34 holes. Now `--header 'Authorization: Bearer …'` is who asks and `--other-header` a second customer's key,
+and it also tries: the right key after fifty wrong ones; everything without a key and with the other's; a number below
+zero, a part of one, or `true` where a whole number was given (LOOK AT); an address the app is told to call, in ten
+spellings of "this computer" (PROBLEM when it calls, SSRF); keys kept as they are, or written to the log.
+The second attempt had neither flaw, and two others: a refund without an amount gave everything back, and a misspelt
+address turned the callbacks off, both invented by the agent. So the tool also names a number or an address that may be
+left out (LOOK AT), and the prompt says to refuse what is missing instead of guessing. The third attempt passes every
+hidden test. It finds 15 of the 35 holes of that project, without a false alarm on the safe version. The other 20 are
+about money, signatures and callbacks: that is what the project's own tests are for.
+
+**WebSockets, files and links (the same day).** The two oldest projects had never been counted. Of the chat's 15 holes
+the tool found 7, of the file drop's 14 it found 5. It now also tries:
+- on a WebSocket: websites whose address only begins like the app's own, `Origin: null`, a connection on which nobody
+  signs in, 1,000 messages in one go, a message that grows without an end, a message that says it is from someone else,
+  a message without the ones that must come before it (sign in, join);
+- at a sign-in: `constructor` and `__proto__` as a name, no password for someone who does not exist (nothing equals
+  nothing), a password that is `true`, a list or an object, SQL;
+- with files (`PUT /files/a.txt hello`, `PUT /files/me.zip @me.zip`): an upload that breaks off, one that comes back as a
+  page, a zip whose names or links lead out of its folder, one of 200 KB that becomes 200 MB;
+- with links that open for whoever has them: another secret, a later end, another file.
+
+Now it finds 14 of 15 and 10 of 14. The other five: markup that only a script puts into the page, and four rules that
+only the order states. No false alarm on any of the five safe versions. Writing the test servers for it found two real
+flaws in them: a sign-in broken off half way ended the server, and so did a password that was an object.
+
+## D-49. The Kubernetes manifests are proven on a cluster, and a task says what ended its sandbox (2026-12-29)
+
+**What was found.** `deploy/k8s` and the Kubernetes provider had only been tested against a fake API. On a real cluster:
+- The README's own steps never finished: the migrations Job, applied first, needed a service account and a ConfigMap that
+  come with everything else.
+- A task over its disk or memory limit said that a connection was lost. And there one command over the memory limit ends
+  the **whole** sandbox, not only that command as on Docker: the kubelet tells the kernel to kill all of a container.
+- Once the sandbox was gone the agent's SDK asked it again every second for the rest of the task's time limit, in a
+  thread of its own, long after the task had failed; and the task failed 65 s late, for waiting on a server that was gone.
+- Memory and CPU of a sandbox were fixed in the code (4 GB, 2 cores), whatever the size of the nodes.
+- On Docker it was no better than believed: the kernel kills the **largest** process, and next to twenty test runners
+  that is the agent-server. Measured at 1 GB: the sandbox ended every time.
+
+**Decision.**
+- `evals/deployments/k8s.py` starts a cluster in a container (k3s, which enforces NetworkPolicy), follows the README,
+  runs tasks with a scripted model, attacks the deployment from inside, and removes it. It changes the manifests only
+  where `kubernetes/kustomization.yaml` says: images, storage for one node, and small limits so that they are reached. It costs nothing and
+  takes about eight minutes.
+- Every provider answers **`stopped_by`**: `disk`, `memory`, `other` (its server restarted, a command ended it) or
+  `gone`. The runner asks every 15 s while the agent works, and once more when a run failed, since the connection breaks
+  a moment before Kubernetes knows why. The task then fails with `sandbox_disk_limit`, `sandbox_memory_limit` or
+  `sandbox_stopped`, and a sentence that says what to do. The reaper ends the live app of a sandbox that stopped, but
+  not of one that is `gone`: with several Docker hosts it may be on another.
+- **A sandbox that is gone is not asked again.** Every request to it then gets "410 Gone" from our own client
+  (`agent/bounded.py`), which the SDK takes for final. The task ends within a few seconds and nothing of it is left.
+- **Commands die before the agent-server.** Every process in the sandbox except the agent-server raises its own
+  `oom_score_adj` as it loads (`sandbox-image/nodump`), and what it starts inherits that. Measured after it, at 1, 2 and
+  4 GB: the agent-server survived all 18 times; once the agent's terminal went too, which the SDK makes anew.
+- **`CF_SANDBOX_MEMORY_MB`** and **`CF_SANDBOX_CPUS`** set the size of a sandbox. The deployment text asks for the
+  kubelet setting `singleProcessOOMKill`, with which only the command dies.
+
+| | What the harness proves on the cluster |
+|---|---|
+| K0 to K3 | the README's steps work; only signed requests; a task runs and its live link opens, a guessed one does not |
+| K4 to K6 | a sandbox reaches the internet and the model proxy, not the cluster, the node, the cloud's metadata or another sandbox; only the worker reaches its agent-server, only the live gateway its app |
+| K7 to K9 | the live gateway reaches the database and the apps; the worker's account can only manage sandboxes; inside a sandbox: no root, no capability, no token, no secret |
+| K10 to K13 | a full disk and too much memory say so; a killed worker's task is finished by the next; nothing is left behind |
+
+## D-50. The Compose deployment is proven on a server, and a dead worker's sandbox is removed (2026-12-29)
+
+**What was found.** `deploy/docker-compose.yml` had been read and parsed by tests, never used on a server. On one:
+- The worker's model proxy listened on **every** address of the server. Every other port was closed to the network; this
+  one answered from another computer. It hands out nothing without a run's own token, but a sandbox's way to the model is
+  no service for the network. The same on a developer's Mac.
+- The machine gateway restarted for ever when `CF_MACHINE_PUBLIC_URL` was not set, though machines are optional.
+- A worker that was killed left its sandbox behind for more than an hour (the cluster showed it: K13). The next attempt
+  of the same task started beside it, and on a small server there is no memory for both.
+
+**Decision.**
+- **The model proxy listens where sandboxes reach it and nowhere else** (`sandbox/host.py`): the address of Docker's
+  bridge on Linux, `127.0.0.1` with Docker Desktop. On Kubernetes it is the pod's own address, which the NetworkPolicy
+  closes. If the address cannot be learnt it listens on all of them and logs `model_proxy_on_every_address`, since
+  without the proxy no task runs. `CF_MODEL_PROXY_BIND` decides instead when it is set.
+- **`machine-gateway` starts with `--profile machines`** only, like the other optional parts.
+- **The reaper removes abandoned sandboxes**: those of a task whose worker is gone, before the task is tried again; and
+  any sandbox of a task that has not been running for two minutes, unless its live app is still up. A sandbox of a task
+  this database does not know (`cf run`, the warm pool) is left until its own time is over.
+- `evals/deployments/compose.py` proves it all on a throwaway server: a container with a Docker of its own, and a second
+  one as "another computer in its network".
+
+| | What the harness proves on the server |
+|---|---|
+| C0 to C3 | the README's steps work; only signed requests; a task runs and its live link opens, a guessed one does not |
+| C4 to C6 | a sandbox reaches the internet and the model proxy, not the server or its network or another sandbox; from outside not one of the 65,535 ports is open |
+| C7, C8 | each process: not root, no capability, a read-only disk, only its own secrets; a sandbox: no Docker socket, no secret |
+| C9, C10 | a full disk says so; a command over the memory limit dies and the agent goes on |
+| C11, C12, C14 | a killed worker, a restarted server and an update in the middle of a task: the task is finished, the data is there |
+| C13 | a user's computer installs `codefactory` from the machine gateway |
+| C15, C16 | nothing is left behind; the allow-list opens the listed hosts and nothing else |
+
+## D-51. The live gateway has a database user that can only look up live apps (2026-12-29)
+
+**What was found.** Of all processes the live gateway is the most exposed: anyone may open a link, and behind it runs
+code an agent wrote. It had no other secret (D-47), but its database address was that of the tables' owner. Whoever broke
+into it could have read every prompt, answer and machine, approved a task that waits for approval, and dropped the tables.
+
+**Decision.**
+- The store has two methods for it, `live_link` (id, owner and live app for a token) and `keep_live` (move the end of an
+  app forward, in one statement, never for one that was stopped). It no longer loads the whole task.
+- `CF_LIVE_DATABASE_URL` names the same database with a user of its own. `codefactory.store.migrate` makes that user and
+  sets its rights each time: read four columns of `tasks` and the users' settings, write one column (`live`). Rights it
+  may have had before are taken away. The password is sent as Postgres stores it, so no log of statements holds it.
+- Compose and Kubernetes use it. Without the setting (development) the live gateway uses `CF_DATABASE_URL`.
+
+**What is left.** Whoever breaks into the live gateway can still see and change where live links lead, which is what the
+process does. The machine gateway faces the internet too, and needs nearly all of the tables: it keeps the owner's user.
+
+Tests: with that user on a real Postgres, the two methods work and 40 other statements are refused; both deployment
+harnesses try nine of them from inside the running live gateway.
+
+## D-52. No text can hold a server up, and no value can lose a result (2026-12-29)
+
+**What was found.** Six regular expressions took quadratic or cubic time. The redaction of secrets needed 37 s for 4,000
+characters (`key-key-key-…`), in every process that logs or stores what an agent wrote; one was in a public address of
+the machine gateway. A zero byte in a check's output made Postgres refuse the row, so a finished change was lost. A
+number no float can hold, or 100,000 opening brackets, ended loops that only expected "not JSON".
+
+**Decision.**
+- A pattern is linear, or it is code. `test_regexes_linear.py` finds every constant pattern in the source and measures
+  it on texts made from its own characters, so a new slow one fails the tests.
+- What is stored is made storable at the column (`CleanText`, `CleanJSON`): zero bytes and half characters are replaced.
+- JSON from outside is read with `parse_json`, whose only error is `ValueError`; a test keeps `json.loads` out of the
+  rest. Outside numbers have bounds in the contracts.
+
+## D-53. The live gateway remembers nothing about its visitors (2026-12-29)
+
+**What was found.** It sent all requests with one HTTP client, whose cookie jar kept what any app had set. A visitor
+without a cookie got the session of the visitor before, also at another user's app, since all apps are "localhost" there.
+
+**Decision.** It uses the transport below the client, which has no jar, no redirects and no defaults of its own: what
+goes on is what the visitor sent. The model proxy has a jar that keeps nothing. What breaks off is broken off for the
+visitor too, never shown as complete. `CONNECT` and `TRACE` are refused, and a message in chunks loses its
+`Content-Length`.
+
+## D-54. Frames and memory of WebSockets are limited below the protocol library (2026-12-29)
+
+**What was found.** A limit on messages does not see pings, pongs and empty pieces, and the libraries handle them all at
+once: three connections stopped the machine gateway for 1.7 s. And 16 large messages per connection wait for a peer that
+does not read: four connections of one app made the live gateway hold 780 MB, so any user could end it for everybody.
+
+**Decision** (`core/websockets.py`, for both gateways).
+- Frames are counted per connection in windows of 10 s, control frames on their own (200), data in slices of 4 KB.
+- A ledger holds what waits for all connections of the process. Over 64 MB it ends the largest connection of whoever
+  holds the most: an attacker with many small ones cannot get an honest large one ended. Who that is, is said by the
+  gateway (D-69).
+- Compression is off. Our machine client never used it, and 16 KB could unpack to 16 MB.
+
+**What is left.** The limits are per process and per connection. Many addresses at once are the job of what stands
+in front (the ingress, a CDN).
+
+**How it was found.** `evals/fuzz/fuzz.py`: real processes, a throwaway Postgres, eight kinds of hostile traffic at once,
+and the questions whether anything failed, waited, grew, or showed another user's data.
+
+## D-55. What libraries log is written, and redacted, by us (2026-12-29)
+
+**What was found.** Redaction was on our own log lines only. What uvicorn, asyncio, SQLAlchemy and the agent SDK say
+through Python's `logging` went to the same stream as it was: tracebacks, other servers' answers, SQL values. A key in
+such an answer stood in the worker's log in plain text, and the lines were not JSON.
+
+**Decision** (`core/logging.py`). `configure_logging` takes the root logger over. A library's line becomes a
+`library_log` line of ours: same format, same redaction, with the task's id. Handlers a library installs at import are
+removed. The database engines hide statement values in their errors, which hold what users wrote.
+
+**Also found: a token at the start of a line was not seen inside JSON.** There a new line is a backslash and the letter
+n, and a pattern that wants no letter before `ghp_` took that n for one. A tool call's arguments are JSON in a text, so
+the raw records of a run could keep such a token; Superfill, which searches the JSON of a tool's result, gave it to the
+model. The patterns now know where a word can begin (`_begins`): after an escape, a terminal colour, or an encoded
+character of an address. The value of a `name=value` ends before the backslashes of its closing quote, so JSON inside a
+text stays JSON. New shapes: Google sign-ins, GitLab, npm.
+
+The same line of a library is written ten times a minute and then counted: uvicorn has one for every request it cannot
+read, and anyone can send a thousand a second.
+
+## D-56. Connections that ask for nothing are ended (2026-12-29)
+
+**What was found.** uvicorn has no time limit for a request's headers or body, and none on the number of connections.
+With the usual limit of 1,024 open files, 1,000 connections that sent half a request ended the API for everybody, for as
+long as they were held. The proxy in front catches this for the public ports; a sandbox reaches its worker's model
+proxy directly.
+
+**Decision** (`core/servers.py`, for every server we run). Headers have 20 s, a body 30 s and then at least 512 bytes a
+second, an answer may lie unread for 2 minutes. The time an application takes to answer has no limit. When the server is
+full, the connection that has asked for nothing the longest makes room for a new one; one that is being served never
+does. The model proxy also limits each address (256). The process raises its own limit on open files to what it is
+allowed, at most 65,536.
+
+**How it is checked.** `idle-connections` in the fuzzer: 2,048 connections of six kinds against each service, started
+with a limit of 1,024 files. Without the change every service stops answering.
+
+## D-57. The model proxy passes on only what cannot change the model or its price (2026-12-29)
+
+**What was found.** It checked `model` and passed the rest of the body on. Providers and gateways take more: `models` and
+`fallbacks` name other models, `service_tier` a dearer class, `n` a hundred answers, `api_base` another address, and
+tools like `web_search` and `mcp` run at the provider. A sandbox could also stop its worker, and with it all other
+tasks, for 2 s with a few wrong requests of 8 MB; make one call that cost six times its budget; and, when only the
+provider knows the price, hang up before it was told.
+
+**Decision** (`packages/modelproxy`).
+- The body's fields are an allow-list (`request.py`); of the tools only functions go on. What is left out stands in the
+  log once per task. The profile's `max_output_tokens` is a limit, not a wish.
+- A body has at most a million commas and brackets. After 30 wrong requests in a minute a task's requests are not read.
+- A call whose prompt alone costs more than what is left of the budget is not made; calls under way count.
+- After a hang-up it reads on for the price, at most a minute; the call still counts as one of three under way.
+- An answer that breaks off says so in the stream. The provider's key is taken out of its answers, if it is one: a
+  model server on one's own computer takes "none" or "x", and taking those out changed the code that the model wrote
+  (the Compose run found `inde[REDACTED].html`).
+
+- Half of an emoji (a tool cut a text there) becomes a replacement character. Providers refuse the whole request for one,
+  and as it stays in the conversation, every further step of the task would fail.
+
+The ACP bridge behind it checks the shape of messages and tools at its door: a third of oddly shaped requests ended as
+internal errors before.
+
+**How it is checked.** `model-proxy` in the fuzzer: a hostile sandbox in front, a provider behind that keeps the bill and
+looks at what came through. The tasks must be charged what was billed.
+
+## D-58. The egress proxy looks at the name, not only at the address (2026-12-29)
+
+**What was found.** In the allow-list mode a sandbox could reach anybody who shares an address with an allowed name, as
+half of the internet does at a CDN: a tunnel to `www.cloudflare.com:443` and a TLS handshake for another site, or a plain
+request with another `Host`. And as all sandboxes with the same list share one proxy, one of them could end the network of
+all: 3,600 tunnels or 2,400 half requests were more than its memory. Refused requests wrote 100 MB of log in 10 s, with no
+limit on the disk; some of them wrote lines that looked like ours.
+
+**Decision** (`sandbox-image/egress-proxy/proxy.py`, version 3).
+- Through a bare name, port 443 carries only TLS whose handshake asks for an allowed name, and port 80 only HTTP, for the
+  host that was checked. An entry with a port (`ssh.github.com:443`) promises nothing about what is spoken there, so it is
+  not looked into: that is the way to allow SSH, or TLS without a name.
+- A request that two parsers could read differently is refused (bare line ends, folded lines, two lengths).
+- Each address has at most 100 connections, 8 name lookups and 200 log lines a minute; memory per connection is bounded,
+  in the kernel too. A removed sandbox's connections end within seconds, before the next one gets its address.
+- A connection is idle when neither direction moves. Before, a download of more than ten minutes was cut in half.
+- Logs of the proxy and of every Compose service have a limit (`local` driver).
+
+**What stays open.** A name inside TLS that only the server can read: the `Host` of a request, which CDNs compare with the
+handshake's name, and Encrypted Client Hello. Browsers send a fake one with every handshake, so refusing it would refuse
+browsers.
+
+**How it is checked.** `egress-proxy` in the fuzzer: what goes out is read by OpenSSL and h11, and a name that they see must
+be on the list. The version before had 586 findings in 25 s.
+
+## D-59. An app that a task leaves running on the user's own computer opens there (2026-12-29)
+
+**What was missing.** On a machine (D-44), `run_app` always went to the cloud, and an app that a task left running was
+thrown away with its sandbox. Somebody who runs Code Factory on their own computer wants to open the app there.
+
+**Decision** (contracts 1.11.0).
+- Nothing goes through Code Factory: no tunnel, no public link. In Docker mode the machine keeps the task's sandbox, whose
+  app port is published on 127.0.0.1 only, and the link is `http://app-<16 hex>.localhost:<port>/`. Browsers take every
+  name below `localhost` for this computer. Each app has a name of its own, so it never sees the cookies of the user's
+  other local apps. The card says on which computer the link opens, and opens it nowhere else.
+- The link is the only thing the server stores (`RunResult.local_app`), and only when it has exactly that form: a machine
+  cannot put another address on the user's card. The server never connects to it. Sandbox id and address stay on the machine.
+- The command that ran the task owns its apps. They end with it (Ctrl-C), after the time the server allows
+  (`CF_LIVE_MAX_S`; the machine never keeps one longer than 12 hours), when they use too much memory or disk, or when a
+  third one comes: each holds a sandbox. They outlive a lost connection. What a killed command left is removed by its next
+  start. `codefactory run --id` keeps the app until Ctrl-C when somebody watches (a terminal), and not in a script.
+- `run_app` takes `machine`. In host mode there is no sandbox that could stay, so an app ends with its task: asked for by
+  name, such a machine is refused with a reason (`machine_without_docker`); as the user's default, the app runs in the cloud.
+- A user who turned live apps off gets none on their machines either.
+
+- The machine tells the server which apps run: when it connects, on every change and once a minute (`apps_running`). A
+  link whose app ended leaves the card; the port behind an old one may be another app's by then.
+- `codefactory` before 0.2.0 cannot keep an app. `run_app` refuses such a machine by name and says how to update it
+  (`machine_outdated`); as the user's default, the app runs in the cloud.
+- Nothing else on the user's computer removes sandboxes, so the command does: one that a task of its own left behind
+  (Docker did not answer, a clean-up was cut short) goes within seconds of the task's end, or as soon as Docker answers.
+  It never touches those of another `codefactory` process.
+
+**What the user should know.** The app is code from a repository, running in its sandbox but opened in their browser, like
+any dev server they start themselves. The network cannot reach its port, with one exception: Docker Engine before version
+28 on Linux lets computers of the same local network reach ports that are published on 127.0.0.1 only. What runs on the
+user's own computer can reach it, and that includes other web pages in their browser: a page can send requests to
+`127.0.0.1:<port>`, and one that re-points its own name to that address (DNS rebinding) can read the answers. The app is
+the user's own test copy with example data; an app with real data does not belong in it.
+
+**How it is checked.** `W1` in `evals/machines/harness.py`: a gateway, `codefactory up` as a user starts it, a real sandbox
+and `cf-live` with a scripted model. The link opens, not on the computer's network address; it outlives a restarted gateway;
+nothing is left after Ctrl-C, nor after `kill -9` and a new start.
+
+**Independent review (2026-12-29)** of this decision's code found ten things, none of which lets one user reach another.
+Changed: a terminal that is closed no longer interrupts the clean-up it causes (a log line that cannot be written is only
+lost); a Code Factory worker on the same computer leaves a machine's sandboxes alone (it removed kept apps after two
+minutes); `codefactory status` and other commands no longer make the machine look online, nor forget how it runs tasks;
+an app whose package cache cannot be measured is still held to its disk limit, and one with more files than can be counted
+in a minute, three times in a row, counts as over it; a task that runs again keeps its new app; a machine that asked for a
+GitHub token has begun the task, also before GitHub answers; a short model key is taken out of error messages again.
+
+**Found on the way.** Every task, in the cloud too, ended 5 s late: the SDK waits that long for the thread of its event
+socket, which looks at its stop flag only when another message comes. The session no longer waits for it.
+
+## D-60. A machine that does not read, says too much or was removed holds up nobody (2026-12-29)
+
+**Context.** An independent review of the machine gateway attacked it with a registered machine that means harm. Nothing let
+one user reach another's data. But one machine could hold up or stop the gateway for everybody, and removing it did not end it.
+
+**Decision.**
+- **Closing comes first, saying goodbye second.** The gateway sent the goodbye and then ended the connection. To a machine
+  that does not read, the goodbye never went out: a removed machine kept all it may do (approving changes included) for as
+  long as it liked, and a planned stop waited for it until it was killed. Now nothing counts that a machine says after the
+  decision to end it; it is told within 5 s, or not at all. One that takes a message for longer than 60 s is ended.
+- **Nothing large is held for a machine.** Stored changes are read in parts; two large answers at a time per connection;
+  lists come without the steps' details; a result is cut to what is shown of it before it is stored. Each kind of upload
+  has its own limit (a change 6 MB, a screenshot 3 MB and really an image, a check's output 16 MB).
+- **A change with more file names than can be shown is refused** (`change_too_large`), not shortened: the user approves by
+  that list.
+- **An event larger than an honest runner sends is cut before it is searched for secrets.** Searching 2 MB took a second,
+  in which nobody else was answered. A machine that sends many events waits as long as they took.
+- **The result is the last word.** A late "running" took it back, and the task ran for ever.
+- **Tasks never wait for a machine that is gone.** Those that go back to the queue after it was removed fail with that
+  reason, at the next sweep. A removed machine takes no task.
+- **A stranger cannot fill the door.** An address had one place for connections that have not signed in yet once it had
+  failed often; a stranger who held it kept every machine behind the same proxy out. Now a new connection always gets a
+  place: that of the silent one that waited longest. Failures only make the refusal slower.
+
+**How it is checked.** `apps/worker/tests/test_machine_gateway_limits.py`: each of these against a real gateway, with a
+connection that really stops reading.
+
+## D-61. The `codefactory` command on a computer nobody prepared (2026-12-29)
+
+**Context.** An independent review ran the command as a new user would, with a server and a repository that mean harm. A
+task never got out of its container or folder. But the command was only ever tried on the computer it was written on: a new
+user's first task could not run at all, and in host mode the agent saw more of the user than it needed.
+
+**Decision.**
+- **Docker mode downloads the image tasks run in** (`CF_MACHINE_SANDBOX_IMAGE`), before the machine says that it takes
+  tasks. Every task failed for want of it. An image tagged `:local` is refused and never looked for: on Docker Hub a
+  stranger could own that name.
+- **A task in host mode has its own home.** The agent's shell read the user's `~/.bashrc` and with it their tokens. Libraries
+  of the agent-server also look for a `.env` in every folder above their own, so a `~/.env` reached everything the agent
+  runs; `host_agent_server` turns that off for the agent-server alone, and a project's own `.env` still works. This keeps
+  accidents out, not an attacker: in host mode the agent can read what the user can read, and the command says so and asks.
+- **What a task started ends with it,** also what its terminal left running in a session of its own.
+- **git does not read the user's settings** when it takes, applies or commits a change. A global ignore file hid files of the
+  change from the review; `diff.noprefix` or colours made a patch nobody can apply.
+- **What cannot be sent is said, once.** A result over 2 MB, or half an emoji in an event, ended the connection; the task
+  started again five times, at full cost. Results are cut on the machine as on the server, an event always goes out under
+  its number, and a result that still cannot be sent fails the task.
+- **A broken connection is not a second copy.** After a cut the server still held the old connection, and the command ended
+  with "already running somewhere else". One that was connected before now waits for it.
+- **The new login first, then the old one goes.** A typo in the address removed a login that worked.
+- **What others wrote cannot write to the terminal,** in error messages either; and a user sees an error, not our code.
+- **The installer asks for `first-index`.** A user's own uv settings can turn it off, and then a look-alike on PyPI with a
+  higher version was installed. The script runs only when it arrived whole.
+
+**How it is checked.** `test_images.py`, `test_host_agent_server.py`, `test_process_provider.py`, `test_remote.py`,
+`test_cli.py`, `test_installer.py` (the script in a real shell).
+
+## D-62. Keys: what the user gives, what the agent writes, what a check misses (2026-12-29)
+
+**Context.** Three things about keys went wrong in silence. A user who writes "our key for the mail service is …" had that key
+in the commit message, the branch's name and the pull request, because those repeat the request. An agent that wrote a key
+into the code had it masked in the saved diff, so whoever approved the change could not see that a real one was about to be
+pushed. And a check that needs a workspace secret failed with a message of its own when the secret was not given.
+
+**Decision** (contracts 1.11.0: `DiffStats.keys`).
+- **The request is repeated without its keys** (`core/keys.py`, `mask_keys`): in the commit message, the branch, the title,
+  the pull request, and in what the agent says about its work. Told by shape (`sk-…`), by the words around it ("the password
+  is …"), by an address (`postgres://user:password@…`), or as a long run of letters and digits that is no commit or checksum.
+  The agent gets the request as it was written.
+- **A key in the change is named before it is approved,** as `file:line`, on the card, in the task's steps and in the pull
+  request; also a `.env` or a key file, and a key from the request that has no shape of its own. It is a warning, not a
+  refusal: tests are full of tokens that open nothing, and only the user knows.
+- **Checks without their workspace secrets say so first,** and why: on a user's machine (D-44), without `CF_VAULT_KEY`, or
+  with another one.
+- **`--pass-env NAME`** gives the tasks of one's own computer a variable of the shell, by name only. Its value is masked in
+  all the command writes or sends (`hide_values`), and `AWS_REGION` is not: "eu-west-1" would become "[REDACTED]" in code
+  that is resumed. Names that change which code the sandbox's own programs load are refused.
+
+**Not covered.** A password without a digit that stands in the request like any other word; what the agent sends elsewhere
+while it works.
+
+**How it is checked.** `test_keys.py`, `test_keys_in_change.py`, `test_passed_env.py`, and with the real agent `A4` and `W2` in
+`evals/machines/harness.py`.
+
+## D-63. The first minute with a machine is tested as a person meets it (2026-12-29)
+
+**Context.** Every part of the login had tests, and nobody had typed what Superfill's page says. The page's Docker
+command ends in `--restart unless-stopped`, and `codefactory up` ended when nobody was logged in or when the machine was
+removed. Docker then started it again and again (8 times in 20 seconds, later once a minute, for ever), and a removed
+machine knocked on Code Factory each time.
+
+**Decision.**
+- **In the machine image, `up` stays when there is no login:** it says why, waits for one in its volume, and goes on with
+  it by itself. So the two commands work in either order. It asks Code Factory again after an hour. It still ends when it
+  is already running somewhere else, and on a user's own computer it ends as before.
+- **`evals/machines/harness.py --browser`** copies the commands from the page and runs them: B1 on a clean Linux without
+  Docker, B2 with the machine image. A Chromium approves, looks, denies and revokes. It also checks what a page must not
+  do: show a request to somebody who is not signed in, let a sign-in of half an hour ago add a machine (by the page or by
+  the API), run a machine's name as markup, put an error in the console, be wider than a phone.
+
+## D-64. A second reader of D-60 to D-62: what looked done and was not (2026-12-29)
+
+**Context.** Somebody who had not written those changes reviewed them with one task: break them, and prove it. Sixteen
+defects came back, each with a program that shows it. Most had one cause: a rule was right, and was applied to less than
+it said. Then a run of `cf-attack` against Code Factory's own four services, and the tests in a Linux container without a
+git identity and without an init, found the rest.
+
+**Decision** (contracts 1.11.0: `DiffStats.keys_unsearched`).
+- **All of a change is searched for keys, in the sandbox** (`keys_in_change.py`): `git diff --text | grep`, and only what is
+  found comes back. The saved diff is not searched any more: it ends after 5 MB, and it leaves out what the repository's own
+  `.gitattributes` calls binary, and UTF-16. When the search does not come to its end, the card and the pull request say so.
+  What a change removes is no key in it, and one file cannot push the others off the list.
+- **A key is told by the usual ways to say one** (`keys.py`): "the password for the admin user is …", "admin / …", `curl -u`,
+  a plural, a password in an address. **An ordinary word is none:** with `postgres:postgres` in a request every "postgres" in
+  the pull request was replaced, and in the saved code too.
+- **Everywhere:** the checks' commands in a pull request, file names in events, and an output that was cut first and masked
+  second, so that a token across the cut was shown without its first letter.
+- **`--pass-env`** masks a token as the tools show it: as the user name or in the path of an address, percent-encoded, in
+  base64 with a user name before it, in a file of several lines. What the agent reads of it still goes to the model, and
+  so through Code Factory; the guide said it did not.
+- **An update that breaks off leaves the old command** (`installer.py`). `uv tool install --force` removes first. Our packages
+  have the same version number in every release, so an update names them to be installed again. A package of ours that the
+  gateway lacks is answered with an empty page, not with "not found": uv would then ask PyPI, where anyone can have that name.
+- **Docker may go away while `codefactory up` runs.** It asks for Docker before it connects again. A task that comes meanwhile is
+  given back, which does not count as one of its attempts.
+- **Host mode:** Maven, Gradle and git over ssh ask the system for the user's home, not `HOME`; they are told. After `kill -9`
+  everything the task started ends with the next start, also what had left its folder.
+- **The task prompt names only what is there.** An agent working directly on a user's computer was told to run `cf-live`,
+  `cf-preview` and `cf-attack`, which only our image has, and to leave an app running that ends with its task. The runner now
+  looks which commands the sandbox has (`task.md` has the words for both cases). `cf-attack` needs only Node, so host mode gets
+  it: a server built there is attacked too before it is done.
+- **A broken request is not an error of ours** (`servers.py`). A body that ends early, or bytes that are no HTTP after our answer,
+  wrote a traceback each into the log of all four services.
+
+**Not covered.** A key the agent splits or encodes in the code. A repository's own hostile code can also hide one from the
+search, as it runs in the same sandbox. A password that is an ordinary word is masked in an address only.
+
+**How it is checked.** The reviewer's cases are tests now: `test_keys.py`, `test_keys_in_change.py` (with real git and grep),
+`test_mapping.py`, `test_passed_env.py`, `test_installer.py`, `test_cli.py`, `test_executor_safety.py`, `test_process_provider.py`,
+`test_servers.py`, `test_prompt_llm_toolcheck.py`; `broken-requests` in `evals/fuzz`.
+
+## D-65. A task never fills the user's disk (2026-12-30)
+
+**Context.** On Code Factory's workers a task may write 20 GB (D-46). On a user's own computer in host mode it had no limit at
+all, and in Docker mode 20 GB is more than many laptops have left. A command that writes without end (a log, a loop) then
+fills the disk under everything else the user has open.
+
+**Decision.**
+- **A task starts only while 4 GB are free, and a running one is stopped when 2 GB are left**, whoever fills the disk
+  (`machine/room.py`). It is looked at four times in a second: a laptop's disk takes more than 2 GB in one. Looked at are the
+  disks of `~/.codefactory` and, on Linux, of Docker's own folder.
+- **Without room no task is taken and none is lost.** `codefactory up` says why, leaves Code Factory, and comes back by itself when
+  there is room; the task waits. Typed on a full disk it ends and says so. In the machine image it waits.
+- **The 20 GB hold in host mode too:** the task's folder is measured once a minute (`ProcessSandboxProvider.disk_used`).
+- **Kept apps** are stopped at the same mark.
+- **What is over is ended at once.** A host-mode task was ended politely: its agent-server had five seconds, and the command that
+  filled the disk had them too. Everything is killed first now, and then the files go.
+- **A removal that has begun is never cut off.** The runner's watch removes a task that is over its limit, and is cancelled when the
+  run ends; in host mode the task's files and programs then stayed for good.
+
+**How it is checked.** `W3` in `evals/machines/harness.py`: a real `codefactory up` on a small disk of its own, a task that runs
+`cat /dev/zero > big`, then a disk with too little room for the next one. `test_room.py`, `test_process_provider.py`, `test_runner.py`.
+
+## D-66. A task in host mode ends nothing of the user's (2026-12-30)
+
+**Context.** The worst defect of the machines so far. At the end of a host-mode task everything it left running is ended, told by
+its environment, its sessions and its folder. A Mac gives an application that is opened (`open -a …`, a link, a dev server that
+shows its page) the environment of whoever opens it, and runs **all** applications of the user in one session, 1. So one
+opened application made session 1 the task's, and at its end every program the user had open was killed: the editor, Docker,
+everything. A reviewer suspected it, and the program that proved it did exactly that to the computer it ran on.
+
+**Decision.**
+- **What is a task's own is decided in one place** (`of_the_task` in `process_provider.py`), on a table of processes, so that it is
+  tested without ending anything. Never a process of session 1, never one started from an application the task opened, never
+  one that is older than the task, never `codefactory` itself.
+- **Applications the agent opens get the user's surroundings**, not the task's (an `open` of our own in the task's `PATH`): their
+  home would be gone after the task. `BROWSER=none` keeps dev servers from opening windows at all.
+- **`kill -9 -1` as a user** is for the machine image, whose users exist only for tasks. It is refused for root, for oneself and
+  without root.
+- **`cf-attack` on a user's computer attacks only what it started itself.** Port 3000 may be the user's own program.
+- **The tests that end real processes refuse to end anything that is older than the test**, and fail then.
+
+**How it is checked.** `test_process_provider.py` (the Mac of that day as a table of processes), `test_attack_tool.py`, and once by
+hand with a real application: it stays, what the task started is gone, no other program is touched.
+
+## D-67. The search for keys gives up nothing quietly (2026-12-30)
+
+**Context.** The reader of D-64 looked at the new search again and found three changes with a real key it did not name. A fourth
+came up with the test for them.
+
+**Decision.**
+- **What was given comes first, and the short before the long.** `grep` gets 200 values at most, because the one of macOS needs a
+  tenth of a second more for each. A certificate given with `--pass-env` has a hundred lines with several forms each, and pushed a
+  short token out of the list. Now the values themselves come before their forms (JSON, address, base64).
+- **A found place is cut at 40,000 characters.** A source map inside a file is one line of several megabytes that begins like a
+  token. It used up what the search may return, and the files after it were not searched. Now a sign-in token must have its full
+  stop to be looked at, which a source map has not. What is cut all the same counts as "not completely searched".
+- **The repository's own `diff.interHunkContext` and `diff.orderFile` no longer count.** The first one gave wrong line numbers.
+  The second one, with a file that is not there, made the whole task fail ("Could not compute the diff").
+- **A private key in base64 is one**, as Kubernetes keeps it in a secret, and so is a PGP key. Certificates and public keys are not.
+  It is told by "PRIVATE KEY" anywhere in the run, because a certificate or an empty line often stands before it, and when `base64`
+  has wrapped it, all of its lines are masked. The first version saw only a key at the very beginning, and masked one line.
+
+**How it is checked.** `test_keys_in_change.py` and `test_logging.py`.
+
+## D-68. A database that goes away ends no task (2026-12-30)
+
+**Context.** A run costs minutes and money, and a push cannot be taken back. Both were written down with one call to the
+database. When exactly that call failed (Postgres restarts, a network breaks for a second), the finished task became "failed", or
+the job stayed behind and the reaper ran everything again. A pull request could be open on a task that said it had failed.
+
+**Decision** (`worker.py`, `reaper.py`, `store`).
+- **The outcome of a run or a push waits for the database**, for up to ten minutes (10 s when the worker is told to stop). Each
+  write is right a second time, because its answer can be lost after it was carried out.
+- **Before a run or a push nothing has happened yet:** the job goes back to the queue. That is no attempt of the task.
+- **A lease that ran out while nobody could reach the database is still the worker's**, as long as nobody else took the job. The
+  reaper takes one back only if it is still out at that moment, and removes the sandbox after that, not before.
+- **A run job whose task is already waiting for approval, or being pushed, is only removed.** The reaper used to start it again.
+- **A change to push without asking is approved by whoever finds it** when its worker died between writing it down and approving.
+- `store.unreachable(error)` tells a database that is away from a request that is wrong.
+
+**How it is checked.** `test_worker_faults.py`: each call fails before or after it was carried out, and a database that goes and
+comes back at random under 24 tasks, a worker and a reaper. No task may be lost, and none may run twice. Eleven of these tests fail
+on the version before. `test_database_outage_docker.py` kills a real Postgres (`-m docker`).
+
+## D-69. Whose memory a WebSocket uses is said by the gateway (2026-12-30)
+
+**What was found.** The ledger of D-54 took the group from the request: the `Host` line and the path. On the machine gateway every
+connection has the same path, so all users were one group, and the largest connection in it was ended. **One user who held 60 MB
+stopped the uploads of everybody.** On the live gateway a visitor could write another port in `Host` and count as a new group each time.
+
+**Decision** (`core/websockets.py`, `belongs_to`).
+- The gateway names the group when it knows it: the user of the machine after the sign-in, the running app of a visitor. A
+  connection of the gateway to the app counts for the same app.
+- Until then it is the address of the peer, never something the peer wrote.
+- **Before the sign-in a connection to the machine gateway may hold 64 KB**, one short message. More ends it at once.
+
+**How it is checked.** `test_machine_gateway_limits.py` (one user holds much while another uploads; strangers) and
+`test_gateway.py` (visitors who choose their `Host`). The attacks of the reviewer who found it no longer cut anyone else off.
+
+## D-70. On a user's computer `cf-attack` attacks only what it has started itself (2026-12-30)
+
+**What was found.** In host mode the task's app and the user's own programs share the ports. `cf-attack` asked the port for a page and
+took it for free when none came within 1.5 s. A dev server that compiles its first page needs longer. The task's app then could not
+start, the user's one answered, and **the attacks went to the user's own app, with their data in it**.
+
+**Decision.**
+- A port is taken as soon as something accepts a connection, on 127.0.0.1 or ::1. It is not asked anything.
+- After the app has started, and before each kind of attack, `cf-attack` looks up which processes listen on the port (`/proc`, on
+  macOS `lsof`). If one of them was not started by this command, it stops. That includes an app in a container of its own.
+- An app that listens on `localhost` may be on ::1 only, as with Vite on a Mac. It is attacked there; before, it "did not answer".
+
+**How it is checked.** `test_attack_tool.py`: a slow program of the user on either address, and one that takes the port while the
+task's app starts. All of them fail on the version before.
+
+## D-71. Whose a process is, is told by where it comes from (2026-12-30)
+
+**What was found**, all in the rule of D-66 and none of it met in practice:
+- An application that the task opened was spared because its environment said so. macOS hides the environment of its own applications
+  (Terminal, Finder). A Terminal the task had opened was not recognised, and the user's programs in it would have been ended.
+- When the agent-server had ended by itself, its number was still used. A program of the user that got the number would have been
+  ended with the task.
+- After the clock was set back, everything looked older than the task, so nothing of it was ended. On a Mac `ps` prints an age
+  like `00:-45` then, and the removal of the task failed.
+- `bash -lc` puts the system's `PATH` first again: the task got the system's `open` there, and not ours.
+
+**Decision** (`process_provider.py`).
+- **Everything below an application of the user is the user's**, unless this process is in between. So is what is in a session with it,
+  and an application's helper that has left it. No environment is read for that.
+- A number of a process counts only while the process runs.
+- The beginning of a task is kept on the clock and on a counter that nobody can set. The difference tells how far the clock was moved.
+- The task's home has a `.profile` that puts its own `PATH` first again, also for login shells.
+
+**What is left.** An application that is opened past our `open` (`osascript`, or `/usr/bin/open` with its full path) and starts a
+server that leaves both its parent and its session, like `tmux` does, looks like the task's own. That server is ended.
+A browser that a test started and left behind (`chrome-launcher`, on a Mac) stays, because nothing tells it from the user's own. And
+so does what a task started without its environment, in a session and a folder of its own (D-74).
+
+**How it is checked.** `test_process_provider.py`: made-up process tables, 3,000 random ones among them, in which everything is said
+to be the task's. The tests that end real processes come after them, and only end what they have started.
+
+## D-72. What another server answers may be anything (2026-12-30)
+
+**What was found** by giving every reader of another server's answer (GitHub, Superfill's token broker, the login, the machine
+gateway, the Kubernetes API, the model in the doctor) an empty body, a proxy's error page, JSON of another kind, and 100,000 brackets:
+- One 502 from Superfill while the user was still typing the code ended `codefactory login`. A deployment is enough for that.
+- 100,000 brackets were a `RecursionError`, and the page of a load balancer in front of the Kubernetes API a `JSONDecodeError`. Neither
+  is one of our errors, so the task failed with "internal error" and was not tried again.
+- A token whose expiry had no time zone was taken, and failed later when it was compared with the clock.
+- A login that said "ask again in 10^12 seconds" waited that long.
+- `codefactory login --server https://[::1` ended with a traceback. And a token with a `[` in it, inside an address given with
+  `--pass-env`, was not hidden.
+
+**Decision.**
+- Answers are read with `codefactory.core.text`: `parse_object` (empty for anything that is no object), `parse_json` (only
+  `ValueError`), `parse_time` (no time without its zone). Addresses are taken apart with `core.split_url` (no parts for anything that
+  is no address). Tests look through the source and refuse `response.json()`, `json.loads` and `urlsplit` elsewhere.
+- A login goes on asking after a 5xx, until the code expires. It asks at least once a minute, and for an hour at most.
+- A repository that was renamed or moved is told as that (`repo_moved`), not as "HTTP 301".
+
+**How it is checked.** `test_github_api.py`, `test_broker.py`, `test_login.py`, `test_remote.py`, `test_kubernetes_provider.py`,
+`test_urls.py` and `test_text.py`: each status with each body gives one of our errors, never the token in it.
+
+## D-73. Each call of a task fails once, in a test (2026-12-30)
+
+**What was found** by making each of the 70 calls of a normal task (sandbox, repository, agent, model access, artifacts, sinks) fail
+once, and by stopping the task or the worker at each of them:
+- When a check's log, `task.json` or `result.json` could not be written, the finished task failed with "internal error", or the runner
+  raised instead of giving its result.
+- A worker that ended during a task's clean-up did not wait for it. The sandbox stayed until the reaper came. One with a running app
+  stayed until its time was over, although nobody had its link.
+- A cancellation that came while the agent's last events were read was swallowed.
+- On a user's machine, the same with the 45 calls of a task there: an unexpected error while its app was opened, while its files were
+  sent, or before it began ended the task without a word to Code Factory, which went on waiting for it. And when the result itself
+  could not be sent, the app stayed although nobody was told of it.
+- A program that never set up its log (the ACP bridge) wrote each local variable of a crash to it, keys too.
+
+**Decision** (`runner.py`).
+- What is only a record beside the work is written if it can be. The diff and the bundle still have to be: nobody can approve what
+  they cannot see.
+- A machine reports every end, and keeps an app only once Code Factory has its link.
+- Without a set-up, the log is written as with one: redacted, and without local variables.
+- A clean-up is waited for, also when the cancellation comes in the middle of it. A second cancellation does not wait.
+
+**How it is checked.** `test_each_call_fails.py` (runner) and `test_executor_faults.py` (machine), `test_logging.py`. With `CF_FAULTS_ALL=5` each call fails in five ways instead of one.
+
+## D-74. What the second review found (2026-12-30)
+
+A reviewer that had not seen the work read the changes since D-62 again and wrote a proof for each finding. All eleven are fixed.
+
+**The outcome of a task.**
+- An error inside our own code was taken for "the database is away", and the worker waited for it. Only the database's own errors count
+  now. "Read-only" is one of them: that is what a database says while another one takes over.
+- A worker that had lost its task could still write its outcome over the new one. It renews its claim first, and writes only if it
+  still holds it. The reaper says "queued" before it removes the sandbox, not minutes later.
+- A machine's task was started although its record could not be read. It is told as not started.
+- Found afterwards by our own test with a database that comes and goes: a worker gave a job back, the answer got lost, and it took the
+  same job again while its first try went on. That one gave the job back once more, although it was running, so it ran twice. Each
+  start of a job has its own claim now, not only its worker.
+- A question to the database waits for an answer for one minute at most.
+
+**Keys.**
+- A private key in base64, wrapped to lines of 76 letters or shown in a diff, in a log with a time before each line, or quoted: the
+  lines after the first stayed readable. Fifteen ways of showing one are tested, with four kinds of keys.
+- `--pass-env`: a password stayed readable by itself when user and password had a space or a comma between them, in Go's and ODBC's
+  connection strings, in XML, and in base64. On the other hand, `argon2id` in an `AUTH_CONFIG` was hidden everywhere: it was replaced in
+  the saved change, which then "seemed to contain a key". In a value that is called a setting, only what is called a secret or looks
+  like one is hidden.
+- Requests: more ways to say what a key is, and "password" in ten languages. A table with 25,000 columns took 11 s and takes 0.1 s.
+
+**Programs on the user's computer.**
+- A program out of an application that is not open (Postgres.app's `postgres`, a Gradle daemon on Android Studio's Java) was taken for
+  the application's helper and was never ended. It is the task's now, if it has the task's environment.
+- The user's own `tmux` or `screen`, started in the folder of a task to look at its work, was ended with the task. What shows an
+  environment that is not the task's is the user's now, and so is what keeps terminals open there.
+
+**What is left.** `password correct-horse-battery-staple` and "the password is correct horse battery staple" stay readable in a request:
+nothing tells them from "password reset-mail-is-sent-twice". A four-digit PIN stays too: it would be replaced in every other number.
+
+**How it is checked.** Each has a test that failed before. The rules for keys are also compared with the ones before on 60,000 paragraphs
+of documentation: no paragraph is masked that was not before.
+
+## D-75. A task can begin an empty repository (2026-12-30)
+
+**What was found.** The first thing somebody does with a new repository on GitHub is to ask for an app in it. It has no commit and no
+branch. The task failed with "Could not read the cloned commit", or, with a base branch named, "Could not clone".
+
+**Decision.**
+- Such a repository gets a first commit in the sandbox, without files, on the branch the user named or the one GitHub has for it. The
+  agent's change is measured against it, as against any other. The agent is told that it begins the repository, and to add a README
+  and a `.gitignore`.
+- That commit is always the same: author, date and message are fixed, and so is its id. After the approval, the server makes it once
+  more by itself and pushes it to the base branch, then the change. Nothing is pushed before the approval, and nothing has to be
+  believed about what came out of the sandbox.
+- If somebody has begun the repository meanwhile, the change goes on top of their commit. If both have written the same file
+  differently, the push stops, as for any other branch that moved (D-18).
+
+**What we did not do.** Put the whole app straight on the main branch: a pull request shows it first, as every other change.
+
+**How it is checked.** `test_github_source.py`, `test_delivery.py` (a pull request, straight to main, two tasks at once, begun meanwhile
+by somebody else, tried again), `test_delivery_stage.py` from the clone to the branch, and `test_delivery_docker.py` with the
+sandbox's own git.
+
+## D-76. Why GitHub did not take a push (2026-12-30)
+
+**What was found.** When a push was refused, the task card showed the last three lines of git's output: "failed to push some refs". What
+GitHub had to say stood further up: a key its own scan had found, with the file and the line; a file in `.github/workflows` that the App
+may not change; a file over 100 MB; an archived repository; a rule of the repository.
+
+**Decision.** `refusal` (`repo/delivery.py`) knows these answers and says what it is, where it is and what to do about it. None of them is
+tried again by itself. The work is kept, so "resume" goes on from there once it is allowed.
+
+**How it is checked.** `test_delivery.py`: GitHub's own words for each, and a real push that a hook refuses with them.
+
+## D-77. The saved change is exact, and a native CLI really stops (2026-12-30)
+
+**What was found.** Tests for the branches that no test had reached showed faults that a run only shows now and then.
+
+**The agent-server does not give a command's output exactly.** It decodes each piece of at most 8 KB that it reads by
+itself, so a letter of several bytes (₹, é, ─, every letter of Tamil or Hindi) across two pieces becomes `U+FFFD`.
+Every change over 8 KB with such text was reviewed and saved with broken letters; a task that went on from it either
+threw the earlier work away (the patch did not fit) or put the broken letters into the files. The pull request itself
+was always right: it is made from a git tree and copied out as a file.
+
+- `codefactory.agent.read_exactly` sends an output through `base64`. The diff, the list of files, the files of a
+  resumed attempt and a native CLI's events are read this way. The output of checks is not: a wrong letter in a log
+  harms nothing, and a check that runs out of time still shows what it said until then.
+- A change of a file in another encoding (Latin-1) cannot be saved as text. It is shown, ends with `…[not UTF-8]`, and
+  is not applied again, as a change that is too large.
+
+**A native CLI was not stopped** at the step limit, only the shell around it: Codex worked on beside the checks, with the
+login in its memory. In the sandbox, `kill -TERM -- -<group>` is an error (`dash` takes a group only after `-s`); on a
+Mac there is no `setsid`, so Codex had no group. A number is used only
+while it is still the process we started (its start time), and never 0 or 1: on a user's own computer a wrong number is
+a program of theirs (D-66).
+
+And in the same session (`codefactory.agent.native`):
+
+- The search for the login in the change counted a search that failed or ran out of time as one that found nothing, and
+  skipped `node_modules`, which is part of a change once a file in it is added. It now looks at what git follows and at
+  what it would add, and a search that fails stops the delivery (`native_leak_check_failed`).
+- One failed look at Codex's progress ended the run. Six in a row do now, over about a minute.
+- An event line longer than 2 MB was read again and again until the time limit; it is left out now. What Codex wrote in
+  its last second was lost if it was more than that.
+- A folder that could not be removed at the first try failed the run. It is tried three times.
+
+On a user's machine:
+
+- One file that Code Factory refused kept all the others back: without the saved change, "resume" began from nothing. Each is sent on
+  its own now.
+- After one slow answer Code Factory was not told any more which apps still run, so a link could stay for an app that is gone. It is
+  told again after ten minutes.
+- A machine container that was killed and started again could leave a task's folder behind for good: whether the command that made it
+  still runs was told by its process number, and in a container the same few numbers come back. The folder is locked while it is in
+  use now; the system lets go of the lock however the command ends (harness, L3).
+
+**How it is checked.** `test_exact_diff.py`, `test_exact.py` and `test_native.py`; `test_engine_docker.py` reads letters across the
+server's pieces and stops a CLI that does not listen, both in the real sandbox. `LocalAgentWorkspace`, which most tests run on, now
+decodes as the server does and uses the shell the server uses.
+
+## D-78. The agent is told what a clone does not bring (2026-12-30)
+
+**What was found.** In a repository with Git LFS the images are short text files, and the folders of submodules are empty. The agent
+was not told, so to it they are broken: it can replace a logo, or add an image that then lies in the repository itself instead of LFS.
+
+**Decision.** The task's text names the submodules and the LFS rules it finds, says that nothing there is broken, and that such files
+are not to be changed or added. If the task needs that, the agent says so at the end.
+
+**What we did not do.** Fetch LFS files, or upload new ones: the push would have to send them to another service with the user's
+access, and the commit would not be the one that was reviewed. When somebody needs it, that is the place to begin.
+
+**How it is checked.** `test_parts.py`.

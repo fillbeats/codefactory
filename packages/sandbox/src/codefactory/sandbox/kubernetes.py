@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import builtins
 import contextlib
 import dataclasses
 import hashlib
+import ipaddress
 import json
 import re
 import secrets
@@ -44,15 +46,19 @@ from pydantic import SecretStr
 
 from codefactory.contracts import NetworkPolicy, SandboxHandle, SandboxSpec
 from codefactory.core import Clock, SandboxError, Settings, SystemClock, get_logger, redact_text
+from codefactory.core.text import parse_object
 from codefactory.sandbox.base import (
     LABEL_CREATED_AT,
     LABEL_EXPIRES_AT,
     LABEL_MANAGED,
     LABEL_OWNER,
     LABEL_TASK_ID,
+    DiskUse,
     SandboxInfo,
+    StoppedBy,
 )
 from codefactory.sandbox.docker_provider import DEFAULT_ENV, build_labels, session_key_hash
+from codefactory.sandbox.firewall import BLOCKED_V4, BLOCKED_V6, check_blocks
 from codefactory.sandbox.kubernetes_config import KubeConfig, load_kube_config
 
 log = get_logger(__name__)
@@ -60,6 +66,7 @@ log = get_logger(__name__)
 PROVIDER_NAME = "kubernetes"
 CONTAINER_NAME = "agent-server"
 AGENT_SERVER_PORT = 8000
+LIVE_PORT = 9000  # cf-live's forwarder: the web app the agent shares, reached by the live gateway
 # The Secret holds only the session key's SHA-256 (the agent-server's OH_SESSION_API_KEY_HASHES_0): neither the pod's
 # environment nor the agent-server's memory holds the key itself (harness eval F2).
 SESSION_KEY_NAME = "OH_SESSION_API_KEY_HASHES_0"
@@ -81,14 +88,9 @@ PROBE_TIMEOUT_S = 2.0
 TTL_GRACE_S = 600
 """``activeDeadlineSeconds`` = TTL + this: the reaper normally acts first; Kubernetes kills the Pod if it does not."""
 
-DEFAULT_BLOCKED_CIDRS: tuple[str, ...] = (
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "100.64.0.0/10",
-    "169.254.0.0/16",  # link-local, incl. the cloud metadata endpoint
-)
-DEFAULT_BLOCKED_CIDRS_V6: tuple[str, ...] = ("fc00::/7", "fe80::/10")
+# The same networks a Docker sandbox cannot reach (D-45). NetworkPolicies take no IPv4 addresses written as IPv6.
+DEFAULT_BLOCKED_CIDRS: tuple[str, ...] = BLOCKED_V4
+DEFAULT_BLOCKED_CIDRS_V6: tuple[str, ...] = tuple(net for net in BLOCKED_V6 if not net.startswith("::ffff:"))
 
 IMAGE_PULL_FAILURES = frozenset({"ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull"})
 FATAL_WAITING = frozenset(
@@ -186,6 +188,13 @@ class EgressProxy:
     port: int = 3128
 
 
+DEPLOYED_LIVE_GATEWAY = PeerSelector("codefactory", {"app.kubernetes.io/name": "codefactory-live-gateway"})
+DEPLOYED_EGRESS_PROXY = EgressProxy(
+    url="http://codefactory-egress-proxy.codefactory.svc:3128",
+    pods=PeerSelector("codefactory", {"app.kubernetes.io/name": "codefactory-egress-proxy"}),
+)
+
+
 @dataclass(frozen=True)
 class KubernetesOptions:
     """Cluster-specific choices. The defaults match the manifests in ``deploy/k8s/``."""
@@ -200,12 +209,15 @@ class KubernetesOptions:
     """Port of the model proxy on worker pods; sandboxes may reach it in both modes. None: no such rule."""
     dns: PeerSelector = field(default_factory=lambda: PeerSelector("kube-system", {"k8s-app": "kube-dns"}))
     egress_proxy: EgressProxy | None = None
+    live_gateway: PeerSelector | None = None
+    """Pods allowed to call a sandbox's live port (deploy/k8s/live-gateway.yaml). None: apps are not shared."""
+    live_max_s: int = 0
+    """How long a live app may outlive its task: a Pod's deadline cannot be moved later, so it includes this."""
     open_egress_except: tuple[str, ...] = DEFAULT_BLOCKED_CIDRS
     open_egress_except_v6: tuple[str, ...] = DEFAULT_BLOCKED_CIDRS_V6
     run_as_user: int = SANDBOX_UID
     cpu_request_ratio: float = 0.5
     """CPU request = limit × this (agents mostly wait on the model). Memory request always equals the limit."""
-    ephemeral_storage: str | None = "20Gi"
     image_pull_policy: Literal["Always", "IfNotPresent", "Never"] = "IfNotPresent"
     image_pull_secrets: tuple[str, ...] = ()
     node_selector: Mapping[str, str] = field(default_factory=dict[str, str])
@@ -248,8 +260,9 @@ def proxy_env(policy: NetworkPolicy, options: KubernetesOptions) -> dict[str, st
 def build_network_policy(
     name: str, namespace: str, labels: Mapping[str, str], policy: NetworkPolicy, options: KubernetesOptions
 ) -> dict[str, Any]:
-    """Ingress only from workers on 8000. Egress: DNS and the model proxy always; then the internet minus private
-    ranges (``open``) or only the egress proxy (``allowlist``). Needs a CNI that enforces NetworkPolicy."""
+    """Ingress only from workers on 8000, and from the live gateway on the live port. Egress: DNS and the model proxy
+    always; then the internet minus private ranges (``open``) or only the egress proxy (``allowlist``). Needs a CNI
+    that enforces NetworkPolicy."""
     tcp = "TCP"
     egress: list[dict[str, Any]] = [
         {"to": [options.dns.peer()], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": tcp, "port": 53}]}
@@ -265,14 +278,21 @@ def build_network_policy(
         proxy = options.egress_proxy
         egress.append({"to": [proxy.pods.peer()], "ports": [{"protocol": tcp, "port": proxy.port}]})
     else:
+        # The operator's own blocks (CF_SANDBOX_BLOCK) too: the public addresses of their other servers, say.
+        blocks = [ipaddress.ip_network(block) for block in check_blocks(policy.block)]
+        v4 = [*options.open_egress_except, *(str(b) for b in blocks if b.version == 4)]
+        v6 = [*options.open_egress_except_v6, *(str(b) for b in blocks if b.version == 6)]
         egress.append(
             {
                 "to": [
-                    {"ipBlock": {"cidr": "0.0.0.0/0", "except": list(options.open_egress_except)}},
-                    {"ipBlock": {"cidr": "::/0", "except": list(options.open_egress_except_v6)}},
+                    {"ipBlock": {"cidr": "0.0.0.0/0", "except": list(dict.fromkeys(v4))}},
+                    {"ipBlock": {"cidr": "::/0", "except": list(dict.fromkeys(v6))}},
                 ]
             }
         )
+    ingress = [{"from": [options.workers.peer()], "ports": [{"protocol": tcp, "port": AGENT_SERVER_PORT}]}]
+    if options.live_gateway is not None:
+        ingress.append({"from": [options.live_gateway.peer()], "ports": [{"protocol": tcp, "port": LIVE_PORT}]})
     return {
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -280,9 +300,7 @@ def build_network_policy(
         "spec": {
             "podSelector": {"matchLabels": {LABEL_SANDBOX: name}},
             "policyTypes": ["Ingress", "Egress"],
-            "ingress": [
-                {"from": [options.workers.peer()], "ports": [{"protocol": tcp, "port": AGENT_SERVER_PORT}]},
-            ],
+            "ingress": ingress,
             "egress": egress,
         },
     }
@@ -309,11 +327,9 @@ def build_pod(
     cpu_limit = max(1, round(spec.cpus * 1000))
     cpu_request = max(1, round(cpu_limit * options.cpu_request_ratio))
     memory = f"{spec.memory_mb}Mi"
-    limits: dict[str, str] = {"cpu": f"{cpu_limit}m", "memory": memory}
-    requests: dict[str, str] = {"cpu": f"{cpu_request}m", "memory": memory}
-    if options.ephemeral_storage:
-        limits["ephemeral-storage"] = options.ephemeral_storage
-        requests["ephemeral-storage"] = options.ephemeral_storage
+    disk = f"{spec.disk_mb}Mi"  # the kubelet evicts a pod over it
+    limits: dict[str, str] = {"cpu": f"{cpu_limit}m", "memory": memory, "ephemeral-storage": disk}
+    requests: dict[str, str] = {"cpu": f"{cpu_request}m", "memory": memory, "ephemeral-storage": disk}
 
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
@@ -323,7 +339,7 @@ def build_pod(
         "hostPID": False,
         "hostIPC": False,
         "terminationGracePeriodSeconds": 10,
-        "activeDeadlineSeconds": spec.ttl_seconds + TTL_GRACE_S,
+        "activeDeadlineSeconds": spec.ttl_seconds + TTL_GRACE_S + (options.live_max_s if options.live_gateway else 0),
         "securityContext": {
             "runAsNonRoot": True,
             "runAsUser": options.run_as_user,
@@ -336,7 +352,9 @@ def build_pod(
                 "name": CONTAINER_NAME,
                 "image": spec.image,
                 "imagePullPolicy": options.image_pull_policy,
-                "ports": [{"name": "http", "containerPort": AGENT_SERVER_PORT, "protocol": "TCP"}],
+                "ports": [
+                    {"name": name, "containerPort": port, "protocol": "TCP"} for name, port in _ports(options).items()
+                ],
                 "env": env,
                 "resources": {"limits": limits, "requests": requests},
                 "securityContext": {
@@ -376,7 +394,13 @@ def build_pod(
     }
 
 
-def build_service(name: str, namespace: str, labels: Mapping[str, str], owner: Mapping[str, Any]) -> dict[str, Any]:
+def _ports(options: KubernetesOptions) -> dict[str, int]:
+    return {"http": AGENT_SERVER_PORT, **({"live": LIVE_PORT} if options.live_gateway is not None else {})}
+
+
+def build_service(
+    name: str, namespace: str, labels: Mapping[str, str], owner: Mapping[str, Any], options: KubernetesOptions
+) -> dict[str, Any]:
     return {
         "apiVersion": "v1",
         "kind": "Service",
@@ -384,7 +408,10 @@ def build_service(name: str, namespace: str, labels: Mapping[str, str], owner: M
         "spec": {
             "type": "ClusterIP",
             "selector": {LABEL_SANDBOX: name},
-            "ports": [{"name": "http", "port": AGENT_SERVER_PORT, "targetPort": AGENT_SERVER_PORT, "protocol": "TCP"}],
+            "ports": [
+                {"name": name, "port": port, "targetPort": port, "protocol": "TCP"}
+                for name, port in _ports(options).items()
+            ],
         },
     }
 
@@ -419,6 +446,23 @@ def pod_status(pod: Mapping[str, Any]) -> str:
     if (pod.get("metadata") or {}).get("deletionTimestamp"):
         return "terminating"
     return str((pod.get("status") or {}).get("phase") or "unknown").lower()
+
+
+def pod_stopped_by(pod: Mapping[str, Any]) -> StoppedBy | None:
+    """What ended the sandbox, None while it runs. Unlike on Docker, one command over the memory limit ends all of it:
+    the kernel kills everything in the container, unless the kubelet is set to ``singleProcessOOMKill``."""
+    status = cast(dict[str, Any], pod.get("status") or {})
+    for container in cast(list[dict[str, Any]], status.get("containerStatuses") or []):
+        ended = cast(dict[str, Any], (container.get("state") or {}).get("terminated") or {})
+        if ended.get("reason") == "OOMKilled":
+            return "memory"
+    if status.get("phase") not in {"Failed", "Succeeded"} and not (pod.get("metadata") or {}).get("deletionTimestamp"):
+        return None
+    # "Pod ephemeral local storage usage exceeds the total limit of containers 300Mi." (or a container's, a volume's).
+    # A node that runs out of disk evicts too ("The node was low on resource: ephemeral-storage"): not the task's doing.
+    message = str(status.get("message") or "")
+    over = status.get("reason") == "Evicted" and "exceed" in message and "node was low" not in message
+    return "disk" if over else "other"
 
 
 @dataclass(frozen=True)
@@ -505,8 +549,16 @@ class KubernetesSandboxProvider:
 
     @classmethod
     def from_settings(cls, settings: Settings, **changes: Any) -> KubernetesSandboxProvider:
-        """Namespace and runtime class from ``CF_K8S_NAMESPACE`` / ``CF_K8S_RUNTIME_CLASS``; other options by name."""
-        options = KubernetesOptions(namespace=settings.k8s_namespace, runtime_class=settings.k8s_runtime_class)
+        """Namespace and runtime class from ``CF_K8S_NAMESPACE`` / ``CF_K8S_RUNTIME_CLASS``; the egress proxy of
+        ``deploy/k8s/optional/`` with ``CF_SANDBOX_NETWORK=allowlist``; the live gateway where live apps have an
+        address; other options by name."""
+        options = KubernetesOptions(
+            namespace=settings.k8s_namespace,
+            runtime_class=settings.k8s_runtime_class,
+            egress_proxy=DEPLOYED_EGRESS_PROXY if settings.sandbox_network == "allowlist" else None,
+            live_gateway=DEPLOYED_LIVE_GATEWAY if settings.live_off_reason() is None else None,
+            live_max_s=settings.live_max_s,
+        )
         option_names = set(KubernetesOptions.__dataclass_fields__)
         option_changes = {key: value for key, value in changes.items() if key in option_names}
         provider_kwargs = {key: value for key, value in changes.items() if key not in option_names}
@@ -575,11 +627,7 @@ class KubernetesSandboxProvider:
         raise self._api_error(response, code=code, doing=doing)
 
     def _api_error(self, response: httpx.Response, *, code: str, doing: str) -> SandboxError:
-        try:
-            detail = str(cast(dict[str, Any], response.json()).get("message") or "")
-        except ValueError:
-            detail = ""
-        detail = redact_text(detail)[:500] or response.reason_phrase
+        detail = redact_text(str(parse_object(response.content).get("message") or ""))[:500] or response.reason_phrase
         status = response.status_code
         if status in {401, 403}:
             message = (
@@ -592,7 +640,12 @@ class KubernetesSandboxProvider:
 
     async def _json(self, method: str, path: str, **kwargs: Any) -> dict[str, Any] | None:
         response = await self._send(method, path, **kwargs)
-        return None if response is None else cast(dict[str, Any], response.json())
+        if response is None:
+            return None
+        found = parse_object(response.content)
+        if not found:  # every answer is an object with a kind; this is the page of something in between
+            raise SandboxError("kubernetes_error", "The Kubernetes API sent an unexpected answer.", retryable=True)
+        return found
 
     async def _get_managed_pod(self, sandbox_id: str, *, doing: str, code: str) -> dict[str, Any] | None:
         """The Pod if it exists and is a Code Factory sandbox. Never touches other Pods."""
@@ -656,11 +709,11 @@ class KubernetesSandboxProvider:
         await self._send("POST", self._path("networkpolicies"), body=policy, code=code, doing=doing)
         await self._send("POST", self._path("secrets"), body=secret, code=code, doing="create the sandbox's secret")
         created = await self._send("POST", self._path("pods"), body=pod, code=code, doing="create the sandbox pod")
-        uid = str(((cast(httpx.Response, created).json()).get("metadata") or {}).get("uid") or "")
+        uid = str((parse_object(cast(httpx.Response, created).content).get("metadata") or {}).get("uid") or "")
         if not uid:
             raise SandboxError(code, "Kubernetes created the sandbox pod but returned no uid.")
         owner = owner_reference(name, uid)
-        service = build_service(name, self._ns, labels, owner)
+        service = build_service(name, self._ns, labels, owner, self.options)
         await self._send("POST", self._path("services"), body=service, code=code, doing="create the sandbox service")
         patch = {"metadata": {"ownerReferences": [owner]}}
         for kind in ("secrets", "networkpolicies"):
@@ -778,9 +831,29 @@ class KubernetesSandboxProvider:
         )
 
     async def live_url(self, sandbox_id: str) -> str | None:
-        """Not yet on Kubernetes: the sandbox's Service and NetworkPolicy expose only the agent-server's port. Live
-        apps there need the live port added to both, and the live gateway admitted by the policy."""
+        """The live port on the sandbox's Service, which its NetworkPolicy opens to the live gateway only; None when
+        apps are not shared here (``KubernetesOptions.live_gateway``) or the sandbox is gone."""
+        if self.options.live_gateway is None:
+            return None
+        pod = await self._get_managed_pod(sandbox_id, doing="read the sandbox pod", code="sandbox_inspect_failed")
+        if pod is None:
+            return None
+        return self.options.service_url.format(name=sandbox_id, namespace=self._ns, port=LIVE_PORT)
+
+    async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
+        """None: the kubelet evicts a pod over its ephemeral-storage limit (``SandboxSpec.disk_mb``, ``stopped_by``)."""
         return None
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
+        pod = await self._get_managed_pod(sandbox_id, doing="read the sandbox pod", code="sandbox_inspect_failed")
+        return "gone" if pod is None else pod_stopped_by(pod)
+
+    async def drop_cache(self, volume: str) -> bool:
+        """False: sandboxes have no package cache on Kubernetes."""
+        return False
+
+    async def drop_old_caches(self) -> builtins.list[str]:
+        return []
 
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
         pod = await self._get_managed_pod(sandbox_id, doing="read the sandbox pod", code="sandbox_logs_failed")

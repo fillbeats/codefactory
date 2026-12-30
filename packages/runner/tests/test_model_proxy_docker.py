@@ -87,13 +87,16 @@ async def test_agent_calls_the_model_only_through_the_proxy(tmp_path: Path, monk
     server, model_port = mock_llm.start()
     mock_llm.REQUESTS.clear()
     provider = DockerSandboxProvider(extra_hosts={"host.docker.internal": "host-gateway"})
-    proxy = ModelProxy(public_base_url=f"http://host.docker.internal:{proxy_port}", host=bind_host, port=proxy_port)
+    proxy_url = f"http://host.docker.internal:{proxy_port}"  # the only host port the sandbox's firewall opens (D-45)
+    proxy = ModelProxy(public_base_url=proxy_url, host=bind_host, port=proxy_port)
     access = Recorder(proxy)
     try:
         # the proxy (on the host) reaches the scripted model directly; the sandbox would need host.docker.internal
         monkeypatch.setenv("CF_MOCK_MODEL_URL", f"http://127.0.0.1:{model_port}")
         monkeypatch.setenv("CF_MOCK_MODEL_KEY", upstream_key)
-        settings = Settings(artifacts_dir=tmp_path / "runs", profiles_dir=profiles, model_proxy=True)
+        settings = Settings(
+            artifacts_dir=tmp_path / "runs", profiles_dir=profiles, model_proxy=True, model_proxy_url=proxy_url
+        )
         runner = build_task_runner(
             settings, console=False, sandboxes=provider, repo_sources=repo_source_for, owner=owner, model_access=access
         )

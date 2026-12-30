@@ -71,6 +71,13 @@ def test_the_fields_offer_this_servers_usable_profiles_and_its_defaults(settings
     }
 
 
+def test_the_mock_is_used_where_the_operator_made_it_the_default(settings: Settings) -> None:
+    """It was left out, and every task went to the first profile by name, set up or not."""
+    assert "mock" not in profile_facts(settings).names
+    trial = profile_facts(settings.model_copy(update={"default_profile": "mock"}))
+    assert trial.default == "mock" and "mock" in trial.names
+
+
 def test_a_missing_default_profile_falls_back_to_the_first_usable_one(settings: Settings) -> None:
     other = settings.model_copy(update={"default_profile": "gone"})
     facts = profile_facts(other)
@@ -160,3 +167,13 @@ def test_the_profile_choice_shows_each_profiles_label(settings: Settings) -> Non
     labels = {o.value: o.label for o in field.options}
     assert labels["codex-acp"] == "GPT-6 Luna · Codex CLI"
     assert labels["claude-acp"] == "claude-acp"  # no label: the name
+
+
+@pytest.mark.parametrize("value", [10**400, -(10**400), 1e300, float("nan"), float("inf"), float("-inf"), True, "5"])
+def test_a_number_no_setting_can_have_is_refused(settings: Settings, value: object) -> None:
+    """10**400 fits in no float: converting it was an internal error."""
+    numbers = [f for f in settings_fields(settings, profile_facts(settings)) if f.type == "number"]
+    assert numbers
+    for field in numbers:
+        with pytest.raises(SettingsError):
+            check_value(field, value)

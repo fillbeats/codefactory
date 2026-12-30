@@ -13,12 +13,13 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from codefactory.contracts.machines import public_key_bytes
 from codefactory.core.errors import ConfigError
+from codefactory.core.files import write_all
 
 
 def _b64url(raw: bytes) -> str:
@@ -59,7 +60,7 @@ class MachineKey:
         tmp = path.with_name(path.name + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, pem)
+            write_all(fd, pem)
         finally:
             os.close(fd)
         os.chmod(tmp, 0o600)
@@ -79,9 +80,13 @@ class MachineKey:
                 "machine_key_exposed",
                 f"{path} can be read by other users of this computer. Run chmod 600 on it, or codefactory login again.",
             )
-        key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+        damaged = f"{path} is not a Code Factory machine key (damaged?): run codefactory login again."
+        try:
+            key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+        except (ValueError, TypeError, UnsupportedAlgorithm, OSError):
+            raise ConfigError("machine_key_invalid", damaged) from None
         if not isinstance(key, Ed25519PrivateKey):
-            raise ConfigError("machine_key_invalid", f"{path} is not a Code Factory machine key.")
+            raise ConfigError("machine_key_invalid", damaged)
         return cls(key)
 
 

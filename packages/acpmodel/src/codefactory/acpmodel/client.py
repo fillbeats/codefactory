@@ -37,6 +37,7 @@ import contextlib
 import json
 import os
 import re
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from codefactory.core import get_logger
+from codefactory.core.text import parse_json
 
 log = get_logger(__name__)
 
@@ -99,6 +101,15 @@ def agent_kind(command: Sequence[str]) -> AgentKind:
         return "codex"
     return "claude"
 
+
+# Claude Code replaces ``@/some/path`` in a prompt with that file's content, by itself and without a tool. Prompts here
+# carry text from anywhere (a repository's README, a command's output), so that would hand this computer's files to
+# whoever wrote the text. Two locks, each enough alone (evals/bridge checks both against the real CLI): attachments
+# off, and no path readable.
+CLAUDE_SWITCHES = {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
+CLAUDE_LOCKDOWN: dict[str, Any] = {
+    "permissions": {"deny": ["Read(//**)", "Read(~/**)", "Edit(//**)", "Bash", "WebFetch"]}
+}
 
 # The text-only primary agent OpenCode sessions use (selected with the "mode" config option).
 OPENCODE_AGENT = "cf-model"
@@ -295,7 +306,9 @@ def agent_env(
     source = os.environ if base is None else base
     env = {k: v for k, v in source.items() if not k.startswith(STRIPPED_ENV_PREFIXES)}
     env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
-    if kind == "opencode":
+    if kind == "claude":
+        env.update(CLAUDE_SWITCHES)
+    elif kind == "opencode":
         env = {k: v for k, v in env.items() if not k.startswith("OPENCODE_") or k in _OPENCODE_KEPT}
         env.update(_OPENCODE_SWITCHES)
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(OPENCODE_LOCKDOWN)
@@ -329,7 +342,11 @@ class AcpClient:
         self._first_prompt: dict[str, str] = {}  # OpenCode: the system prompt, sent ahead of a session's first prompt
         self._session_model: dict[str, str] = {}  # Codex, Antigravity: the model each session was set to
         self._first_note: set[str] = set()  # Codex sessions whose first prompt still gets HARNESS_TOOLS_NOTE
-        self._cwd = cwd
+        # An empty folder: an agent takes the folder it starts in for its workspace, and may read a workspace without
+        # asking. Started from the server's own folder, that would be its code and its .env.
+        self._cwd = cwd or tempfile.mkdtemp(prefix="cf-acp-agent-")
+        if os.sep in self._command[0]:
+            self._command[0] = os.path.abspath(self._command[0])
         self._proc: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task[None] | None = None
         self._stderr: asyncio.Task[None] | None = None
@@ -445,7 +462,7 @@ class AcpClient:
         try:
             while line := await proc.stdout.readline():
                 try:
-                    message = json.loads(line)
+                    message = parse_json(line)
                 except ValueError:
                     log.warning("acp agent wrote a line that is not JSON")
                     continue
@@ -561,7 +578,12 @@ class AcpClient:
             return await self._new_configured_session(cwd=cwd, system_prompt=system_prompt, model=model)
         # No tools, no settings files, and only the MCP servers given here (none): the model can act only through
         # the tool calls it writes as text.
-        options: dict[str, Any] = {"tools": [], "settingSources": [], "strictMcpConfig": True}
+        options: dict[str, Any] = {
+            "tools": [],
+            "settingSources": [],
+            "strictMcpConfig": True,
+            "settings": CLAUDE_LOCKDOWN,
+        }
         if model:
             options["model"] = model
         result = await self.request(

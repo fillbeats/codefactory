@@ -4,11 +4,13 @@ Code Factory turns a coding request into a finished, reviewed change in a GitHub
 (OpenHands) coding agent in an isolated sandbox, checks the result, and pushes after the user approves. It is offered
 to users as a plugin in Superfill, on web and mobile.
 
-**Status:** step 0 (repository foundation). The workspace, tooling, CI and package skeletons exist; the agent runner
-is being built as described in [`docs/briefs/01-foundation-and-agent-runner.md`](docs/briefs/01-foundation-and-agent-runner.md).
+**Status:** works from start to end on one computer, not live yet. What is completed, what is needed and what is open:
+[`docs/STATUS.md`](docs/STATUS.md).
 
 | Document | What it covers |
 |---|---|
+| [`docs/STATUS.md`](docs/STATUS.md) | What works, what is needed before it goes live, what is open |
+| [`docs/MACHINES.md`](docs/MACHINES.md) | Running tasks on your own computer: install, login, modes, security |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System context, components, code structure, task lifecycle, security, scale, roadmap |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Decisions and their reasons |
 | [`docs/briefs/`](docs/briefs/) | One build brief per step, and the work plan for parallel sessions |
@@ -110,7 +112,7 @@ limits: {max_iterations: 200, max_budget_usd: 2.0, max_wall_seconds: 1800}
 ### Letting Vizhi pick the model
 
 `profiles/smart.yaml` asks for `vizhi/auto`: Vizhi judges how hard the task is and picks a cheap or a strong model
-(D-45). It needs a Vizhi with smart routing and a "Smart routing" or "Any allowed model" key. It has no prices on
+([D-100](docs/SMART_ROUTING.md)). It needs a Vizhi with smart routing and a "Smart routing" or "Any allowed model" key. It has no prices on
 purpose: Vizhi reports each call's cost. It also uses `system_prompt: compact`, which any profile can.
 
 ### Adding a benchmark task
@@ -136,13 +138,16 @@ Each task runs in a sandbox container on the machine (`--mode docker`, the defau
 it in a folder of its own (`--mode host`, asks first). In Docker:
 
 ```bash
-docker run -it --rm -v codefactory:/home/openhands/.codefactory <machine image> login
-docker run -d --restart unless-stopped -v codefactory:/home/openhands/.codefactory <machine image> up
+docker run -it --rm -v codefactory:/var/lib/codefactory <machine image> login
+docker run -d --restart unless-stopped --cap-add NET_ADMIN -v codefactory:/var/lib/codefactory <machine image> up
 ```
 
+A web app that a task leaves running opens on this computer (`http://app-….localhost:<port>/`, Docker mode) until its
+time is over or the command ends; nobody else can reach it, and nothing of it goes through Code Factory (D-59).
+
 In Superfill a task goes to a machine when the user says so (`machine: "laptop"`) or chose it under "Run tasks on" on
-the plugin page, where they also see their machines and remove one. How login and the connection are secured:
-docs/DECISIONS.md D-44.
+the plugin page, where they also see their machines and remove one. The whole guide, with what keeps it safe and how to
+set it up: [docs/MACHINES.md](docs/MACHINES.md).
 
 ## Repository layout
 

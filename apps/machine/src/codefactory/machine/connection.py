@@ -12,32 +12,37 @@ import asyncio
 import contextlib
 import itertools
 from collections.abc import Awaitable, Callable
-from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from typing import Any, Literal
+from urllib.parse import urlunsplit
 
 import websockets
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from websockets.asyncio.client import ClientConnection
 
 from codefactory.contracts.machines import (
     CONNECT_PATH,
     MAX_MESSAGE_BYTES,
+    RUN_ID_PATTERN,
+    TASK_ID_PATTERN,
     Auth,
     Bye,
     Call,
     CancelJob,
     Challenge,
     MachineMode,
+    Ping,
+    Pong,
     Reply,
     RunJob,
     ServerMessage,
     Welcome,
     auth_message,
 )
-from codefactory.core import get_logger
+from codefactory.core import get_logger, split_url
 from codefactory.core.machine_keys import MachineKey
 from codefactory.machine.config import LOOPBACK_HOSTS, MachineConfig
 from codefactory.machine.login import check_server_url
+from codefactory.machine.reasons import plain_reason
 
 log = get_logger(__name__)
 
@@ -45,6 +50,10 @@ _SERVER_MESSAGE: TypeAdapter[ServerMessage] = TypeAdapter(ServerMessage)
 OPEN_TIMEOUT_S = 20.0
 HANDSHAKE_TIMEOUT_S = 20.0
 CALL_TIMEOUT_S = 120.0
+
+
+PASSING_BYES = frozenset({"shutdown", "too_many_connections"})
+"""Why the gateway turns a machine away for the moment only."""
 
 
 class ConnectError(Exception):
@@ -66,13 +75,36 @@ class CallFailed(Exception):
 
 def ws_url(gateway_url: str) -> str:
     """``https://host`` → ``wss://host/v1/machines/connect`` (``http`` → ``ws``)."""
-    parts = urlsplit(gateway_url.rstrip("/"))
+    parts = split_url(gateway_url.rstrip("/"))
     scheme = {"https": "wss", "http": "ws"}[parts.scheme]
     return urlunsplit((scheme, parts.netloc, parts.path + CONNECT_PATH, "", ""))
 
 
+class UnreadableMessage(ConnectError):
+    """A message this version does not understand: the server is newer, or something else answers there."""
+
+    def __init__(self, raw: str | bytes) -> None:
+        super().__init__("Code Factory sent an invalid message.", permanent=True)
+        self.raw = raw
+
+    def run(self) -> tuple[str, str] | None:
+        """The task and run ids when it was a task to run, so it can be handed back."""
+        try:
+            found = _RunIds.model_validate_json(self.raw)
+        except ValidationError:
+            return None
+        return found.task_id, found.run_id
+
+
+class _RunIds(BaseModel):
+    type: Literal["run"]
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
+
+
 OnRun = Callable[[RunJob], Awaitable[None]]
-OnCancel = Callable[[str], Awaitable[None]]
+OnUnreadable = Callable[[str, str], Awaitable[None]]
+OnCancel = Callable[[CancelJob], Awaitable[None]]
 
 
 class GatewayConnection:
@@ -90,9 +122,11 @@ class GatewayConnection:
         connect_url: str | None = None,
         on_run: OnRun | None = None,
         on_cancel: OnCancel | None = None,
+        on_unreadable: OnUnreadable | None = None,
     ) -> None:
         """``connect_url``: reach the gateway at another address than the approved one (a container reaching this
-        computer); the gateway must still present the approved address. Only to this computer or the Docker host."""
+        computer); the gateway must still present the approved address. Only to this computer or the Docker host.
+        ``on_unreadable``: a task of a newer server this version cannot read (its task id and run id)."""
         self._config = config
         self._key = key
         self._role = role
@@ -102,12 +136,13 @@ class GatewayConnection:
         self._slots = slots
         self._only_task = only_task
         if connect_url:
-            host = (urlsplit(connect_url).hostname or "").lower()
+            host = (split_url(connect_url).hostname or "").lower()
             if host not in LOOPBACK_HOSTS and not host.endswith(".localhost"):
                 raise ConnectError("--gateway may only point at this computer or the Docker host.", permanent=True)
         self._url = ws_url(check_server_url(connect_url or config.gateway_url, what="The gateway address"))
         self._on_run = on_run
         self._on_cancel = on_cancel
+        self._on_unreadable = on_unreadable
         self._ws: ClientConnection | None = None
         self._ids = itertools.count(1)
         self._pending: dict[int, asyncio.Future[Reply]] = {}
@@ -135,9 +170,11 @@ class GatewayConnection:
                 ping_timeout=40,
                 user_agent_header=f"codefactory/{self._version}",
                 compression=None,
+                close_timeout=3,  # how long a server that says nothing any more is waited for when this one leaves
             )
         except (OSError, TimeoutError, websockets.exceptions.WebSocketException) as error:
-            raise ConnectError(f"Could not reach Code Factory at {self._url}: {type(error).__name__}.") from None
+            where = self._url.replace("ws", "http", 1).removesuffix(CONNECT_PATH)
+            raise ConnectError(f"Could not reach Code Factory at {where}: {plain_reason(error)}.") from None
         try:
             welcome = await asyncio.wait_for(self._handshake(), timeout=HANDSHAKE_TIMEOUT_S)
         except TimeoutError:
@@ -178,7 +215,7 @@ class GatewayConnection:
         )
         answer = await self._next()
         if isinstance(answer, Bye):
-            raise ConnectError(answer.message, permanent=True, code=answer.code)
+            raise ConnectError(answer.message, permanent=answer.code not in PASSING_BYES, code=answer.code)
         if not isinstance(answer, Welcome):
             raise ConnectError("Code Factory sent something unexpected.", permanent=True)
         return answer
@@ -191,9 +228,9 @@ class GatewayConnection:
         except websockets.exceptions.ConnectionClosed:
             raise ConnectError("Code Factory closed the connection.") from None
         try:
-            return _SERVER_MESSAGE.validate_json(raw)
+            return _SERVER_MESSAGE.validate_json(raw, extra="ignore")  # a newer server's optional fields
         except ValidationError:
-            raise ConnectError("Code Factory sent an invalid message.", permanent=True) from None
+            raise UnreadableMessage(raw) from None
 
     async def send(self, message: BaseModel) -> None:
         if self._ws is None:
@@ -242,13 +279,26 @@ class GatewayConnection:
         self.closed.set()
         for future in self._pending.values():
             if not future.done():
-                future.set_exception(ConnectError("The connection to Code Factory closed."))
+                bye = self.bye  # why, when the gateway said so
+                future.set_exception(
+                    ConnectError(bye.message, code=bye.code)
+                    if bye is not None
+                    else ConnectError("The connection to Code Factory closed.")
+                )
         self._pending.clear()
 
     async def _read(self) -> None:
         try:
             while True:
-                message = await self._next()
+                try:
+                    message = await self._next()
+                except UnreadableMessage as error:
+                    # From a newer server. Closing would only bring it again after the next connect.
+                    run = error.run()
+                    log.warning("gateway_message_not_understood", task_id=run[0] if run else None)
+                    if run is not None and self._on_unreadable is not None:
+                        self._spawn(self._on_unreadable(*run))
+                    continue
                 if isinstance(message, Reply):
                     future = self._pending.get(message.id)
                     if future is not None and not future.done():
@@ -258,7 +308,9 @@ class GatewayConnection:
                         self._spawn(self._on_run(message))
                 elif isinstance(message, CancelJob):
                     if self._on_cancel is not None:
-                        self._spawn(self._on_cancel(message.task_id))
+                        self._spawn(self._on_cancel(message))
+                elif isinstance(message, Ping):
+                    await self.send(Pong())
                 elif isinstance(message, Bye):
                     self.bye = message
                     log.info("gateway_bye", code=message.code, message=message.message)

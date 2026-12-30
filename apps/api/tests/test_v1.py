@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 import httpx
 import pytest
@@ -206,3 +207,22 @@ def test_create_app_needs_the_superfill_secret(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(ConfigError) as caught:
         create_app(Settings(_env_file=None), MemoryTaskStore())  # pyright: ignore[reportCallIssue]
     assert caught.value.code == "superfill_secret_missing"
+
+
+@pytest.mark.parametrize("last", ["9" * 5000, "99999999999", "²", "-1", "4\t", "x", "0x4"])
+async def test_an_odd_last_event_id_never_breaks_the_stream(
+    superfill: Superfill, store: MemoryTaskStore, last: str
+) -> None:
+    task_id = await make_task(store, events=2)
+    await store.update_task(task_id, status=TaskStatus.failed)
+    answer = await superfill.get(
+        f"/v1/tasks/{task_id}/stream?after=1", **cast(dict[str, str], {"Last-Event-ID": last.encode("latin-1")})
+    )
+    assert answer.status_code == 200
+    assert parse_sse(answer.text)[-1]["event"] == "end"
+
+
+async def test_event_numbers_larger_than_any_event_are_refused(superfill: Superfill, store: MemoryTaskStore) -> None:
+    task_id = await make_task(store, events=1)
+    assert (await superfill.get(f"/v1/tasks/{task_id}/events?after={2**40}")).status_code == 422
+    assert (await superfill.get(f"/v1/tasks/{task_id}/stream?after={2**40}")).status_code == 422

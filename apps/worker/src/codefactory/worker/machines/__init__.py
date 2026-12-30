@@ -6,6 +6,6 @@ Run it with ``python -m codefactory.worker.machines`` next to the workers; put i
 
 from codefactory.worker.machines.app import Gateway, MachineHub
 from codefactory.worker.machines.composition import build_gateway
-from codefactory.worker.machines.deps import AuthLimiter, GatewayDeps
+from codefactory.worker.machines.deps import GatewayDeps, HandshakeGate
 
-__all__ = ["AuthLimiter", "Gateway", "GatewayDeps", "MachineHub", "build_gateway"]
+__all__ = ["Gateway", "GatewayDeps", "HandshakeGate", "MachineHub", "build_gateway"]

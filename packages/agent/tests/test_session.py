@@ -19,8 +19,10 @@ from typing import Any
 import pytest
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
+from openhands.sdk.workspace.remote.base import RemoteWorkspace
 
 import codefactory.agent.openhands_engine as engine_mod
+from codefactory.agent.bounded import bound_client
 from codefactory.agent.openhands_engine import OpenHandsSession
 from codefactory.agent.types import AgentEvent, OutcomeKind
 from codefactory.contracts import Limits, TaskEventKind
@@ -67,7 +69,7 @@ class FakeConversation:
     def send_message(self, message: str) -> None:
         self.messages.append(message)
 
-    def _replay(self, name: str) -> None:
+    def replay(self, name: str) -> None:
         for ev in sdk_events(name):
             self.callback(ev)
 
@@ -75,17 +77,17 @@ class FakeConversation:
         self.run_thread = threading.current_thread().name
         mode = FakeConversation.mode
         if mode == "finish":
-            self._replay("basic")
+            self.replay("basic")
             self.state.execution_status = "finished"
         elif mode in ("budget", "iterations"):
-            self._replay(mode)
+            self.replay(mode)
             self.state.execution_status = "error"
             code = "MaxBudgetReached" if mode == "budget" else "MaxIterationsReached"
             ce = ConversationErrorEvent(source="environment", code=code, detail=f"{code} detail")
             raise ConversationRunError(uuid.uuid4(), RuntimeError(code), conversation_error=ce)
         elif mode == "hang":
             self.interrupted.wait(30)
-            self._replay("interrupt")
+            self.replay("interrupt")
             self.state.execution_status = "paused"
         elif mode == "crash":
             raise RuntimeError("websocket exploded")
@@ -103,7 +105,8 @@ class FakeConversation:
 def session(monkeypatch: pytest.MonkeyPatch) -> OpenHandsSession:
     monkeypatch.setattr(engine_mod, "Conversation", FakeConversation)
     limits = Limits(max_iterations=7, max_budget_usd=1.5, max_wall_seconds=60)
-    return OpenHandsSession(workspace=object(), agent=object(), limits=limits, model="m", clock=FakeClock())  # type: ignore[arg-type]
+    workspace = bound_client(RemoteWorkspace(host="http://127.0.0.1:9", api_key="k", working_dir="/w"))
+    return OpenHandsSession(workspace=workspace, agent=object(), limits=limits, model="m", clock=FakeClock())  # type: ignore[arg-type]
 
 
 async def collect(s: OpenHandsSession) -> list[AgentEvent]:
@@ -192,6 +195,8 @@ async def test_close_never_hangs_on_an_unresponsive_run(
     outcome = await asyncio.wait_for(session.wait(), 3)
     assert outcome.kind is OutcomeKind.cancelled  # cancel was requested by close()
     await asyncio.wait_for(events_task, 3)
+    client = session._workspace.client  # pyright: ignore[reportPrivateUsage]
+    assert client.get("/api/conversations/1").status_code == 410, "the SDK's thread would ask it until the time limit"
 
 
 async def test_start_twice_is_refused(session: OpenHandsSession) -> None:
@@ -207,3 +212,23 @@ async def test_cancel_and_close_before_start_are_safe(session: OpenHandsSession)
     await session.cancel()
     await session.close()
     assert [e async for e in session.events()] == []
+
+
+async def test_a_sandbox_that_reports_without_end_is_stopped(
+    session: OpenHandsSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agent can take the agent-server's place in its sandbox and send events for ever."""
+    monkeypatch.setattr(engine_mod, "MAX_SDK_EVENTS", 50)
+    monkeypatch.setattr(engine_mod, "CLOSE_JOIN_SECONDS", 0.5)
+
+    def flood(self: FakeConversation, blocking: bool = True, timeout: float = 0) -> None:
+        while not self.interrupted.is_set():
+            self.replay("basic")
+
+    monkeypatch.setattr(FakeConversation, "run", flood)
+    await session.start(prompt="x")
+    events, outcome = await asyncio.wait_for(asyncio.gather(collect(session), session.wait()), 10)
+    await session.close()
+    assert outcome.kind is OutcomeKind.error
+    assert outcome.error is not None and outcome.error.code == "event_flood"
+    assert sum(1 for e in events if e.raw is not None) == 50

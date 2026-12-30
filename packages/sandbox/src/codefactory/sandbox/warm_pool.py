@@ -17,6 +17,7 @@ A pool that dies without ``close`` leaves sandboxes labelled ``pool`` that expir
 from __future__ import annotations
 
 import asyncio
+import builtins
 import contextlib
 import dataclasses
 import uuid
@@ -29,7 +30,7 @@ from typing import Protocol, Self, runtime_checkable
 
 from codefactory.contracts import SandboxHandle, SandboxSpec
 from codefactory.core import Clock, SandboxError, SystemClock, get_logger
-from codefactory.sandbox.base import LABEL_OWNER, LABEL_TASK_ID, SandboxInfo, SandboxProvider
+from codefactory.sandbox.base import LABEL_OWNER, LABEL_TASK_ID, DiskUse, SandboxInfo, SandboxProvider, StoppedBy
 
 log = get_logger(__name__)
 
@@ -55,6 +56,7 @@ def spec_matches(pooled: SandboxSpec, requested: SandboxSpec) -> bool:
         and pooled.cpus == requested.cpus
         and pooled.memory_mb == requested.memory_mb
         and pooled.pids_limit == requested.pids_limit
+        and pooled.disk_mb == requested.disk_mb
         and pooled.network == requested.network
         and pooled.env == requested.env
         and pooled.cache_volume == requested.cache_volume
@@ -290,3 +292,15 @@ class WarmPoolProvider:
 
     async def live_url(self, sandbox_id: str) -> str | None:
         return await self._inner.live_url(sandbox_id)
+
+    async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
+        return await self._inner.disk_used(sandbox_id, with_cache=with_cache)
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
+        return await self._inner.stopped_by(sandbox_id)
+
+    async def drop_cache(self, volume: str) -> bool:
+        return await self._inner.drop_cache(volume)
+
+    async def drop_old_caches(self) -> builtins.list[str]:
+        return await self._inner.drop_old_caches()

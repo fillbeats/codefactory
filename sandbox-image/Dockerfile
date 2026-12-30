@@ -48,7 +48,8 @@ RUN git config --system user.name "Code Factory" \
     && git config --system --add safe.directory /workspace/project
 
 # The agent-server runs non-dumpable, so the agent's commands (same user) cannot read its memory, where it holds the
-# model key (nodump/nodump.c; harness eval F2). The library acts only in the agent-server process.
+# model key (nodump/nodump.c; harness eval F2). Every other process it is loaded into becomes the kernel's first choice
+# when memory runs out, so that a hungry command does not take the agent-server with it (D-49).
 COPY nodump/nodump.c /tmp/nodump.c
 RUN gcc -O2 -shared -fPIC -o /usr/local/lib/codefactory-nodump.so /tmp/nodump.c \
     && rm /tmp/nodump.c \
@@ -77,6 +78,12 @@ COPY live/cf-live.mjs /usr/local/lib/codefactory-live/cf-live.mjs
 RUN printf '#!/bin/sh\nexec node /usr/local/lib/codefactory-live/cf-live.mjs "$@"\n' > /usr/local/bin/cf-live \
     && chmod 0755 /usr/local/bin/cf-live
 EXPOSE 9000
+
+# cf-attack: before it finishes, the agent sends the server it built what an attacker would (D-48).
+COPY attack/cf-attack.mjs /usr/local/lib/codefactory-attack/cf-attack.mjs
+RUN printf '#!/bin/sh\nexec node /usr/local/lib/codefactory-attack/cf-attack.mjs "$@"\n' > /usr/local/bin/cf-attack \
+    && chmod 0755 /usr/local/bin/cf-attack \
+    && cf-attack --help >/dev/null
 
 # The Codex CLI, for native profiles (engine: native, D-42): Codex is then the agent, with its own tools. It is never
 # signed in here: a task copies the login in for its run and removes it again (codefactory.agent.native).

@@ -23,12 +23,22 @@ from codefactory.agent.types import (
 )
 from codefactory.contracts import AgentProfile, ErrorInfo, Limits, SandboxHandle
 
+SERVER_READS_BYTES = 8192
+
+
+def as_the_server_reads(output: bytes | None) -> str:
+    """What the agent-server makes of a command's output: it decodes every piece it reads by itself, so a letter that
+    takes several bytes and lies across two pieces is lost (``exact.read_exactly`` is for output that must be right)."""
+    data = output or b""
+    pieces = (data[at : at + SERVER_READS_BYTES] for at in range(0, len(data), SERVER_READS_BYTES))
+    return "".join(piece.decode("utf-8", errors="replace") for piece in pieces)
+
 
 class LocalAgentWorkspace:
     """``AgentWorkspace`` on the host. Sandbox paths under ``sandbox_root`` map into ``root``.
 
-    For tests only: commands run on the host with ``bash``, and absolute sandbox paths inside commands are rewritten
-    by plain text replacement of ``sandbox_root``.
+    For tests only: commands run on the host with ``/bin/sh``, the shell the agent-server uses, and absolute sandbox
+    paths inside commands are rewritten by plain text replacement of ``sandbox_root``.
     """
 
     def __init__(self, root: Path, *, workdir: str = "/workspace/project", sandbox_root: str = "/workspace") -> None:
@@ -37,6 +47,7 @@ class LocalAgentWorkspace:
         self._sandbox_root = sandbox_root.rstrip("/")
         self.local_path(workdir).mkdir(parents=True, exist_ok=True)
         self.commands: list[str] = []
+        self.disconnected = False
 
     @property
     def workdir(self) -> str:
@@ -66,6 +77,9 @@ class LocalAgentWorkspace:
         local = self.local_path(path) if path.startswith(self._sandbox_root + "/") else Path(path)
         return await asyncio.to_thread(local.read_bytes)
 
+    def disconnect(self) -> None:
+        self.disconnected = True
+
     async def execute(self, command: str, *, cwd: str | None = None, timeout_s: float = 600) -> CommandResult:
         self.commands.append(command)
         local_cwd = self.local_path(cwd or self._workdir)
@@ -73,17 +87,17 @@ class LocalAgentWorkspace:
         def run() -> CommandResult:
             try:
                 p = subprocess.run(  # noqa: S603 - test double, runs test-authored commands
-                    ["bash", "-c", self._rewrite(command)],  # noqa: S607
+                    ["/bin/sh", "-c", self._rewrite(command)],
                     cwd=local_cwd,
                     capture_output=True,
-                    text=True,
                     timeout=timeout_s,
                     check=False,
                 )
             except subprocess.TimeoutExpired as e:
-                out = e.stdout if isinstance(e.stdout, str) else ""
-                return CommandResult(exit_code=None, stdout=out, stderr="", timed_out=True)
-            return CommandResult(exit_code=p.returncode, stdout=p.stdout, stderr=p.stderr)
+                return CommandResult(exit_code=None, stdout=as_the_server_reads(e.stdout), stderr="", timed_out=True)
+            return CommandResult(
+                exit_code=p.returncode, stdout=as_the_server_reads(p.stdout), stderr=as_the_server_reads(p.stderr)
+            )
 
         return await asyncio.to_thread(run)
 

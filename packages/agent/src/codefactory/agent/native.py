@@ -24,6 +24,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import shlex
 import time
 import uuid
@@ -33,10 +34,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from codefactory.agent.mapping import OUTPUT_TAIL_CHARS, Mapped
-from codefactory.agent.types import AgentEvent, AgentOutcome, AgentWorkspace, OutcomeKind
+from codefactory.agent.exact import read_exactly
+from codefactory.agent.mapping import Mapped, output_tail, short_line
+from codefactory.agent.types import AgentEvent, AgentOutcome, AgentWorkspace, OutcomeKind, as_count
 from codefactory.contracts import ErrorInfo, Limits, TaskEventKind
 from codefactory.core import AgentError, ConfigError, get_logger, redact_text
+from codefactory.core.event_limits import MAX_EVENTS_PER_RUN
+from codefactory.core.text import parse_json
 
 log = get_logger(__name__)
 
@@ -44,7 +48,9 @@ HOME_ROOT = "/dev/shm"  # noqa: S108 - a folder inside the sandbox (memory-backe
 POLL_S = 1.0
 LOGIN_MARGIN_S = 15 * 60  # the login must outlive the task's time limit by this much
 FRAGMENT_CHARS = 32  # how much of each secret the leak search looks for (a fragment cannot sign in)
-READ_CAP_BYTES = 2_000_000  # events read per poll
+READ_CAP_BYTES = 2_000_000  # events read per look
+POLL_FAILURES = 6  # looks that fail in a row, each after twice the wait of the one before: about a minute
+_STARTED_AT = "LC_ALL=C ps -o lstart="  # when a process began: with its number, which process it is
 
 # Told to a native CLI after the task prompt: the prompt names Code Factory's own tools in places.
 NATIVE_NOTE = """\
@@ -53,8 +59,8 @@ You are running as the Codex CLI with your own tools, inside Code Factory's sand
 - "view each screenshot with the file editor": open the .jpg with your image viewer tool (view_image);
 - "call the finish tool": end your turn with your final message, starting it with `QUESTION:` or `INCOMPLETE:` when
   those apply.
-Your shell, cf-live and cf-preview are available; use them. Do not look for, print or copy any credentials or login
-files: there are none for you to use."""
+Your shell and the commands these instructions name (cf-...) are available; use them. Do not look for, print or copy
+any credentials or login files: there are none for you to use."""
 
 # Codex's config for the run: its own login file, no approvals (the container is the sandbox), and nothing linked to
 # the user's account.
@@ -128,7 +134,7 @@ class HostCliLogins:
     def _codex(self, needed_s: float) -> StagedLogin:
         path = self._codex_home / "auth.json"
         try:
-            auth = json.loads(path.read_text(encoding="utf-8"))
+            auth = parse_json(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise AgentError(
                 "native_not_logged_in", "The Codex CLI is not signed in on the Code Factory server (no auth.json)."
@@ -172,11 +178,11 @@ def jwt_expiry(token: str) -> float | None:
     if len(parts) != 3:
         return None
     try:
-        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        payload = parse_json(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
     except (ValueError, TypeError):
         return None
     exp = payload.get("exp") if isinstance(payload, dict) else None
-    return float(exp) if isinstance(exp, int | float) else None
+    return float(exp) if isinstance(exp, int | float) and abs(exp) < 1e12 else None
 
 
 class Scrubber:
@@ -241,12 +247,12 @@ def map_codex_event(event: Mapping[str, Any]) -> list[Mapped]:
         output = str(item.get("aggregated_output") or "")
         code = item.get("exit_code")
         summary = f"exit {code}" if isinstance(code, int) else str(item.get("status") or "finished")
-        last = next((ln.strip()[:120] for ln in reversed(output.splitlines()) if ln.strip()), "")
+        last = next((short_line(ln.strip()) for ln in reversed(output.splitlines()) if ln.strip()), "")
         return [
             Mapped(
                 TaskEventKind.command_output,
                 _line(f"{summary} · {last}" if last else summary),
-                {**ref, "exit_code": code, "timed_out": False, "output_tail": redact_text(output[-OUTPUT_TAIL_CHARS:])},
+                {**ref, "exit_code": code, "timed_out": False, "output_tail": output_tail(output)},
             )
         ]
     if itype == "file_change":
@@ -258,7 +264,7 @@ def map_codex_event(event: Mapping[str, Any]) -> list[Mapped]:
             change = cast(dict[str, Any], change)
             path = str(change.get("path") or "")
             op = {"add": "created", "delete": "deleted", "update": "edited"}.get(str(change.get("kind")), "edited")
-            out.append(Mapped(TaskEventKind.file_edit, f"{op} {path}", {**ref, "path": path, "op": op}))
+            out.append(Mapped(TaskEventKind.file_edit, _line(f"{op} {path}"), {**ref, "path": path, "op": op}))
         return out
     if itype == "todo_list":
         todos = item.get("items")
@@ -293,12 +299,15 @@ def _error_for(message: str) -> ErrorInfo:
 @dataclass(slots=True)
 class _Run:
     pid: str = ""
+    began: str = ""  # when that process started
     offset: int = 0
+    skipping: bool = False  # inside a line that is too long to read
     login_removed: bool = False
     turn_completed: bool = False
     failure: str | None = None
     last_message: str | None = None
     iterations: int = 0
+    events: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     exit_code: int | None = None
@@ -334,7 +343,7 @@ class NativeCodexSession:
         self._queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
         self._run = _Run()
         self._task: asyncio.Task[AgentOutcome] | None = None
-        self._cancelled = False
+        self._stop = asyncio.Event()  # cancelled or closed
         self._cleaned = False
         self._cleanup_lock = asyncio.Lock()
 
@@ -359,13 +368,16 @@ class NativeCodexSession:
             raise AgentError("not_started", "The agent was not started.")
         return await asyncio.shield(self._task)
 
+    @property
+    def _cancelled(self) -> bool:
+        return self._stop.is_set()
+
     async def cancel(self) -> None:
-        self._cancelled = True
-        if self._run.pid:
-            await self._stop_processes()
+        self._stop.set()
+        await self._stop_processes()
 
     async def close(self) -> None:
-        self._cancelled = True
+        self._stop.set()
         if self._task is not None and not self._task.done():
             await self._stop_processes()
             with contextlib.suppress(Exception):
@@ -402,33 +414,33 @@ class NativeCodexSession:
         ]  # fmt: skip
         if self._effort:
             args += ["--effort", shlex.quote(self._effort)]
+        # ``began`` before ``pid``: whoever sees the number can also read when that process started.
         inner = (
-            f"echo $$ > {home}/pid; CODEX_HOME={home} {' '.join(args)} - < {home}/prompt.md "
+            f"{_STARTED_AT} -p $$ > {home}/began 2>/dev/null; echo $$ > {home}/pid; "
+            f"CODEX_HOME={home} {' '.join(args)} - < {home}/prompt.md "
             f"> {home}/events.jsonl 2> {home}/stderr.txt; echo $? > {home}/exit"
         )
-        # Its own session (process group), so cancel stops the CLI and everything it started, and only that.
+        # Its own process group, so that stopping it stops the CLI and everything it started, and only that. A Mac has
+        # no setsid: there the shell gives each job its own group.
         launcher = (
             f"( if command -v setsid >/dev/null 2>&1; then exec setsid sh -c {shlex.quote(inner)}; "
-            f"else exec sh -c {shlex.quote(inner)}; fi ) </dev/null >/dev/null 2>&1 &"
+            f"else set -m; sh -c {shlex.quote(inner)} & fi ) </dev/null >/dev/null 2>&1 &"
         )
         started, _ = await self._sh(launcher)
         if not started:
             raise AgentError("native_start_failed", "Could not start Codex in the sandbox.")
         for _ in range(100):
-            ok, out = await self._sh(f"cat {home}/pid 2>/dev/null")
-            if ok and out.strip().isdigit():
-                self._run.pid = out.strip()
+            ok, out = await self._sh(f"cat {home}/pid 2>/dev/null && cat {home}/began")
+            pid, _, began = out.partition("\n")
+            if ok and re.fullmatch(r"[0-9]{1,10}", pid) and int(pid) > 1:
+                self._run.pid, self._run.began = pid, began.strip()
                 return
             await asyncio.sleep(0.1)
         raise AgentError("native_start_failed", "Codex did not start in the sandbox.")
 
     async def _follow(self) -> AgentOutcome:
         try:
-            while True:
-                done = await self._poll()
-                if done or self._cancelled or self._run.over_limit:
-                    break
-                await asyncio.sleep(self._poll_s)
+            await self._watch()
             if self._run.over_limit:
                 await self._stop_processes()
             if not self._run.turn_completed and self._run.failure is None and not self._cancelled:
@@ -442,11 +454,13 @@ class NativeCodexSession:
             leaked = await self._leak_check()
             outcome = self._outcome(leaked)
         except Exception as error:
-            log.warning("native_follow_failed", error=type(error).__name__)
+            code = error.code if isinstance(error, AgentError) else "native_cli_failed"
+            log.warning("native_follow_failed", error=type(error).__name__, code=code)
+            message = error.message if isinstance(error, AgentError) else "Lost track of Codex in the sandbox."
             outcome = AgentOutcome(
                 kind=OutcomeKind.error,
                 summary=None,
-                error=ErrorInfo(code="native_cli_failed", message="Lost track of Codex in the sandbox."),
+                error=ErrorInfo(code=code, message=message),
                 model=self._model,
             )
         if not await self._cleanup():
@@ -462,42 +476,82 @@ class NativeCodexSession:
         self._queue.put_nowait(None)
         return outcome
 
+    async def _watch(self) -> None:
+        """Until the CLI has ended, was cancelled or did too much. One look that fails (a sandbox with a lot to do, a
+        break in the connection) does not end a run: only several in a row do."""
+        failures = 0
+        while not self._cancelled:
+            try:
+                if await self._poll() or self._run.over_limit:
+                    return
+                failures = 0
+            except Exception as error:
+                failures += 1
+                log.warning("native_poll_failed", error=type(error).__name__, failures=failures)
+                if failures >= POLL_FAILURES:
+                    raise AgentError("native_poll_failed", "Lost track of Codex in the sandbox.") from error
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), self._poll_s * 2**failures)
+
     async def _poll(self) -> bool:
         """Reads the new events; True when the CLI has exited (everything it wrote was read)."""
-        home = shlex.quote(self._home)
-        ok, out = await self._sh(
-            f"if [ -f {home}/exit ]; then echo DONE $(cat {home}/exit); else echo RUNNING; fi; "
-            f"tail -c +{self._run.offset + 1} {home}/events.jsonl 2>/dev/null | head -c {READ_CAP_BYTES}"
-        )
-        if not ok:
-            raise AgentError("native_poll_failed", "Could not read Codex's progress.")
-        status, _, body = out.partition("\n")
-        complete, _, _ = body.rpartition("\n")
-        if complete:
-            self._run.offset += len(complete.encode()) + 1
-            for line in complete.split("\n"):
-                await self._take(line)
-        if status.startswith("DONE"):
-            code = status.removeprefix("DONE").strip()
-            self._run.exit_code = int(code) if code.lstrip("-").isdigit() else None
-            if body and not complete and not body.endswith("\n"):
-                await self._take(body)  # a last line without a newline
+        home, run = shlex.quote(self._home), self._run
+        while True:
+            # Whether it has ended first: then what is read after that is all there is.
+            look = await read_exactly(
+                self._ws,
+                f"if [ -f {home}/exit ]; then echo DONE $(head -c 20 {home}/exit); else echo RUNNING; fi; "
+                f"tail -c +{run.offset + 1} {home}/events.jsonl 2>/dev/null || true",
+                max_bytes=READ_CAP_BYTES,
+                cwd=self._ws.workdir,
+                timeout_s=60,
+            )
+            status, first, body = look.data.partition(b"\n")
+            if not look.ok or not first:
+                raise AgentError("native_poll_failed", "Could not read Codex's progress.")
+            lines, end, rest = body.rpartition(b"\n")
+            if end:
+                run.offset += len(lines) + 1
+                for line in lines.split(b"\n"):
+                    if run.skipping:  # the end of a line that was too long
+                        run.skipping = False
+                        continue
+                    await self._take(line.decode("utf-8", errors="replace"))
+                    if run.over_limit:
+                        return False
+            elif look.cut:  # one line longer than a look: nothing that is shown is that large
+                log.warning("native_event_too_long", bytes=len(body))
+                run.offset += len(body)
+                run.skipping = True
+            if look.cut:
+                if self._cancelled:
+                    return False
+                continue  # there is more already
+            if not status.startswith(b"DONE"):
+                return False
+            code = status.removeprefix(b"DONE").strip().decode("ascii", errors="replace")
+            run.exit_code = int(code) if re.fullmatch(r"-?[0-9]{1,9}", code) else None
+            if rest and not run.skipping:
+                await self._take(rest.decode("utf-8", errors="replace"))  # a last line without a newline
             return True
-        return False
 
     async def _take(self, line: str) -> None:
         line = line.strip()
         if not line:
             return
         try:
-            event = json.loads(line)
+            event = parse_json(line)
         except ValueError:
             return
         if not isinstance(event, dict):
             return
         event = cast(dict[str, Any], event)
-        kind = str(event.get("type") or "")
+        kind = str(event.get("type") or "")[:80]
         run = self._run
+        run.events += 1
+        if run.events > MAX_EVENTS_PER_RUN:  # the event file is in the sandbox: anything there can write to it
+            run.over_limit = True
+            return
         run.seen.add(kind)
         if kind in ("thread.started", "turn.started") and not run.login_removed:
             await self._remove_login_file()
@@ -514,8 +568,8 @@ class NativeCodexSession:
             usage = event.get("usage")
             if isinstance(usage, dict):
                 usage = cast(dict[str, Any], usage)
-                run.prompt_tokens += int(usage.get("input_tokens") or 0)
-                run.completion_tokens += int(usage.get("output_tokens") or 0)
+                run.prompt_tokens += as_count(usage.get("input_tokens")) or 0
+                run.completion_tokens += as_count(usage.get("output_tokens")) or 0
         if kind in ("turn.failed", "error"):
             error = event.get("error")
             message = cast(dict[str, Any], error).get("message") if isinstance(error, dict) else event.get("message")
@@ -540,30 +594,50 @@ class NativeCodexSession:
             log.warning("native_login_not_removed_early")
 
     async def _leak_check(self) -> bool:
-        """Whether the repository holds part of the login (the agent wrote it into a file): nothing is delivered."""
+        """Whether the repository holds part of the login (the agent wrote it into a file): nothing is delivered.
+
+        Every file that a change can hold: what git follows, wherever it is (an ignored folder too, once a file in it
+        was added), and what it would add. A search that did not work is not a search that found nothing."""
         fragments = self._scrub.fragments
         if not fragments:
             return False
         path = f"{self._home}/leak-fragments"
         await self._ws.upload(("\n".join(fragments) + "\n").encode(), path)
-        found, out = await self._sh(
-            f"grep -rlF -f {shlex.quote(path)} --exclude-dir=node_modules --exclude-dir=.git . 2>/dev/null | head -5; "
-            f"rm -f {shlex.quote(path)}",
-            timeout_s=300,
-        )
-        leaked = found and bool(out.strip())
-        if leaked:
-            log.error("native_login_in_repository", files=len(out.strip().splitlines()))
-        return leaked
+        for which in ("", "--untracked "):  # what git follows, ignored or not; and what it does not yet
+            found = await read_exactly(
+                self._ws,
+                f"GIT_CONFIG_GLOBAL=/dev/null git grep -l -a -F --no-color {which}-f {shlex.quote(path)} -- .",
+                max_bytes=100_000,
+                cwd=self._ws.workdir,
+                timeout_s=300,
+            )
+            if found.exit_code == 0:
+                log.error("native_login_in_repository", files=len(found.data.splitlines()))
+                return True
+            if found.exit_code != 1:
+                log.error("native_leak_check_failed", exit_code=found.exit_code)
+                raise AgentError(
+                    "native_leak_check_failed",
+                    "Could not check the change for the CLI login, so nothing is delivered from this run.",
+                )
+        return False
 
     async def _stop_processes(self) -> None:
-        pid = self._run.pid
-        if not pid.isdigit():
+        run = self._run
+        if not run.pid:
             return
+        # Only its own: a group keeps its number for as long as somebody is in it, but once all of it has ended the
+        # number is free, and on a user's own computer (host mode) the next program to get it is theirs.
+        # ``kill -TERM -- -5`` is an error in dash, the sandbox's shell: it takes a group only after ``-s``.
+        group = f"-- -{run.pid} 2>/dev/null"
+        ours = (
+            f"began={shlex.quote(run.began)}; "
+            f'ours() {{ now="$({_STARTED_AT} -p {run.pid} 2>/dev/null)"; '
+            '[ -z "$began" ] || [ -z "$now" ] || [ "$(echo $now)" = "$(echo $began)" ]; }'
+        )
         with contextlib.suppress(Exception):
             await self._sh(
-                f"kill -TERM -- -{pid} 2>/dev/null || kill -TERM {pid} 2>/dev/null; sleep 1; "
-                f"kill -KILL -- -{pid} 2>/dev/null; true",
+                f"{ours}; ours && kill -s TERM {group} && sleep 1 && ours && kill -s KILL {group}; true",
                 timeout_s=30,
             )
 
@@ -574,15 +648,17 @@ class NativeCodexSession:
                 return True
             await self._stop_processes()
             home = shlex.quote(self._home)
-            try:
-                gone, _ = await self._sh(f"rm -rf {home} && test ! -e {home}", timeout_s=60)
-            except Exception as error:
-                log.error("native_login_cleanup_failed", error=type(error).__name__)
-                gone = False
-            self._cleaned = gone
-            if not gone:
+            for wait_s in (0.5, 1.0, 0):  # a file written while it is removed, or a break in the connection
+                try:
+                    self._cleaned, _ = await self._sh(f"rm -rf {home} && test ! -e {home}", timeout_s=60)
+                except Exception as error:
+                    log.error("native_login_cleanup_failed", error=type(error).__name__)
+                if self._cleaned or not wait_s:
+                    break
+                await asyncio.sleep(wait_s)
+            if not self._cleaned:
                 log.error("native_login_cleanup_failed")
-            return gone
+            return self._cleaned
 
     def _outcome(self, leaked: bool) -> AgentOutcome:
         run = self._run

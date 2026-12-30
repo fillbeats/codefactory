@@ -36,6 +36,14 @@ def main() -> None:
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
     with open("child.pid", "w") as f:
         f.write(str(child.pid))
+    if "--terminal" in args:
+        # What an agent's terminal is: a shell in a session of its own, which starts programs and leaves them running.
+        # Programs of macOS itself, whose environment nobody can see.
+        here = os.getcwd()
+        gone = f"cd {here}/workspace/project && nohup /bin/sleep 295 >/dev/null 2>&1 & echo $! > {here}/gone.pid"
+        subprocess.Popen(["/bin/sh", "-c", gone], start_new_session=True).wait()  # noqa: S603
+        still = f"cd /; nohup /bin/sleep 296 >/dev/null 2>&1 & echo $! > {here}/open.pid; read x"
+        subprocess.Popen(["/bin/sh", "-c", still], stdin=subprocess.PIPE, start_new_session=True)  # noqa: S603
     HTTPServer((host, port), Handler).serve_forever()
 
 

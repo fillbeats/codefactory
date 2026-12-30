@@ -69,6 +69,8 @@ class CommandResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    cut: bool = False
+    """The output was larger than what is kept of it: the middle of ``stdout`` or ``stderr`` is left out."""
 
 
 class AgentWorkspace(Protocol):
@@ -87,6 +89,11 @@ class AgentWorkspace(Protocol):
 
     async def download(self, path: str) -> bytes:
         """Read a file at an absolute path in the sandbox."""
+        ...
+
+    def disconnect(self) -> None:
+        """The sandbox is gone: from now on every request, the session's too, fails at once instead of being tried
+        again. Idempotent."""
         ...
 
 
@@ -148,3 +155,10 @@ class AgentEngine(Protocol):
     ) -> OpenedAgent:
         """``model_endpoint``, when given, replaces the profile's model URL and key (the model proxy)."""
         ...
+
+
+def as_count(value: object) -> int | None:
+    """A count the sandbox reported, or None when it is none (what runs in a sandbox can report anything)."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**53:
+        return None
+    return value

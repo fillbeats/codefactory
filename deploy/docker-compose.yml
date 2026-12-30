@@ -3,6 +3,7 @@
 #
 #   docker compose -f deploy/docker-compose.yml up -d --build                       # open network mode
 #   docker compose -f deploy/docker-compose.yml --profile allowlist up -d --build   # with the egress proxy
+#   ... --profile live --profile machines                                           # with links to apps, and machines
 #
 # Secrets come from deploy/.env (copy deploy/.env.example); nothing secret is written here. The default Postgres
 # password below is a local-only placeholder: set POSTGRES_PASSWORD in deploy/.env for anything else.
@@ -17,10 +18,14 @@ x-hardening: &hardening
   security_opt: [no-new-privileges:true]
   tmpfs:
     - /tmp:size=512m
+  logging: &logging
+    driver: local # Docker's default keeps everything a container ever said, until the disk is full
+    options: { max-size: 20m, max-file: "5" }
 
 services:
   postgres:
     image: postgres:16-alpine
+    logging: *logging
     environment:
       POSTGRES_DB: codefactory
       POSTGRES_USER: codefactory
@@ -45,6 +50,8 @@ services:
     command: ["python", "-m", "codefactory.store.migrate"]
     environment:
       CF_DATABASE_URL: *database-url
+      # It also makes the live gateway's own database user, which may only do what that process does (D-51).
+      CF_LIVE_DATABASE_URL: postgresql+asyncpg://codefactory_live:${LIVE_POSTGRES_PASSWORD:-local-dev-only-change-me}@postgres:5432/codefactory
     depends_on:
       postgres:
         condition: service_healthy
@@ -62,6 +69,11 @@ services:
     environment:
       CF_DATABASE_URL: *database-url
       CF_LOG_FORMAT: json
+      # Not for this process: these open GitHub, the models and the users' vault.
+      CF_INTERNAL_SERVICE_TOKEN: ""
+      CF_VIZHI_API_KEY: ""
+      CF_VAULT_KEY: ""
+      GITHUB_TOKEN: ""
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
     depends_on:
@@ -87,6 +99,9 @@ services:
         required: false
     environment:
       CF_DATABASE_URL: postgresql+asyncpg://codefactory:${POSTGRES_PASSWORD:-local-dev-only-change-me}@127.0.0.1:${POSTGRES_PORT:-5432}/codefactory
+      # Not for this process: whoever has it can act as any user (the API checks requests with it).
+      CF_SUPERFILL_SECRET: ""
+      GITHUB_TOKEN: ""
       CF_SANDBOX_PROVIDER: docker
       CF_SANDBOX_IMAGE: ${CF_SANDBOX_IMAGE:-codefactory-sandbox:local}
       CF_SANDBOX_NETWORK: ${CF_SANDBOX_NETWORK:-open}
@@ -111,9 +126,11 @@ services:
     restart: unless-stopped
     <<: *hardening
 
-  # The machine gateway (D-44): users' own computers connect here. Put it behind TLS at CF_MACHINE_PUBLIC_URL (set
-  # in deploy/.env) before letting machines on other networks connect; it shares the artifacts volume with the worker.
+  # The machine gateway (D-44): users' own computers connect here. Off until CF_MACHINE_PUBLIC_URL (deploy/.env) names
+  # its https:// address, with TLS in front of 127.0.0.1:8782 (--profile machines): it does not start without one. It
+  # shares the artifacts volume with the worker.
   machine-gateway:
+    profiles: [machines]
     image: codefactory-worker:local
     command: ["python", "-m", "codefactory.worker.machines"]
     env_file:
@@ -121,6 +138,10 @@ services:
         required: false
     environment:
       CF_DATABASE_URL: *database-url
+      # Not for this process: whoever has it can act as any user (the API checks requests with it).
+      CF_SUPERFILL_SECRET: ""
+      CF_VAULT_KEY: ""
+      GITHUB_TOKEN: ""
       CF_MACHINE_BIND: 0.0.0.0:8782
       CF_ARTIFACTS_DIR: /data/runs
       CF_LOG_FORMAT: json
@@ -135,6 +156,27 @@ services:
     restart: unless-stopped
     <<: *hardening
 
+  # The live gateway (D-36, D-47): links to web apps agents built, still running in their sandboxes. Off until
+  # CF_LIVE_URL_TEMPLATE names a wildcard domain (--profile live). It faces the internet in front of code an agent
+  # wrote, so of the settings it gets only these. Sandboxes are on the host's 127.0.0.1, hence its network; put TLS for
+  # the wildcard domain in front of 127.0.0.1:8781 (deploy/README.md).
+  live-gateway:
+    profiles: [live]
+    image: codefactory-api:local
+    command: ["python", "-m", "codefactory.live", "--host", "127.0.0.1", "--port", "8781"]
+    environment:
+      CF_LIVE_DATABASE_URL: postgresql+asyncpg://codefactory_live:${LIVE_POSTGRES_PASSWORD:-local-dev-only-change-me}@127.0.0.1:${POSTGRES_PORT:-5432}/codefactory
+      CF_LIVE_URL_TEMPLATE: ${CF_LIVE_URL_TEMPLATE:-http://{token}.live.localhost:8781/}
+      CF_LIVE_IDLE_S: ${CF_LIVE_IDLE_S:-1800}
+      CF_LOG_FORMAT: json
+    network_mode: host
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    mem_limit: 1g
+    restart: unless-stopped
+    <<: *hardening
+
   # The allowlist network mode's egress proxy (owned by WS-P: sandbox-image/egress-proxy/). Only started with
   # --profile allowlist. Sandboxes in allowlist mode join only the internal network below and reach the internet
   # through this proxy.
@@ -143,12 +185,16 @@ services:
     image: codefactory-egress-proxy:local
     build:
       context: ../sandbox-image/egress-proxy
-    env_file:
-      - path: .env
-        required: false
+    # Only what it needs: sandboxes talk to this container, so it holds none of the deployment's secrets.
+    environment:
+      ALLOW_HOSTS: ${ALLOW_HOSTS:-}
+      PORT: "3128"
     networks:
       - default
       - sandboxes
+    mem_limit: 512m # what its limit on connections needs at worst
+    pids_limit: 64
+    ulimits: { nofile: 4096 }
     restart: unless-stopped
     <<: *hardening
 

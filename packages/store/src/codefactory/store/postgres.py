@@ -9,14 +9,34 @@ Run the migrations first: ``uv run python -m codefactory.store.migrate``.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from datetime import datetime, timedelta
+import asyncio
+import contextlib
+from collections.abc import Callable, Collection, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import RowMapping, Select, and_, case, delete, exists, func, insert, or_, select, text, update
+from sqlalchemy import (
+    DateTime,
+    RowMapping,
+    Select,
+    Text,
+    and_,
+    case,
+    delete,
+    exists,
+    func,
+    insert,
+    or_,
+    select,
+    text,
+    update,
+)
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.sql import ColumnElement
 
 from codefactory.contracts import (
     DeliveryResult,
@@ -30,23 +50,50 @@ from codefactory.contracts import (
     TaskStatus,
 )
 from codefactory.contracts.machines import Machine
-from codefactory.core import Clock, SystemClock, new_id
-from codefactory.store.base import RUNNING_STATUSES, Job, JobKind
+from codefactory.core import Clock, SystemClock, get_logger, new_id
+from codefactory.store.base import RUN_STATUSES, RUNNING_STATUSES, Job, JobKind, LiveLink
 from codefactory.store.common import (
     CANCEL_AT_ONCE,
     CANCELLED_BY_USER,
+    LAST_SEQ,
     MACHINE_REVOKED,
     TAKE_NOT_QUEUED,
     TAKE_OTHER_MACHINE,
+    TAKE_REMOVED,
     TAKE_STARTING,
     repository_of,
 )
 from codefactory.store.schema import jobs, machines, task_events, tasks, user_settings, workspace_secrets
 
+log = get_logger(__name__)
 _RUNNING = [status.value for status in RUNNING_STATUSES]
 _TERMINAL = [status for status in TaskStatus if status.is_terminal]
 _CLAIM_CANDIDATES = 10
+REVOKED_CHANNEL = "codefactory_machine_revoked"
 """How many candidates one ``claim_job`` call tries before giving up (each one lost to a fairness race)."""
+
+
+_AWAY = ("08", "57", "53")
+"""The first two characters of Postgres' error codes for: the connection broke, the server is stopping or starting, it
+has no connection (or memory, or disk) left."""
+
+
+_READ_ONLY = "25006"
+"""The server just became a standby, or is not the main one yet: a failover."""
+ANSWER_WITHIN_S = 60.0
+"""A network that drops everything without a word is noticed after this, not when TCP gives up."""
+
+
+def unreachable(error: BaseException) -> bool:
+    """The database is away for now, and what was asked of it may work in a moment. Not: what was asked is wrong.
+    Only for an error that came from the store: any ``OSError`` counts."""
+    if isinstance(error, OSError | PoolTimeout):
+        return True
+    if isinstance(error, DBAPIError) and (error.connection_invalidated or isinstance(error, OperationalError)):
+        return True
+    said = getattr(error, "orig", None) or error  # asyncpg's own error, while it connects, or inside SQLAlchemy's
+    state = str(getattr(said, "sqlstate", None) or "")
+    return state[:2] in _AWAY or state == _READ_ONLY
 
 
 def async_database_url(url: str) -> str:
@@ -92,6 +139,7 @@ def _job(row: RowMapping) -> Job:
         kind=row["kind"],
         attempts=row["attempts"],
         lease_until=row["lease_until"],
+        machine_id=row["machine_id"],
     )
 
 
@@ -117,7 +165,13 @@ class PostgresTaskStore:
 
     @classmethod
     def connect(cls, database_url: str, *, clock: Clock | None = None, pool_size: int = 5) -> PostgresTaskStore:
-        engine = create_async_engine(async_database_url(database_url), pool_size=pool_size, pool_pre_ping=True)
+        engine = create_async_engine(
+            async_database_url(database_url),
+            pool_size=pool_size,
+            pool_pre_ping=True,
+            hide_parameters=True,  # an error's text goes to the log: the statement, never what users wrote
+            connect_args={"command_timeout": ANSWER_WITHIN_S},
+        )
         return cls(engine, clock=clock)
 
     @property
@@ -231,10 +285,30 @@ class PostgresTaskStore:
             raise KeyError(task_id)
         return _record(row)
 
-    async def get_task_by_live_token(self, token: str) -> TaskRecord | None:
+    # The live gateway may have a database account that can do only these two and read settings (D-51,
+    # ``live_role.py``): what they read and write is granted there, column by column.
+
+    async def live_link(self, token: str) -> LiveLink | None:
+        query = select(tasks.c.id, tasks.c.owner, tasks.c.live).where(tasks.c.live_token == token)
         async with self._engine.connect() as conn:
-            row = (await conn.execute(select(tasks).where(tasks.c.live_token == token))).mappings().first()
-            return _record(row) if row else None
+            row = (await conn.execute(query)).mappings().first()
+        if row is None or row["live"] is None:
+            return None
+        return LiveLink(task_id=row["id"], owner=row["owner"], live=LiveState.model_validate(row["live"]))
+
+    async def keep_live(self, token: str, until: datetime) -> bool:
+        live = tasks.c.live
+        moved = update(tasks).where(
+            tasks.c.live_token == token,
+            live["stopped_at"].astext.is_(None),
+            sql_cast(live["expires_at"].astext, DateTime(timezone=True)) < until,
+        )
+        value = until.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        moved = moved.values(
+            live=live.concat(func.jsonb_build_object(sql_cast("expires_at", Text), sql_cast(value, Text)))
+        )
+        async with self._engine.begin() as conn:
+            return bool((await conn.execute(moved)).rowcount)
 
     async def list_live_tasks(self) -> list[TaskRecord]:
         query = select(tasks).where(tasks.c.live_token.is_not(None), tasks.c.live["stopped_at"].astext.is_(None))
@@ -357,10 +431,13 @@ class PostgresTaskStore:
                 .values(last_event_seq=func.greatest(tasks.c.last_event_seq, highest))
             )
 
-    async def list_events(self, task_id: str, *, after_seq: int = 0, limit: int = 500) -> list[TaskEvent]:
+    async def list_events(
+        self, task_id: str, *, after_seq: int = 0, limit: int = 500, with_data: bool = True
+    ) -> list[TaskEvent]:
+        columns = [c for c in task_events.c if with_data or c.name != "data"]
         query = (
-            select(task_events)
-            .where(task_events.c.task_id == task_id, task_events.c.seq > after_seq)
+            select(*columns)
+            .where(task_events.c.task_id == task_id, task_events.c.seq > min(after_seq, LAST_SEQ))
             .order_by(task_events.c.seq)
             .limit(max(limit, 0))
         )
@@ -372,7 +449,7 @@ class PostgresTaskStore:
                     at=row["at"],
                     kind=TaskEventKind(row["kind"]) if row["kind"] in TaskEventKind else TaskEventKind.other,
                     summary=row["summary"],
-                    data=row["data"],
+                    data=row["data"] if with_data else {},
                 )
                 for row in (await conn.execute(query)).mappings()
             ]
@@ -454,7 +531,7 @@ class PostgresTaskStore:
         async with self._engine.begin() as conn:
             result = await conn.execute(
                 update(jobs)
-                .where(jobs.c.id == job_id, jobs.c.worker_id == worker_id, jobs.c.lease_until > now)
+                .where(jobs.c.id == job_id, jobs.c.worker_id == worker_id)
                 .values(lease_until=now + timedelta(seconds=lease_s))
                 .returning(jobs.c.id)
             )
@@ -464,13 +541,12 @@ class PostgresTaskStore:
         async with self._engine.begin() as conn:
             await conn.execute(delete(jobs).where(jobs.c.id == job_id, jobs.c.worker_id == worker_id))
 
-    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0) -> None:
+    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0, counted: bool = True) -> None:
+        values = self._unclaimed(retry_in_s)
+        if not counted:
+            values["attempts"] = func.greatest(jobs.c.attempts - 1, 0)
         async with self._engine.begin() as conn:
-            await conn.execute(
-                update(jobs)
-                .where(jobs.c.id == job_id, jobs.c.worker_id == worker_id)
-                .values(self._unclaimed(retry_in_s))
-            )
+            await conn.execute(update(jobs).where(jobs.c.id == job_id, jobs.c.worker_id == worker_id).values(values))
 
     async def expired_jobs(self, *, limit: int = 50) -> list[Job]:
         now = self._clock.now()
@@ -483,9 +559,13 @@ class PostgresTaskStore:
         async with self._engine.connect() as conn:
             return [_job(row) for row in (await conn.execute(query)).mappings()]
 
-    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> None:
+    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> bool:
+        expired = and_(jobs.c.id == job_id, jobs.c.lease_until <= self._clock.now())
         async with self._engine.begin() as conn:
-            await conn.execute(update(jobs).where(jobs.c.id == job_id).values(self._unclaimed(retry_in_s)))
+            requeued = await conn.execute(
+                update(jobs).where(expired).values(self._unclaimed(retry_in_s)).returning(jobs.c.id)
+            )
+            return requeued.first() is not None
 
     async def drop_job(self, job_id: str) -> None:
         async with self._engine.begin() as conn:
@@ -570,9 +650,14 @@ class PostgresTaskStore:
     async def take_task(self, task_id: str, *, owner: str, machine_id: str) -> TaskRecord:
         now = self._clock.now()
         async with self._engine.begin() as conn:
+            # The machine first, as revoke_machine does: the other way round the two could wait for each other.
+            machine = select(machines.c.revoked_at).where(machines.c.id == machine_id).with_for_update(read=True)
+            removed = (await conn.execute(machine)).scalar() is not None
             row = (await conn.execute(select(tasks).where(tasks.c.id == task_id).with_for_update())).mappings().first()
             if row is None or row["owner"] != owner:
                 raise KeyError(task_id)
+            if removed:
+                raise ValueError(TAKE_REMOVED)
             if row["status"] != TaskStatus.queued.value or row["cancel_requested"]:
                 raise ValueError(TAKE_NOT_QUEUED)
             if row["machine_id"] not in (None, machine_id):
@@ -636,6 +721,20 @@ class PostgresTaskStore:
         async with self._engine.begin() as conn:
             await conn.execute(update(machines).where(machines.c.id == machine_id).values(changes))
 
+    async def end_local_apps(self, machine_id: str, *, except_for: Collection[str], before: datetime) -> int:
+        # By owner first: that is what tasks are indexed by.
+        owner = select(machines.c.owner).where(machines.c.id == machine_id).scalar_subquery()
+        gone = (
+            tasks.c.owner == owner,
+            tasks.c.machine_id == machine_id,
+            tasks.c.id.not_in(list(except_for)),
+            tasks.c.updated_at < before,
+            func.jsonb_typeof(tasks.c.result["local_app"]) == "object",
+        )
+        without = func.jsonb_set(tasks.c.result, text("'{local_app}'"), text("'null'::jsonb"))
+        async with self._engine.begin() as conn:
+            return (await conn.execute(update(tasks).where(*gone).values(result=without))).rowcount
+
     async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
         now = self._clock.now()
         async with self._engine.begin() as conn:
@@ -664,29 +763,84 @@ class PostgresTaskStore:
                 .mappings()
                 .one()
             )
-            waiting = (
+            await self._fail_waiting_on(conn, jobs.c.machine_id == machine_id)
+            # Delivered when this transaction commits, to every process listening (the machine gateway).
+            await conn.execute(text("SELECT pg_notify(:channel, :id)"), {"channel": REVOKED_CHANNEL, "id": machine_id})
+            return _machine(revoked)
+
+    async def fail_jobs_of_removed_machines(self) -> list[str]:
+        removed = select(machines.c.id).where(machines.c.revoked_at.is_not(None))
+        async with self._engine.begin() as conn:
+            return await self._fail_waiting_on(conn, jobs.c.machine_id.in_(removed))
+
+    async def _fail_waiting_on(self, conn: AsyncConnection, machine: ColumnElement[bool]) -> list[str]:
+        """Drops the jobs nobody holds and fails their tasks. Returns the tasks it failed."""
+        now = self._clock.now()
+        dropped = delete(jobs).where(machine, jobs.c.worker_id.is_(None)).returning(jobs.c.task_id)
+        waiting = list((await conn.execute(dropped)).scalars())
+        if not waiting:
+            return []
+        failed = (
+            update(tasks)
+            .where(tasks.c.id.in_(waiting), tasks.c.status.not_in([s.value for s in _TERMINAL]))
+            .values(
+                status=TaskStatus.failed.value,
+                error=_json(MACHINE_REVOKED),
+                updated_at=now,
+                finished_at=func.coalesce(tasks.c.finished_at, now),
+            )
+            .returning(tasks.c.id)
+        )
+        return list((await conn.execute(failed)).scalars())
+
+    async def release_machine_jobs(self, machine_id: str) -> list[str]:
+        running = [status.value for status in RUN_STATUSES]
+        held = and_(jobs.c.machine_id == machine_id, jobs.c.worker_id.is_not(None), jobs.c.kind == "run")
+        async with self._engine.begin() as conn:
+            unfinished = select(tasks.c.id).where(tasks.c.id == jobs.c.task_id, tasks.c.status.in_(running))
+            released = list(
                 (
                     await conn.execute(
-                        delete(jobs)
-                        .where(jobs.c.machine_id == machine_id, jobs.c.worker_id.is_(None))
+                        update(jobs)
+                        .where(held, exists(unfinished))
+                        .values(self._unclaimed(0))
                         .returning(jobs.c.task_id)
                     )
-                )
-                .scalars()
-                .all()
+                ).scalars()
             )
-            if waiting:
+            await conn.execute(delete(jobs).where(held))  # what is left: the run was over, only its job was not gone
+            if released:
                 await conn.execute(
                     update(tasks)
-                    .where(tasks.c.id.in_(list(waiting)), tasks.c.status.not_in([s.value for s in _TERMINAL]))
-                    .values(
-                        status=TaskStatus.failed.value,
-                        error=_json(MACHINE_REVOKED),
-                        updated_at=now,
-                        finished_at=func.coalesce(tasks.c.finished_at, now),
-                    )
+                    .where(tasks.c.id.in_(released), tasks.c.status.in_(running))
+                    .values(status=TaskStatus.queued.value, updated_at=self._clock.now())
                 )
-            return _machine(revoked)
+            return released
+
+    async def watch_revocations(self, on_revoked: Callable[[str], None], stop: asyncio.Event) -> None:
+        """LISTEN on a connection of its own, reconnecting after a failure, until ``stop``."""
+
+        def deliver(_connection: object, _pid: int, _channel: str, payload: str) -> None:
+            on_revoked(payload)
+
+        while not stop.is_set():
+            try:
+                async with self._engine.connect() as conn:
+                    raw = (await conn.get_raw_connection()).driver_connection
+                    if raw is None:
+                        return
+                    await raw.add_listener(REVOKED_CHANNEL, deliver)
+                    try:
+                        while not stop.is_set() and not raw.is_closed():
+                            with contextlib.suppress(TimeoutError):
+                                await asyncio.wait_for(stop.wait(), timeout=5)
+                    finally:
+                        with contextlib.suppress(Exception):
+                            await raw.remove_listener(REVOKED_CHANNEL, deliver)
+            except Exception as error:  # the database went away: listen again shortly
+                log.warning("revocation_watch_failed", error=type(error).__name__)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=5)
 
     async def close(self) -> None:
         await self._engine.dispose()

@@ -1,0 +1,136 @@
+# The live gateway (D-36, D-47): the links to web apps agents built, still running in their sandboxes. It faces the
+# internet, in front of code an agent wrote: publish it only through TLS (optional/live-gateway-ingress.yaml), at a
+# wildcard domain of its own (CF_LIVE_URL_TEMPLATE), never below Superfill's.
+#
+# So it holds as little as it can: of the secrets only a database user that can look up live apps, no service account, and a NetworkPolicy
+# that lets it reach the database and the sandboxes' live port, nothing else in the cluster. The label
+# app.kubernetes.io/name: codefactory-live-gateway is what each sandbox's NetworkPolicy admits.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: codefactory-live-gateway
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/name: codefactory-live-gateway
+    app.kubernetes.io/part-of: codefactory
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: codefactory-live-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: codefactory-live-gateway
+        app.kubernetes.io/part-of: codefactory
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: live-gateway
+          image: registry.example.com/codefactory-api:0.1.0
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "codefactory.live", "--host", "0.0.0.0", "--port", "8781"]
+          ports:
+            - name: live
+              containerPort: 8781
+          env:
+            - name: CF_LOG_FORMAT
+              value: json
+            - name: CF_LIVE_URL_TEMPLATE
+              valueFrom:
+                configMapKeyRef:
+                  name: codefactory-config
+                  key: CF_LIVE_URL_TEMPLATE
+            - name: CF_LIVE_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: codefactory-secrets
+                  key: CF_LIVE_DATABASE_URL
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: live
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: live
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: codefactory-live-gateway
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/name: codefactory-live-gateway
+    app.kubernetes.io/part-of: codefactory
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: codefactory-live-gateway
+  ports:
+    - name: live
+      port: 80
+      targetPort: live
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: codefactory-live-gateway
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/part-of: codefactory
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: codefactory-live-gateway
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8781
+  egress:
+    - to: # names
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to: # live apps
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: codefactory-sandboxes
+      ports:
+        - protocol: TCP
+          port: 9000
+    - ports: # Postgres, wherever it is; narrow it with a "to" when you know the address
+        - protocol: TCP
+          port: 5432

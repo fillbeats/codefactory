@@ -35,7 +35,7 @@ _SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 # Git options for the baseline commit. The repository's own config and hooks must not change what it records: no
 # hooks (core.hooksPath), no signing, a fixed identity in case the image has none.
 _GIT = (
-    "git -c core.hooksPath=/dev/null -c commit.gpgsign=false"
+    "GIT_CONFIG_GLOBAL=/dev/null git -c core.hooksPath=/dev/null -c commit.gpgsign=false"
     " -c user.name='Code Factory' -c user.email=codefactory@localhost"
 )
 

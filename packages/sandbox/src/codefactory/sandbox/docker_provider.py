@@ -23,7 +23,7 @@ from typing import Any, cast
 import docker
 import docker.errors
 from docker.models.containers import Container
-from docker.types import Ulimit
+from docker.types import LogConfig, Ulimit
 from pydantic import SecretStr
 
 from codefactory.contracts import SandboxHandle, SandboxSpec
@@ -34,10 +34,20 @@ from codefactory.sandbox.base import (
     LABEL_MANAGED,
     LABEL_OWNER,
     LABEL_TASK_ID,
+    DiskUse,
     SandboxInfo,
+    StoppedBy,
 )
 from codefactory.sandbox.connection import connect
-from codefactory.sandbox.network import LABEL_COMPONENT, SANDBOX_NETWORK, EgressManager, network_url, proxy_env
+from codefactory.sandbox.firewall import firewall_args, own_addresses
+from codefactory.sandbox.network import (
+    LABEL_COMPONENT,
+    LOG_LIMIT,
+    SANDBOX_NETWORK,
+    EgressManager,
+    network_url,
+    proxy_env,
+)
 
 log = get_logger(__name__)
 
@@ -61,12 +71,26 @@ LABEL_COMPONENT_CACHE = "package-cache"
 IMAGE_LABEL_PACKAGE_CACHE = "codefactory.package_cache"
 BIND_HOST = "127.0.0.1"
 NOFILE_LIMIT = 65536
+MIB = 1024 * 1024
+# What a sandbox prints is kept by Docker on the host's disk, without a limit unless one is set. Its processes run as
+# the agent-server's user and can write there (/proc/1/fd/1), so the last 20 MB are kept, whatever the daemon's default.
+CACHE_MEASURE_S = 60
+CACHE_SLOW_MAX = 3
+CACHE_FULL = 2**62
+"""What a cache counts as when it took longer than ``CACHE_MEASURE_S`` that many times in a row: a sandbox could switch
+its disk limit off with millions of tiny files."""
+CACHE_MAX_AGE = timedelta(days=30)
+"""A package cache is made anew after this long: caches of repositories nobody works on any more do not pile up, and
+nothing a task left in one stays for good."""
 READY_LOG_LINES = 50
 PROBE_TIMEOUT_S = 2.0
 PORT_POLL_S = 0.1
+FIREWALL_WAIT_S = 60
 # How long Docker may take to show a started container's published port. A deadline, not a count of attempts: on a
 # busy Docker Desktop one inspect took 3 s (harness run 2026-12-24, P4).
 PORT_WAIT_S = 20.0
+SIGKILLED = 137  # a container's exit code: the kernel's memory killer, or ``docker kill``
+OOM_NOTED_AFTER_S = 1.0
 
 
 class _PortNotPublished(Exception):
@@ -158,7 +182,12 @@ def build_run_kwargs(
         "mem_limit": memory,
         "memswap_limit": memory,  # equal to mem_limit: no swap
         "pids_limit": spec.pids_limit,
-        "ulimits": [Ulimit(name="nofile", soft=NOFILE_LIMIT, hard=NOFILE_LIMIT)],
+        # fsize: no single file over the disk limit, at once. The rest is measured (disk_used, D-46).
+        "ulimits": [
+            Ulimit(name="nofile", soft=NOFILE_LIMIT, hard=NOFILE_LIMIT),
+            Ulimit(name="fsize", soft=spec.disk_mb * MIB, hard=spec.disk_mb * MIB),
+        ],
+        "log_config": LogConfig(type="local", config=dict(LOG_LIMIT)),
         "security_opt": ["no-new-privileges"],
         "cap_drop": ["ALL"],
         # Port 0: Docker picks a free port, which is read back afterwards (no race with other processes).
@@ -224,6 +253,10 @@ def _container_name(task_id: str) -> str:
     return f"cf-{safe}-{uuid.uuid4().hex[:6]}"
 
 
+class _TooSlow(Exception):
+    """Something did not end in the time it had."""
+
+
 class DockerSandboxProvider:
     """``SandboxProvider`` on the local Docker daemon. Also answers ``cf doctor``'s Docker questions."""
 
@@ -253,6 +286,7 @@ class DockerSandboxProvider:
         self._sleep = sleep
         self._client: docker.DockerClient | None = None
         self._client_lock = threading.Lock()
+        self._slow_caches: dict[str, int] = {}  # by volume: how often in a row it could not be measured in time
 
     # ------------------------------------------------------------------------------------------------ plumbing
 
@@ -322,10 +356,18 @@ class DockerSandboxProvider:
             network=self._egress.network,
         )
 
+        # The allowlist network has no route out but its proxy; an open one is cut off from private addresses (D-45).
+        blocked = spec.network.mode == "open" and spec.network.private == "blocked"
+        firewall = (
+            firewall_args(spec.network.private_allow, block=[*spec.network.block, *own_addresses()])
+            if blocked
+            else None
+        )
+
         abandoned = threading.Event()
         work = asyncio.ensure_future(
             self._run(
-                lambda: self._create_sync(kwargs, abandoned),
+                lambda: self._create_sync(kwargs, abandoned, firewall=firewall),
                 code="sandbox_create_failed",
                 doing="start the sandbox",
             )
@@ -349,14 +391,16 @@ class DockerSandboxProvider:
             expires_at=expires_at,
         )
 
-    def _create_sync(self, kwargs: dict[str, Any], abandoned: threading.Event | None = None) -> tuple[str, str]:
+    def _create_sync(
+        self, kwargs: dict[str, Any], abandoned: threading.Event | None = None, *, firewall: list[str] | None = None
+    ) -> tuple[str, str]:
         client = self._docker()
         image = str(kwargs["image"])
         try:
             found = client.images.get(image)  # containers.run would otherwise try to pull a missing image
         except docker.errors.ImageNotFound as error:
             raise SandboxError(
-                "image_not_found", f"The sandbox image {image} is not on this machine. Build it: sandbox-image/build.sh"
+                "image_not_found", f"The sandbox image {image} is not here. Build it: sandbox-image/build.sh"
             ) from error
         if kwargs.get("volumes") and (found.labels or {}).get(IMAGE_LABEL_PACKAGE_CACHE) != "1":
             log.warning("package_cache_unsupported", image=image, fix="rebuild the image: sandbox-image/build.sh")
@@ -367,7 +411,7 @@ class DockerSandboxProvider:
         # miss one while the next container starts fine.
         for attempt in (1, 2):
             try:
-                return self._start_container(client, kwargs, image, abandoned)
+                return self._start_container(client, kwargs, image, abandoned, firewall)
             except _PortNotPublished:
                 if attempt == 2:
                     raise SandboxError(
@@ -378,13 +422,18 @@ class DockerSandboxProvider:
         raise AssertionError("unreachable")
 
     def _start_container(
-        self, client: docker.DockerClient, kwargs: dict[str, Any], image: str, abandoned: threading.Event | None
+        self,
+        client: docker.DockerClient,
+        kwargs: dict[str, Any],
+        image: str,
+        abandoned: threading.Event | None,
+        firewall: list[str] | None = None,
     ) -> tuple[str, str]:
         try:
             container: Container = client.containers.run(**kwargs)
         except docker.errors.ImageNotFound as error:
             raise SandboxError(
-                "image_not_found", f"The sandbox image {image} is not on this machine. Build it: sandbox-image/build.sh"
+                "image_not_found", f"The sandbox image {image} is not here. Build it: sandbox-image/build.sh"
             ) from error
         except docker.errors.APIError:
             # run = create + start. If start failed, the container exists in "created" state and auto_remove never
@@ -395,10 +444,50 @@ class DockerSandboxProvider:
         try:
             if abandoned is not None and abandoned.is_set():
                 raise SandboxError("sandbox_create_cancelled", "Sandbox creation was cancelled.")
+            if firewall is not None:
+                self._set_firewall(client, container.id or "", image, firewall, name=f"{kwargs['name']}-net")
             return container.id or "", self._read_url(container)
         except BaseException:
             self._remove_sync(container.id or "")
             raise
+
+    @staticmethod
+    def _set_firewall(
+        client: docker.DockerClient, container_id: str, image: str, args: list[str], *, name: str
+    ) -> None:
+        """Cut the sandbox off from private addresses (``firewall.py``), before anything runs in it. Fails closed."""
+        detail = ""
+        try:
+            helper = client.containers.run(
+                image=image,
+                name=name,
+                entrypoint=["sh"],
+                command=args,
+                network_mode=f"container:{container_id}",
+                user="root",
+                cap_drop=["ALL"],
+                cap_add=["NET_ADMIN", "NET_RAW"],
+                security_opt=["no-new-privileges"],
+                labels={LABEL_MANAGED: "true", LABEL_COMPONENT: "firewall"},
+                detach=True,
+            )
+            # The exit code is the answer: what a container printed cannot be read back with every log driver.
+            if int(helper.wait(timeout=FIREWALL_WAIT_S)["StatusCode"]) == 0:
+                return
+            with contextlib.suppress(Exception):
+                detail = helper.logs(tail=5).decode("utf-8", "replace")[-300:]
+        except (docker.errors.DockerException, OSError) as error:
+            detail = type(error).__name__
+        finally:
+            # By name: a helper Docker created but could not start never came back from run().
+            with contextlib.suppress(docker.errors.DockerException, OSError):
+                client.api.remove_container(name, force=True)
+        log.error("sandbox_firewall_failed", sandbox_id=container_id[:12], detail=detail)
+        raise SandboxError(
+            "sandbox_firewall_failed",
+            "The sandbox could not be cut off from this computer's private network, so it was not used. Rebuild the "
+            "sandbox image (sandbox-image/build.sh), or set CF_SANDBOX_PRIVATE_NETWORK=open to run without.",
+        )
 
     @staticmethod
     def _ensure_cache_volume(client: docker.DockerClient, name: str) -> None:
@@ -525,6 +614,129 @@ class DockerSandboxProvider:
             return on_network.rsplit(":", 1)[0] + ":" + LIVE_PORT.split("/")[0] if on_network else None
 
         return await self._run(read, code="sandbox_inspect_failed", doing="find the sandbox's live port")
+
+    async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
+        def read() -> DiskUse | None:
+            client = self._docker()
+            found = cast(
+                list[dict[str, Any]],
+                client.api.containers(
+                    all=True, size=True, filters={"id": sandbox_id, "label": f"{LABEL_MANAGED}=true"}
+                ),
+            )
+            if not found:
+                return None
+            written = int(found[0].get("SizeRw") or 0)
+            volumes = [
+                str(mount["Name"])
+                for mount in found[0].get("Mounts") or []
+                if mount.get("Destination") == CACHE_MOUNT and mount.get("Name")
+            ]
+            if not with_cache or not volumes:
+                return DiskUse(written)
+            return DiskUse(written, self._cache_use(client, volumes[0], str(found[0].get("Image") or "")))
+
+        return await self._run(read, code="sandbox_disk_unknown", doing="measure the sandbox's disk use")
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
+        """A command over the memory limit is killed alone (sandbox-image/nodump); only when the agent-server itself was
+        chosen is the sandbox gone. The disk limit is kept by whoever asks ``disk_used``."""
+
+        def read() -> StoppedBy | None:
+            container = self._managed(sandbox_id)
+            if container is None:
+                return "gone"
+            state = cast(dict[str, Any], container.attrs.get("State") or {})
+            if state.get("Status") not in {"exited", "dead"}:
+                return None
+            if not state.get("OOMKilled") and state.get("ExitCode") == SIGKILLED:
+                time.sleep(OOM_NOTED_AFTER_S)  # Docker notes that it was for its memory a moment after the end
+                container = self._managed(sandbox_id)
+                state = cast(dict[str, Any], container.attrs.get("State") or {}) if container is not None else {}
+            return "memory" if state.get("OOMKilled") else "other"
+
+        return await self._run(read, code="sandbox_inspect_failed", doing="look at the sandbox")
+
+    def _cache_use(self, client: docker.DockerClient, volume: str, image: str) -> int | None:
+        """Bytes in a package cache; None when they cannot be told now: what the sandbox wrote itself counts anyway."""
+        try:
+            size = self._cache_size(client, volume, image)
+        except _TooSlow:
+            slow = self._slow_caches[volume] = self._slow_caches.get(volume, 0) + 1
+            log.warning("package_cache_slow", volume=volume, times=slow)
+            return CACHE_FULL if slow >= CACHE_SLOW_MAX else None
+        except (SandboxError, docker.errors.DockerException, OSError) as error:
+            log.warning("package_cache_not_measured", volume=volume, error=type(error).__name__)
+            return None
+        self._slow_caches.pop(volume, None)
+        return size
+
+    @staticmethod
+    def _cache_size(client: docker.DockerClient, volume: str, image: str) -> int:
+        """Bytes in a package cache, measured by a container of its own: what runs in the sandbox can hide its files
+        from a process there, or stop it."""
+        name = f"{volume}-du-{uuid.uuid4().hex[:6]}"
+        try:
+            helper = client.containers.run(
+                image=image,
+                name=name,
+                entrypoint=["du"],
+                command=["-sx", "--block-size=1", CACHE_MOUNT],
+                user="root",
+                network_mode="none",
+                read_only=True,
+                cap_drop=["ALL"],
+                cap_add=["DAC_READ_SEARCH"],  # reads every folder, whatever its owner allows
+                security_opt=["no-new-privileges"],
+                mem_limit="256m",
+                pids_limit=16,
+                volumes={volume: {"bind": CACHE_MOUNT, "mode": "ro"}},
+                labels={LABEL_MANAGED: "true", LABEL_COMPONENT: "disk"},
+                log_config=LogConfig(type="json-file", config={"max-size": "1m"}),  # read back below
+                detach=True,
+            )
+            # Files that go away while it measures make du's exit code 1; the total is still printed, last.
+            began = time.monotonic()
+            try:
+                helper.wait(timeout=CACHE_MEASURE_S)
+            except OSError as error:  # what ``requests`` raises, for a lost connection to Docker too
+                if time.monotonic() - began < CACHE_MEASURE_S * 0.9:
+                    raise
+                raise _TooSlow from error
+            return int(helper.logs(stdout=True, stderr=False, tail=1).split()[0])
+        except (IndexError, ValueError) as error:
+            raise SandboxError("sandbox_disk_unknown", "The package cache could not be measured.") from error
+        finally:
+            with contextlib.suppress(docker.errors.DockerException, OSError):
+                client.api.remove_container(name, force=True)
+
+    async def drop_old_caches(self) -> list[str]:
+        """Those older than ``CACHE_MAX_AGE``. One in use stays until the next time."""
+
+        def drop() -> list[str]:
+            client = self._docker()
+            before = self._clock.now() - CACHE_MAX_AGE
+            dropped: list[str] = []
+            for volume in client.volumes.list(filters={"label": f"{LABEL_COMPONENT}={LABEL_COMPONENT_CACHE}"}):
+                created = _parse_time(str(volume.attrs.get("CreatedAt") or ""))
+                if created is not None and created < before and self._drop_cache(client, str(volume.name)):
+                    dropped.append(str(volume.name))
+            return dropped
+
+        return await self._run(drop, doing="remove old package caches")
+
+    async def drop_cache(self, volume: str) -> bool:
+        return await self._run(lambda: self._drop_cache(self._docker(), volume), doing="remove a package cache")
+
+    @staticmethod
+    def _drop_cache(client: docker.DockerClient, name: str) -> bool:
+        """Remove a package cache volume, unless it is in use or not one of ours."""
+        with contextlib.suppress(docker.errors.APIError):
+            volume = client.volumes.get(name)
+            if (volume.attrs.get("Labels") or {}).get(LABEL_COMPONENT) == LABEL_COMPONENT_CACHE:
+                volume.remove()
+                return True
+        return False
 
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str:
         def read() -> str:

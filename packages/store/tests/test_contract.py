@@ -9,12 +9,14 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from codefactory.contracts import (
+    CheckResult,
     Delivery,
     DeliveryResult,
     ErrorInfo,
     GitHubRepoSource,
     LiveApp,
     LiveState,
+    LocalApp,
     LocalRepoSource,
     RunMetrics,
     RunResult,
@@ -26,7 +28,7 @@ from codefactory.contracts import (
 from codefactory.contracts.machines import Machine, fingerprint
 from codefactory.core import new_id
 from codefactory.core.testing import FakeClock
-from codefactory.store import TaskCounts, TaskStore
+from codefactory.store import LiveLink, TaskCounts, TaskStore
 
 
 def gh_spec(repository: str = "acme/web", *, user: str = "user-a") -> TaskSpec:
@@ -399,7 +401,9 @@ async def test_deliver_jobs_ignore_the_running_limit(store: TaskStore) -> None:
     assert deliver is not None and deliver.kind == "deliver" and deliver.task_id == task_id
 
 
-async def test_renew_lease_only_for_the_holder_and_before_expiry(store: TaskStore, clock: FakeClock) -> None:
+async def test_renew_lease_only_for_the_holder_and_until_somebody_else_has_the_job(
+    store: TaskStore, clock: FakeClock
+) -> None:
     await create(store)
     job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
     assert job is not None
@@ -409,6 +413,11 @@ async def test_renew_lease_only_for_the_holder_and_before_expiry(store: TaskStor
     clock.advance(29)
     assert await store.renew_lease(job.id, worker_id="w1", lease_s=30)  # renewed at t=20 until t=50, now until t=79
     clock.advance(31)
+    assert await store.renew_lease(job.id, worker_id="w1", lease_s=30)  # the database was away; nobody took it
+    assert await store.expired_jobs() == []
+    assert not await store.requeue_job(job.id), "a job whose worker is back stays with it"
+    clock.advance(31)
+    assert await store.requeue_job(job.id)
     assert not await store.renew_lease(job.id, worker_id="w1", lease_s=30)  # lost
     assert not await store.renew_lease("no-such-job", worker_id="w1", lease_s=30)
 
@@ -455,7 +464,8 @@ async def test_expired_jobs_requeue_and_drop(store: TaskStore, clock: FakeClock)
     assert [j.id for j in await store.expired_jobs()] == [job1.id, job2.id]
     assert [j.id for j in await store.expired_jobs(limit=1)] == [job1.id]
 
-    await store.requeue_job(job1.id, retry_in_s=5)
+    assert await store.requeue_job(job1.id, retry_in_s=5)
+    assert not await store.requeue_job("no-such-job")
     await store.drop_job(job2.id)
     assert await store.expired_jobs() == []
     assert await store.pending_jobs() == 1
@@ -552,7 +562,7 @@ async def test_a_live_app_is_kept_found_by_its_token_and_listed_until_stopped(
     other = await create(store)
     before = await store.get_task(task_id)
     assert before is not None and before.live is None
-    assert await store.get_task_by_live_token("a" * 32) is None
+    assert await store.live_link("a" * 32) is None
     assert await store.list_live_tasks() == []
 
     clock.advance(5)
@@ -560,8 +570,7 @@ async def test_a_live_app_is_kept_found_by_its_token_and_listed_until_stopped(
     saved = await store.set_live(task_id, live)
     assert saved.live == live
     assert saved.updated_at == before.updated_at  # being used is not a status change
-    found = await store.get_task_by_live_token("a" * 32)
-    assert found is not None and found.id == task_id and found.live == live
+    assert await store.live_link("a" * 32) == LiveLink(task_id=task_id, owner=before.owner, live=live)
     assert [t.id for t in await store.list_live_tasks()] == [task_id]
 
     used = await store.set_live(task_id, live.model_copy(update={"expires_at": live.expires_at + timedelta(minutes=5)}))
@@ -569,9 +578,31 @@ async def test_a_live_app_is_kept_found_by_its_token_and_listed_until_stopped(
 
     await store.set_live(task_id, live.model_copy(update={"stopped_at": clock.now()}))
     assert await store.list_live_tasks() == []
-    stopped = await store.get_task_by_live_token("a" * 32)
-    assert stopped is not None and stopped.live is not None and stopped.live.stopped_at == clock.now()
+    stopped = await store.live_link("a" * 32)
+    assert stopped is not None and stopped.live.stopped_at == clock.now()
     assert (await store.get_task(other)).live is None  # type: ignore[union-attr]
+
+
+async def test_a_used_live_app_moves_forward_never_back_and_never_when_stopped(
+    store: TaskStore, clock: FakeClock
+) -> None:
+    task_id, other = await create(store), await create(store)
+    live = live_state(clock, "a" * 32)
+    before = await store.set_live(task_id, live)
+    await store.set_live(other, live_state(clock, "b" * 32))
+    later = live.expires_at + timedelta(minutes=5, microseconds=123)
+    assert await store.keep_live("a" * 32, later) is True
+    record = await store.get_task(task_id)
+    assert record is not None and record.live == live.model_copy(update={"expires_at": later})
+    assert record.updated_at == before.updated_at
+    assert await store.keep_live("a" * 32, live.expires_at) is False, "not back"
+    assert await store.keep_live("c" * 32, later) is False, "nobody has that token"
+    assert record.live is not None
+    await store.set_live(task_id, record.live.model_copy(update={"stopped_at": clock.now()}))
+    assert await store.keep_live("a" * 32, later + timedelta(minutes=5)) is False, "the worker stopped it"
+    link, untouched = await store.live_link("a" * 32), await store.live_link("b" * 32)
+    assert link is not None and link.live.expires_at == later and link.live.stopped_at == clock.now()
+    assert untouched is not None and untouched.live.expires_at == live.expires_at
 
 
 async def test_set_live_on_an_unknown_task_raises(store: TaskStore, clock: FakeClock) -> None:
@@ -645,6 +676,39 @@ async def test_touch_records_when_and_how_a_machine_connected(store: TaskStore, 
     )
 
 
+async def test_links_to_apps_that_ended_on_a_machine_are_forgotten(store: TaskStore, clock: FakeClock) -> None:
+    mine = await store.create_machine(a_machine(key_byte=1))
+    other = await store.create_machine(a_machine(key_byte=2))
+    app = LocalApp(
+        port=5173,
+        title="App",
+        url="http://app-0123456789abcdef.localhost:55012/",
+        ends_at=clock.now() + timedelta(hours=3),
+    )
+    made: dict[str, str] = {}
+    for name, machine in (("ended", mine), ("runs", mine), ("others", other), ("without", mine), ("new", mine)):
+        if name == "new":
+            clock.advance(60)
+        made[name] = await create(store, machine_spec(machine.id))
+        done = run_result(made[name]).model_copy(update={"local_app": None if name == "without" else app})
+        await store.update_task(made[name], status=TaskStatus.succeeded, result=done)
+    unfinished = await create(store, machine_spec(mine.id))
+    before = clock.now() - timedelta(seconds=30)
+    assert await store.end_local_apps(mine.id, except_for=[made["runs"]], before=before) == 1
+
+    async def link(name: str) -> bool:
+        record = await store.get_task(made[name])
+        assert record is not None and record.result is not None and record.result.summary == "Added the toggle."
+        return record.result.local_app is not None
+
+    assert [await link(name) for name in made] == [False, True, True, False, True]
+    assert (await store.get_task(unfinished)) is not None
+    assert await store.end_local_apps(mine.id, except_for=[made["runs"]], before=before) == 0
+    clock.advance(60)
+    assert await store.end_local_apps(mine.id, except_for=[], before=clock.now()) == 2
+    assert await store.end_local_apps("nobody", except_for=[], before=clock.now()) == 0
+
+
 async def test_cloud_workers_never_claim_a_machines_job_and_machines_only_their_own(store: TaskStore) -> None:
     mine = await store.create_machine(a_machine(key_byte=1))
     other = await store.create_machine(a_machine(key_byte=2))
@@ -715,6 +779,45 @@ async def test_revoking_a_machine_fails_its_waiting_tasks_and_hides_it(store: Ta
     assert again is not None and again.revoked_at == revoked.revoked_at
 
 
+async def test_what_begins_to_wait_for_a_removed_machine_ends_too(store: TaskStore) -> None:
+    """Given back by a run that was going on when the machine was removed: nobody would ever start it again."""
+    machine = await store.create_machine(a_machine())
+    other = await store.create_machine(a_machine(key_byte=2))
+    running = await create(store, machine_spec(machine.id))
+    job = await store.claim_job(worker_id="m", lease_s=30, per_user_running=5, machine_id=machine.id)
+    assert job is not None
+    cloud, elsewhere = await create(store), await create(store, machine_spec(other.id))
+    await store.revoke_machine(machine.id, owner="user-a")
+    assert await store.fail_jobs_of_removed_machines() == []  # it is still being run: the gateway ends it
+    await store.release_job(job.id, worker_id="m")
+    assert await store.fail_jobs_of_removed_machines() == [running]
+    record = await store.get_task(running)
+    assert record is not None and record.status is TaskStatus.failed and record.finished_at is not None
+    assert record.error is not None and record.error.code == "machine_revoked"
+    assert await store.fail_jobs_of_removed_machines() == []
+    for task_id in (cloud, elsewhere):
+        untouched = await store.get_task(task_id)
+        assert untouched is not None and untouched.status is TaskStatus.queued
+
+
+async def test_a_removed_machine_takes_no_task(store: TaskStore) -> None:
+    machine = await store.create_machine(a_machine())
+    task_id = await create(store)
+    await store.revoke_machine(machine.id, owner="user-a")
+    with pytest.raises(ValueError, match="was removed"):
+        await store.take_task(task_id, owner="user-a", machine_id=machine.id)
+    claimed = await store.claim_job(worker_id="cloud", lease_s=30, per_user_running=5)
+    assert claimed is not None and claimed.task_id == task_id
+
+
+async def test_events_can_be_listed_without_their_details(store: TaskStore) -> None:
+    task_id = await create(store)
+    await store.append_events(task_id, [event(task_id, n, f"step {n}", output="x" * 100) for n in (1, 2)])
+    short = await store.list_events(task_id, with_data=False)
+    assert [(e.seq, e.summary, e.data) for e in short] == [(1, "step 1", {}), (2, "step 2", {})]
+    assert [e.data for e in await store.list_events(task_id)] == [{"output": "x" * 100}] * 2
+
+
 async def test_a_deliver_job_of_a_machine_task_goes_to_cloud_workers(store: TaskStore) -> None:
     machine = await store.create_machine(a_machine())
     task_id = await create(store, machine_spec(machine.id))
@@ -739,3 +842,100 @@ async def test_claim_can_be_limited_to_one_task(store: TaskStore) -> None:
     )
     rest = await store.claim_job(worker_id="m", lease_s=30, per_user_running=5, machine_id=machine.id)
     assert rest is not None and rest.task_id == first
+
+
+async def test_a_revocation_reaches_a_watcher_at_once(store: TaskStore) -> None:
+    import asyncio
+
+    machine = await store.create_machine(a_machine())
+    seen: list[str] = []
+    stop = asyncio.Event()
+    watching = asyncio.create_task(store.watch_revocations(seen.append, stop))
+    await asyncio.sleep(0.3)  # listening
+    await store.revoke_machine(machine.id, owner="user-a")
+    for _ in range(40):
+        if seen:
+            break
+        await asyncio.sleep(0.05)
+    stop.set()
+    await asyncio.wait_for(watching, timeout=10)
+    assert seen == [machine.id]
+
+
+async def test_a_machines_orphaned_jobs_are_given_back(store: TaskStore) -> None:
+    mine = await store.create_machine(a_machine(key_byte=1))
+    other = await store.create_machine(a_machine(key_byte=2))
+    task_id = await create(store, machine_spec(mine.id))
+    others = await create(store, machine_spec(other.id))
+    await store.claim_job(worker_id="gone", lease_s=600, per_user_running=5, machine_id=mine.id)
+    await store.claim_job(worker_id="alive", lease_s=600, per_user_running=5, machine_id=other.id)
+    await store.update_task(task_id, status=TaskStatus.running_agent)
+    assert await store.release_machine_jobs(mine.id) == [task_id]
+    record = await store.get_task(task_id)
+    assert record is not None and record.status is TaskStatus.queued
+    again = await store.claim_job(worker_id="new", lease_s=60, per_user_running=5, machine_id=mine.id)
+    assert again is not None and (again.task_id, again.attempts) == (task_id, 2)
+    assert await store.claim_job(worker_id="x", lease_s=60, per_user_running=5, machine_id=other.id) is None
+    assert (await store.get_task(others)) is not None
+
+
+async def test_a_planned_stop_does_not_count_as_a_start(store: TaskStore) -> None:
+    task_id = await create(store)
+    for _ in range(3):
+        job = await store.claim_job(worker_id="w", lease_s=30, per_user_running=5)
+        assert job is not None and (job.task_id, job.attempts) == (task_id, 1)
+        await store.release_job(job.id, worker_id="w", counted=False)
+    job = await store.claim_job(worker_id="w", lease_s=30, per_user_running=5)
+    assert job is not None
+    await store.release_job(job.id, worker_id="w")
+    again = await store.claim_job(worker_id="w", lease_s=30, per_user_running=5)
+    assert again is not None and again.attempts == 2
+
+
+@pytest.mark.parametrize("status", [TaskStatus.awaiting_approval, TaskStatus.pushing, TaskStatus.succeeded])
+async def test_recovery_never_runs_a_finished_task_again(store: TaskStore, status: TaskStatus) -> None:
+    """The gateway can crash between storing a run's result and removing its job."""
+    machine = await store.create_machine(a_machine())
+    task_id = await create(store, machine_spec(machine.id))
+    await store.claim_job(worker_id="gone", lease_s=600, per_user_running=5, machine_id=machine.id)
+    await store.update_task(task_id, status=status)
+    assert await store.release_machine_jobs(machine.id) == []
+    record = await store.get_task(task_id)
+    assert record is not None and record.status is status
+    assert await store.claim_job(worker_id="new", lease_s=60, per_user_running=5, machine_id=machine.id) is None
+
+
+async def test_text_and_numbers_a_database_cannot_hold_never_lose_the_work(store: TaskStore) -> None:
+    """A check that prints a zero byte once lost a finished change: Postgres refused the whole result."""
+    spec = gh_spec().model_copy(update={"prompt": "Fix \x00 this"})
+    task = await store.create_task(spec, owner="user-a", title="Fix \x00 this")
+    assert task.title == "Fix \ufffd this"
+    odd = event(task.id, 1, "read \x00 bytes", out="\x7fELF\x00\x01", half="\ud800", n=float("nan"))
+    await store.append_events(task.id, [odd])
+    [stored] = await store.list_events(task.id)
+    assert (stored.summary, stored.data) == (
+        "read \ufffd bytes",
+        {"out": "\x7fELF\ufffd\x01", "half": "\ufffd", "n": None},
+    )
+    result = run_result(task.id).model_copy(
+        update={
+            "summary": "Done\x00",
+            "checks": [CheckResult(command="cat x", exit_code=0, duration_s=1, output_tail="\x00\x00")],
+        }
+    )
+    await store.update_task(task.id, status=TaskStatus.succeeded, result=result)
+    record = await store.get_task(task.id)
+    assert record is not None and record.result is not None
+    assert (record.spec.prompt, record.result.summary) == ("Fix \ufffd this", "Done\ufffd")
+    assert record.result.checks[0].output_tail == "\ufffd\ufffd"
+    assert [t.id for t in await store.list_tasks(owner="user-a")] == [task.id]
+
+
+async def test_asking_for_what_cannot_exist_finds_nothing(store: TaskStore) -> None:
+    task = await store.create_task(gh_spec(), owner="user-a", title="t")
+    assert await store.get_task("\x00") is None
+    assert await store.list_tasks(owner="user-a", repository="a\x00/b") == []
+    assert await store.list_tasks(owner="\ud800") == []
+    assert await store.list_events(task.id, after_seq=2**62) == []
+    with pytest.raises(KeyError):
+        await store.request_cancel("\x00")

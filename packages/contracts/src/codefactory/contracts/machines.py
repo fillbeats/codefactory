@@ -18,7 +18,7 @@ import hashlib
 import re
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from codefactory.contracts.models import AgentProfile, ErrorInfo, RunResult, TaskEvent, TaskSpec
 
@@ -50,6 +50,14 @@ PUBLIC_KEY_PATTERN = r"^[A-Za-z0-9_-]{43}$"
 """An Ed25519 public key: its 32 raw bytes in base64url without padding."""
 
 MACHINE_ID_PATTERN = r"^[A-Za-z0-9-]{1,64}$"
+MACHINE_OWNER_PREFIX = "machine-"
+"""How the owner label of a machine's sandboxes begins, on whatever computer they run (``sandbox_owner``)."""
+TASK_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9-]{0,99}$"
+"""A task id as it travels between gateway and machine: it names folders on the machine, so nothing path-like."""
+GIT_URL_PATTERN = r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._/-]*)?$"  # no user, no query
+RUN_ID_PATTERN = r"^[0-9a-f]{16}$"
+"""One start of a task. A task can start again on the same connection while its earlier run is still stopping: what
+the earlier one still reports must not count for the new one."""
 ARTIFACT_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}(/[A-Za-z0-9][A-Za-z0-9._-]{0,99}){0,2}$"
 """An artifact path a machine may name: up to three plain segments (``previews/home.png``). ``..`` is refused by
 ``artifact_name`` (the regex engine has no look-ahead)."""
@@ -94,6 +102,13 @@ def clean_label(value: str) -> str:
     return _CONTROL.sub("", value).strip()
 
 
+def sandbox_owner(machine_id: str) -> str:
+    """The owner label of this machine's sandboxes. By id: two logins on one computer often have the same name (the
+    host's), and must not remove each other's running tasks. A Code Factory worker on the same computer knows by it
+    that the sandbox is not its own."""
+    return f"{MACHINE_OWNER_PREFIX}{machine_id}"
+
+
 def auth_message(*, server_url: str, machine_id: str, nonce: str) -> bytes:
     """What a machine signs to connect. Binding the gateway's public URL stops a malicious server from relaying a
     real gateway's challenge; binding the machine id stops a signature from being used for another machine."""
@@ -134,6 +149,10 @@ class Machine(BaseModel):
 
 
 class _Msg(BaseModel):
+    """Unknown fields are refused, so the gateway takes nothing it does not know from a machine. A machine reads the
+    gateway's messages with ``extra="ignore"``: a newer server may add optional fields. A field an older machine must
+    not ignore needs a new ``PROTOCOL_VERSION``."""
+
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
@@ -154,22 +173,48 @@ class Welcome(_Msg):
     heartbeat_s: float = Field(gt=0)
     server_version: str = Field(max_length=40)
     sandbox_image: str = Field(max_length=300, description="The image docker-mode machines create sandboxes from.")
+    git_url: str = Field(
+        default="https://github.com",
+        max_length=300,
+        pattern=GIT_URL_PATTERN,
+        description="Where repositories are cloned from: the machine sends its repository tokens to this host only.",
+    )
 
 
 class RunJob(_Msg):
-    """Run one task. Everything the machine needs comes with it: it never reads profiles or secrets of its own."""
+    """Run one task. Everything the machine needs comes with it: it never reads profiles or secrets of its own. The
+    user's workspace secrets are not among it: checks get those only where the network is an allow-list."""
 
     type: Literal["run"] = "run"
-    task_id: str
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
     first_seq: int = Field(ge=1, description="Number the task's next event must carry.")
     spec: TaskSpec
     profile: AgentProfile = Field(description="The task's agent profile, as the server resolved it.")
-    check_env: dict[str, str] = Field(default_factory=dict, description="Workspace secrets for the checks.")
+    keep_app_s: int = Field(
+        default=0,
+        ge=0,
+        le=86_400,
+        description="How long to keep a web app the agent left running, for a browser on the machine (1.11.0). 0: not.",
+    )
+
+    @model_validator(mode="after")
+    def _only_what_a_machine_runs(self) -> RunJob:
+        """A machine runs GitHub tasks only, cloned there with a token for that repository. A local path or a hidden
+        checks folder would name files on the user's computer for the agent to read and send back."""
+        if self.spec.id != self.task_id:
+            raise ValueError("the spec belongs to another task")
+        if self.spec.repo.kind != "github":
+            raise ValueError("a machine runs GitHub repositories only")
+        if self.spec.hidden_checks_dir is not None:
+            raise ValueError("hidden checks are not sent to machines")
+        return self
 
 
 class CancelJob(_Msg):
     type: Literal["cancel"] = "cancel"
-    task_id: str
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
 
 
 class Reply(_Msg):
@@ -184,11 +229,25 @@ class Bye(_Msg):
     """Sent right before the gateway closes the connection on purpose."""
 
     type: Literal["bye"] = "bye"
-    code: Literal["revoked", "replaced", "shutdown", "protocol_error", "auth_failed"]
+    code: Literal[
+        "revoked",
+        "replaced",
+        "shutdown",
+        "protocol_error",
+        "auth_failed",
+        "too_many_connections",
+        "already_connected",
+    ]
     message: str = Field(max_length=300)
 
 
-ServerMessage = Annotated[Challenge | Welcome | RunJob | CancelJob | Reply | Bye, Field(discriminator="type")]
+class Ping(_Msg):
+    """Is the machine still there? Asked when the same machine connects again; it answers with ``Pong``."""
+
+    type: Literal["ping"] = "ping"
+
+
+ServerMessage = Annotated[Challenge | Welcome | RunJob | CancelJob | Reply | Ping | Bye, Field(discriminator="type")]
 
 
 # Machine → gateway ------------------------------------------------------------------------------------------------
@@ -207,7 +266,9 @@ class Auth(_Msg):
     mode: MachineMode | None = None
     slots: int | None = Field(default=None, ge=1, le=MAX_SLOTS)
     only_task: str | None = Field(
-        default=None, max_length=100, description="runner: take only this task (codefactory run --id), then stop."
+        default=None,
+        pattern=TASK_ID_PATTERN,
+        description="runner: take only this task (codefactory run --id), then stop.",
     )
 
     @field_validator("platform")
@@ -218,13 +279,15 @@ class Auth(_Msg):
 
 class Events(_Msg):
     type: Literal["events"] = "events"
-    task_id: str
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
     events: list[TaskEvent] = Field(max_length=MAX_EVENTS_PER_MESSAGE)
 
 
 class Finished(_Msg):
     type: Literal["finished"] = "finished"
-    task_id: str
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
+    run_id: str = Field(pattern=RUN_ID_PATTERN)
     result: RunResult
 
 
@@ -245,23 +308,36 @@ class Call(_Msg):
         "task_approve",
         "task_cancel",
         "task_take",
+        "apps_running",
         "revoke_self",
     ]
     params: dict[str, Any] = Field(default_factory=dict)
 
 
-MachineMessage = Annotated[Auth | Events | Finished | Call, Field(discriminator="type")]
+class Pong(_Msg):
+    type: Literal["pong"] = "pong"
+
+
+MachineMessage = Annotated[Auth | Events | Finished | Call | Pong, Field(discriminator="type")]
 
 
 # Call parameters --------------------------------------------------------------------------------------------------
 
 
 class TaskParams(_Msg):
-    task_id: str = Field(min_length=1, max_length=100)
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
+
+
+class TaskApprove(TaskParams):
+    keys_shown: bool = Field(
+        default=False,
+        description="The user has seen where the change seems to hold a key or a password (1.12.0). Without it such a "
+        "change is not approved: pushed, it is no secret any more.",
+    )
 
 
 class ArtifactPut(_Msg):
-    task_id: str = Field(min_length=1, max_length=100)
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
     name: Annotated[str, AfterValidator(artifact_name)] = Field(pattern=ARTIFACT_NAME_PATTERN)
     offset: int = Field(ge=0, le=MAX_ARTIFACT_BYTES)
     data: str = Field(max_length=(ARTIFACT_CHUNK_BYTES * 4) // 3 + 8, description="base64 of this chunk.")
@@ -269,7 +345,7 @@ class ArtifactPut(_Msg):
 
 
 class ArtifactGet(_Msg):
-    task_id: str = Field(min_length=1, max_length=100)
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
     name: Annotated[str, AfterValidator(artifact_name)] = Field(pattern=ARTIFACT_NAME_PATTERN)
     offset: int = Field(default=0, ge=0, le=MAX_ARTIFACT_BYTES)
 
@@ -280,5 +356,11 @@ class TasksList(_Msg):
 
 
 class TaskGet(_Msg):
-    task_id: str = Field(min_length=1, max_length=100)
-    after_seq: int = Field(default=0, ge=0)
+    task_id: str = Field(pattern=TASK_ID_PATTERN)
+    after_seq: int = Field(default=0, ge=0, le=2_147_483_647)
+
+
+class AppsRunning(_Msg):
+    """The tasks whose web apps this machine still runs (1.11.0, D-59). The links of its other tasks open nothing."""
+
+    task_ids: list[Annotated[str, Field(pattern=TASK_ID_PATTERN)]] = Field(max_length=50)

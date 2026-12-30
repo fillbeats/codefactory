@@ -1,0 +1,40 @@
+# EXAMPLE: live apps on the internet, TLS only (ingress-nginx and cert-manager shown; adapt to yours). Not in
+# kustomization.yaml: the domain, issuer and class are yours to choose. A wildcard certificate needs an issuer with the
+# DNS challenge.
+#
+# Use a domain of its own (codefactory-apps.example here), never one below Superfill's: the apps are code agents wrote,
+# and browsers let pages below one domain set each other's cookies and send each other's sessions along.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: codefactory-live-gateway
+  namespace: codefactory
+  labels:
+    app.kubernetes.io/part-of: codefactory
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-dns
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # Dev servers keep a WebSocket open for live reload, and apps may stream.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-body-size: 32m
+    # Per visitor address: an app must not be a way to keep the gateway busy.
+    nginx.ingress.kubernetes.io/limit-connections: "100"
+    nginx.ingress.kubernetes.io/limit-rps: "100"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: ["*.codefactory-apps.example"]
+      secretName: codefactory-live-gateway-tls
+  rules:
+    - host: "*.codefactory-apps.example"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: codefactory-live-gateway
+                port:
+                  name: live

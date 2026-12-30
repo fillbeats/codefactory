@@ -3,8 +3,8 @@
 The repo side is WS-2's ``codefactory.repo`` protocol, used as is: the runner hands ``RepoSource.materialize`` its
 ``AgentWorkspace``, which is structurally a ``SandboxFiles``.
 
-The sandbox side is a narrower view of ``codefactory.sandbox.SandboxProvider``: only the four calls the runner makes
-(it never lists sandboxes). ``DockerSandboxProvider`` and ``codefactory.sandbox.testing.FakeSandboxProvider`` satisfy
+The sandbox side is a narrower view of ``codefactory.sandbox.SandboxProvider``: only the calls the runner makes (it
+never lists sandboxes). ``DockerSandboxProvider`` and ``codefactory.sandbox.testing.FakeSandboxProvider`` satisfy
 it without inheriting anything; ``tests/test_ports_conformance.py`` checks that.
 """
 
@@ -18,6 +18,7 @@ from pydantic import SecretStr
 from codefactory.agent import ModelEndpoint
 from codefactory.contracts import ModelRef, RepoSourceSpec, SandboxHandle, SandboxSpec
 from codefactory.repo import RepoBaseline, RepoSource
+from codefactory.sandbox.base import DiskUse, StoppedBy
 
 __all__ = ["ModelAccess", "ModelEndpoint", "RepoBaseline", "RepoSource", "RepoSourceFactory", "SandboxProvider"]
 
@@ -36,6 +37,12 @@ class SandboxProvider(Protocol):
     async def logs(self, sandbox_id: str, *, tail: int = 200) -> str: ...
 
     async def live_url(self, sandbox_id: str) -> str | None: ...
+
+    async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None: ...
+
+    async def stopped_by(self, sandbox_id: str) -> StoppedBy | None: ...
+
+    async def drop_cache(self, volume: str) -> bool: ...
 
 
 RepoSourceFactory = Callable[[RepoSourceSpec], RepoSource]

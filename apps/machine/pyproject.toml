@@ -1,6 +1,6 @@
 [project]
 name = "codefactory-machine"
-version = "0.1.0"
+version = "0.2.0"
 description = "Code Factory on your own computer: the codefactory command (login, up, run --id) (D-44)."
 requires-python = ">=3.12"
 dependencies = [
@@ -15,7 +15,9 @@ dependencies = [
     "typer>=0.16",
     "httpx>=0.28",
     "websockets>=15",
-    "pydantic>=2.11",
+    # A computer behind a SOCKS proxy: without it every connection fails there.
+    "python-socks[asyncio]>=2.7",
+    "pydantic>=2.12",
 ]
 
 [project.scripts]

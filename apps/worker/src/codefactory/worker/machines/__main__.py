@@ -9,17 +9,35 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import socket
 import sys
 
 import uvicorn
 
 from codefactory.contracts.machines import MAX_MESSAGE_BYTES
 from codefactory.core import CodeFactoryError, Settings, configure_logging, get_logger
+from codefactory.core.servers import limited_http
 from codefactory.modelproxy.server import parse_bind
+from codefactory.worker.machines.app import Gateway, MachineWebSocket
 from codefactory.worker.machines.composition import build_gateway
 from codefactory.worker.machines.deps import SHUTDOWN_WAIT_S
 
 log = get_logger("codefactory.worker.machines")
+
+
+class _Server(uvicorn.Server):
+    """Tells every machine it is a planned restart before uvicorn closes their connections: their tasks go back to
+    the queue without the start counting against them."""
+
+    def __init__(self, config: uvicorn.Config, gateway: Gateway) -> None:
+        super().__init__(config)
+        self._gateway = gateway
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        for server in self.servers:  # first: a machine that is told connects again within a second
+            server.close()
+        await self._gateway.hub.close_all()
+        await super().shutdown(sockets)
 
 
 async def _main() -> int:
@@ -32,8 +50,10 @@ async def _main() -> int:
             gateway.app,
             host=host,
             port=port,
-            ws="websockets-sansio",
+            http=limited_http(),
+            ws=MachineWebSocket,
             ws_max_size=MAX_MESSAGE_BYTES,
+            ws_per_message_deflate=False,  # a machine sends none; a small message could unpack to a large one
             ws_ping_interval=heartbeat,
             ws_ping_timeout=heartbeat * 2,
             proxy_headers=False,
@@ -43,7 +63,7 @@ async def _main() -> int:
             timeout_graceful_shutdown=int(SHUTDOWN_WAIT_S) + 15,
         )
         log.info("machine_gateway_listening", host=host, port=port, public_url=settings.machine_public_url)
-        await uvicorn.Server(config).serve()
+        await _Server(config, gateway).serve()
     return 0
 
 

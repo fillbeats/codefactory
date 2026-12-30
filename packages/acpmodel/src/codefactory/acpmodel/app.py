@@ -14,12 +14,13 @@ from collections.abc import AsyncIterator
 from typing import Any, cast
 
 from starlette.applications import Starlette
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from codefactory.acpmodel.bridge import MODEL_ALIASES, Bridge, BridgeError
 from codefactory.core import get_logger
+from codefactory.core.text import json_bytes, parse_json
 
 log = get_logger(__name__)
 
@@ -63,11 +64,16 @@ def create_app(bridge: Bridge, *, api_key: str) -> Starlette:
     async def completions(request: Request) -> Response:
         if not _authorized(request, api_key):
             return _error(401, "unauthorized", "A valid bearer key is required.")
-        raw = await request.body()
-        if len(raw) > MAX_REQUEST_BYTES:
-            return _error(413, "too_large", "The request is too large.")
+        raw = bytearray()
         try:
-            body = json.loads(raw)
+            async for chunk in request.stream():
+                raw += chunk
+                if len(raw) > MAX_REQUEST_BYTES:
+                    return _error(413, "too_large", "The request is too large.")
+        except ClientDisconnect:
+            return Response(status_code=499)
+        try:
+            body = parse_json(json_bytes(parse_json(bytes(raw))) if b"\\ud" in raw.lower() else bytes(raw))
         except ValueError:
             return _error(400, "invalid_json", "The body is not JSON.")
         if not isinstance(body, dict):
@@ -75,7 +81,11 @@ def create_app(bridge: Bridge, *, api_key: str) -> Starlette:
         payload = cast(dict[str, Any], body)
         started = time.monotonic()
         try:
-            completion = await bridge.complete(payload, tags=request.headers.get("x-vizhi-tags"))
+            completion = await bridge.complete(
+                payload,
+                tags=request.headers.get("x-vizhi-tags"),
+                conversation=request.headers.get("x-vizhi-conversation-id"),
+            )
         except BridgeError as error:
             log.warning("acp completion failed", code=error.code, status=error.status, reason=str(error)[:300])
             return _error(error.status, error.code, str(error), retry_after_s=error.retry_after_s)

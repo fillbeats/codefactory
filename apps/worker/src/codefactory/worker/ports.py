@@ -19,6 +19,15 @@ class TaskRun(Protocol):
     ) -> RunResult: ...
 
 
+class TaskNotStarted(Exception):
+    """The runner could not take the task just now, and nothing of it ran (a machine still busy stopping another):
+    it goes back to the queue for ``retry_in_s``, and the start does not count."""
+
+    def __init__(self, reason: str, *, retry_in_s: float) -> None:
+        super().__init__(reason)
+        self.retry_in_s = retry_in_s
+
+
 RunnerFactory = Callable[[Sequence[EventSink]], TaskRun]
 """Builds a runner that reports to the given sinks (one per job: the sinks carry the task's store writer)."""
 
@@ -42,7 +51,18 @@ class SandboxInfoLike(Protocol):
     @property
     def id(self) -> str: ...
 
+    @property
+    def task_id(self) -> str | None: ...
+
+    @property
+    def owner(self) -> str | None: ...
+
     def is_expired(self, now: datetime) -> bool: ...
+
+
+class DiskUseLike(Protocol):
+    @property
+    def total(self) -> int: ...
 
 
 class SandboxSweeper(Protocol):
@@ -51,3 +71,9 @@ class SandboxSweeper(Protocol):
     async def list(self, *, owner: str | None = None) -> Sequence[SandboxInfoLike]: ...
 
     async def destroy(self, sandbox_id: str) -> None: ...
+
+    async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUseLike | None: ...
+
+    async def stopped_by(self, sandbox_id: str) -> str | None: ...
+
+    async def drop_old_caches(self) -> Sequence[str]: ...

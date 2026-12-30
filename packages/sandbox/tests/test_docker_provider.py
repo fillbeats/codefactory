@@ -23,9 +23,10 @@ from codefactory.sandbox import (
     SANDBOX_NETWORK,
     DockerSandboxProvider,
 )
+from codefactory.sandbox.base import DiskUse
 from codefactory.sandbox.docker_provider import build_run_kwargs, info_from_attrs, session_key_hash
 
-from .fake_docker import FakeClient, FakeContainer, api_error
+from .fake_docker import FakeClient, FakeContainer, FakeHelper, api_error
 
 START = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
 
@@ -81,6 +82,9 @@ async def test_create_hardens_the_container_and_returns_a_handle() -> None:
     assert kwargs["ports"] == {"8000/tcp": ("127.0.0.1", 0), "9000/tcp": ("127.0.0.1", 0)}
     assert kwargs["ulimits"][0]["Name"] == "nofile"
     assert kwargs["ulimits"][0]["Soft"] == kwargs["ulimits"][0]["Hard"] == 65536
+    # No single file over the disk limit, and what it prints is kept by Docker only up to 20 MB (D-46).
+    assert kwargs["ulimits"][1] == {"Name": "fsize", "Soft": 20480 * 1024**2, "Hard": 20480 * 1024**2}
+    assert kwargs["log_config"] == {"Type": "local", "Config": {"max-size": "10m", "max-file": "2"}}
 
     assert handle.provider == "docker"
     assert handle.url == "http://127.0.0.1:49999"
@@ -203,6 +207,8 @@ async def test_unpublished_port_removes_the_container(monkeypatch: pytest.Monkey
 
     def run_without_port(**kwargs: object) -> FakeContainer:
         container = original_run(**kwargs)
+        if not isinstance(container, FakeContainer):
+            return container  # the firewall helper
         container.host_port = None
         return container
 
@@ -227,6 +233,8 @@ async def test_a_port_docker_never_published_is_retried_once_with_a_new_containe
 
     def first_without_port(**kwargs: object) -> FakeContainer:
         container = original_run(**kwargs)
+        if not isinstance(container, FakeContainer):
+            return container  # the firewall helper
         calls.append(container.id)
         if len(calls) == 1:
             container.host_port = None
@@ -247,6 +255,8 @@ async def test_a_container_that_exited_is_reported_as_exited_not_retried(monkeyp
 
     def exits(**kwargs: object) -> FakeContainer:
         container = original_run(**kwargs)
+        if not isinstance(container, FakeContainer):
+            return container  # the firewall helper
         container.host_port = None
         container.status = "exited"
         return container
@@ -489,3 +499,142 @@ async def test_an_image_without_the_cache_folder_gets_no_cache() -> None:
     assert "volumes" not in kwargs
     assert not any(k in kwargs["environment"] for k in ("npm_config_cache", "PIP_CACHE_DIR", "YARN_CACHE_FOLDER"))
     assert client.volumes.by_name == {}
+
+
+# ------------------------------------------------------------------------------------------------- disk use (D-46)
+
+CACHE = "cf-cache-0123456789abcdef"
+
+
+async def with_cache() -> tuple[DockerSandboxProvider, FakeClient, FakeClock, str]:
+    provider, client, clock = make()
+    client.images.labels["codefactory-sandbox:local"] = {"codefactory.package_cache": "1"}
+    handle = await provider.create(spec(cache_volume=CACHE), owner="w1", task_id="t1")
+    return provider, client, clock, handle.id
+
+
+async def test_disk_use_counts_the_sandboxs_own_files_and_its_package_cache() -> None:
+    provider, client, _, box = await with_cache()
+    client.api.sizes[box] = 1000
+    client.containers.du_prints = b"5000\t/opt/cf-cache\n"
+    assert await provider.disk_used(box) == DiskUse(1000, cache=5000)
+    assert await provider.disk_used(box, with_cache=False) == DiskUse(1000)
+    assert len(client.containers.measured) == 1, "the cache is measured only when asked for"
+    helper = client.containers.measured[0]
+    assert helper["volumes"] == {CACHE: {"bind": "/opt/cf-cache", "mode": "ro"}}
+    assert helper["network_mode"] == "none" and helper["read_only"] is True
+    assert helper["cap_drop"] == ["ALL"] and helper["cap_add"] == ["DAC_READ_SEARCH"]
+    assert client.containers.helpers == set(), "it is removed"
+
+
+async def test_disk_use_of_a_sandbox_without_a_cache_or_gone() -> None:
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="w1", task_id="t1")
+    client.api.sizes[handle.id] = 7
+    assert await provider.disk_used(handle.id) == DiskUse(7)
+    await provider.destroy(handle.id)
+    assert await provider.disk_used(handle.id) is None
+
+
+@pytest.mark.parametrize(
+    ("status", "oom_killed", "by"),
+    [
+        ("running", False, None),
+        ("running", True, None),  # one command was killed; the agent goes on
+        ("exited", True, "memory"),
+        ("exited", False, "other"),
+        ("dead", False, "other"),
+    ],
+)
+async def test_what_ended_a_sandbox(status: str, oom_killed: bool, by: str | None) -> None:
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="w1", task_id="t1")
+    container = client.containers.by_id[handle.id]
+    container.status, container.oom_killed = status, oom_killed
+    assert await provider.stopped_by(handle.id) == by
+    await provider.destroy(handle.id)
+    assert await provider.stopped_by(handle.id) == "gone"
+
+
+async def test_a_memory_kill_that_docker_notes_a_moment_later_is_still_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seen with a real sandbox: exited with 137, and OOMKilled still false."""
+    provider, client, _ = make()
+    handle = await provider.create(spec(), owner="w1", task_id="t1")
+    container = client.containers.by_id[handle.id]
+    container.status, container.exit_code = "exited", 137
+
+    def later(_: float) -> None:
+        container.oom_killed = True
+
+    monkeypatch.setattr("codefactory.sandbox.docker_provider.time.sleep", later)
+    assert await provider.stopped_by(handle.id) == "memory"
+
+
+async def test_a_cache_that_cannot_be_measured_does_not_hide_the_sandboxs_own_files() -> None:
+    """It was an error, and everybody who asked took it for "not known now": the disk limit was off for as long as the
+    cache could not be measured."""
+    provider, client, _, box = await with_cache()
+    client.api.sizes[box] = 1000
+    client.containers.du_prints = b""
+    for _ in range(5):  # not a reason to stop the task either
+        assert await provider.disk_used(box) == DiskUse(1000, cache=None)
+    assert client.containers.helpers == set()
+
+
+async def test_a_cache_with_too_many_files_to_count_is_over_every_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+    monkeypatch.setattr("codefactory.sandbox.docker_provider.time.monotonic", lambda: now)
+
+    def slow(_self: Any, timeout: float | None = None) -> dict[str, int]:
+        nonlocal now
+        now += timeout or 0
+        raise requests.exceptions.ConnectionError("Read timed out.")
+
+    provider, client, _, box = await with_cache()
+    client.api.sizes[box] = 1000
+    measured = FakeHelper.wait
+    monkeypatch.setattr(FakeHelper, "wait", slow)
+    assert [(await provider.disk_used(box)) for _ in range(2)] == [DiskUse(1000)] * 2  # a busy computer, perhaps
+    used = await provider.disk_used(box)
+    assert used is not None and used.total > 10**15
+    monkeypatch.setattr(FakeHelper, "wait", measured)
+    assert await provider.disk_used(box) == DiskUse(1000, cache=4096)
+    assert client.containers.helpers == set(), "each one that was too slow was stopped"
+
+
+async def test_docker_out_of_reach_is_not_a_cache_with_too_many_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    def gone(_self: Any, timeout: float | None = None) -> dict[str, int]:
+        raise requests.exceptions.ConnectionError("refused")
+
+    provider, client, _, box = await with_cache()
+    client.api.sizes[box] = 1000
+    monkeypatch.setattr(FakeHelper, "wait", gone)
+    assert [await provider.disk_used(box) for _ in range(4)] == [DiskUse(1000)] * 4
+
+
+async def test_dropping_a_cache_spares_one_in_use_and_volumes_of_others() -> None:
+    provider, client, _, _ = await with_cache()
+    client.volumes.get(CACHE).in_use = True
+    assert await provider.drop_cache(CACHE) is False
+    client.volumes.get(CACHE).in_use = False
+    client.volumes.create("postgres-data", labels={"com.docker.compose.project": "shop"})
+    assert await provider.drop_cache("postgres-data") is False
+    assert await provider.drop_cache("no-such-volume") is False
+    assert await provider.drop_cache(CACHE) is True
+    assert list(client.volumes.by_name) == ["postgres-data"]
+
+
+async def test_old_caches_are_dropped_young_and_used_ones_stay() -> None:
+    provider, client, _ = make()
+    labels = {"codefactory.managed": "true", "codefactory.component": "package-cache"}
+    for name, created, used in (
+        ("cf-cache-old", "2026-11-01T10:00:00Z", False),
+        ("cf-cache-old-in-use", "2026-11-01T10:00:00Z", True),
+        ("cf-cache-young", "2026-12-01T10:00:00+05:30", False),
+        ("cf-cache-odd", "yesterday", False),
+    ):
+        volume = client.volumes.create(name, labels=labels)
+        volume.attrs["CreatedAt"], volume.in_use = created, used
+    client.volumes.create("other-old", labels={}).attrs["CreatedAt"] = "2020-01-01T00:00:00Z"
+    assert await provider.drop_old_caches() == ["cf-cache-old"]
+    assert sorted(client.volumes.by_name) == ["cf-cache-odd", "cf-cache-old-in-use", "cf-cache-young", "other-old"]

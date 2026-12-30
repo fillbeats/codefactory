@@ -16,6 +16,8 @@ from codefactory.core import redact_text
 
 OUTPUT_TAIL_CHARS = 2000
 RAW_STRING_MAX_CHARS = 20_000
+_REDACT_CHARS = 200_000
+"""How much of an output is searched for secrets to show its last lines."""
 
 # Friendly summaries for the agent-server's run-limit and failure codes.
 _ERROR_SUMMARIES = {
@@ -134,11 +136,13 @@ def _map_action(raw: Mapping[str, Any]) -> list[Mapped]:
         verb = str(action.get("command", ""))
         path = str(action.get("path", ""))
         if verb == "view":
-            out.append(Mapped(TaskEventKind.other, f"viewed {path}", {**ref, "path": path}))
+            out.append(Mapped(TaskEventKind.other, _clean(f"viewed {path}"), {**ref, "path": path}))
         else:
             word = {"create": "created", "str_replace": "edited", "insert": "edited", "undo_edit": "undid edit in"}
             out.append(
-                Mapped(TaskEventKind.file_edit, f"{word.get(verb, verb)} {path}", {**ref, "path": path, "op": verb})
+                Mapped(
+                    TaskEventKind.file_edit, _clean(f"{word.get(verb, verb)} {path}"), {**ref, "path": path, "op": verb}
+                )
             )
     elif tool == "task_tracker":
         items = action.get("task_list")
@@ -166,7 +170,7 @@ def _map_observation(raw: Mapping[str, Any]) -> list[Mapped]:
         output = _text(obs.get("content"))
         exit_code = obs.get("exit_code")
         timed_out = bool(obs.get("timeout"))
-        tail = redact_text(output[-OUTPUT_TAIL_CHARS:])
+        tail = output_tail(output)
         if timed_out:
             summary = "timed out"
         elif isinstance(exit_code, int):
@@ -218,18 +222,30 @@ def _clean(text: str) -> str:
     return " ".join(redact_text(text).split())
 
 
+def output_tail(output: str) -> str:
+    """The end of a command's output. Masked first and cut then: the other way round, a secret across the cut was
+    shown without its beginning, which nothing recognises."""
+    return redact_text(output[-_REDACT_CHARS:])[-OUTPUT_TAIL_CHARS:]
+
+
+def short_line(line: str) -> str:
+    return redact_text(line[:_REDACT_CHARS])[:120]
+
+
 def _last_line(text: str) -> str:
     for line in reversed(text.splitlines()):
         stripped = line.strip()
         # Skip the agent-server's own footer lines (working directory, interpreter, exit code).
         if stripped and not stripped.startswith(("📁", "🐍", "✅", "❌", "[The command")):
-            return stripped[:120]
+            return short_line(stripped)
     return ""
 
 
 def _cap_strings(value: Any) -> Any:
     if isinstance(value, str):
-        return value if len(value) <= RAW_STRING_MAX_CHARS else value[:RAW_STRING_MAX_CHARS] + "…[cut]"
+        if len(value) <= RAW_STRING_MAX_CHARS:
+            return value
+        return redact_text(value[:_REDACT_CHARS])[:RAW_STRING_MAX_CHARS] + "…[cut]"
     if isinstance(value, dict):
         return {k: _cap_strings(v) for k, v in value.items()}  # pyright: ignore[reportUnknownVariableType]
     if isinstance(value, list):

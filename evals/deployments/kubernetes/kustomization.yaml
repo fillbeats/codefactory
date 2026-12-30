@@ -1,0 +1,26 @@
+# deploy/k8s as it is, for the throwaway cluster of evals/deployments/k8s.py: local images, storage for one node, a
+# scripted model. Whatever else had to change here would be a fault of the manifests.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../deploy/k8s
+images:
+  - name: registry.example.com/codefactory-api
+    newName: docker.io/library/codefactory-api
+    newTag: local
+  - name: registry.example.com/codefactory-worker
+    newName: docker.io/library/codefactory-worker
+    newTag: local
+patches:
+  - target: { kind: PersistentVolumeClaim, name: codefactory-artifacts }
+    patch: |
+      - { op: replace, path: /spec/accessModes, value: [ReadWriteOnce] } # k3s's local storage has no ReadWriteMany
+  - target: { kind: ConfigMap, name: codefactory-config }
+    patch: |
+      - { op: replace, path: /data/CF_SANDBOX_IMAGE, value: docker.io/library/codefactory-sandbox:local }
+      - { op: replace, path: /data/CF_SANDBOX_DISK_MB, value: "2048" } # reached in seconds, to see it act
+      - { op: replace, path: /data/CF_SANDBOX_MEMORY_MB, value: "1024" } # the same, and two fit on one small node
+      - { op: replace, path: /data/CF_SANDBOX_CPUS, value: "1" }
+      - { op: add, path: /data/CF_DEFAULT_PROFILE, value: mock }
+      - { op: add, path: /data/CF_MOCK_MODEL_URL, value: "http://127.0.0.1:8899" }
+      - { op: add, path: /data/CF_MOCK_MODEL_KEY, value: not-a-key }

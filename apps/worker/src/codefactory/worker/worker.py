@@ -4,6 +4,8 @@ One worker runs up to ``slots`` jobs at once. Per job it holds a lease and renew
 stops touching that task (another worker or the reaper owns it now). A ``run`` job runs the ``TaskRunner``; a
 ``deliver`` job pushes the approved change. On shutdown, running jobs are stopped and handed back to the queue, so a
 deploy never turns a user's task into ``cancelled``.
+
+A database that is away for a while ends no task (D-68): what a run or a push came to is written down when it is back.
 """
 
 from __future__ import annotations
@@ -11,16 +13,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import secrets
-from collections.abc import Mapping
+import time
+from collections import Counter
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 
 from codefactory.contracts import ErrorInfo, LiveApp, LiveState, RunResult, TaskEventKind, TaskRecord, TaskStatus
 from codefactory.core import Clock, CodeFactoryError, SystemClock, get_logger, log_context, user_settings
-from codefactory.store import Job, TaskStore
+from codefactory.runner.results import fit_result
+from codefactory.store import MACHINE_MAX_ATTEMPTS, RUN_STATUSES, Job, TaskStore, unreachable
 from codefactory.store.vault import Vault
 from codefactory.worker.events import StoreEventSink, TaskEvents
-from codefactory.worker.ports import Deliverer, RunnerFactory
+from codefactory.worker.ports import Deliverer, RunnerFactory, TaskNotStarted
 
 log = get_logger(__name__)
 
@@ -43,10 +48,30 @@ class WorkerConfig:
     """D-44: this worker runs one machine's jobs (the machine gateway, one per connected machine); None: the cloud's."""
     only_task: str | None = None
     """With ``machine_id``: take only this task's job (``codefactory run --id``)."""
+    wait_for_store_s: float = 600.0
+    """How long the outcome of a run or a push is held for a database that is away; ``STOPPING_WAIT_S`` when this
+    worker is told to stop meanwhile."""
+
+
+STOPPING_WAIT_S = 10.0
+STORE_TRIES = 5
+"""How many starts of a job in this worker may end because the database went away, before that is the task's error."""
 
 
 class _LeaseLost(Exception):
     pass
+
+
+async def approve_if_nobody_is_asked(store: TaskStore, record: TaskRecord) -> None:
+    """A run writes down its change first and approves it second, when the task is to push without asking. Whoever
+    finds the first without the second does the second: nobody else would."""
+    if record.status is TaskStatus.awaiting_approval and not record.spec.delivery.require_approval:
+        await store.approve(record.id)
+
+
+def _listed(names: Sequence[str], most: int = 5) -> str:
+    more = f" and {len(names) - most} more" if len(names) > most else ""
+    return ", ".join(names[:most]) + more
 
 
 async def _wait(event: asyncio.Event) -> None:
@@ -71,6 +96,14 @@ class Worker:
         self._vault = vault
         self._clock = clock or SystemClock()
         self._shutdown = asyncio.Event()
+        self._given_back: Counter[str] = Counter()  # jobs, because the database went away before they ran
+        # Who has each job now. A lease is this worker's, not a handler's: when the answer to "I give it back" is lost,
+        # this worker may take the job again while the handler before still tries.
+        self._held: dict[str, Job] = {}
+        self._begun: dict[str, Job] = {}  # jobs whose agent or push has started: from then on nothing is done twice
+        # Whether being stopped mid-task counts as one of a task's starts: a machine that went away does, a planned
+        # restart (a deploy of this worker or of the gateway) does not.
+        self.count_interrupted = config.machine_id is not None
 
     # ------------------------------------------------------------------------------------------------ loop
 
@@ -144,6 +177,7 @@ class Worker:
     async def handle(self, job: Job) -> None:
         """Work on one claimed job, renewing its lease. Never raises (errors end up on the task)."""
         lost = asyncio.Event()
+        self._held[job.id] = job
         renew = asyncio.create_task(self._renew(job, lost))
         with log_context(task_id=job.task_id):
             try:
@@ -153,30 +187,81 @@ class Worker:
                     await self._deliver_job(job)
             except _LeaseLost:
                 log.warning("lease_lost")
-            except Exception:
+            except Exception as error:
+                if not self._has(self._begun, job) and unreachable(error) and self._given_back[job.id] < STORE_TRIES:
+                    # Before the run or the push: nothing happened yet. (After it, ``_written`` waits, and an error of
+                    # the same kind need not be the database's: a full disk is an ``OSError`` too.)
+                    self._given_back[job.id] += 1
+                    log.warning("job_given_back", reason="database_unreachable", error=type(error).__name__)
+                    with contextlib.suppress(Exception):  # then the reaper does it once the lease has run out
+                        await self._written(
+                            job,
+                            lambda: self._store.release_job(
+                                job.id,
+                                worker_id=self._config.worker_id,
+                                retry_in_s=self._config.poll_s,
+                                counted=False,
+                            ),
+                        )
+                    return
                 log.exception("job_crashed")
+                if not self._has(self._held, job):
+                    return
                 with contextlib.suppress(Exception):
                     await self._fail(
                         job.task_id, ErrorInfo(code="internal_error", message="Code Factory hit an error.")
                     )
                     await self._store.complete_job(job.id, worker_id=self._config.worker_id)
             finally:
+                for jobs in (self._begun, self._held):
+                    if self._has(jobs, job):
+                        del jobs[job.id]
                 renew.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await renew
 
+    @staticmethod
+    def _has(jobs: Mapping[str, Job], job: Job) -> bool:
+        return jobs.get(job.id) is job  # this start of it, and not another one of the same job
+
+    async def _written[T](self, job: Job, write: Callable[[], Awaitable[T]]) -> T:
+        """``write``, and again for as long as the database is away: the run or the push it tells of is done, and paid
+        for. ``write`` may have been carried out although it failed, so it must be right a second time."""
+        since, wait = time.monotonic(), 0.1
+        while True:
+            try:
+                return await write()
+            except Exception as error:
+                limit = STOPPING_WAIT_S if self._shutdown.is_set() else self._config.wait_for_store_s
+                if not unreachable(error) or time.monotonic() - since > limit:
+                    raise
+                log.warning("store_unreachable", error=type(error).__name__, waited_s=round(time.monotonic() - since))
+            await asyncio.sleep(wait)
+            wait = min(wait * 2, 5.0)
+            try:
+                ours = await self._store.renew_lease(
+                    job.id, worker_id=self._config.worker_id, lease_s=self._config.lease_s
+                )
+            except Exception:  # noqa: S112 - still away: ``write`` says so
+                continue
+            if not ours or not self._has(self._held, job):
+                raise _LeaseLost  # somebody else has the task now
+
     async def _renew(self, job: Job, lost: asyncio.Event) -> None:
         interval = max(self._config.lease_s / 3, 0.05)
+        failed = False
         while True:
-            await asyncio.sleep(interval)
+            await asyncio.sleep(min(interval, 2.0) if failed else interval)  # before the reaper finds it expired
             try:
                 ok = await self._store.renew_lease(
                     job.id, worker_id=self._config.worker_id, lease_s=self._config.lease_s
                 )
             except Exception as error:
                 log.warning("lease_renew_failed", error=type(error).__name__)
+                failed = True
                 continue
-            if not ok:
+            failed = False
+            if not ok or not self._has(self._held, job):
                 lost.set()
                 return
 
@@ -188,7 +273,21 @@ class Worker:
             await self._store.drop_job(job.id)
             return
         events = TaskEvents(self._store, record.id, self._clock)
-        if record.status.is_terminal:
+        if record.status not in RUN_STATUSES:  # it ran, and its worker could not say so
+            await approve_if_nobody_is_asked(self._store, record)
+            await self._complete(job)
+            return
+        if job.machine_id is not None and job.attempts > MACHINE_MAX_ATTEMPTS:
+            # Each of the earlier starts ended with the machine gone (it slept, lost its network, or this very task
+            # took it down): stop here instead of running, and paying for, the task again and again.
+            await self._fail(
+                record.id,
+                ErrorInfo(
+                    code="machine_lost_repeatedly",
+                    message=f"The machine went away {MACHINE_MAX_ATTEMPTS} times while running this task. Check that "
+                    "it has enough memory and stays online, then run the task again (or in the cloud).",
+                ),
+            )
             await self._complete(job)
             return
         if record.cancel_requested:
@@ -201,15 +300,24 @@ class Worker:
             await self._complete(job)
             return
 
-        check_env = await self._check_env(record)
+        check_env, withheld = await self._check_env(record)
+        if withheld is not None and record.spec.checks:
+            # Said before the run: a check that needs one of them fails, and its own message will not say why.
+            await events.emit(TaskEventKind.status, withheld, {"stage": "secrets_withheld"})
+            record = await self._store.get_task(record.id) or record  # the run's events are numbered after this one
         cancel = asyncio.Event()
         user_cancel = asyncio.Event()
         watcher = asyncio.create_task(self._watch(record.id, cancel, user_cancel, lost))
         runner = self._runner_factory([StoreEventSink(self._store)])
+        self._begun[job.id] = job
         try:
-            result = await runner.run(
-                record.spec, cancel=cancel, first_seq=record.last_event_seq + 1, check_env=check_env
+            result = fit_result(
+                await runner.run(record.spec, cancel=cancel, first_seq=record.last_event_seq + 1, check_env=check_env)
             )
+        except TaskNotStarted as busy:
+            log.info("task_not_started", task_id=record.id, reason=str(busy), retry_in_s=busy.retry_in_s)
+            await self._give_back(job, retry_in_s=busy.retry_in_s, counted=False)
+            return
         finally:
             watcher.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -219,26 +327,38 @@ class Worker:
             # Recorded whatever happens next, so its sandbox is always removed: at once (by the reaper) when the run
             # was cut short, else when it has not been used for a while.
             cut_short = lost.is_set() or self._shutdown.is_set() or user_cancel.is_set()
-            await self._keep_live(record, result.live, expire_now=cut_short)
+            await self._keep_live(job, record, result.live, expire_now=cut_short)
         if lost.is_set():
             raise _LeaseLost
         if self._shutdown.is_set() and not user_cancel.is_set() and result.status is TaskStatus.cancelled:
             # A deploy stopped it, not the user: put it back in the queue as it was.
-            await self._store.update_task(record.id, status=TaskStatus.queued, clear_error=True)
             await events.emit(
                 TaskEventKind.status, "Worker restarting; the task will start again", {"status": "queued"}
             )
-            await self._store.release_job(job.id, worker_id=self._config.worker_id)
+            await self._give_back(job, counted=self.count_interrupted)
             return
-        latest = await self._store.get_task(record.id)
-        if latest is not None and latest.status.is_terminal:
-            # Cancelled (or finished elsewhere) while running: keep that outcome, store only the run's result.
-            await self._store.update_task(record.id, result=result)
-        else:
-            await self._finish_run(record, result, events)
-        await self._complete(job)
+        await self._written(job, lambda: self._still_ours(job))
+        await self._written(job, lambda: self._finish_run(record, result, events))
+        await self._written(job, lambda: self._complete(job))
 
-    async def _keep_live(self, record: TaskRecord, app: LiveApp, *, expire_now: bool) -> None:
+    async def _still_ours(self, job: Job) -> None:
+        """Before the outcome is written: while the database was away for longer than the lease, the reaper may have
+        put the task back in the queue. Written then, the outcome was shown to the user and replaced by the next run's.
+        From here on the job is this worker's for one more lease."""
+        ours = await self._store.renew_lease(job.id, worker_id=self._config.worker_id, lease_s=self._config.lease_s)
+        if not ours or not self._has(self._held, job):
+            raise _LeaseLost
+
+    async def _give_back(self, job: Job, *, retry_in_s: float = 0, counted: bool = True) -> None:
+        async def write() -> None:
+            await self._store.update_task(job.task_id, status=TaskStatus.queued, clear_error=True)
+            await self._store.release_job(
+                job.id, worker_id=self._config.worker_id, retry_in_s=retry_in_s, counted=counted
+            )
+
+        await self._written(job, write)
+
+    async def _keep_live(self, job: Job, record: TaskRecord, app: LiveApp, *, expire_now: bool) -> None:
         """Give the app the agent left running a link of its own (1.9.0). The user's oldest live apps beyond
         ``live_per_user`` expire now; the reaper removes their sandboxes."""
         now = self._clock.now()
@@ -259,7 +379,7 @@ class Worker:
             ends_at=ends,
         )
         try:
-            await self._store.set_live(record.id, live)
+            await self._written(job, lambda: self._store.set_live(record.id, live))
             if expire_now:
                 return
             others = [
@@ -271,6 +391,8 @@ class Worker:
             for older in others[: max(0, len(others) - (self._config.live_per_user - 1))]:
                 if older.live is not None:
                     await self._store.set_live(older.id, older.live.model_copy(update={"expires_at": now}))
+        except _LeaseLost:
+            raise
         except Exception as error:
             # The task's outcome matters more than its live app; the reaper removes the sandbox at its TTL.
             log.warning("live_app_not_recorded", task_id=record.id, error=type(error).__name__)
@@ -299,6 +421,12 @@ class Worker:
         delivery = result.delivery
         wants_delivery = record.spec.delivery.mode != "none"
         latest = await self._store.get_task(record.id)
+        if latest is not None and latest.status is TaskStatus.pushing:
+            return  # written down before, by a try whose answer never came
+        if latest is not None and latest.status.is_terminal:
+            # Cancelled (or finished elsewhere) while running: keep that outcome, store only the run's result.
+            await self._store.update_task(record.id, result=result)
+            return
         if latest is not None and latest.cancel_requested:
             # Cancelled in the run's last moments: never go on to approval or (auto-)push.
             await self._store.update_task(
@@ -333,14 +461,30 @@ class Worker:
             return
         await self._store.update_task(record.id, status=result.status, result=result, error=result.error)
 
-    async def _check_env(self, record: TaskRecord) -> Mapping[str, str]:
-        if self._vault is None or record.spec.repo.kind != "github":
-            return {}
+    async def _check_env(self, record: TaskRecord) -> tuple[Mapping[str, str], str | None]:
+        """The repository's workspace secrets for its checks, or none and what to tell the user about it."""
+        repo = record.spec.repo
+        if repo.kind != "github":
+            return {}, None
         try:
-            return await self._vault.env_for(self._store, owner=record.owner, repository=record.spec.repo.repository)
+            if self._vault is not None:
+                return await self._vault.env_for(self._store, owner=record.owner, repository=repo.repository), None
+            names = await self._store.list_secret_names(owner=record.owner, repository=repo.repository)
         except CodeFactoryError as error:
             log.warning("vault_unavailable", code=error.code)
-            return {}
+            return {}, "The checks run without the repository's workspace secrets: they could not be read."
+        if not names:
+            return {}, None
+        if self._config.machine_id is not None:
+            return {}, (
+                f"The checks run without the repository's workspace secrets ({_listed(names)}): they never go to a "
+                "user's computer. If a check needs one, run the task in the cloud."
+            )
+        log.warning("vault_key_missing", secrets=len(names))
+        return (
+            {},
+            f"The checks run without the repository's workspace secrets ({_listed(names)}): CF_VAULT_KEY is unset.",
+        )
 
     # ------------------------------------------------------------------------------------------------ deliver jobs
 
@@ -368,6 +512,7 @@ class Worker:
             await self._complete(job)
             return
         await events.status(TaskStatus.pushing, f"Pushing {record.delivery.branch}", branch=record.delivery.branch)
+        self._begun[job.id] = job
         try:
             delivery = await self._deliverer.deliver(record, emit=events.emit)
         except CodeFactoryError as error:
@@ -376,17 +521,26 @@ class Worker:
                 await events.emit(
                     TaskEventKind.error, f"{error.message} Retrying in {wait:.0f} s.", {"code": error.code}
                 )
-                await self._store.release_job(job.id, worker_id=self._config.worker_id, retry_in_s=wait)
+                await self._written(
+                    job,
+                    lambda: self._store.release_job(job.id, worker_id=self._config.worker_id, retry_in_s=wait),
+                )
                 return
-            await self._fail(record.id, error.to_info())
+            why = error.to_info()
+            await self._written(job, lambda: self._fail(record.id, why))
             await self._discard(record)
-            await self._complete(job)
+            await self._written(job, lambda: self._complete(job))
             return
-        await self._store.update_task(record.id, status=TaskStatus.succeeded, delivery=delivery, clear_error=True)
+        await self._written(
+            job,
+            lambda: self._store.update_task(
+                record.id, status=TaskStatus.succeeded, delivery=delivery, clear_error=True
+            ),
+        )
         await self._discard(record)
         where = delivery.pr_url or delivery.branch
         await events.status(TaskStatus.succeeded, f"Delivered: {where}", branch=delivery.branch, pr_url=delivery.pr_url)
-        await self._complete(job)
+        await self._written(job, lambda: self._complete(job))
 
     # ------------------------------------------------------------------------------------------------ helpers
 
@@ -398,6 +552,7 @@ class Worker:
             log.warning("bundle_discard_failed", error=type(error).__name__)
 
     async def _complete(self, job: Job) -> None:
+        self._given_back.pop(job.id, None)
         await self._store.complete_job(job.id, worker_id=self._config.worker_id)
 
     async def _fail(self, task_id: str, error: ErrorInfo) -> None:

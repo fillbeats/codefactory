@@ -16,18 +16,22 @@ import socket
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
+from pydantic import ValidationError
 
 from codefactory.contracts.machines import MACHINE_NAME_MAX, clean_label, fingerprint
-from codefactory.core import ConfigError
+from codefactory.core import ConfigError, split_url
 from codefactory.core.machine_keys import MachineKey
+from codefactory.core.text import parse_object
 from codefactory.machine.config import LOOPBACK_HOSTS, MachineConfig
+from codefactory.machine.reasons import plain_reason
 
 CLIENT_ID = "codefactory-cli"
 GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 TIMEOUT_S = 20.0
+LONGEST_WAIT_S = 60
+LONGEST_LOGIN_S = 3600
 
 
 class LoginError(Exception):
@@ -50,7 +54,7 @@ class DeviceCode:
 
 def check_server_url(url: str, *, what: str) -> str:
     """An https URL, or http to this computer only. Returns it without a trailing slash."""
-    parts = urlsplit(url)
+    parts = split_url(url)
     host = (parts.hostname or "").lower()
     if parts.scheme == "https" and host:
         return url.rstrip("/")
@@ -63,8 +67,8 @@ def same_site(server: str, link: str) -> bool:
     """Whether the approval page ``link`` is on ``server``. One exception, for development only: a container reaches
     a server on this computer as ``host.docker.internal`` while the server names its page ``localhost`` (the browser
     runs on the computer), over plain http and on the same port."""
-    ours, page = urlsplit(server), urlsplit(link)
-    if (ours.scheme, ours.netloc) == (page.scheme, page.netloc):
+    ours, page = split_url(server), split_url(link)
+    if ours.netloc and (ours.scheme, ours.netloc) == (page.scheme, page.netloc):
         return True
     return (
         ours.scheme == page.scheme == "http"
@@ -112,23 +116,30 @@ class DeviceLogin:
             try:
                 response = await client.post("/api/cli/device", json=body)
             except httpx.HTTPError as error:
-                raise LoginError("unreachable", f"Could not reach {self.server}: {type(error).__name__}.") from None
+                why = plain_reason(error)
+                raise LoginError("unreachable", f"Could not reach {self.server}: {why}.") from None
         data = _json(response)
         if response.status_code == 429:
             raise LoginError("rate_limited", "Too many login attempts from this network. Wait a few minutes.")
         if response.status_code != 200:
-            raise LoginError("refused", str(data.get("message") or data.get("error") or f"HTTP {response.status_code}"))
+            said = data.get("message") or data.get("error_description") or data.get("error")
+            raise LoginError(
+                "refused",
+                str(said)
+                if said
+                else f"{self.server} does not answer like Superfill (HTTP {response.status_code}). Check --server.",
+            )
         try:
             code = DeviceCode(
                 device_code=str(data["device_code"]),
                 user_code=str(data["user_code"]),
                 verification_uri=str(data["verification_uri"]),
                 verification_uri_complete=str(data["verification_uri_complete"]),
-                expires_in=int(data["expires_in"]),
-                interval=max(1, int(data["interval"])),
+                expires_in=min(int(data["expires_in"]), LONGEST_LOGIN_S),
+                interval=min(max(1, int(data["interval"])), LONGEST_WAIT_S),
                 fingerprint=str(data["fingerprint"]),
             )
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             raise LoginError("bad_answer", "The server sent an unexpected answer.") from None
         if code.fingerprint != fingerprint(key.public_key):
             raise LoginError("fingerprint_mismatch", "The server reported another key than this one. Not continuing.")
@@ -168,6 +179,8 @@ class DeviceLogin:
                 if response.status_code == 429:
                     interval += 5
                     continue
+                if response.status_code >= 500:
+                    continue  # it is being restarted, or what stands in front of it cannot reach it
                 if error == "access_denied":
                     raise LoginError("denied", "The login was denied in the browser.")
                 if error == "expired_token":
@@ -185,7 +198,7 @@ def config_from_approval(server: str, data: dict[str, Any], key: MachineKey) -> 
             machine_name=str(data["machine_name"]),
             fingerprint=str(data["fingerprint"]),
         )
-    except KeyError:
+    except (KeyError, ValidationError):
         raise LoginError("bad_answer", "The server sent an unexpected answer.") from None
     if config.fingerprint != fingerprint(key.public_key):
         raise LoginError("fingerprint_mismatch", "The server approved another key than this one. Not saving it.")
@@ -193,8 +206,4 @@ def config_from_approval(server: str, data: dict[str, Any], key: MachineKey) -> 
 
 
 def _json(response: httpx.Response) -> dict[str, Any]:
-    try:
-        data = response.json()
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}  # pyright: ignore[reportUnknownVariableType]
+    return parse_object(response.content)

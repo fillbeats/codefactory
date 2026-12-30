@@ -27,7 +27,7 @@ from pydantic import (
     model_validator,
 )
 
-CONTRACT_VERSION = "1.11.0"
+CONTRACT_VERSION = "1.13.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
@@ -46,7 +46,12 @@ class _Input(BaseModel):
 
 
 class _Value(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
+    # allow_inf_nan: JSON has no such numbers, so a record holding one could be written but never read again.
+    model_config = ConfigDict(frozen=True, extra="ignore", allow_inf_nan=False)
+
+
+Count = Annotated[int, Field(ge=0, le=2**53 - 1)]
+"""A number of things, as every JSON reader can hold it."""
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -305,7 +310,7 @@ class AgentProfile(_Input):
     system_prompt: Literal["full", "compact"] = Field(
         default="full",
         description="full: the beats SDK's system prompt. compact: Code Factory's own, an eighth of the size. The "
-        "prompt is sent again on every step, so it is a large part of a small task's tokens (1.11.0, D-45).",
+        "prompt is sent again on every step, so it is a large part of a small task's tokens (1.13.0, D-100).",
     )
     prompt_additions: str = Field(default="", description="Text appended to the task framing prompt.")
     limits: Limits = Field(default_factory=Limits, description="Default limits; a task may override single fields.")
@@ -336,7 +341,19 @@ class NetworkPolicy(_Input):
     )
     allow: list[str] = Field(
         default_factory=list,
-        description='Host names (exact, or "*.example.com" for subdomains) reachable in allowlist mode.',
+        description='Host names (exact, or "*.example.com" for subdomains) reachable in allowlist mode: ports 80 and '
+        "443 on public addresses; ``host:port`` for another port or a private address.",
+    )
+    private: Literal["blocked", "open"] = Field(
+        default="blocked",
+        description="open mode: whether the sandbox may reach private addresses (1.10.0, D-45): its host, the network "
+        "the host is in, a cloud's metadata service. blocked: only ``private_allow``.",
+    )
+    private_allow: list[str] = Field(
+        default_factory=list, description="host:port pairs on private addresses it may reach (its model endpoint)."
+    )
+    block: list[str] = Field(
+        default_factory=list, description="Further addresses or networks refused when private is blocked."
     )
 
 
@@ -347,6 +364,11 @@ class SandboxSpec(_Input):
     cpus: float = Field(default=2.0, gt=0, description="CPU limit in cores.")
     memory_mb: int = Field(default=4096, ge=256, description="Memory limit in MiB; swap is disabled.")
     pids_limit: int = Field(default=1024, ge=64, description="Maximum number of processes.")
+    disk_mb: int = Field(
+        default=20480,
+        ge=64,
+        description="Disk the sandbox may write, in MiB, with the package cache it uses. One over it is removed.",
+    )
     network: NetworkPolicy = Field(default_factory=NetworkPolicy, description="Outbound network rules.")
     env: dict[str, str] = Field(default_factory=dict, description="Environment variables. Non-secret values only.")
     labels: dict[str, str] = Field(default_factory=dict, description="Extra container labels.")
@@ -474,6 +496,10 @@ class CheckResult(_Value):
         return self.exit_code == 0 and not self.timed_out
 
 
+KEYS_MAX = 20
+"""Places with a key that are named for one change."""
+
+
 class DiffStats(_Value):
     """Size of the change against the baseline."""
 
@@ -481,6 +507,17 @@ class DiffStats(_Value):
     insertions: int = Field(ge=0, description="Lines added.")
     deletions: int = Field(ge=0, description="Lines removed.")
     files: list[str] = Field(description="Paths of changed files, relative to the repository root.")
+    keys: list[str] = Field(
+        default_factory=lambda: [],
+        max_length=KEYS_MAX,
+        description="Where the change seems to hold a key or a password (1.11.0): a path, mostly with a line, like "
+        "src/mail.ts:12. The value itself is nowhere in the task.",
+    )
+    keys_unsearched: bool = Field(
+        default=False,
+        description="True when the change, or a part of it, could not be searched for keys (1.11.0): ``keys`` may not "
+        "be all of them.",
+    )
 
 
 class RunMetrics(_Value):
@@ -488,9 +525,9 @@ class RunMetrics(_Value):
 
     duration_s: float = Field(ge=0, description="Whole run, provisioning to cleanup, in seconds.")
     agent_duration_s: float = Field(ge=0, description="Time the agent ran, in seconds.")
-    iterations: int | None = Field(description="Agent steps taken.")
-    prompt_tokens: int | None = Field(description="Input tokens across all model calls.")
-    completion_tokens: int | None = Field(description="Output tokens across all model calls.")
+    iterations: Count | None = Field(description="Agent steps taken.")
+    prompt_tokens: Count | None = Field(description="Input tokens across all model calls.")
+    completion_tokens: Count | None = Field(description="Output tokens across all model calls.")
     cost_usd: float | None = Field(description="Model cost in USD as reported by the agent-server.")
     model: str = Field(description="The model the run used, as Vizhi names it.")
 
@@ -540,6 +577,20 @@ class LiveApp(_Value):
     )
 
 
+class LocalApp(_Value):
+    """A web app the agent left running on the user's own machine, for a browser on that computer (1.11.0, D-59). The
+    machine names it, so it can only ever be an address of the computer that opens it: nothing of Code Factory
+    connects to it, and nobody else can."""
+
+    port: int = Field(ge=1, le=65535, description="The app's port inside the sandbox, as the agent named it.")
+    title: str = Field(min_length=1, max_length=80, description="What the agent called it, e.g. 'Portfolio'.")
+    url: str = Field(
+        pattern=r"^http://app-[0-9a-f]{16}\.localhost:[1-9][0-9]{0,4}/$",
+        description="A name of its own below localhost, so its cookies are not those of the user's other local apps.",
+    )
+    ends_at: AwareDatetime = Field(description="When the machine stops it at the latest.")
+
+
 class LiveState(_Value):
     """A task's live app as the worker keeps it (1.9.0): the link's secret token, the app, and how long it lives. It
     lives ``live_idle_s`` after it was last used (``expires_at`` moves forward on use), never past ``ends_at``."""
@@ -579,6 +630,9 @@ class RunResult(_Value):
     live: LiveApp | None = Field(
         default=None,
         description="The web app the agent left running for the user (1.9.0); its sandbox was kept, not destroyed.",
+    )
+    local_app: LocalApp | None = Field(
+        default=None, description="The same on the user's own machine (1.11.0): the machine keeps its sandbox."
     )
 
     @model_validator(mode="after")

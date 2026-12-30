@@ -20,7 +20,8 @@ Rules every implementation keeps:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol
@@ -37,6 +38,16 @@ from codefactory.contracts import (
 )
 from codefactory.contracts.machines import Machine
 
+
+@dataclass(frozen=True, slots=True)
+class LiveLink:
+    """A live app and whose it is: all the live gateway gets to know of a task (D-51)."""
+
+    task_id: str
+    owner: str
+    live: LiveState
+
+
 JobKind = Literal["run", "deliver"]
 """run: provision, run the agent, check, commit (TaskRunner). deliver: push the approved bundle and open the PR."""
 
@@ -51,6 +62,14 @@ RUNNING_STATUSES: frozenset[TaskStatus] = frozenset(
 )
 """Statuses that count against ``per_user_running``."""
 
+RUN_STATUSES: frozenset[TaskStatus] = (RUNNING_STATUSES - {TaskStatus.pushing}) | {TaskStatus.queued}
+"""Statuses of a task whose ``run`` job has not ended."""
+
+
+MACHINE_MAX_ATTEMPTS = 5
+"""Times a machine may start one task. More than a worker gets: a laptop that sleeps or loses its network puts its task
+back each time. Not without end: a task that takes the machine down would run (and pay for its model) forever."""
+
 
 @dataclass(frozen=True, slots=True)
 class Job:
@@ -63,6 +82,8 @@ class Job:
     attempts: int
     """How many times it has been claimed, this claim included."""
     lease_until: datetime
+    machine_id: str | None = None
+    """The user's machine it runs on (D-44); None: Code Factory's own workers."""
 
 
 class TaskStore(Protocol):
@@ -100,8 +121,13 @@ class TaskStore(Protocol):
         changes ``updated_at``: being used is not a status change. Raises ``KeyError`` for an unknown task."""
         ...
 
-    async def get_task_by_live_token(self, token: str) -> TaskRecord | None:
-        """The task whose live link has this token (stopped or not), for the live gateway."""
+    async def live_link(self, token: str) -> LiveLink | None:
+        """The live app with this token (stopped or not), for the live gateway."""
+        ...
+
+    async def keep_live(self, token: str, until: datetime) -> bool:
+        """The app is being used: move its ``expires_at`` forward to ``until``, in one step. Never back, and never for
+        one the worker stopped meanwhile; False then."""
         ...
 
     async def list_live_tasks(self) -> list[TaskRecord]:
@@ -133,8 +159,11 @@ class TaskStore(Protocol):
         """Store events; a ``(task_id, seq)`` already stored is ignored."""
         ...
 
-    async def list_events(self, task_id: str, *, after_seq: int = 0, limit: int = 500) -> list[TaskEvent]:
-        """Events with ``seq > after_seq``, in order."""
+    async def list_events(
+        self, task_id: str, *, after_seq: int = 0, limit: int = 500, with_data: bool = True
+    ) -> list[TaskEvent]:
+        """Events with ``seq > after_seq``, in order. ``with_data`` False leaves their details out, which can be 32 KB
+        each: for whoever shows one line for each."""
         ...
 
     # ------------------------------------------------------------------------------------------------ queue
@@ -156,23 +185,25 @@ class TaskStore(Protocol):
         ...
 
     async def renew_lease(self, job_id: str, *, worker_id: str, lease_s: float) -> bool:
-        """Extend the lease. False when the job is no longer this worker's (lease lost): stop working on it."""
+        """Extend the lease, also one that ran out while nobody could reach the database: as long as nobody else took
+        the job, its work goes on. False when it is no longer this worker's (lease lost): stop working on it."""
         ...
 
     async def complete_job(self, job_id: str, *, worker_id: str) -> None:
         """The job is done (whatever the task's outcome). Removes it from the queue."""
         ...
 
-    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0) -> None:
-        """Give the job back, available again after ``retry_in_s`` (graceful shutdown, retryable errors)."""
+    async def release_job(self, job_id: str, *, worker_id: str, retry_in_s: float = 0, counted: bool = True) -> None:
+        """Give the job back, available again after ``retry_in_s`` (graceful shutdown, retryable errors).
+        ``counted`` False: this start does not count as an attempt (a planned restart, a machine that was busy)."""
         ...
 
     async def expired_jobs(self, *, limit: int = 50) -> list[Job]:
         """Jobs whose lease ran out (their worker died). The caller fails or re-enqueues them."""
         ...
 
-    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> None:
-        """Make an expired job claimable again."""
+    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> bool:
+        """Make an expired job claimable again. False: it is not expired any more, its worker is back."""
         ...
 
     async def drop_job(self, job_id: str) -> None:
@@ -231,9 +262,31 @@ class TaskStore(Protocol):
         """Record that the machine is connected now, and how it said it runs tasks."""
         ...
 
+    async def end_local_apps(self, machine_id: str, *, except_for: Collection[str], before: datetime) -> int:
+        """Forget the links to web apps on this machine (``RunResult.local_app``) that no longer run: those of its
+        tasks last changed before ``before``, but for ``except_for``. Returns how many."""
+        ...
+
     async def revoke_machine(self, machine_id: str, *, owner: str) -> Machine | None:
         """Revoke the owner's machine (None when it is not theirs). Its tasks no worker holds yet fail at once (their
         jobs are dropped); the gateway ends the ones it is running. Revoking twice changes nothing."""
+        ...
+
+    async def fail_jobs_of_removed_machines(self) -> list[str]:
+        """What ``revoke_machine`` does to waiting tasks, for those that began to wait after it: given back by a run
+        that was going on, or created or taken in the same moment. Nobody else would ever start them. Returns them."""
+        ...
+
+    async def release_machine_jobs(self, machine_id: str) -> list[str]:
+        """Give back the run jobs this machine still holds from a connection that is gone (the gateway crashed, so
+        nobody released them): claimable again now, their tasks ``queued``. A task whose run had already ended (it
+        waits for approval, is being pushed or is over) keeps its status; only its leftover job goes. Only the
+        gateway calls it, when the machine connects and has no other connection. Returns the tasks given back."""
+        ...
+
+    async def watch_revocations(self, on_revoked: Callable[[str], None], stop: asyncio.Event) -> None:
+        """Call ``on_revoked(machine_id)`` as soon as any process revokes a machine, until ``stop`` is set (the machine
+        gateway cuts it off at once instead of at its next heartbeat). Best effort: never raises."""
         ...
 
     # ------------------------------------------------------------------------------------------------ lifecycle

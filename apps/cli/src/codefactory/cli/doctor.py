@@ -23,6 +23,7 @@ from codefactory.cli.output import Output
 from codefactory.cli.ports import Services
 from codefactory.contracts import AgentProfile
 from codefactory.core import CodeFactoryError, Settings, host_side_url, lookup_env, lookup_secret, redact_text
+from codefactory.core.text import parse_json
 
 IMAGE_VERSION_LABEL = "codefactory.agent_server_version"
 SDK_PACKAGE = "openhands-sdk"
@@ -267,10 +268,10 @@ async def _answers(client: httpx.AsyncClient, model: str) -> tuple[CheckLine, bo
     except httpx.HTTPError as error:
         return CheckLine(name, Status.failed, f"request failed ({type(error).__name__})"), False
     if response.status_code != 200:
-        detail = redact_text(response.text[:160]).replace("\n", " ")
+        detail = redact_text(response.text[:4000])[:160].replace("\n", " ")
         return CheckLine(name, Status.failed, f"HTTP {response.status_code}: {detail}", _answer_hint(response)), False
     try:
-        payload = response.json()
+        payload = parse_json(response.content)
         payload["choices"][0]["message"]
     except (ValueError, KeyError, IndexError, TypeError):
         return CheckLine(name, Status.failed, "the response was not a chat completion"), False

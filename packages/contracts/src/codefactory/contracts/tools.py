@@ -100,10 +100,25 @@ class LiveCard(_Out):
     """The app the agent built, running, for the user to open and use (1.9.0): Superfill shows it like Devin's
     "Portfolio preview · localhost:5173" with an Open button. Gone from the card once it stopped."""
 
-    url: str = Field(max_length=300, description="The live link: https, or http on a *.localhost host in development.")
+    url: str = Field(
+        max_length=300,
+        description="The live link: https, or http on a *.localhost host (in development, or an app on the user's own "
+        "computer).",
+    )
     title: str = Field(max_length=80, description="What the agent called the app.")
     port: int = Field(ge=1, le=65535, description="The app's port in its sandbox, shown as localhost:<port>.")
     expires_at: str = Field(description="ISO 8601: when it stops unless it is used again (it lives while used).")
+    machine: str | None = Field(
+        default=None,
+        max_length=64,
+        description="The user's computer it runs on (1.11.0): the link opens only there, and use does not prolong it.",
+    )
+
+    @model_serializer(mode="wrap")
+    def _as_before(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """A live link looks exactly as before 1.11.0."""
+        data = cast(dict[str, Any], handler(self))
+        return {k: v for k, v in data.items() if not (k == "machine" and v is None)}
 
 
 class TaskCard(_Out):
@@ -289,6 +304,13 @@ class RunAppInput(_In):
         default=None,
         max_length=2000,
         description="How to start it or what to open, in the user's words (folder, command, page), if they said.",
+    )
+    machine: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="Where to run it (1.11.0): one of the user's machines, by name or id (list_machines): the app then "
+        "opens only on that computer. Or 'cloud'. Left out: the user's default from the plugin settings.",
     )
 
 

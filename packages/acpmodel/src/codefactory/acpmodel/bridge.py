@@ -36,6 +36,7 @@ from codefactory.acpmodel.protocol import (
     prompt_blocks,
     render,
     render_all,
+    request_parts,
     system_prompt,
 )
 from codefactory.core import get_logger
@@ -126,6 +127,16 @@ def task_of(tags: str | None) -> str:
     return "untagged"
 
 
+def scope_of(tags: str | None, conversation: str | None) -> str:
+    """Whose conversation a request belongs to: a chat (``X-Vizhi-Conversation-Id``) or a task (its tag, which the
+    model proxy sets). "" when the caller names neither. A session is only ever continued within its scope: it holds
+    what its system message said, another person's memories for example."""
+    if conversation and conversation.strip():
+        return f"chat:{conversation.strip()[:200]}"
+    task = task_of(tags)
+    return "" if task == "untagged" else f"task:{task}"
+
+
 MODEL_ALIASES = {"acp-opus": "opus", "acp-sonnet": "sonnet", "acp-haiku": "haiku", "acp-fable": "fable"}
 
 
@@ -153,7 +164,7 @@ _TOOLS_DENIED = re.compile(
     r"|\bno\b[^.\n]{0,30}\btools?\b[^.\n]{0,20}\b(?:available|exposed)"
     # "this session does not expose the repository terminal or the cf-live / cf-preview tools" (a run_app task)
     r"|\b(?:does|do|did)\s*(?:not|n.?t)\s+(?:expose|provide|have|give|offer|include)\b[^.\n]{0,80}"
-    r"\b(?:tools?|terminal|shell|commands?|cf-live|cf-preview)\b"
+    r"\b(?:tools?|terminal|shell|commands?|cf-live|cf-preview|cf-attack)\b"
     r"|\b(?:in|from)\s+a\s+(?:session|environment)\s+where\b[^.\n]{0,60}\b(?:tools?|terminal|shell)\b"
     r"|\bno\s+(?:access\s+to\s+(?:a|the)\s+)?(?:terminal|shell)(?:\s+access)?\b",
     re.IGNORECASE,
@@ -259,15 +270,18 @@ class Bridge:
         self._cwd = tempfile.mkdtemp(prefix="cf-acpmodel-")
         self.stats: dict[str, TaskStats] = {}
 
-    async def complete(self, body: dict[str, Any], *, tags: str | None = None) -> dict[str, Any]:
+    async def complete(
+        self, body: dict[str, Any], *, tags: str | None = None, conversation: str | None = None
+    ) -> dict[str, Any]:
         """An OpenAI ``chat.completion`` for an OpenAI request body."""
-        messages = cast(list[dict[str, Any]], body.get("messages") or [])
-        tools = cast(list[dict[str, Any]], body.get("tools") or [])
-        if not messages:
-            raise BridgeError(400, "invalid_request", "messages is empty")
+        try:
+            messages, tools = request_parts(body)
+        except ValueError as error:
+            raise BridgeError(400, "invalid_request", str(error)) from None
         requested = str(body.get("model", "acp-default"))
         model = acp_model(requested)
         task = task_of(tags)
+        scope = scope_of(tags, conversation)
         stats = self.stats.setdefault(task, TaskStats())
         stats.requests += 1
         started = self._clock()
@@ -275,7 +289,7 @@ class Bridge:
         tool_names = {str(f.get("name")) for f in functions}
         schemas = {str(f.get("name")): cast(dict[str, Any], f.get("parameters") or {}) for f in functions}
 
-        session, prompt_text, mode, sent = await self._session_for(messages, tools, model)
+        session, prompt_text, mode, sent = await self._session_for(messages, tools, model, scope)
         compacted: list[PromptOutcome] = []
         if session.compacting is not None:
             try:
@@ -345,7 +359,7 @@ class Bridge:
         reply = self._message(parsed)
         session.notes = list(parsed.notes)
         stats.calls_not_run += len(parsed.notes)
-        self._remember(messages, tools, reply, session)
+        self._remember(messages, tools, reply, session, scope)
         if self._compact_now(outcome):
             stats.compactions += 1
             session.compacting = asyncio.create_task(
@@ -389,10 +403,10 @@ class Bridge:
         return message
 
     async def _session_for(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], model: str | None
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], model: str | None, scope: str
     ) -> tuple[_Session, str, str, list[dict[str, Any]]]:
         """The session for this history, the prompt text, ``new`` or ``continue``, and the messages the text holds."""
-        prints = fingerprint(messages, tools)
+        prints = fingerprint(messages, tools, scope)
         async with self._lock:
             for i in range(len(messages) - 1, -1, -1):
                 if messages[i].get("role") != "assistant":
@@ -408,19 +422,21 @@ class Bridge:
                     session.notes = []
                     self._drop(session)
                     return session, text, "continue", rest
-            found = self._by_conversation_turn(messages, tools, model)
+            found = self._by_conversation_turn(messages, tools, model, scope) if scope else None
             if found is not None:
                 return found
         session, text, mode = await self._new_session(messages, tools, model)
         return session, text, mode, messages
 
     def _by_conversation_turn(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], model: str | None
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], model: str | None, scope: str
     ) -> tuple[_Session, str, str, list[dict[str, Any]]] | None:
         """A chat's next turn (Superfill): the session whose conversation (user messages and the assistant's text)
         this request continues, although its system message or tool messages differ. The session hears the new
-        messages, after a note with the system message's new lines. Called with the lock held."""
-        prints = conversation_prints(messages, tools)
+        messages, after a note with the system message's new lines. Only within ``scope``: the system message is not
+        compared, so without knowing whose chat it is, two people who both said "hi" would share a session. Called
+        with the lock held."""
+        prints = conversation_prints(messages, tools, scope)
         for i in range(len(messages) - 1, -1, -1):
             key = prints[i]
             if key is None or messages[i].get("role") != "assistant":
@@ -473,13 +489,18 @@ class Bridge:
             raise _bridge_error(error) from error
 
     def _remember(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], reply: dict[str, Any], session: _Session
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        reply: dict[str, Any],
+        session: _Session,
+        scope: str,
     ) -> None:
-        key = fingerprint([*messages, reply], tools)[-1]
+        key = fingerprint([*messages, reply], tools, scope)[-1]
         session.busy = False
         self._by_prefix[key] = session
-        conversation = conversation_prints([*messages, reply], tools)[-1]
-        if conversation is not None:
+        conversation = conversation_prints([*messages, reply], tools, scope)[-1]
+        if scope and conversation is not None:
             self._by_conversation[conversation] = session
         session.system = own_system(messages)
         while len(self._by_prefix) > self._max_sessions:

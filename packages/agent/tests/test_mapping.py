@@ -6,8 +6,10 @@ from typing import Any
 
 import pytest
 
-from codefactory.agent.mapping import finish_message, is_agent_step, map_record, slim_raw
+from codefactory.agent.mapping import RAW_STRING_MAX_CHARS, finish_message, is_agent_step, map_record, slim_raw
+from codefactory.agent.native import map_codex_event
 from codefactory.contracts import TaskEventKind
+from codefactory.core import redact_record
 
 SAMPLES = Path(__file__).parent / "samples"
 
@@ -137,6 +139,37 @@ def test_secrets_in_commands_are_redacted() -> None:
 def test_never_raises(raw: dict[str, Any]) -> None:
     out = map_record(raw)
     assert all(m.kind in TaskEventKind for m in out)
+
+
+GITHUB = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+
+
+def told(raw: dict[str, Any]) -> str:
+    return "".join(json.dumps(redact_record(m.data)) + m.summary for m in map_record(raw))
+
+
+@pytest.mark.parametrize("after", [2000 - len(GITHUB) + 1, 1990, 110, 90, 0])
+def test_a_token_across_the_cut_is_not_told_in_part(after: int) -> None:
+    """Cut first and masked then, everything but its first letter was sent: nothing recognises that as a token."""
+    for output in (f"{GITHUB}\n{'x' * after}", f"{'y' * after} {GITHUB}"):
+        content = [{"type": "text", "text": output}]
+        raw = {"_class": "ObservationEvent", "tool_name": "terminal", "observation": {"content": content}}
+        assert not any(GITHUB[at : at + 8] in told(raw) for at in range(len(GITHUB) - 8))
+        codex = {"type": "command_execution", "aggregated_output": output, "exit_code": 0}
+        mapped = map_codex_event({"type": "item.completed", "item": codex})
+        said = "".join(json.dumps(m.data) + m.summary for m in mapped)
+        assert mapped and not any(GITHUB[at : at + 8] in said for at in range(len(GITHUB) - 8))
+    long = "y" * (RAW_STRING_MAX_CHARS - 20) + " " + GITHUB + "z" * 100
+    assert GITHUB[:10] not in slim_raw({"_class": "X", "text": long})["text"]
+
+
+def test_a_token_in_a_files_name_is_masked() -> None:
+    for command in ("view", "create"):
+        action = {"command": command, "path": f"/w/{GITHUB}.txt"}
+        assert GITHUB not in told({"_class": "ActionEvent", "tool_name": "file_editor", "action": action})
+    changes = [{"path": f"{GITHUB}.py", "kind": "update"}]
+    mapped = map_codex_event({"type": "item.completed", "item": {"type": "file_change", "changes": changes}})
+    assert mapped[0].summary == "edited [REDACTED].py"
 
 
 def test_unknown_events_are_other() -> None:

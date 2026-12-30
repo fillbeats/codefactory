@@ -7,7 +7,9 @@ from typing import Any
 
 import pytest
 from pydantic import SecretStr
+from structlog.testing import capture_logs
 
+from codefactory.api.app import create_app
 from codefactory.contracts import ErrorInfo, TaskStatus
 from codefactory.core import Settings
 from codefactory.store import MemoryTaskStore
@@ -170,3 +172,13 @@ async def test_a_task_card_names_the_coding_agent_it_runs_on(superfill: Superfil
     await superfill.ok("save_settings", {"values": {"profile": "fast"}})
     created = await superfill.ok("create_task", CREATE)
     assert created["card"]["agent"] == "Fast One"
+
+
+def test_a_default_profile_that_cannot_be_used_is_said_at_the_start(settings: Settings) -> None:
+    """A mistyped CF_DEFAULT_PROFILE sent every task to the first profile by name, and nothing said so."""
+    with capture_logs() as said:
+        create_app(settings, MemoryTaskStore())
+        create_app(settings.model_copy(update={"default_profile": "clade-acp"}), MemoryTaskStore())
+    assert [(e["wanted"], e["used"]) for e in said if e["event"] == "default_profile_not_usable"] == [
+        ("clade-acp", "claude-acp")
+    ]

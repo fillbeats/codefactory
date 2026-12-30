@@ -12,8 +12,15 @@ import yaml
 from pydantic import SecretStr
 
 from codefactory.contracts import SandboxSpec
+from codefactory.core import Settings
 from codefactory.core.testing import FakeClock
-from codefactory.sandbox.kubernetes import KubernetesOptions, KubernetesSandboxProvider
+from codefactory.sandbox.kubernetes import (
+    DEPLOYED_EGRESS_PROXY,
+    DEPLOYED_LIVE_GATEWAY,
+    LIVE_PORT,
+    KubernetesOptions,
+    KubernetesSandboxProvider,
+)
 from codefactory.sandbox.kubernetes_config import KubeConfig
 
 from .fake_kube import FakeKube
@@ -190,6 +197,15 @@ def test_compose_services_and_exposure(compose: dict[str, Any]) -> None:
     assert "/var/run/docker.sock:/var/run/docker.sock" in services["worker"]["volumes"]
     assert not any("docker.sock" in str(volume) for volume in services["api"].get("volumes") or [])
     assert services["egress-proxy"]["profiles"] == ["allowlist"]
+    # These two need an address of their own, which only the operator has: without a profile the README's plain
+    # ``up`` left the machine gateway starting and ending forever (evals/deployments C0).
+    example = (DEPLOY / ".env.example").read_text()
+    for name, profile, setting in (
+        ("machine-gateway", "machines", "CF_MACHINE_PUBLIC_URL"),
+        ("live-gateway", "live", "CF_LIVE_URL_TEMPLATE"),
+    ):
+        assert services[name]["profiles"] == [profile]
+        assert f"# {setting}=https://" in example
     assert services["api"]["build"]["dockerfile"] == "deploy/api.Dockerfile"
     assert services["worker"]["build"]["dockerfile"] == "deploy/worker.Dockerfile"
 
@@ -212,3 +228,120 @@ def test_the_api_container_listens_where_compose_and_kubernetes_send_traffic() -
     assert [p["containerPort"] for p in ports] == [8080]
     compose = yaml.safe_load((DEPLOY / "docker-compose.yml").read_text())
     assert any(str(p).endswith(":8080") for p in compose["services"]["api"]["ports"])
+
+
+def test_the_allowlist_setting_finds_the_deployed_egress_proxy() -> None:
+    """CF_SANDBOX_NETWORK=allowlist on Kubernetes once had no way to name the proxy: every task failed. And the proxy
+    was given no list, which means nothing is allowed."""
+    objects = all_k8s()
+    deployment, service = (objects[(kind, "codefactory-egress-proxy")] for kind in ("Deployment", "Service"))
+    meta, port = service["metadata"], service["spec"]["ports"][0]["port"]
+    assert DEPLOYED_EGRESS_PROXY.url == f"http://{meta['name']}.{meta['namespace']}.svc:{port}"
+    assert DEPLOYED_EGRESS_PROXY.port == port
+    assert DEPLOYED_EGRESS_PROXY.pods.namespace == deployment["metadata"]["namespace"]
+    labels = deployment["spec"]["template"]["metadata"]["labels"]
+    assert DEPLOYED_EGRESS_PROXY.pods.labels.items() <= labels.items()
+    env = {e["name"]: e["value"] for e in deployment["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert env["ALLOW_HOSTS"].split(",") == Settings.model_fields["network_allowlist"].get_default(
+        call_default_factory=True
+    )
+    settings = Settings(sandbox_provider="kubernetes", sandbox_network="allowlist")
+    assert KubernetesSandboxProvider.from_settings(settings).options.egress_proxy == DEPLOYED_EGRESS_PROXY
+    assert KubernetesSandboxProvider.from_settings(Settings()).options.egress_proxy is None
+
+
+def test_the_live_gateway_is_deployed_and_can_reach_little_else() -> None:
+    """Live apps were on by default and nothing in deploy/ served their links. It stands on the internet in front of
+    code an agent wrote: of the secrets it gets the database address only."""
+    objects = all_k8s()
+    deployment = objects[("Deployment", "codefactory-live-gateway")]
+    labels = deployment["spec"]["template"]["metadata"]["labels"]
+    assert DEPLOYED_LIVE_GATEWAY.namespace == deployment["metadata"]["namespace"]
+    assert DEPLOYED_LIVE_GATEWAY.labels.items() <= labels.items()
+    (container,) = deployment["spec"]["template"]["spec"]["containers"]
+    assert "envFrom" not in container
+    secrets = [
+        e["valueFrom"]["secretKeyRef"]["key"] for e in container["env"] if "secretKeyRef" in e.get("valueFrom", {})
+    ]
+    assert secrets == ["CF_LIVE_DATABASE_URL"]
+    policy = objects[("NetworkPolicy", "codefactory-live-gateway")]["spec"]
+    assert policy["podSelector"]["matchLabels"].items() <= labels.items()
+    assert [port["port"] for rule in policy["egress"] for port in rule["ports"]] == [53, 53, LIVE_PORT, 5432]
+    assert "live-gateway.yaml" in documents(K8S / "kustomization.yaml")[0]["resources"]
+
+    config = objects[("ConfigMap", "codefactory-config")]["data"]
+    settings = Settings(superfill_url=config["CF_SUPERFILL_URL"], live_url_template=config["CF_LIVE_URL_TEMPLATE"])
+    assert settings.live_off_reason() is None and not settings.live_shares_a_site()
+    options = KubernetesSandboxProvider.from_settings(settings).options
+    assert options.live_gateway == DEPLOYED_LIVE_GATEWAY and options.live_max_s == settings.live_max_s
+    host = config["CF_LIVE_URL_TEMPLATE"].replace("{token}", "*").removeprefix("https://").rstrip("/")
+    assert objects[("Ingress", "codefactory-live-gateway")]["spec"]["rules"][0]["host"] == host
+
+
+def test_compose_gives_the_live_gateway_no_other_secret(compose: dict[str, Any]) -> None:
+    service = compose["services"]["live-gateway"]
+    assert service["profiles"] == ["live"] and "env_file" not in service and "volumes" not in service
+    assert set(service["environment"]) == {
+        "CF_LIVE_DATABASE_URL",
+        "CF_LIVE_URL_TEMPLATE",
+        "CF_LIVE_IDLE_S",
+        "CF_LOG_FORMAT",
+    }
+    assert "//codefactory_live:" in service["environment"]["CF_LIVE_DATABASE_URL"]
+    assert (
+        compose["services"]["migrate"]["environment"]["CF_LIVE_DATABASE_URL"].split("@")[0]
+        == (service["environment"]["CF_LIVE_DATABASE_URL"].split("@")[0])
+    )
+    assert service["command"][3:5] == ["--host", "127.0.0.1"], "TLS in front, never the port itself"
+    assert "--package codefactory-live" in (DEPLOY / "api.Dockerfile").read_text()
+
+
+# What each process reads. The machine gateway and the API face the internet, the worker runs what agents wrote.
+NEEDS = {
+    "codefactory-api": {"CF_DATABASE_URL", "CF_SUPERFILL_SECRET"},
+    "codefactory-migrate": {"CF_DATABASE_URL", "CF_LIVE_DATABASE_URL"},
+    "codefactory-live-gateway": {"CF_LIVE_DATABASE_URL"},
+    "codefactory-worker": {"CF_DATABASE_URL", "CF_INTERNAL_SERVICE_TOKEN", "CF_VIZHI_API_KEY", "CF_VAULT_KEY"},
+}
+NEEDS["codefactory-machine-gateway"] = NEEDS["codefactory-worker"] - {"CF_VAULT_KEY"}
+
+
+def test_each_process_gets_only_the_secrets_it_reads() -> None:
+    """Every process once got all of them, so a hole in the one on the internet also gave away the key that signs
+    users' identities."""
+    objects = all_k8s()
+    names = set(objects[("Secret", "codefactory-secrets")]["stringData"])
+    for name, needed in NEEDS.items():
+        doc = objects.get(("Deployment", name)) or objects[("Job", name)]
+        (container,) = doc["spec"]["template"]["spec"]["containers"]
+        env = {item["name"]: item for item in container.get("env", [])}
+        everything = any("secretRef" in source for source in container.get("envFrom", []))
+        blank = {n for n, item in env.items() if item.get("value") == ""}
+        given = {n for n, item in env.items() if "secretKeyRef" in item.get("valueFrom", {})}
+        assert (names - blank if everything else given) == needed, name
+
+
+def test_compose_keeps_them_apart_too(compose: dict[str, Any]) -> None:
+    secret = {"CF_SUPERFILL_SECRET", "CF_INTERNAL_SERVICE_TOKEN", "CF_VIZHI_API_KEY", "CF_VAULT_KEY", "GITHUB_TOKEN"}
+    for name, needed in (
+        ("api", {"CF_SUPERFILL_SECRET"}),
+        ("worker", NEEDS["codefactory-worker"]),
+        ("machine-gateway", NEEDS["codefactory-machine-gateway"]),
+    ):
+        blank = {key for key, value in compose["services"][name]["environment"].items() if value == ""}
+        assert blank == secret - needed, name
+    assert "env_file" not in compose["services"]["migrate"]
+
+
+def test_the_migrations_need_only_what_exists_before_the_rest_is_applied() -> None:
+    """README step 4 applies the Job before ``kubectl apply -k``: anything else it names would keep it waiting forever
+    (evals/deployments/k8s.py K0 found it waiting for its service account and the ConfigMap)."""
+    job = documents(K8S / "migrations-job.yaml")
+    assert [doc["kind"] for doc in job] == ["Job"]
+    pod = job[0]["spec"]["template"]["spec"]
+    assert "serviceAccountName" not in pod
+    assert all(set(volume) == {"name", "emptyDir"} for volume in pod["volumes"])
+    container = pod["containers"][0]
+    assert "envFrom" not in container
+    names = {str(source) for var in container["env"] for source in (var.get("valueFrom") or {}).values()}
+    assert names and all("codefactory-secrets" in name for name in names)

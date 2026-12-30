@@ -59,6 +59,18 @@ def test_bad_tool_calls_are_reported_not_guessed() -> None:
     assert "Reply again" in correction(parsed.errors)
 
 
+def test_tool_calls_nested_too_deep_are_reported_too() -> None:
+    deep = "[" * 200_000
+    for body in (
+        deep,
+        '{"name": "terminal", "arguments": ' + deep,
+        json.dumps({"name": "terminal", "arguments": deep}),
+    ):
+        parsed = parse_reply(f"<tool_call>{body}</tool_call>", NAMES)
+        assert parsed.tool_calls == [] and len(parsed.errors) == 1
+        assert len(correction(parsed.errors)) < 2_000
+
+
 def test_an_unclosed_block_is_an_error() -> None:
     parsed = parse_reply('<tool_call>{"name": "terminal"', NAMES)
     assert parsed.errors and parsed.tool_calls == []
