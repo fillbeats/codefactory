@@ -26,13 +26,14 @@ What works, what is needed before it goes live, and what is known to be open. Re
 | **What the agent builds** | It attacks its own servers with `cf-attack` before it finishes; the same tool runs against our own services (D-48). It attacks nothing else (D-70) |
 | **A user's own computer** | A task never fills the disk (D-65) and ends nothing but what it started (D-66, D-71, D-74) |
 | **Finished work is kept** | when the database goes away (D-68), when a file beside it cannot be written (D-73), byte for byte in any language (D-77). A push GitHub refuses says why (D-76), and a wrong answer of another server is one of our errors, tried again where that helps (D-72) |
+| **Cost of a task** | The profile `smart` lets Vizhi pick a cheap or a strong model for each task and sends a shorter prompt; users can save their own Vizhi token and pay for their own tasks ([`SMART_ROUTING.md`](SMART_ROUTING.md), D-100, D-101). Both are off until chosen or set up |
 | **Deployment** | Compose for one server, Kubernetes manifests with autoscaling (D-49, D-50) |
 
 ## How it was checked
 
 | Check | Last result |
 |---|---|
-| Unit tests, types, lint, import rules | 2,884 pass on macOS and on Linux, 0 type errors (2026-12-30) |
+| Unit tests, types, lint, import rules | 2,919 pass on macOS and on Linux, 0 type errors (2026-12-30) |
 | Tests with a real Docker | 104 pass (2026-12-30) |
 | `evals/machines` with real agents, a browser, attacks and outages | 43 of 43 in one run (2026-12-30). New since the last status: a machine that loses its network in the middle of a task |
 | Fuzzing, 13 targets, `cf-attack` against our four services among them (1,474 attacks) | no finding (2026-12-30) |
@@ -57,6 +58,9 @@ What works, what is needed before it goes live, and what is known to be open. Re
 6. **Secrets:** `CF_SUPERFILL_SECRET`, `CF_INTERNAL_SERVICE_TOKEN`, `CF_VAULT_KEY`, the model keys, and new: `LIVE_POSTGRES_PASSWORD`
    (Compose) or `CF_LIVE_DATABASE_URL` (Kubernetes).
 7. **GitHub App:** home page and callback on the production address instead of `localhost`.
+8. **Only for users' own Vizhi tokens:** the pair from `cf secrets keygen --user-tokens`, the public key for the API and both for the worker and
+   the machine gateway. Merge Superfill's branch `code-factory-vizhi-token` first: without it the field for the token is an ordinary
+   text box that shows what is typed.
 
 Steps: [`deploy/README.md`](../deploy/README.md).
 

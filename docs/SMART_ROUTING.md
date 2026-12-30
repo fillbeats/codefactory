@@ -53,6 +53,8 @@ task without one says so.
   (`@user`). So there is no migration.
 - **`SettingsField.secret` and `saved`** are additions to a text field. A Superfill that does not know them shows a plain
   text box, and saving works.
+- **Recognised everywhere.** `vz_live_…` is a key by its shape (D-55, D-67): it is hidden in logs, errors and commit messages, and a
+  change that has one in it is named before approval.
 
 **Not done.** The token is not tried when it is saved: the API calls nobody. A wrong one shows with the first task. A new
 pair of keys makes saved tokens unreadable, and users have to save them again.

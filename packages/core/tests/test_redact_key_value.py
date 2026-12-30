@@ -76,6 +76,7 @@ TOKENS = [
     "ya29.a0" + "h" * 40,
     "1//0g" + "i" * 45,
     "GOCSPX-" + "j" * 28,
+    "vz_live_" + "0a1b2c" * 8,  # Vizhi: users save theirs with us (D-101)
     JWT,
 ]
 

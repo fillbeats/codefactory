@@ -77,6 +77,7 @@ _TOKEN_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
     (_token("ya29\\.", r"[A-Za-z0-9_\-]{20,}"), REDACTED),
     (_token("1//0", r"[A-Za-z0-9_\-]{40,}"), REDACTED),
     (_token("GOCSPX-", r"[A-Za-z0-9_\-]{20,}"), REDACTED),
+    (_token("vz_(?:live|test)_", r"[A-Za-z0-9_\-]{20,}"), REDACTED),  # Vizhi
     # A private key in base64, as Kubernetes keeps one: "-----BEGIN ", and then the first letters of "PRIVATE KEY",
     # "RSA PRIVATE KEY", EC, DSA, OPENSSH, ENCRYPTED and PGP. Certificates and public keys begin with other ones.
     (
