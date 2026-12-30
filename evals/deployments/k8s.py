@@ -41,6 +41,7 @@ from common import (
     compare_reach,
     load_images,
     numbered,
+    page_and_pictures,
     report,
     run,
     signed_and_not,
@@ -176,15 +177,17 @@ def box() -> str:
 # ---------------------------------------------------------------------------------------------------------- scenarios
 
 
+API = f"codefactory-api.{NS}.svc"
+
+
+def ask_api(tool: str, headers: str, script: str) -> str:
+    return in_pod(NS, "neighbour", f"python - {API} 80 /tools/{tool} {headers}", stdin=script)
+
+
 def k1_only_signed_requests() -> str:
     """The API is up and answers Superfill's signed requests, nobody else's."""
-    host = f"codefactory-api.{NS}.svc"
-    check(get(host, "/healthz").startswith("200"), "healthz")
-
-    def ask(arguments: str, script: str) -> str:
-        return in_pod(NS, "neighbour", f"python - {host} 80 /tools/list_tasks {arguments}", stdin=script)
-
-    return signed_and_not(ask)
+    check(get(API, "/healthz").startswith("200"), "healthz")
+    return signed_and_not(ask_api)
 
 
 def k2_a_task_runs() -> str:
@@ -334,11 +337,16 @@ def k13_nothing_is_left() -> str:
     return "no pod, service, secret or policy"
 
 
+def k14_the_plugin_page_and_pictures() -> str:
+    """Superfill gets what its plugin page offers, and a task's screenshots."""
+    return page_and_pictures(ask_api, live_task())
+
+
 SCENARIOS = numbered(
     k1_only_signed_requests, k2_a_task_runs, k3_its_link_opens, k4_a_sandbox_reaches_only_the_internet,
     k5_nobody_else_reaches_a_sandbox, k6_two_sandboxes_do_not_meet, k7_the_live_gateway_reaches_little,
     k8_what_the_worker_may_do, k9_inside_a_sandbox, k10_a_full_disk, k11_too_much_memory, k12_a_worker_dies,
-    k13_nothing_is_left,
+    k13_nothing_is_left, k14_the_plugin_page_and_pictures,
 )  # fmt: skip
 
 

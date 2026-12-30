@@ -50,6 +50,8 @@ spec:
                 secretKeyRef:
                   name: codefactory-secrets
                   key: CF_SUPERFILL_SECRET
+            - name: CF_ARTIFACTS_DIR
+              value: /data/runs
           readinessProbe:
             httpGet:
               path: /readyz
@@ -77,10 +79,17 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: artifacts
+              mountPath: /data
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
+        # The workers' volume (worker.yaml): the API shows tasks' screenshots from it and writes nothing (D-83).
+        - name: artifacts
+          persistentVolumeClaim:
+            claimName: codefactory-artifacts
 ---
 apiVersion: v1
 kind: Service

@@ -68,6 +68,7 @@ services:
         required: false
     environment:
       CF_DATABASE_URL: *database-url
+      CF_ARTIFACTS_DIR: /data/runs
       CF_LOG_FORMAT: json
       # Not for this process: these open GitHub, the models and the users' vault.
       CF_INTERNAL_SERVICE_TOKEN: ""
@@ -77,6 +78,8 @@ services:
       GITHUB_TOKEN: ""
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
+    volumes:
+      - artifacts:/data:ro # tasks' screenshots, which it only shows (D-83)
     depends_on:
       migrate:
         condition: service_completed_successfully

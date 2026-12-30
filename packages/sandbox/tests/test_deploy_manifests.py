@@ -230,6 +230,31 @@ def test_the_api_container_listens_where_compose_and_kubernetes_send_traffic() -
     assert any(str(p).endswith(":8080") for p in compose["services"]["api"]["ports"])
 
 
+def test_the_api_has_the_profiles_and_the_screenshots(compose: dict[str, Any]) -> None:
+    """Without the first the plugin page offers no model, without the second no task card has a picture (D-83)."""
+    image = (DEPLOY / "api.Dockerfile").read_text()
+    assert "COPY profiles/ /app/profiles/" in image and "CF_PROFILES_DIR=/app/profiles" in image
+    services = compose["services"]
+    written = services["worker"]["environment"]["CF_ARTIFACTS_DIR"]
+    assert services["api"]["environment"]["CF_ARTIFACTS_DIR"] == written
+    assert "artifacts:/data" in services["worker"]["volumes"]
+    assert services["api"]["volumes"] == ["artifacts:/data:ro"]  # it shows them, it writes none
+
+    def pod(name: str) -> dict[str, Any]:
+        found = next(d for d in documents(DEPLOY / "k8s" / f"{name}.yaml") if d.get("kind") == "Deployment")
+        return found["spec"]["template"]["spec"]
+
+    def artifacts(spec: dict[str, Any]) -> tuple[Any, ...]:
+        (container,) = spec["containers"]
+        folder = next(e["value"] for e in container["env"] if e["name"] == "CF_ARTIFACTS_DIR")
+        mount = next(m for m in container["volumeMounts"] if m["name"] == "artifacts")
+        claim = next(v for v in spec["volumes"] if v["name"] == "artifacts")["persistentVolumeClaim"]["claimName"]
+        return folder, mount["mountPath"], claim, mount.get("readOnly", False)
+
+    assert artifacts(pod("worker")) == (written, "/data", "codefactory-artifacts", False)
+    assert artifacts(pod("api")) == (written, "/data", "codefactory-artifacts", True)
+
+
 def test_the_allowlist_setting_finds_the_deployed_egress_proxy() -> None:
     """CF_SANDBOX_NETWORK=allowlist on Kubernetes once had no way to name the proxy: every task failed. And the proxy
     was given no list, which means nothing is allowed."""

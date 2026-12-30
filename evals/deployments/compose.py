@@ -5,7 +5,8 @@
     uv run python evals/deployments/compose.py --reuse       # use the one --keep left, deploying again
     uv run python evals/deployments/compose.py --only C3,C5  # some scenarios
 
-Needs Docker, the image docker:29-dind, and codefactory-{api,worker,sandbox,egress-proxy}:local. The server is one
+Needs Docker, the image docker:29-dind, caddy:2, and
+codefactory-{api,worker,sandbox,egress-proxy,machine}:local. The server is one
 container on this computer with a Docker of its own; a scripted model answers, so it costs nothing. ``deploy/`` is
 copied there as it is; only ``deploy/.env`` is written, from the example. Writes results/<date>-compose.md. Exit code
 1 when a scenario fails.
@@ -17,9 +18,13 @@ import argparse
 import json
 import shlex
 import sys
+import tarfile
 import time
 from base64 import urlsafe_b64encode
+from io import BytesIO
 from os import urandom
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from common import (
@@ -30,26 +35,35 @@ from common import (
     REACH,
     ROOT,
     SECRET,
+    Ask,
     Failed,
     Outcome,
     Tasks,
     attempt,
     attempt_all,
+    call_tool,
     check,
     check_inside,
     check_live_account,
     compare_reach,
     load_images,
     numbered,
+    page_and_pictures,
     report,
     run,
     signed_and_not,
     wait_for,
 )
 
+from codefactory.core.machine_keys import MachineKey
+
 HOST = "cf-host"  # the server
 OUTSIDE = "cf-outside"  # another computer in its network
 EGRESS = "codefactory-egress-proxy:local"
+CADDY = "caddy:2"
+MACHINE = "codefactory-machine:local"
+LAPTOP = "cf-laptop"  # a user's computer, outside the server
+API_NAME, MACHINES_NAME = "api.codefactory.example", "machines.codefactory.example"
 COMPOSE = ("docker", "compose", "-f", "deploy/docker-compose.yml")
 PROFILES = ("--profile", "live", "--profile", "machines")
 ALL_PROFILES = (*PROFILES, "--profile", "allowlist")
@@ -85,7 +99,8 @@ def environment(**changes: str) -> str:
         "CF_VAULT_KEY": urlsafe_b64encode(urandom(32)).decode(),
         "DOCKER_GID": on_host("stat", "-c", "%g", "/var/run/docker.sock").strip(),
         "CF_LIVE_URL_TEMPLATE": "https://{token}.codefactory-apps.example/",
-        "CF_MACHINE_PUBLIC_URL": "https://machines.codefactory.example",
+        "CF_MACHINE_PUBLIC_URL": f"https://{MACHINES_NAME}",
+        "CF_MACHINE_TRUST_FORWARDED": "true",
         "CF_SANDBOX_MEMORY_MB": "1024",  # reached in seconds, and two fit
         "CF_SANDBOX_DISK_MB": "2048",
         **changes,
@@ -212,13 +227,13 @@ def box() -> str:
 # ------------------------------------------------------------------------------------------------------- scenarios
 
 
+def ask_api(tool: str, headers: str, script: str) -> str:
+    return on_the_server(script, "127.0.0.1", "8080", f"/tools/{tool}", *headers.split())
+
+
 def c1_only_signed_requests() -> str:
     """The API is up and answers Superfill's signed requests, nobody else's."""
-
-    def ask(arguments: str, script: str) -> str:
-        return on_the_server(script, "127.0.0.1", "8080", "/tools/list_tasks", *arguments.split())
-
-    return signed_and_not(ask)
+    return signed_and_not(ask_api)
 
 
 def c2_a_task_runs() -> str:
@@ -420,11 +435,129 @@ def c16_the_allow_list() -> str:
     return "pypi.org 200, example.com refused, nothing past the proxy; the task succeeded"
 
 
+def c17_the_plugin_page_and_pictures() -> str:
+    """Superfill gets what its plugin page offers, and a task's screenshots."""
+    return page_and_pictures(ask_api, live_task())
+
+
+CA = "/tmp/ca.crt"  # noqa: S108 - in a throwaway container
+AS_HTTPS = (
+    "http.client.HTTPConnection(host, int(port), timeout=15)",
+    f"http.client.HTTPSConnection(host, int(port), timeout=15, context=ssl.create_default_context(cafile={CA!r}))",
+)
+
+
+def caddyfile() -> str:
+    """The README's own, with this harness's names, and certificates Caddy signs itself."""
+    text = (ROOT / "deploy/README.md").read_text()
+    block = next(part for part in text.split("```") if "reverse_proxy 127.0.0.1:8782" in part)
+    names = {
+        "codefactory.example.com": API_NAME,
+        "machines.example.com": MACHINES_NAME,
+        "203.0.113.10": address(OUTSIDE),
+    }
+    for old, new in names.items():
+        check(block.count(old) == 1, f"the README's Caddyfile has {block.count(old)} times {old}")
+        block = block.replace(old, new)
+    return "{\n\tlocal_certs\n}\n" + block
+
+
+def laptop(ask: Ask, ca: str) -> str:
+    """A user's computer with a login, as ``codefactory login`` leaves it; it runs ``codefactory up``."""
+    key = MachineKey.generate()
+    asked = {"name": "laptop", "platform": "harness", "public_key": key.public_key}
+    said = call_tool(ask, "register_machine", asked)
+    check(said.startswith("200"), f"register_machine: {said[:300]}")
+    data = json.loads(said[4:])["data"]
+    login = {
+        "server": "https://superfill.example.com",
+        "gateway_url": data["gateway_url"],
+        "machine_id": data["machine"]["id"],
+        "machine_name": data["machine"]["name"],
+        "fingerprint": data["machine"]["fingerprint"],
+    }
+    files = BytesIO()
+    with tarfile.open(fileobj=files, mode="w") as tar, TemporaryDirectory() as folder:
+        key.save(Path(folder) / "machine.key")
+        (Path(folder) / "machine.json").write_text(json.dumps(login))
+        (Path(folder) / "ca.crt").write_text(ca)
+        for path in Path(folder).iterdir():
+            path.chmod(0o600)
+            tar.add(path, path.name)
+    run("docker", "rm", "-f", "-v", LAPTOP, ok=False)
+    hosts = [f"--add-host={name}:{address(HOST)}" for name in (API_NAME, MACHINES_NAME)]
+    run("docker", "create", "--name", LAPTOP, "--cap-add", "NET_ADMIN", *hosts,
+        "-e", "SSL_CERT_FILE=/var/lib/codefactory/ca.crt", MACHINE, "up")  # fmt: skip
+    run("docker", "cp", "-", f"{LAPTOP}:/var/lib/codefactory", stdin=files.getvalue())
+    run("docker", "start", LAPTOP)
+    return data["machine"]["id"]
+
+
+def c18_with_tls_in_front() -> str:
+    """With the README's Caddy in front Superfill's server reaches the API, nobody else does, and a user's computer
+    stays connected."""
+    load_images(HOST, ["docker", "load"], [CADDY])
+    on_host("sh", "-c", "cat > /srv/Caddyfile", stdin=caddyfile())
+    on_host("docker", "rm", "-f", "caddy", ok=False)
+    on_host("docker", "run", "-d", "--name", "caddy", "--network", "host", "-v",
+            "/srv/Caddyfile:/etc/caddy/Caddyfile:ro", CADDY)  # fmt: skip
+    root = "cat /data/caddy/pki/authorities/local/root.crt"
+    ca = wait_for("Caddy's certificate", lambda: (t := in_box("caddy", root)).startswith("-----BEGIN") and t)
+    run("docker", "exec", "-i", OUTSIDE, "sh", "-c", f"cat > {CA}", stdin=ca)
+    names = f"{address(HOST)} {API_NAME} {MACHINES_NAME}"
+    run(
+        "docker",
+        "exec",
+        "-u",
+        "0",
+        OUTSIDE,
+        "sh",
+        "-c",
+        f"grep -q {API_NAME} /etc/hosts || echo '{names}' >> /etc/hosts",
+    )
+
+    def https(script: str, name: str, path: str, *headers: str, ok: bool = True) -> str:
+        script = "import ssl\n" + script.replace(*AS_HTTPS)
+        return run("docker", "exec", "-i", OUTSIDE, "python", "-", name, "443", path, *headers, stdin=script, ok=ok)
+
+    def ask(tool: str, headers: str, script: str) -> str:
+        return https(script, API_NAME, f"/tools/{tool}", *headers.split())
+
+    wait_for("Caddy answers", lambda: https(GET, API_NAME, "/healthz", ok=False).startswith("200"), 30)
+    signed_and_not(ask)
+    check(https(GET, API_NAME, "/metrics").startswith("404"), "/metrics is open")
+    check(https(GET, MACHINES_NAME, "/install.sh").startswith("200"), "no installer")
+    try:
+        machine = laptop(ask, ca)
+
+        def online() -> bool:
+            listed = json.loads(call_tool(ask, "list_machines")[4:])["data"]["machines"]
+            return any(m["id"] == machine and m["online"] for m in listed)
+
+        def logs() -> str:
+            return run("docker", "logs", LAPTOP, ok=False)
+
+        wait_for("the user's computer is connected", online, 60, 2)
+        time.sleep(50)  # past two missed heartbeats
+        check(online() and logs().count("Connected") == 1, f"it did not stay connected: {logs()[-500:]}")
+        script = "import ssl\n" + GET.replace(*AS_HTTPS).replace(CA, "/var/lib/codefactory/ca.crt")
+        python = "/opt/codefactory/bin/python"
+        other = run("docker", "exec", "-i", LAPTOP, python, "-", API_NAME, "443", "/healthz", stdin=script)
+        check(other.startswith("404"), f"the API answers a stranger: {other[:200]}")
+        gateway = compose("logs", "machine-gateway", ok=False)
+        check("machine_proxy_not_trusted" not in gateway, "the gateway does not know the proxy")
+    finally:
+        run("docker", "rm", "-f", "-v", LAPTOP, ok=False)
+        on_host("docker", "rm", "-f", "caddy", ok=False)
+    return "signed 200, unsigned 401, /metrics 404, a stranger 404; a computer connected for 50 s"
+
+
 SCENARIOS = numbered(
     c1_only_signed_requests, c2_a_task_runs, c3_its_link_opens, c4_a_sandbox_reaches_only_the_internet,
     c5_what_the_network_sees, c6_two_sandboxes_do_not_meet, c7_each_process_is_shut_in, c8_inside_a_sandbox,
     c9_a_full_disk, c10_too_much_memory, c11_a_worker_dies, c12_the_server_restarts, c13_the_installer, c14_an_update,
-    c15_nothing_is_left, c16_the_allow_list,
+    c15_nothing_is_left, c16_the_allow_list, c17_the_plugin_page_and_pictures,
+    c18_with_tls_in_front,
 )  # fmt: skip
 
 
@@ -448,7 +581,7 @@ def main() -> int:
             outcomes += attempt_all(SCENARIOS, only)
     finally:
         if not args.keep and not args.reuse:
-            run("docker", "rm", "-f", "-v", HOST, OUTSIDE, ok=False)
+            run("docker", "rm", "-f", "-v", HOST, OUTSIDE, LAPTOP, ok=False)
     about = "docker:29-dind as the server"
     path = report("compose", "deploy/docker-compose.yml on a real server", about, outcomes)
     print(f"{sum(o.ok for o in outcomes)}/{len(outcomes)} passed: {path}")

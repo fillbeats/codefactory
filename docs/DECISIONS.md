@@ -1906,3 +1906,20 @@ only the reaper did, which runs with the worker.
   container uses. It takes at most 30 s, and a failure is no reason not to work.
 
 **How it is checked.** `test_docker_provider.py`, `test_runtime.py`.
+
+## D-83. The deployed API has the profiles and the screenshots (2026-12-30)
+
+**What was found**, by going through the steps for a real server: the API's image had no profiles and the API no way to the tasks'
+files. On a developer's computer it runs in the repository, where both are. Deployed, the plugin page would have offered no model
+and shown a budget and a time limit that nobody had set, `CF_USER_PROFILES` would have done nothing, and no task card would have
+had a picture ("That screenshot is no longer stored"). Tasks themselves ran, so C2 and K2 passed.
+
+And since D-101 the API did not start at all with Compose: it is given an empty `CF_USER_TOKENS_KEY`, so that it never has the
+worker's, and took that for a broken key. Only a deployment shows that, and none had been made since.
+
+**Decision.** An empty key of that pair is no key. The profiles are in the API's image, the same files as in the worker's (`CF_PROFILES_DIR=/app/profiles`). The API mounts
+the workers' volume read-only and only for screenshots: what it answers with is a name from the task's own list. It could read
+other tasks' files there if somebody took it over; their changes and events are in its database already.
+
+**How it is checked.** `test_deploy_manifests.py`, `test_user_tokens.py`; C17 and K14 of `evals/deployments` ask the deployed API as
+Superfill does. C18 puts the README's Caddy in front and connects a user's computer through it.

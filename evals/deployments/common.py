@@ -144,22 +144,44 @@ def check_live_account(out: str) -> str:
     return "its database user can only look up live apps"
 
 
-def signed_and_not(ask: Callable[[str, str], str]) -> str:
-    """The API answers a signed tool call and refuses an unsigned one. ``ask(arguments, script)`` runs the script with
-    Python somewhere inside, with ``HOST PORT PATH`` put before the arguments by the caller."""
-    body = json.dumps({"callId": "c1", "chatId": "chat", "user": {"id": "eval"}, "input": {}})
+Ask = Callable[[str, str, str], str]
+"""``ask(tool, headers, script)`` runs the script with Python somewhere inside, with ``HOST PORT /tools/<tool>`` put
+before the headers."""
+
+
+def call_tool(ask: Ask, tool: str, given: dict[str, Any] | None = None, *, signed: bool = True) -> str:
+    """What the API answers to a tool call of the harness's user, as Superfill sends it."""
+    body = json.dumps({"callId": "c1", "chatId": "chat", "user": {"id": "eval"}, "input": given or {}})
     script = f"BODY = {body!r}\n" + GET.replace(
         'c.request("GET", path,', 'c.request("POST", path, body=sys.stdin.read() or BODY,'
     )
-    stamp = int(time.time())
-    signature = sign(SECRET, stamp, tool_message("list_tasks", body.encode()))
-    unsigned = ask("content-type=application/json", script)
-    signed = ask(
-        f"content-type=application/json x-superfill-timestamp={stamp} x-superfill-signature={signature}", script
-    )
+    headers = "content-type=application/json"
+    if signed:
+        stamp = int(time.time())
+        signature = sign(SECRET, stamp, tool_message(tool, body.encode()))
+        headers += f" x-superfill-timestamp={stamp} x-superfill-signature={signature}"
+    return ask(tool, headers, script)
+
+
+def signed_and_not(ask: Ask) -> str:
+    """The API answers a signed tool call and refuses an unsigned one."""
+    unsigned = call_tool(ask, "list_tasks", signed=False)
+    signed = call_tool(ask, "list_tasks")
     check(unsigned.startswith("401"), f"unsigned: {unsigned[:200]}")
     check(signed.startswith("200"), f"signed: {signed[:300]}")
     return "unsigned 401, signed 200"
+
+
+def page_and_pictures(ask: Ask, task: dict[str, Any]) -> str:
+    """The plugin page offers the deployment's profiles, and the task's screenshots can be shown (D-83)."""
+    page = call_tool(ask, "get_settings")
+    offered = [name for name in ("mock", "default", "smart") if f'"value":"{name}"' in page.replace(" ", "")]
+    check(offered == ["mock", "default", "smart"], f"profiles offered: {offered}: {page[:600]}")
+    pictures = task["result"].get("previews") or []
+    check(pictures, "the task has no screenshot")
+    shown = call_tool(ask, "get_preview", {"task_id": task["id"], "name": pictures[0]})
+    check(shown.startswith("200") and '"mime":"image/' in shown.replace(" ", ""), f"{pictures[0]}: {shown[:300]}")
+    return f"{len(offered)} profiles, {pictures[0]} shown"
 
 
 def compare_reach(got: dict[str, bool], wanted: dict[str, bool], who: str) -> None:

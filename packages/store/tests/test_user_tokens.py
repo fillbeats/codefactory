@@ -115,6 +115,17 @@ def test_half_or_mixed_up_keys_are_refused_at_the_start() -> None:
     assert sealer_from_settings(off) is None and tokens_from_settings(off, store) is None
 
 
+def test_an_empty_key_is_no_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compose gives the API ``CF_USER_TOKENS_KEY: ""``, so that it never has the worker's; the API ended (D-83)."""
+    monkeypatch.setenv("CF_USER_TOKENS_KEY", "")
+    monkeypatch.setenv("CF_USER_TOKENS_PUBLIC_KEY", " ")
+    off = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
+    assert sealer_from_settings(off) is None
+    assert tokens_from_settings(off, MemoryTaskStore()) is None
+    monkeypatch.setenv("CF_USER_TOKENS_PUBLIC_KEY", new_keys()[1])
+    assert sealer_from_settings(Settings(_env_file=None)) is not None  # pyright: ignore[reportCallIssue]
+
+
 def test_a_short_or_odd_token_shows_no_ending() -> None:
     api, worker = pair()
     sealer = made(api)

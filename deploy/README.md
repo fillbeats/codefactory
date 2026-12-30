@@ -77,6 +77,45 @@ The worker's constraints follow from the Docker driver:
 - **The allowlist mode** needs the egress proxy (`--profile allowlist`, built from `sandbox-image/egress-proxy/`) and
   the internal network `codefactory-sandboxes`. See WS-P's notes for the worker-side constraints.
 
+### A server of its own, with addresses
+
+What is missing to the steps above when Superfill runs somewhere else and users connect their own computers: TLS in front.
+
+1. **A Linux server only for this** (the worker is root on it): 8 CPUs, 16 GB of memory and 200 GB of disk are enough for two tasks
+   at once. Not the one Superfill and its database run on.
+2. **Two DNS records** to its IPv4 address, one for Superfill's calls and one for machines. The live apps' domain can wait: without
+   it, tasks run and show screenshots, only the link to the running app is missing.
+3. **The firewall** lets in 22, 80 and 443, nothing else.
+4. **Caddy** on the host (`apt install caddy`), which gets the certificates by itself. `/etc/caddy/Caddyfile`:
+
+   ```
+   codefactory.example.com {
+   	# Only Superfill's server, and only what Superfill calls: not /metrics.
+   	@superfill {
+   		remote_ip 203.0.113.10
+   		path /tools/* /v1/* /healthz
+   	}
+   	handle @superfill {
+   		reverse_proxy 127.0.0.1:8080
+   	}
+   	handle {
+   		respond 404
+   	}
+   }
+
+   machines.example.com {
+   	reverse_proxy 127.0.0.1:8782
+   }
+   ```
+
+5. In `deploy/.env`: `CF_MACHINE_PUBLIC_URL=https://machines.example.com`, `CF_MACHINE_TRUST_FORWARDED=true`, and both servers' addresses
+   in `CF_SANDBOX_BLOCK`. Start with `--profile machines`.
+6. In Superfill: `CODE_FACTORY_URL=https://codefactory.example.com`, `CODE_FACTORY_SECRET` (the same as `CF_SUPERFILL_SECRET`) and
+   `INTERNAL_SERVICE_TOKEN` (the same as `CF_INTERNAL_SERVICE_TOKEN`).
+
+The profiles `claude-acp`, `codex-acp`, `opencode-acp` and `antigravity-acp` need a bridge with somebody's login beside the worker. A
+server without one offers only what it can run: `CF_USER_PROFILES=["default","smart"]`.
+
 ## Option 2: Kubernetes
 
 The manifests in `k8s/`:

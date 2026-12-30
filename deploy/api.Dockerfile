@@ -31,13 +31,18 @@ FROM ${PYTHON_IMAGE}
 # The base image is rebuilt less often than its packages are fixed.
 RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 codefactory \
-    && useradd --system --uid 10001 --gid 10001 --home-dir /home/codefactory --create-home codefactory
+    && useradd --system --uid 10001 --gid 10001 --home-dir /home/codefactory --create-home codefactory \
+    && mkdir -p /data/runs \
+    && chown 10001:10001 /data/runs
 # Root-owned and read-only for the service user.
 COPY --from=build /app/.venv /app/.venv
+# What the plugin page offers (names, labels, limits): the same files the worker runs tasks with (D-83).
+COPY profiles/ /app/profiles/
 ENV PATH=/app/.venv/bin:${PATH} \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    CF_LOG_FORMAT=json
+    CF_LOG_FORMAT=json \
+    CF_PROFILES_DIR=/app/profiles
 # Configuration comes from the environment only (D-12): the working directory holds no .env and no profiles.
 WORKDIR /home/codefactory
 USER 10001:10001
