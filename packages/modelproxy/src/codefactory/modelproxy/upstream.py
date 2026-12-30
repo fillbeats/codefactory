@@ -25,6 +25,14 @@ class Upstream:
         return f"{base}/{path.lstrip('/')}"
 
 
+def upstream_with_key(model: ModelRef, api_key: SecretStr) -> Upstream:
+    """The profile's endpoint with a user's own key (D-101). The address is the server's: users do not choose it."""
+    base_url = lookup_env(model.base_url_env)
+    if not base_url:
+        raise ConfigError("model_not_configured", f"The model proxy needs {model.base_url_env} to be set.")
+    return Upstream(base_url=host_side_url(base_url), api_key=api_key)
+
+
 def upstream_from_env(model: ModelRef) -> Upstream:
     """The endpoint named by the profile (``ModelRef.base_url_env`` / ``api_key_env``, always ``CF_*``, D-12)."""
     base_url = lookup_env(model.base_url_env)

@@ -187,6 +187,16 @@ class SettingsField(_Out):
     pattern: str | None = Field(default=None, description="text, and each item of a list: a regular expression.")
     placeholder: str | None = Field(default=None, max_length=200)
     max_items: int | None = Field(default=None, description="list: at most this many items.")
+    secret: bool | None = Field(
+        default=None,
+        description="text: a token (1.13.0). It is never sent back: its value is always null, and ``saved`` says "
+        "whether there is one. Null removes it; an empty text changes nothing.",
+    )
+    saved: str | None = Field(
+        default=None,
+        max_length=20,
+        description="secret: how the saved one ends, e.g. '…ab12'. Left out: none is saved.",
+    )
 
     @model_serializer(mode="wrap")
     def _without_empty(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:

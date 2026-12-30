@@ -208,7 +208,8 @@ Users' own computers connect to it, so it is the one part that faces the interne
 - With Compose it is off until it has that address: set it in `deploy/.env` and start with `--profile machines`.
 - It needs what a worker needs for a task (database, `CF_SUPERFILL_URL` + `CF_INTERNAL_SERVICE_TOKEN` for GitHub
   tokens, the profiles' model settings for its model proxy), but no Docker or Kubernetes access, and not
-  `CF_VAULT_KEY`: users' workspace secrets never go to a machine.
+  `CF_VAULT_KEY`: users' workspace secrets never go to a machine. With users' own Vizhi tokens on (D-101) it needs
+  `CF_USER_TOKENS_KEY`: the token stays in its model proxy, the machine gets one for its task.
 - One replica (`Recreate`): during a rollout machines reconnect by themselves and their tasks continue.
 - Push `codefactory-machine` (`machine.Dockerfile`) where users can pull it and set `CF_MACHINE_IMAGE`; the plugin
   page shows the commands with it. The same for the sandbox image and `CF_MACHINE_SANDBOX_IMAGE`: a machine in Docker mode

@@ -116,7 +116,7 @@ async def test_happy_path(tmp_path: Path) -> None:
     assert rig.sandboxes.alive == set()
     session = rig.engine.sessions[0]
     assert session.closed
-    assert "Task:\nAdd HELLO.md" in session.prompts[0]
+    assert "<task>\nAdd HELLO.md" in session.prompts[0]
     assert "/workspace/project" in session.prompts[0]
 
     # artifacts

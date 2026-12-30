@@ -16,6 +16,7 @@ from codefactory.modelproxy.grants import ModelGrants
 from codefactory.repo import SuperfillBroker
 from codefactory.runner import LocalArtifactStore, ProfileStore
 from codefactory.store import PostgresTaskStore, TaskStore, async_database_url
+from codefactory.store.user_tokens import tokens_from_settings
 from codefactory.worker.machines.app import Gateway
 from codefactory.worker.machines.deps import GatewayDeps
 
@@ -86,6 +87,7 @@ async def build_gateway(settings: Settings, *, store: TaskStore | None = None) -
         clock=SystemClock(),
         public_url=public_url,
         server_version=server_version(),
+        user_tokens=tokens_from_settings(settings, store),
     )
     if dropped := drop_abandoned_uploads(deps.uploads_dir):
         log.info("machine_uploads_dropped", count=dropped)

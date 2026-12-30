@@ -27,7 +27,7 @@ from pydantic import (
     model_validator,
 )
 
-CONTRACT_VERSION = "1.12.0"
+CONTRACT_VERSION = "1.13.0"
 """Semantic version of these contracts. Bump the major part on any change that is not additive."""
 
 SUMMARY_MAX_CHARS = 300
@@ -307,6 +307,11 @@ class AgentProfile(_Input):
         description="Tools the agent may use. The browser is never enabled in step 1.",
     )
     condenser: bool = Field(default=True, description="Whether the agent condenses long histories.")
+    system_prompt: Literal["full", "compact"] = Field(
+        default="full",
+        description="full: the beats SDK's system prompt. compact: Code Factory's own, an eighth of the size. The "
+        "prompt is sent again on every step, so it is a large part of a small task's tokens (1.13.0, D-100).",
+    )
     prompt_additions: str = Field(default="", description="Text appended to the task framing prompt.")
     limits: Limits = Field(default_factory=Limits, description="Default limits; a task may override single fields.")
     engine: Literal["beats", "native"] = Field(

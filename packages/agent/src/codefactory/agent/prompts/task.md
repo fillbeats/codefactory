@@ -1,7 +1,8 @@
 You are working in a software repository at {workdir}.
 
-Task:
+<task>
 {prompt}
+</task>
 
 You have at most {max_steps} steps (tool calls). Work efficiently.
 

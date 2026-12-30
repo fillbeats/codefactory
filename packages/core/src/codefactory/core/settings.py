@@ -228,6 +228,15 @@ class Settings(BaseSettings):
         default=None, description="Key that encrypts workspace secrets at rest (Fernet, urlsafe base64, 32 bytes)."
     )
 
+    user_tokens_public_key: str | None = Field(
+        default=None,
+        description="Lets users save their own Vizhi token (D-101): seals it. All the API gets of the pair that "
+        "cf secrets keygen --user-tokens makes.",
+    )
+    user_tokens_key: SecretStr | None = Field(
+        default=None, description="Opens users' Vizhi tokens (D-101): for the worker and the machine gateway only."
+    )
+
     # --- step 6: scale -------------------------------------------------------------------------------------------
     sandbox_provider: Literal["docker", "kubernetes"] = Field(default="docker", description="Where sandboxes run.")
     k8s_namespace: str = Field(default="codefactory-sandboxes", description="Namespace sandbox pods are created in.")

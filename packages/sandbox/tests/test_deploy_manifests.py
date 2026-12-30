@@ -323,10 +323,12 @@ def test_each_process_gets_only_the_secrets_it_reads() -> None:
 
 def test_compose_keeps_them_apart_too(compose: dict[str, Any]) -> None:
     secret = {"CF_SUPERFILL_SECRET", "CF_INTERNAL_SERVICE_TOKEN", "CF_VIZHI_API_KEY", "CF_VAULT_KEY", "GITHUB_TOKEN"}
+    opens_tokens = {"CF_USER_TOKENS_KEY"}  # optional (D-101), so not in the example Secret; the API must not have it
+    secret |= opens_tokens
     for name, needed in (
         ("api", {"CF_SUPERFILL_SECRET"}),
-        ("worker", NEEDS["codefactory-worker"]),
-        ("machine-gateway", NEEDS["codefactory-machine-gateway"]),
+        ("worker", NEEDS["codefactory-worker"] | opens_tokens),
+        ("machine-gateway", NEEDS["codefactory-machine-gateway"] | opens_tokens),
     ):
         blank = {key for key, value in compose["services"][name]["environment"].items() if value == ""}
         assert blank == secret - needed, name

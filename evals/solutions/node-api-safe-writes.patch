@@ -1,0 +1,213 @@
+diff --git a/README.md b/README.md
+index b4ee3a6..5106862 100644
+--- a/README.md
++++ b/README.md
+@@ -17,6 +17,12 @@ npm test         # node:test
+ | PATCH | `/todos/:id` | Update `title` and/or `done`. Returns the todo. |
+ | DELETE | `/todos/:id` | Delete. Returns 204. |
+ 
++A response with one todo has an `ETag`. Send it as `If-Match` with PATCH or DELETE to change only that version; when
++the todo has changed since, the answer is 412.
++
++POST accepts an `Idempotency-Key` (1–100 characters). A repeat within 24 hours returns the first response again, with
++`Idempotent-Replay: true`; the same key with a different todo is 422. The last 1,000 keys are remembered.
++
+ Errors are JSON: `{ "error": "message" }`.
+ 
+ ## Layout
+diff --git a/src/http-utils.js b/src/http-utils.js
+index 8e669ec..7d0faa6 100644
+--- a/src/http-utils.js
++++ b/src/http-utils.js
+@@ -9,12 +9,13 @@ export class HttpError extends Error {
+   }
+ }
+ 
+-/** Send `body` as JSON with the given status. */
+-export function sendJson(res, status, body) {
++/** Send `body` as JSON with the given status and extra headers. */
++export function sendJson(res, status, body, headers = {}) {
+   const payload = JSON.stringify(body);
+   res.writeHead(status, {
+     'content-type': 'application/json; charset=utf-8',
+     'content-length': Buffer.byteLength(payload),
++    ...headers,
+   });
+   res.end(payload);
+ }
+diff --git a/src/routes/todos.js b/src/routes/todos.js
+index 7dea4ba..3727ae0 100644
+--- a/src/routes/todos.js
++++ b/src/routes/todos.js
+@@ -7,6 +7,18 @@ function parseId(params) {
+   return id;
+ }
+ 
++const etag = (version) => ({ etag: `"${version}"` });
++
++/** Throws 404 when the todo is missing and 412 when If-Match names none of its versions. */
++function checkPrecondition(req, store, id) {
++  const version = store.version(id);
++  if (version === null) throw new HttpError(404, 'todo not found');
++  const header = req.headers['if-match'];
++  if (header === undefined || header.trim() === '*') return;
++  const tags = header.split(',').map((tag) => tag.trim());
++  if (!tags.includes(etag(version).etag)) throw new HttpError(412, 'the todo has changed');
++}
++
+ /**
+  * Register the /todos routes.
+  * @param {import('../router.js').Router} router
+@@ -22,25 +34,40 @@ export function registerTodoRoutes(router, store) {
+ 
+   router.post('/todos', async ({ req, res }) => {
+     const input = validateTodoInput(await readJson(req));
+-    sendJson(res, 201, store.create(input));
++    const key = req.headers['idempotency-key'];
++    if (key === undefined) {
++      const todo = store.create(input);
++      sendJson(res, 201, todo, etag(store.version(todo.id)));
++      return;
++    }
++    if (key.length < 1 || key.length > 100) throw new HttpError(400, 'Idempotency-Key must be 1 to 100 characters');
++    const result = store.createOnce(key, input);
++    if (!result) throw new HttpError(422, 'this Idempotency-Key was used for a different todo');
++    sendJson(res, 201, result.todo, {
++      ...etag(result.version),
++      ...(result.replayed ? { 'idempotent-replay': 'true' } : {}),
++    });
+   });
+ 
+   router.get('/todos/:id', ({ res, params }) => {
+-    const todo = store.get(parseId(params));
++    const id = parseId(params);
++    const todo = store.get(id);
+     if (!todo) throw new HttpError(404, 'todo not found');
+-    sendJson(res, 200, todo);
++    sendJson(res, 200, todo, etag(store.version(id)));
+   });
+ 
+   router.patch('/todos/:id', async ({ req, res, params }) => {
+     const id = parseId(params);
+     const changes = validateTodoInput(await readJson(req), { partial: true });
++    checkPrecondition(req, store, id);
+     const todo = store.update(id, changes);
+-    if (!todo) throw new HttpError(404, 'todo not found');
+-    sendJson(res, 200, todo);
++    sendJson(res, 200, todo, etag(store.version(id)));
+   });
+ 
+-  router.delete('/todos/:id', ({ res, params }) => {
+-    if (!store.remove(parseId(params))) throw new HttpError(404, 'todo not found');
++  router.delete('/todos/:id', ({ req, res, params }) => {
++    const id = parseId(params);
++    checkPrecondition(req, store, id);
++    store.remove(id);
+     sendEmpty(res, 204);
+   });
+ }
+diff --git a/src/store.js b/src/store.js
+index 222fbf1..96f804f 100644
+--- a/src/store.js
++++ b/src/store.js
+@@ -1,9 +1,14 @@
++const KEY_LIFETIME_MS = 24 * 60 * 60 * 1000;
++const MAX_KEYS = 1000;
++
+ /**
+  * In-memory todo storage. Every method returns copies, so callers cannot change stored todos by accident.
+  */
+ export class TodoStore {
+   #items = new Map();
+   #nextId = 1;
++  #versions = new Map();
++  #keys = new Map(); // idempotency key -> { input, todo, version, at }, oldest first
+   #now;
+ 
+   /** @param {() => Date} [now] clock, replaceable in tests */
+@@ -26,10 +31,38 @@ export class TodoStore {
+     return todo ? { ...todo } : null;
+   }
+ 
++  /** The todo's version: 1 when created, one more after every update. Null when there is no such todo. */
++  version(id) {
++    return this.#versions.get(id) ?? null;
++  }
++
++  /**
++   * Create a todo once per key: a repeat with the same input returns the first result.
++   * @returns {{ todo: object, version: number, replayed: boolean } | null} null when the key was used for another input
++   */
++  createOnce(key, { title, done = false }) {
++    const now = this.#now().getTime();
++    for (const [oldKey, { at }] of this.#keys) {
++      if (now - at < KEY_LIFETIME_MS) break;
++      this.#keys.delete(oldKey);
++    }
++    const input = JSON.stringify([title, done]);
++    const known = this.#keys.get(key);
++    if (known) {
++      return known.input === input ? { todo: { ...known.todo }, version: known.version, replayed: true } : null;
++    }
++    const todo = this.create({ title, done });
++    const version = this.version(todo.id);
++    this.#keys.set(key, { input, todo: { ...todo }, version, at: now });
++    if (this.#keys.size > MAX_KEYS) this.#keys.delete(this.#keys.keys().next().value);
++    return { todo, version, replayed: false };
++  }
++
+   create({ title, done = false }) {
+     const now = this.#now().toISOString();
+     const todo = { id: this.#nextId++, title, done, createdAt: now, updatedAt: now };
+     this.#items.set(todo.id, todo);
++    this.#versions.set(todo.id, 1);
+     return { ...todo };
+   }
+ 
+@@ -37,10 +70,12 @@ export class TodoStore {
+     const todo = this.#items.get(id);
+     if (!todo) return null;
+     Object.assign(todo, changes, { updatedAt: this.#now().toISOString() });
++    this.#versions.set(id, this.#versions.get(id) + 1);
+     return { ...todo };
+   }
+ 
+   remove(id) {
++    this.#versions.delete(id);
+     return this.#items.delete(id);
+   }
+ }
+diff --git a/test/safe-writes.test.js b/test/safe-writes.test.js
+new file mode 100644
+index 0000000..28745eb
+--- /dev/null
++++ b/test/safe-writes.test.js
+@@ -0,0 +1,28 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++import { startServer } from './helpers.js';
++
++async function send(url, method, body, headers) {
++  return fetch(url, { method, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
++}
++
++test('If-Match refuses a stale version', async (t) => {
++  const { baseUrl, close } = await startServer();
++  t.after(close);
++  const created = await send(`${baseUrl}/todos`, 'POST', { title: 'a' });
++  const headers = { 'if-match': created.headers.get('etag') };
++  assert.equal((await send(`${baseUrl}/todos/1`, 'PATCH', { title: 'b' }, headers)).status, 200);
++  assert.equal((await send(`${baseUrl}/todos/1`, 'PATCH', { title: 'c' }, headers)).status, 412);
++});
++
++test('a repeated Idempotency-Key creates one todo', async (t) => {
++  const { baseUrl, close } = await startServer();
++  t.after(close);
++  const headers = { 'idempotency-key': 'k' };
++  const first = await (await send(`${baseUrl}/todos`, 'POST', { title: 'a' }, headers)).json();
++  const again = await send(`${baseUrl}/todos`, 'POST', { title: 'a' }, headers);
++  assert.equal(again.headers.get('idempotent-replay'), 'true');
++  assert.deepEqual(await again.json(), first);
++  assert.equal((await send(`${baseUrl}/todos`, 'POST', { title: 'b' }, headers)).status, 422);
++});

@@ -10,8 +10,11 @@ from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 
+from pydantic import SecretStr
+
+from codefactory.contracts import ModelRef
 from codefactory.core import ConfigError, Settings, get_logger, split_url
-from codefactory.modelproxy import ModelProxy
+from codefactory.modelproxy import ModelProxy, UserKey
 from codefactory.repo import SuperfillBroker
 from codefactory.repo.github_api import GitHubApi
 from codefactory.runner import EventSink, JsonlSink, LocalArtifactStore, ProfileStore, TaskRunner
@@ -21,6 +24,7 @@ from codefactory.sandbox.factory import sandbox_provider_from_settings
 from codefactory.sandbox.host import proxy_bind
 from codefactory.sandbox.warm_pool import WarmPoolProvider
 from codefactory.store import PostgresTaskStore, TaskStore, async_database_url
+from codefactory.store.user_tokens import UserTokens, tokens_from_settings
 from codefactory.store.vault import Vault
 from codefactory.worker.delivery import GitHubDeliverer
 from codefactory.worker.ports import TaskRun
@@ -47,6 +51,27 @@ def _proxy_hosts(settings: Settings) -> dict[str, str] | None:
     return None
 
 
+def own_key_lookup(settings: Settings, store: TaskStore) -> UserKey | None:
+    """How the model proxy finds the key a task's user saved for its model (D-101); None: users have none here."""
+    tokens: UserTokens | None = tokens_from_settings(settings, store)
+    if tokens is None:
+        return None
+    if not settings.model_proxy:
+        raise ConfigError(
+            "user_tokens_need_the_proxy",
+            "Users' own Vizhi tokens (CF_USER_TOKENS_KEY) need CF_MODEL_PROXY=true: without it a sandbox calls the "
+            "model with the server's key.",
+        )
+
+    async def own_key(task_id: str, model: ModelRef) -> SecretStr | None:
+        record = await store.get_task(task_id)
+        if record is None:
+            raise ConfigError("task_unknown", "The task no longer exists.")
+        return await tokens.for_model(record.owner, model)
+
+    return own_key
+
+
 @contextlib.asynccontextmanager
 async def build_worker(
     settings: Settings, *, worker_id: str | None = None, store: TaskStore | None = None
@@ -63,11 +88,15 @@ async def build_worker(
             "Set CF_SUPERFILL_URL and CF_INTERNAL_SERVICE_TOKEN: the worker gets GitHub tokens from Superfill.",
         )
 
+    own_key = own_key_lookup(settings, store)
+
     async with contextlib.AsyncExitStack() as stack:
         stack.push_async_callback(store.close)
         proxy: ModelProxy | None = None
         if settings.model_proxy:
-            proxy = ModelProxy.from_settings(settings, bind=await asyncio.to_thread(proxy_bind, settings))
+            proxy = ModelProxy.from_settings(
+                settings, bind=await asyncio.to_thread(proxy_bind, settings), user_key=own_key
+            )
             await proxy.start()
             stack.push_async_callback(proxy.close)
         profiles = ProfileStore(settings.profiles_dir)

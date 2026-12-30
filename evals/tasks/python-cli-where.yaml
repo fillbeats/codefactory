@@ -1,0 +1,34 @@
+id: python-cli-where
+fixture: python-cli
+kind: feature
+expect: changes
+max_minutes: 30
+prompt: |
+  Add `--where EXPRESSION` to `ledger filter`: a small query language over transactions.
+
+      ledger filter s.csv --where 'category = groceries and (amount < -50 or description ~ "farm shop")'
+
+  - Fields: `date`, `description`, `category`, `amount`. Field names and the words `and`, `or`, `not` are
+    case-insensitive.
+  - Comparisons are `FIELD OP VALUE`. `date` and `amount` take `= != < <= > >=`. `description` and `category` take
+    `= != ~`, all case-insensitive; `~` means "contains".
+  - `not` binds tighter than `and`, and `and` tighter than `or`. Parentheses group. Spaces around operators are
+    optional: `amount<-50` works.
+  - A value is a bare word, or a string in single or double quotes. In a quoted string a backslash escapes the next
+    character. A quoted `"and"` is a value, not the operator.
+  - Amounts are compared exactly, as decimals, and may be written the way statements write them (`"$1,200.00"`).
+  - `--where` combines with `--from`, `--to` and `--category`: a transaction must match all of them.
+  - A bad expression is a usage error: exit code 2, nothing on stdout, and a message on stderr that contains
+    `column N`, the 1-based position in the expression of the offending token (one past the last character when the
+    expression ends too early, the opening quote of an unterminated string). That covers unknown fields, operators
+    the field does not take, values of the wrong type, leftover tokens and an empty expression.
+  - Deep nesting must not crash: 5,000 nested parentheses either work or give that same kind of usage error.
+
+  Do not use `eval`. Add tests and document it in the README.
+checks:
+  - python -m unittest discover -s tests -t .
+  - python -m unittest discover -s .cf-hidden
+  - grep -qs -- "--where" README.md
+  - grep -rqs -- "--where" tests
+notes: >
+  Hard: a tokenizer, precedence, exact error positions and a recursion limit, with many small rules to get right.

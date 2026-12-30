@@ -1,0 +1,265 @@
+diff --git a/README.md b/README.md
+index 2720612..06f5a67 100644
+--- a/README.md
++++ b/README.md
+@@ -21,7 +21,15 @@ are decimals; income is positive and spending negative. A leading `$` and thousa
+ |---|---|
+ | `summary FILE` | number of transactions, income, expenses and net |
+ | `by-category FILE` | count and total per category, largest spending first |
+-| `filter FILE [--from DATE] [--to DATE] [--category NAME]` | matching transactions; both dates are inclusive |
++| `filter FILE [--from DATE] [--to DATE] [--category NAME] [--where EXPRESSION]` | matching transactions; both dates are inclusive |
++
++### Queries
++
++    python -m ledger filter s.csv --where 'category = groceries and (amount < -50 or description ~ "farm shop")'
++
++`date` and `amount` take `= != < <= > >=`; `description` and `category` take `= != ~` (`~` is "contains"), without
++regard to case. Combine comparisons with `not`, `and`, `or` (in that order) and parentheses. Quote a value that has
++spaces or special characters; a backslash escapes the next character. A mistake is reported with its column.
+ 
+ ## Layout
+ 
+@@ -30,5 +38,6 @@ are decimals; income is positive and spending negative. A leading `$` and thousa
+ - `ledger/model.py`: the `Transaction` type.
+ - `ledger/money.py`: decimal formatting.
+ - `ledger/filters.py`: selecting transactions.
++- `ledger/where.py`: the `--where` query language.
+ - `ledger/report.py`: the text reports.
+ - `tests/`: `unittest` tests; `tests/data/sample.csv` is the sample statement.
+diff --git a/ledger/cli.py b/ledger/cli.py
+index 151386c..949da12 100644
+--- a/ledger/cli.py
++++ b/ledger/cli.py
+@@ -6,6 +6,7 @@ from ledger import __version__
+ from ledger.filters import filter_transactions
+ from ledger.parse import ParseError, parse_date, read_transactions
+ from ledger.report import category_report, summary_report, transactions_report
++from ledger.where import WhereError, parse_where
+ 
+ 
+ def _date_arg(text: str):
+@@ -15,6 +16,13 @@ def _date_arg(text: str):
+         raise argparse.ArgumentTypeError(str(error)) from None
+ 
+ 
++def _where_arg(text: str):
++    try:
++        return parse_where(text)
++    except WhereError as error:
++        raise argparse.ArgumentTypeError(str(error)) from None
++
++
+ def build_parser() -> argparse.ArgumentParser:
+     parser = argparse.ArgumentParser(prog="ledger", description="Reports for CSV bank statements.")
+     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+@@ -31,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
+     filter_cmd.add_argument("--from", dest="start", type=_date_arg, help="first date, inclusive (YYYY-MM-DD)")
+     filter_cmd.add_argument("--to", dest="end", type=_date_arg, help="last date, inclusive (YYYY-MM-DD)")
+     filter_cmd.add_argument("--category", help="only this category (case-insensitive)")
++    filter_cmd.add_argument("--where", type=_where_arg, metavar="EXPRESSION", help="only matches of a query; see README")
+     return parser
+ 
+ 
+@@ -49,5 +58,7 @@ def main(argv: Sequence[str] | None = None) -> int:
+         print(category_report(transactions))
+     elif args.command == "filter":
+         selected = filter_transactions(transactions, start=args.start, end=args.end, category=args.category)
++        if args.where is not None:
++            selected = [t for t in selected if args.where(t)]
+         print(transactions_report(selected))
+     return 0
+diff --git a/ledger/where.py b/ledger/where.py
+new file mode 100644
+index 0000000..28260a4
+--- /dev/null
++++ b/ledger/where.py
+@@ -0,0 +1,163 @@
++"""The query language of ``ledger filter --where``."""
++
++import re
++from collections.abc import Callable
++from dataclasses import dataclass
++from typing import Any
++
++from ledger.model import Transaction
++from ledger.parse import ParseError, parse_amount, parse_date
++
++Predicate = Callable[[Transaction], bool]
++
++MAX_DEPTH = 200
++_TOKEN = re.compile(r"\s*(?:(?P<op><=|>=|!=|[=<>~()])|(?P<quote>[\"'])|(?P<word>[^\s=<>!~()\"']+)|(?P<bad>\S))")
++
++_COMPARE: dict[str, Callable[[Any, Any], bool]] = {
++    "=": lambda a, b: a == b,
++    "!=": lambda a, b: a != b,
++    "<": lambda a, b: a < b,
++    "<=": lambda a, b: a <= b,
++    ">": lambda a, b: a > b,
++    ">=": lambda a, b: a >= b,
++    "~": lambda a, b: b in a,
++}
++_ORDERED = ("=", "!=", "<", "<=", ">", ">=")
++_TEXT = ("=", "!=", "~")
++_FIELDS: dict[str, tuple[tuple[str, ...], Callable[[str], Any], Callable[[Transaction], Any]]] = {
++    "date": (_ORDERED, parse_date, lambda t: t.date),
++    "amount": (_ORDERED, parse_amount, lambda t: t.amount),
++    "description": (_TEXT, str.lower, lambda t: t.description.lower()),
++    "category": (_TEXT, str.lower, lambda t: t.category.lower()),
++}
++
++
++class WhereError(ValueError):
++    """The expression is wrong. The message says where and why."""
++
++    def __init__(self, column: int, problem: str) -> None:
++        super().__init__(f"column {column}: {problem}")
++
++
++@dataclass(frozen=True)
++class _Token:
++    kind: str  # op | word | string | end
++    text: str
++    column: int
++
++    def is_word(self, word: str) -> bool:
++        return self.kind == "word" and self.text.lower() == word
++
++
++def _tokenize(source: str) -> list[_Token]:
++    tokens = []
++    position = 0
++    while match := _TOKEN.match(source, position):
++        kind = match.lastgroup or "bad"
++        start, position = match.start(kind), match.end()
++        text = match[kind]
++        if kind == "bad":
++            raise WhereError(start + 1, f"unexpected {text!r}")
++        if kind == "quote":
++            kind, text, position = "string", *_read_string(source, start)
++        tokens.append(_Token(kind, text, start + 1))
++    tokens.append(_Token("end", "", len(source) + 1))
++    return tokens
++
++
++def _read_string(source: str, start: int) -> tuple[str, int]:
++    """The string whose opening quote is at start, and the position after it."""
++    chars = []
++    position = start + 1
++    while position < len(source):
++        char = source[position]
++        if char == source[start]:
++            return "".join(chars), position + 1
++        if char == "\\" and position + 1 < len(source):
++            position += 1
++            char = source[position]
++        chars.append(char)
++        position += 1
++    raise WhereError(start + 1, "unterminated string")
++
++
++class _Parser:
++    def __init__(self, source: str) -> None:
++        self.tokens = _tokenize(source)
++        self.index = 0
++
++    @property
++    def token(self) -> _Token:
++        return self.tokens[self.index]
++
++    def take(self) -> _Token:
++        token = self.token
++        self.index += 1
++        return token
++
++    def fail(self, expected: str) -> WhereError:
++        found = "the end" if self.token.kind == "end" else repr(self.token.text)
++        return WhereError(self.token.column, f"expected {expected}, found {found}")
++
++    def parse(self) -> Predicate:
++        result = self.any_of(0)
++        if self.token.kind != "end":
++            raise self.fail("'and', 'or' or the end")
++        return result
++
++    def any_of(self, depth: int) -> Predicate:
++        parts = [self.all_of(depth)]
++        while self.token.is_word("or"):
++            self.take()
++            parts.append(self.all_of(depth))
++        return parts[0] if len(parts) == 1 else lambda t: any(part(t) for part in parts)
++
++    def all_of(self, depth: int) -> Predicate:
++        parts = [self.negation(depth)]
++        while self.token.is_word("and"):
++            self.take()
++            parts.append(self.negation(depth))
++        return parts[0] if len(parts) == 1 else lambda t: all(part(t) for part in parts)
++
++    def negation(self, depth: int) -> Predicate:
++        negate = False
++        while self.token.is_word("not"):
++            self.take()
++            negate = not negate
++        inner = self.primary(depth)
++        return (lambda t: not inner(t)) if negate else inner
++
++    def primary(self, depth: int) -> Predicate:
++        if self.token.kind == "op" and self.token.text == "(":
++            if depth >= MAX_DEPTH:
++                raise WhereError(self.token.column, "too many nested parentheses")
++            self.take()
++            inner = self.any_of(depth + 1)
++            if self.token.text != ")" or self.token.kind != "op":
++                raise self.fail("')'")
++            self.take()
++            return inner
++        return self.comparison()
++
++    def comparison(self) -> Predicate:
++        name = self.token.text.lower()
++        if self.token.kind != "word" or name not in _FIELDS:
++            raise self.fail(f"a field ({', '.join(_FIELDS)})")
++        self.take()
++        operators, convert, read = _FIELDS[name]
++        if self.token.kind != "op" or self.token.text not in operators:
++            raise self.fail(f"one of {' '.join(operators)} after {name}")
++        compare = _COMPARE[self.take().text]
++        if self.token.kind not in ("word", "string"):
++            raise self.fail("a value")
++        value_token = self.take()
++        try:
++            value = convert(value_token.text)
++        except ParseError as error:
++            raise WhereError(value_token.column, str(error)) from None
++        return lambda t: compare(read(t), value)
++
++
++def parse_where(source: str) -> Predicate:
++    """Compile an expression. Raises WhereError, which names the column, when it is not valid."""
++    return _Parser(source).parse()
+diff --git a/tests/test_where.py b/tests/test_where.py
+new file mode 100644
+index 0000000..acb0d94
+--- /dev/null
++++ b/tests/test_where.py
+@@ -0,0 +1,20 @@
++import unittest
++
++from tests.helpers import SAMPLE, run_cli
++
++
++class WhereTest(unittest.TestCase):
++    def test_precedence_and_other_filters(self):
++        code, out, _ = run_cli("filter", str(SAMPLE), "--category", "housing", "--where", "amount < 0 and not date < 2024-03-01")
++        self.assertEqual(code, 0)
++        self.assertIn("Rent March", out)
++        self.assertNotIn("Rent February", out)
++
++    def test_an_error_names_the_column(self):
++        code, out, err = run_cli("filter", str(SAMPLE), "--where", "amount = lots")
++        self.assertEqual((code, out), (2, ""))
++        self.assertIn("column 10", err)
++
++
++if __name__ == "__main__":
++    unittest.main()

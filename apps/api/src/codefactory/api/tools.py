@@ -69,6 +69,7 @@ from codefactory.core import (
     user_settings,
 )
 from codefactory.store import TaskStore
+from codefactory.store.user_tokens import VIZHI_TOKEN, TokenSealer, sealer_from_settings
 
 MAX_BODY_BYTES = 256 * 1024
 _log = get_logger("codefactory.api.tools")
@@ -122,6 +123,10 @@ class ArtifactFiles:
         return await asyncio.to_thread(path.read_bytes)
 
 
+TOKEN_NAMES = {user_settings.VIZHI_TOKEN_FIELD: VIZHI_TOKEN}
+"""Settings that are tokens, and the names they are kept under."""
+
+
 @dataclass(frozen=True, slots=True)
 class ToolContext:
     store: TaskStore
@@ -131,6 +136,7 @@ class ToolContext:
     artifacts: PreviewReader | None = None  # where the runs' screenshots are (1.8.0)
     live_url_template: str | None = None  # Settings.live_url_template: the links of live apps (1.9.0)
     settings: Settings | None = None  # for each user's settings (D-38); None: no per-user settings (tests)
+    sealer: TokenSealer | None = None  # saves users' own Vizhi tokens (D-101); None: this server keeps none
 
     async def settings_fields(self, user_id: str) -> list[SettingsField]:
         """The user's settings form on this server (read each time: profiles can change without a restart; the
@@ -140,8 +146,12 @@ class ToolContext:
         machines: list[tuple[str, str]] = []
         if machine_tools.enabled(self.settings):
             machines = [(m.id, m.name) for m in await self.store.list_machines(owner=user_id)]
+        saved = await self.sealer.saved(self.store, owner=user_id) if self.sealer is not None else None
         return user_settings.settings_fields(
-            self.settings, user_settings.profile_facts(self.settings), machines=machines
+            self.settings,
+            user_settings.profile_facts(self.settings),
+            machines=machines,
+            tokens=None if saved is None else {f: saved[name] for f, name in TOKEN_NAMES.items() if name in saved},
         )
 
     async def preferences(self, user_id: str) -> user_settings.UserSettings | None:
@@ -598,9 +608,17 @@ async def save_settings(ctx: ToolContext, request: ToolRequest, payload: BaseMod
     fields = await ctx.settings_fields(request.user.id)
     stored, _ = await ctx.store.get_user_settings(request.user.id)
     try:
-        values = user_settings.apply_changes(fields, stored, payload.values)
+        plain, tokens = user_settings.split_tokens(fields, payload.values)
+        values = user_settings.apply_changes(fields, stored, plain)
     except user_settings.SettingsError as error:
         return ToolFailure(code="invalid_settings", message=cards.clip(printable(str(error)), 2000))
+    if tokens and ctx.sealer is not None:
+        for field, token in tokens.items():
+            if token is None:
+                await ctx.sealer.remove(ctx.store, owner=request.user.id, name=TOKEN_NAMES[field])
+            else:
+                await ctx.sealer.put(ctx.store, owner=request.user.id, name=TOKEN_NAMES[field], value=token)
+        fields = await ctx.settings_fields(request.user.id)  # how the new one ends
     updated = await ctx.store.put_user_settings(request.user.id, values)
     return _settings_success(fields, values, updated, "Settings saved.")
 
@@ -681,6 +699,7 @@ def tools_router(
         artifacts=artifacts,
         live_url_template=live_url_template,
         settings=settings,
+        sealer=sealer_from_settings(settings) if settings is not None else None,
     )
 
     @router.post("/tools/{tool_name}", response_model=None)

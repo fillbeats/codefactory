@@ -10,6 +10,7 @@ from openhands.tools.task_tracker import TaskTrackerTool
 from openhands.tools.terminal import TerminalTool
 from pydantic import SecretStr
 
+from codefactory.agent.prompt import compact_system_prompt
 from codefactory.agent.types import ModelEndpoint
 from codefactory.contracts import AgentProfile, ModelRef
 
@@ -113,6 +114,8 @@ def build_agent(profile: AgentProfile, llm: LLM) -> Agent:
     register_default_tools(enable_browser=False)
     tools = [Tool(name=_TOOL_NAMES[name], params=_TOOL_PARAMS.get(name, {})) for name in profile.tools]
     condenser = build_condenser(llm) if profile.condenser else None
+    if profile.system_prompt == "compact":
+        return Agent(llm=llm, tools=tools, system_prompt=compact_system_prompt(), condenser=condenser)
     return Agent(llm=llm, tools=tools, system_prompt_kwargs={"cli_mode": True}, condenser=condenser)
 
 

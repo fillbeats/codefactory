@@ -28,7 +28,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 from codefactory.contracts import (
@@ -553,6 +553,10 @@ class MachineSession:
         job = self._job(params)
         if job.profile.engine != "beats":
             raise CallError("no_grant", "This task's agent uses its own login.")
+        user_key: SecretStr | None = None
+        if self.deps.user_tokens is not None:
+            user_key = await self.deps.user_tokens.for_model(job.record.owner, job.profile.model)
+            job = self._job(params)  # it may have ended meanwhile; from here on nothing waits
         if job.granted or job.grant_used:
             # Once per run: a new grant would start a new budget (and the run's own token already exists).
             raise CallError("already_granted", "This run already has its model token.")
@@ -560,7 +564,11 @@ class MachineSession:
         job.granted = True
         job.grant_used = True
         grant = self.deps.grants.grant(
-            task_id=job.record.id, owner=job.record.owner, model=job.profile.model, budget_usd=limits.max_budget_usd
+            task_id=job.record.id,
+            owner=job.record.owner,
+            model=job.profile.model,
+            budget_usd=limits.max_budget_usd,
+            user_key=user_key,
         )
         return {"base_url": grant.base_url, "api_key": grant.api_key.get_secret_value(), "model": grant.model}
 
