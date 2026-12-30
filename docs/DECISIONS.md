@@ -1794,6 +1794,13 @@ And in the same session (`codefactory.agent.native`):
   its last second was lost if it was more than that.
 - A folder that could not be removed at the first try failed the run. It is tried three times.
 
+On a user's machine:
+
+- One file that Code Factory refused kept all the others back: without the saved change, "resume" began from nothing. Each is sent on
+  its own now.
+- After one slow answer Code Factory was not told any more which apps still run, so a link could stay for an app that is gone. It is
+  told again after ten minutes.
+
 **How it is checked.** `test_exact_diff.py`, `test_exact.py` and `test_native.py`; `test_engine_docker.py` reads letters across the
 server's pieces and stops a CLI that does not listen, both in the real sandbox. `LocalAgentWorkspace`, which most tests run on, now
 decodes as the server does and uses the shell the server uses.

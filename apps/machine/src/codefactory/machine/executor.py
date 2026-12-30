@@ -221,13 +221,7 @@ class MachineExecutor:
                 if connection.closed.is_set():
                     log.info("task_stopped_connection_lost")
                     return
-                try:
-                    await self._upload(connection, job.task_id, result)
-                except ConnectError:
-                    raise
-                except Exception as error:  # reported anyway: Code Factory drops a delivery whose bundle is missing
-                    code = error.code if isinstance(error, CallFailed) else type(error).__name__
-                    log.warning("task_upload_failed", code=code, reason=printable(str(error))[:200])
+                await self._upload(connection, job.task_id, result)
                 try:
                     await connection.send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
                 except ConnectError:
@@ -286,7 +280,9 @@ class MachineExecutor:
 
     async def _upload(self, connection: GatewayConnection, task_id: str, result: RunResult) -> None:
         """What Code Factory keeps of the run: the bundle (it pushes it after approval), the screenshots and check
-        logs (the user sees them), the diff (to resume the task). Each one that is missing is skipped."""
+        logs (the user sees them), the diff (to resume the task). Each one that is missing is skipped, and one that is
+        refused does not keep the others back. The end is reported all the same: Code Factory drops a delivery whose
+        bundle is missing."""
         names: list[str] = []
         if result.delivery is not None:
             names.append(result.delivery.bundle_artifact)
@@ -298,7 +294,15 @@ class MachineExecutor:
                 data = await self._artifacts.read_bytes(task_id, name)
             except (FileNotFoundError, OSError):
                 continue
-            await upload(connection, task_id, name, data)
+            try:
+                await upload(connection, task_id, name, data)
+            except ConnectError:
+                raise
+            except Exception as error:
+                code = error.code if isinstance(error, CallFailed) else type(error).__name__
+                log.warning("task_upload_failed", name=name, code=code, reason=printable(str(error))[:200])
+                if code == "timeout":  # it does not answer: each of the others would wait as long
+                    return
 
 
 async def _cancel_when_closed(connection: GatewayConnection, cancel: asyncio.Event) -> None:
@@ -307,6 +311,9 @@ async def _cancel_when_closed(connection: GatewayConnection, cancel: asyncio.Eve
 
 
 TELL_APPS_S = 60.0
+TELL_APPS_AGAIN = 10
+"""So many times longer until it is told again when it did not answer: a server that does not know the question never
+does, and one that was only slow must not show a link for ever."""
 
 
 async def tell_apps(connection: GatewayConnection, apps: LocalApps) -> None:
@@ -314,16 +321,16 @@ async def tell_apps(connection: GatewayConnection, apps: LocalApps) -> None:
     told which ones do when the machine connects, whenever one starts or stops, and every minute. (Another app may get
     the port of one that ended: an old link would then open the wrong one.)"""
     while not connection.closed.is_set():
+        pause_s = TELL_APPS_S
         try:
             await connection.call("apps_running", {"task_ids": apps.tasks}, wait_s=TELL_APPS_S)
         except CallFailed as error:
-            if error.code == "timeout":  # a server that does not know the question never answers it
-                log.info("apps_not_told", reason=error.code)
-                return
             log.warning("apps_not_told", reason=error.code)
+            if error.code == "timeout":
+                pause_s *= TELL_APPS_AGAIN
         except ConnectError:
             return
-        await apps.changed(wait_s=TELL_APPS_S)
+        await apps.changed(wait_s=pause_s)
 
 
 EXECUTOR_READY_S = 120.0

@@ -18,7 +18,8 @@ def plain_reason(error: BaseException) -> str:
     if isinstance(error, socket.gaierror):
         return "the address is not known (is this computer online?)"
     if isinstance(error, ssl.SSLError):
-        return f"the secure connection failed ({getattr(error, 'verify_message', '') or error.reason or 'TLS error'})"
+        why = getattr(error, "verify_message", "") or getattr(error, "reason", "") or "TLS error"
+        return f"the secure connection failed ({why})"
     if isinstance(error, websockets.exceptions.InvalidStatus):
         status = error.response.status_code
         return "it is too busy right now" if status in (403, 429, 503) else f"it answered HTTP {status}"

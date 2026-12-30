@@ -238,7 +238,7 @@ class Connection:
         self.closed = asyncio.Event()
         self.sent: list[Finished] = []
         self.told: list[list[str]] = []
-        self.answers: CallFailed | None = None
+        self.answers: CallFailed | ConnectError | None = None
         self.breaks = breaks
 
     async def call(self, method: str, params: dict[str, Any], *, wait_s: float) -> dict[str, Any]:
@@ -364,4 +364,12 @@ async def test_code_factory_is_told_which_apps_run(computer: Computer, monkeypat
     await asyncio.sleep(0.1)
     assert connection.told[4:7] == [[], [], []]  # and again: the answer to an earlier one may have been too early
     connection.answers = CallFailed("timeout", "Code Factory did not answer (apps_running).")
-    await asyncio.wait_for(telling, 5)  # an older server: not asked again on this connection
+    await asyncio.sleep(0.05)
+    asked = len(connection.told)
+    await asyncio.sleep(0.05)
+    assert len(connection.told) <= asked + 1, "an older server never answers: seldom asked again"
+    connection.answers = None
+    await asyncio.sleep(0.15)
+    assert len(connection.told) > asked + 2, "a server that was only slow for a moment is told again"
+    connection.answers = ConnectError("The connection to Code Factory closed.")
+    await asyncio.wait_for(telling, 5)

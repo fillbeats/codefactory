@@ -328,3 +328,90 @@ async def test_a_task_of_a_newer_server_ends_with_what_to_do(tmp_path: Path) -> 
     assert told.result.error is not None and told.result.error.code == "machine_outdated"
     await one.executor.stop_all()
     await one.apps.stop_all()
+
+
+@pytest.mark.parametrize("refused", ["delivery.bundle", "diff.patch"])
+async def test_one_file_that_is_refused_does_not_keep_the_others_back(tmp_path: Path, refused: str) -> None:
+    """The bundle goes first. When it was refused, the diff was not sent either, and "resume" began from nothing."""
+    one = machine(tmp_path / "one", Trap())
+    sent: list[str] = []
+    call = one.gateway.call
+
+    async def picky(method: str, params: dict[str, Any], *, wait_s: float = 0) -> dict[str, Any]:
+        if method == "artifact_put":
+            sent.append(params["name"])
+            if params["name"] == refused:
+                raise CallFailed("too_large", "This file is too large.")
+        return await call(method, params, wait_s=wait_s)
+
+    one.gateway.call = picky
+    await one.run()
+    assert {"delivery.bundle", "diff.patch", "checks/1.log"} <= set(sent)
+    assert len(one.gateway.finished) == 1
+    await one.executor.stop_all()
+    await one.apps.stop_all()
+
+
+async def test_a_server_that_does_not_answer_is_not_waited_for_file_by_file(tmp_path: Path) -> None:
+    one = machine(tmp_path / "one", Trap())
+    sent: list[str] = []
+    call = one.gateway.call
+
+    async def silent(method: str, params: dict[str, Any], *, wait_s: float = 0) -> dict[str, Any]:
+        if method == "artifact_put":
+            sent.append(params["name"])
+            raise CallFailed("timeout", "Code Factory did not answer (artifact_put).")
+        return await call(method, params, wait_s=wait_s)
+
+    one.gateway.call = silent
+    await one.run()
+    assert sent == ["delivery.bundle"] and len(one.gateway.finished) == 1
+    await one.executor.stop_all()
+    await one.apps.stop_all()
+
+
+async def test_a_task_this_machine_refuses_is_reported_and_nothing_of_it_runs(tmp_path: Path) -> None:
+    trap = Trap()
+    one = machine(tmp_path / "one", trap)
+    native = AgentProfile.model_validate(
+        {"name": "codex-native", "model": {"model": "m"}, "engine": "native", "native": {"cli": "codex"}}
+    )
+    one.executor.bind(cast(Any, one.gateway))
+    await one.executor.on_run(job().model_copy(update={"profile": native}))
+    async with asyncio.timeout(10):
+        while one.executor.busy:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+    (told,) = one.gateway.finished
+    assert told.result.error is not None and told.result.error.code == "cli_login_not_shared"
+    assert not one.sandboxes.active and not [c for c in trap.calls if c.startswith(("sandboxes", "engine", "repo"))]
+    await one.executor.stop_all()
+    await one.apps.stop_all()
+
+
+async def test_a_clean_up_that_hangs_does_not_keep_the_machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("codefactory.machine.executor.STOP_WAIT_S", 0.2)
+    one = machine(tmp_path / "one", Trap())
+
+    class Stuck:
+        async def run(self, *_a: Any, **_k: Any) -> Any:
+            await asyncio.Event().wait()  # does not look at ``cancel``
+
+    def stuck(_connection: Any, _job: RunJob) -> Any:
+        return Stuck()
+
+    monkeypatch.setattr(one.executor, "_runner", stuck)
+    one.executor.bind(cast(Any, one.gateway))
+    await one.executor.on_run(job())
+    await asyncio.sleep(0.05)
+    await asyncio.wait_for(one.executor.stop_all(), 5)
+    assert one.executor.busy == 0 and not (one.runs / TASK).exists()
+    await one.apps.stop_all()
+
+
+async def test_what_waits_for_an_executor_does_not_wait_for_ever(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("codefactory.machine.executor.EXECUTOR_READY_S", 0.05)
+    slot = ExecutorSlot()
+    async with asyncio.timeout(5):
+        await slot.on_run(job())
+        await slot.on_cancel(CancelJob(task_id=TASK, run_id=RUN))
+        await slot.on_unreadable(TASK, RUN)
