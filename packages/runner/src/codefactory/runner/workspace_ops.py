@@ -10,11 +10,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from codefactory.agent import AgentWorkspace
+from codefactory.agent import AgentWorkspace, read_exactly
 from codefactory.contracts import HIDDEN_CHECKS_DIRNAME, CheckResult, DiffStats
 from codefactory.core import REDACTED, RepoError, redact_text
 
 DIFF_MAX_BYTES = 5 * 1024 * 1024
+NAMES_MAX_BYTES = 5 * 1024 * 1024
 CHECK_TIMEOUT_S = 600.0
 OUTPUT_TAIL_CHARS = 2000
 HIDDEN_CHECKS_MAX_BYTES = 10 * 1024 * 1024
@@ -53,14 +54,16 @@ async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
     tree = staged.stdout.strip().splitlines()[-1].strip() if staged.stdout.strip() else ""
     if staged.exit_code != 0 or not _SHA.match(tree):
         raise RepoError("diff_failed", "Could not stage the agent's changes for the diff.")
-    numstat = await ws.execute(f"{DIFF} --numstat {baseline_sha} {tree}", timeout_s=120)
-    if numstat.exit_code != 0:
+    numstat = await read_exactly(
+        ws, f"{DIFF} --numstat {baseline_sha} {tree}", max_bytes=NAMES_MAX_BYTES, timeout_s=120
+    )
+    if not numstat.ok:
         raise RepoError("diff_failed", "Could not compute the diff.")
     if numstat.cut:  # the list of files is what the user reviews: never a part of it
         raise RepoError("change_too_large", "The change touches too many files to review.")
     insertions = deletions = 0
     files: list[str] = []
-    for line in numstat.stdout.split("\n"):  # not splitlines: a name may hold a character it splits at
+    for line in numstat.text()[0].split("\n"):  # not splitlines: a name may hold a character it splits at
         parts = line.split("\t", 2)
         if len(parts) != 3:
             continue
@@ -70,12 +73,17 @@ async def collect_diff(ws: AgentWorkspace, baseline_sha: str) -> CollectedDiff:
         deletions += int(removed) if removed.isdigit() else 0
     # --binary: the bytes of binary files too, so the saved work can be applied again on resume (a plain diff only
     # says "Binary files differ", and then the whole patch is refused).
-    patch_r = await ws.execute(f"{DIFF} --binary {baseline_sha} {tree}", timeout_s=300)
-    if patch_r.exit_code != 0:
+    # Byte for byte: this is what the user reviews, and what a later attempt starts from.
+    whole = await read_exactly(ws, f"{DIFF} --binary {baseline_sha} {tree}", max_bytes=DIFF_MAX_BYTES, timeout_s=300)
+    if not whole.ok:
         raise RepoError("diff_failed", "Could not produce the patch.")
-    patch, truncated = _cap(patch_r.stdout, DIFF_MAX_BYTES)
+    patch, is_utf8 = whole.text()
+    if whole.cut:
+        patch += f"\n{_TRUNCATED_MARK}\n"
+    elif not is_utf8:
+        patch += f"\n{_NOT_UTF8_MARK}\n"
     stats = DiffStats(files_changed=len(files), insertions=insertions, deletions=deletions, files=files)
-    return CollectedDiff(stats=stats, patch=patch, tree=tree, truncated=truncated)
+    return CollectedDiff(stats=stats, patch=patch, tree=tree, truncated=whole.cut)
 
 
 # Build and tool output that is never part of a change, even in a repository whose .gitignore forgets it (review
@@ -112,6 +120,8 @@ async def exclude_build_output(ws: AgentWorkspace) -> None:
 # Inside the checkout's .git: in the sandbox, never part of the change, removed after use.
 RESUME_PATCH_NAME = ".git/codefactory-resume.patch"
 _TRUNCATED_MARK = "…[diff truncated]"
+_NOT_UTF8_MARK = "…[not UTF-8]"
+"""The last line of a patch of a file in another encoding: its letters are not in the text, so it is only shown."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +137,7 @@ async def apply_previous_work(ws: AgentWorkspace, patch: str) -> AppliedWork | N
     """Applies an earlier attempt's saved diff to the fresh checkout. None when there is nothing usable (empty or
     truncated patch) or it does not apply: the working tree is then back to the clean checkout, so the task simply
     starts fresh. Never raises for a patch that does not fit."""
-    if not patch.strip() or _TRUNCATED_MARK in patch:
+    if not patch.strip() or patch.rstrip().endswith((f"\n{_TRUNCATED_MARK}", f"\n{_NOT_UTF8_MARK}")):
         return None
     patch_path = f"{ws.workdir}/{RESUME_PATCH_NAME}"
     await ws.upload(patch.encode("utf-8"), patch_path)
@@ -144,23 +154,29 @@ async def apply_previous_work(ws: AgentWorkspace, patch: str) -> AppliedWork | N
                 # Someone changed the same lines on the branch since (a rename pushed while a redesign ran): the merge
                 # applied everything else and left conflict markers in those files. Keep it for the agent to resolve,
                 # instead of throwing the whole earlier attempt away.
-                unmerged = await ws.execute(f"{_GIT} diff --name-only --diff-filter=U", timeout_s=60)
-                conflicts = [ln.strip() for ln in unmerged.stdout.splitlines() if ln.strip()]
-                if unmerged.exit_code == 0 and conflicts:
+                unmerged, conflicts = await _names(ws, f"{_GIT} diff --name-only --diff-filter=U", timeout_s=60)
+                if unmerged and conflicts:
                     applied_with = mode
                     break
             # A failed apply (a 3-way one may leave conflict markers) must not leave anything behind.
             await _clean_checkout(ws)
         if applied_with is None:
             return None
-        listed = await ws.execute(f"{_GIT} add -A && {_GIT} diff --cached --no-renames --name-only HEAD", timeout_s=120)
-        if listed.exit_code != 0:
+        listed, files = await _names(
+            ws, f"{_GIT} add -A && {_GIT} diff --cached --no-renames --name-only HEAD", timeout_s=120
+        )
+        if not listed:
             await _clean_checkout(ws)
             return None
-        files = [line for line in listed.stdout.splitlines() if line.strip()]
         return AppliedWork(files=files, three_way=applied_with == "3way", conflicts=conflicts)
     finally:
         await ws.execute(f"rm -f {RESUME_PATCH_NAME}", timeout_s=30)
+
+
+async def _names(ws: AgentWorkspace, command: str, *, timeout_s: float) -> tuple[bool, list[str]]:
+    """Whether git could list the files, and their names."""
+    listed = await read_exactly(ws, command, max_bytes=NAMES_MAX_BYTES, timeout_s=timeout_s)
+    return listed.ok, [line for line in listed.text()[0].split("\n") if line.strip()]
 
 
 async def _clean_checkout(ws: AgentWorkspace) -> None:
@@ -271,10 +287,3 @@ def _join(stdout: str, stderr: str) -> str:
     if stdout and stderr:
         return f"{stdout.rstrip()}\n{stderr}"
     return stdout or stderr
-
-
-def _cap(text: str, max_bytes: int) -> tuple[str, bool]:
-    data = text.encode("utf-8")
-    if len(data) <= max_bytes:
-        return text, False
-    return data[:max_bytes].decode("utf-8", errors="ignore") + "\n…[diff truncated]\n", True

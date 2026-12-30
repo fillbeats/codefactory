@@ -3,6 +3,7 @@
 Import the engine from ``codefactory.agent.openhands_engine`` (it loads the SDK); everything here is SDK-free.
 """
 
+from codefactory.agent.exact import ExactOutput, read_exactly
 from codefactory.agent.prompt import ANSWER_WRAP_UP, CHANGE_WRAP_UP, KEPT, PROGRAMS, TOOLS, render_task_prompt
 from codefactory.agent.types import (
     AgentEngine,
@@ -28,8 +29,10 @@ __all__ = [
     "AgentSession",
     "AgentWorkspace",
     "CommandResult",
+    "ExactOutput",
     "ModelEndpoint",
     "OpenedAgent",
     "OutcomeKind",
+    "read_exactly",
     "render_task_prompt",
 ]

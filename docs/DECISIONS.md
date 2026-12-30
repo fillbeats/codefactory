@@ -1761,3 +1761,39 @@ may not change; a file over 100 MB; an archived repository; a rule of the reposi
 tried again by itself. The work is kept, so "resume" goes on from there once it is allowed.
 
 **How it is checked.** `test_delivery.py`: GitHub's own words for each, and a real push that a hook refuses with them.
+
+## D-77. The saved change is exact, and a native CLI really stops (2026-12-30)
+
+**What was found.** Tests for the branches that no test had reached showed faults that a run only shows now and then.
+
+**The agent-server does not give a command's output exactly.** It decodes each piece of at most 8 KB that it reads by
+itself, so a letter of several bytes (₹, é, ─, every letter of Tamil or Hindi) across two pieces becomes `U+FFFD`.
+Every change over 8 KB with such text was reviewed and saved with broken letters; a task that went on from it either
+threw the earlier work away (the patch did not fit) or put the broken letters into the files. The pull request itself
+was always right: it is made from a git tree and copied out as a file.
+
+- `codefactory.agent.read_exactly` sends an output through `base64`. The diff, the list of files, the files of a
+  resumed attempt and a native CLI's events are read this way. The output of checks is not: a wrong letter in a log
+  harms nothing, and a check that runs out of time still shows what it said until then.
+- A change of a file in another encoding (Latin-1) cannot be saved as text. It is shown, ends with `…[not UTF-8]`, and
+  is not applied again, as a change that is too large.
+
+**A native CLI was not stopped** at the step limit, only the shell around it: Codex worked on beside the checks, with the
+login in its memory. In the sandbox, `kill -TERM -- -<group>` is an error (`dash` takes a group only after `-s`); on a
+Mac there is no `setsid`, so Codex had no group. A number is used only
+while it is still the process we started (its start time), and never 0 or 1: on a user's own computer a wrong number is
+a program of theirs (D-66).
+
+And in the same session (`codefactory.agent.native`):
+
+- The search for the login in the change counted a search that failed or ran out of time as one that found nothing, and
+  skipped `node_modules`, which is part of a change once a file in it is added. It now looks at what git follows and at
+  what it would add, and a search that fails stops the delivery (`native_leak_check_failed`).
+- One failed look at Codex's progress ended the run. Six in a row do now, over about a minute.
+- An event line longer than 2 MB was read again and again until the time limit; it is left out now. What Codex wrote in
+  its last second was lost if it was more than that.
+- A folder that could not be removed at the first try failed the run. It is tried three times.
+
+**How it is checked.** `test_exact_diff.py`, `test_exact.py` and `test_native.py`; `test_engine_docker.py` reads letters across the
+server's pieces and stops a CLI that does not listen, both in the real sandbox. `LocalAgentWorkspace`, which most tests run on, now
+decodes as the server does and uses the shell the server uses.
