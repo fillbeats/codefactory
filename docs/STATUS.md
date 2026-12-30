@@ -41,11 +41,11 @@ What works, what is needed before it goes live, and what is known to be open. Re
 
 ## Needed before it goes live
 
-1. **Superfill.** The plugin page, the machine login and the task cards are on Superfill's `main` since 2026-12-30. Merge `4b68c1f` from
-   `plugin-pages-live-apps-viewer` as well before its migrations run in production: without it, a database that already has
-   access control cannot be updated ("relation access_invites already exists"). The migrations do not run by themselves: run
-   `npm run db:migrate` (up to `0009`) before the new version starts. Set `CODE_FACTORY_URL` and `CODE_FACTORY_SECRET`. With a
-   CDN in front, set `TRUSTED_PROXIES=2`.
+1. **Superfill.** The plugin page, the machine login and the task cards are on Superfill's `main` (from `4b68c1f` on, which also
+   repairs the update of a database that already has access control). Its migrations do not run by themselves: run
+   `npm run db:migrate` (up to `0009`) before the new version starts, for example with the start command
+   `npm run db:migrate && npm start`. Set `CODE_FACTORY_URL` and `CODE_FACTORY_SECRET`. With a CDN in front, set
+   `TRUSTED_PROXIES=2`.
 2. **Database.** Run Code Factory's migrations (up to `0004_machines`).
 3. **An address for machines**, with TLS and WebSockets: `CF_MACHINE_PUBLIC_URL`, for example `https://machines.<domain>`. It must be
    exactly the address machines use, because they sign it. Behind a proxy also `CF_MACHINE_TRUST_FORWARDED=true`. What is in

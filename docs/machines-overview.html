@@ -142,7 +142,7 @@ table{border-collapse:collapse;width:100%;font-size:15px}th,td{text-align:start;
   <h2>Needed before it goes live</h2>
   <div class="list">
     <div><h3>Addresses</h3><p>One with TLS for machines, and a separate domain with a wildcard certificate for the apps that agents build.</p></div>
-    <div><h3>Superfill</h3><p>Merge the last repair of its database migrations, run them before the new version starts, and set the address of Code Factory.</p></div>
+    <div><h3>Superfill</h3><p>Its <code>main</code> has everything. Run its database migrations before the new version starts, and set the address of Code Factory.</p></div>
     <div><h3>Images</h3><p>The API, worker, sandbox and machine images in a registry that users can pull from.</p></div>
     <div><h3>GitHub App and secrets</h3><p>The production address for its page and callback, and the secrets listed in <code>docs/STATUS.md</code>.</p></div>
   </div>
