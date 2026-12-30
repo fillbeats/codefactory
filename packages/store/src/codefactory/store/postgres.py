@@ -78,13 +78,22 @@ _AWAY = ("08", "57", "53")
 has no connection (or memory, or disk) left."""
 
 
+_READ_ONLY = "25006"
+"""The server just became a standby, or is not the main one yet: a failover."""
+ANSWER_WITHIN_S = 60.0
+"""A network that drops everything without a word is noticed after this, not when TCP gives up."""
+
+
 def unreachable(error: BaseException) -> bool:
-    """The database is away for now, and what was asked of it may work in a moment. Not: what was asked is wrong."""
-    if isinstance(error, DBAPIError):
-        return error.connection_invalidated or isinstance(error, OperationalError)
+    """The database is away for now, and what was asked of it may work in a moment. Not: what was asked is wrong.
+    Only for an error that came from the store: any ``OSError`` counts."""
     if isinstance(error, OSError | PoolTimeout):
         return True
-    return str(getattr(error, "sqlstate", None) or "")[:2] in _AWAY  # asyncpg's own, while it connects
+    if isinstance(error, DBAPIError) and (error.connection_invalidated or isinstance(error, OperationalError)):
+        return True
+    said = getattr(error, "orig", None) or error  # asyncpg's own error, while it connects, or inside SQLAlchemy's
+    state = str(getattr(said, "sqlstate", None) or "")
+    return state[:2] in _AWAY or state == _READ_ONLY
 
 
 def async_database_url(url: str) -> str:
@@ -161,6 +170,7 @@ class PostgresTaskStore:
             pool_size=pool_size,
             pool_pre_ping=True,
             hide_parameters=True,  # an error's text goes to the log: the statement, never what users wrote
+            connect_args={"command_timeout": ANSWER_WITHIN_S},
         )
         return cls(engine, clock=clock)
 

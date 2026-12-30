@@ -535,6 +535,52 @@ async def test_the_installer_and_its_package_index(env: Env) -> None:
             assert (await http.get(bad)).status_code == 404
 
 
+async def test_a_machine_that_finishes_while_the_database_is_away_loses_nothing(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One read that failed at that moment made "failed" of a finished change, and its delivery was gone."""
+    config, key, machine = await env.machine()
+    task_id = await env.task(runs_on=machine.id)
+    loop, holder, runs = asyncio.get_running_loop(), dict[str, GatewayConnection](), list[str]()
+    back_at = [0.0]
+    for name in ("get_task", "update_task", "renew_lease", "complete_job", "append_events", "claim_job", "get_machine",
+                 "touch_machine", "release_job", "approve"):  # fmt: skip
+
+        def broken(real: Any) -> Any:
+            async def call(*args: Any, **kwargs: Any) -> Any:
+                if loop.time() < back_at[0]:
+                    raise ConnectionRefusedError("the database is away")
+                return await real(*args, **kwargs)
+
+            return call
+
+        monkeypatch.setattr(env.store, name, broken(getattr(env.store, name)))
+
+    async def on_run(job: RunJob) -> None:
+        runs.append(job.run_id)
+        await upload(holder["c"], job.task_id, "delivery.bundle", b"bundle")
+        back_at[0] = loop.time() + 1.0
+        result = run_result(job.task_id, TaskStatus.succeeded, delivery=_delivery(job.task_id))
+        await holder["c"].send(Finished(task_id=job.task_id, run_id=job.run_id, result=result))
+
+    holder["c"] = runner(config, key, on_run)
+    async with holder["c"]:
+        await eventually(lambda: _over(env, task_id), within=20)
+    back_at[0] = 0.0
+    record = await env.store.get_task(task_id)
+    assert record is not None and record.status is TaskStatus.awaiting_approval, record and record.error
+    assert record.delivery is not None and len(runs) == 1
+
+
+async def _over(env: Env, task_id: str) -> bool:
+    try:
+        return await has_status(env, task_id, TaskStatus.awaiting_approval) or await has_status(
+            env, task_id, TaskStatus.failed
+        )
+    except ConnectionError:
+        return False
+
+
 # ------------------------------------------------------------------------------------------------------------ helpers
 
 

@@ -828,7 +828,10 @@ class RemoteRunner:
         session = self._session
         deps = session.deps
         artifacts_path = deps.artifacts.location(spec.id)
-        record = await deps.store.get_task(spec.id)
+        try:
+            record = await deps.store.get_task(spec.id)
+        except Exception as error:  # nothing began yet
+            raise TaskNotStarted(f"the task was not read ({type(error).__name__})", retry_in_s=BUSY_RETRY_S) from None
         if record is None:
             return empty_result(
                 spec.id, TaskStatus.failed, ErrorInfo(code="task_missing", message="Gone."), artifacts_path
@@ -889,7 +892,7 @@ class RemoteRunner:
                     # Being turned away is not counted as a start, and each start has a model budget of its own.
                     log.warning("machine_busy_after_it_began", task_id=spec.id)
                     return empty_result(spec.id, TaskStatus.failed, MACHINE_NOT_BUSY, artifacts_path)
-                return await self._accept(spec.id, job.finished.result(), artifacts_path, keep_app_s=keep_app_s)
+                return await self._accept(spec, job.finished.result(), artifacts_path, keep_app_s=keep_app_s)
             if session.revoked:
                 return empty_result(spec.id, TaskStatus.failed, MACHINE_REVOKED, artifacts_path)
             # The connection is gone: the worker is stopping and will put the task back in the queue once it sees
@@ -922,19 +925,21 @@ class RemoteRunner:
             return 0
         return int(min(self._session.deps.settings.live_max_s, 86_400)) if enabled else 0
 
-    async def _accept(self, task_id: str, result: RunResult, artifacts_path: str, *, keep_app_s: int = 0) -> RunResult:
+    async def _accept(
+        self, spec: TaskSpec, result: RunResult, artifacts_path: str, *, keep_app_s: int = 0
+    ) -> RunResult:
         """The machine's result, made safe to store: its own paths and live apps mean nothing here, and a delivery
         counts only when its bundle actually arrived. An app on the machine itself is only a link for the user's own
-        browser there: nothing here ever connects to it."""
+        browser there: nothing here ever connects to it. Nothing here asks the database: it may be away just now, and
+        the work is done."""
+        task_id = spec.id
         if result.task_id != task_id or not result.status.is_terminal:
             return empty_result(
                 task_id, TaskStatus.failed, ErrorInfo(code="machine_bad_result", message="The machine's result was "
                 "not valid."), artifacts_path,
             )  # fmt: skip
-        record = await self._session.deps.store.get_task(task_id)
-        spec = record.spec if record is not None else None
         delivery = result.delivery
-        if delivery is not None and spec is not None:
+        if delivery is not None:
             # The branch a push after approval goes to is the task's, never one the machine names (its default
             # branch, say): Code Factory decides where an approved change lands.
             expected = spec.delivery.branch or default_branch(spec.prompt, spec.id)
@@ -959,8 +964,6 @@ class RemoteRunner:
                 delivery = None
             elif not await self._session.deps.artifacts.exists(task_id, delivery.bundle_artifact):
                 delivery = None
-        elif delivery is not None:
-            delivery = None
         artifacts = self._session.deps.artifacts
         previews = [name for name in result.previews if await artifacts.exists(task_id, f"previews/{name}")]
         local_app = result.local_app if keep_app_s and result.status is TaskStatus.succeeded else None

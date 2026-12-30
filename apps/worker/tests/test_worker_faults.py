@@ -20,7 +20,7 @@ from codefactory.core.testing import FakeClock
 from codefactory.runner import EventSink
 from codefactory.store import MemoryTaskStore, TaskStore
 from codefactory.worker.ports import Emit
-from codefactory.worker.reaper import Reaper
+from codefactory.worker.reaper import Reaper, SweepReport
 from codefactory.worker.worker import Worker, WorkerConfig
 
 from .fakes import NOW, FakeDeliverer, FakeRunner, RunnerFactory, delivery_for, github_spec
@@ -295,6 +295,95 @@ async def test_a_job_whose_worker_never_heard_of_it_is_not_the_tasks_fault() -> 
         assert report.jobs_requeued == (["t"] if tries < 5 else []), "and not for ever"
         clock.advance(30)
     assert await has(store, "t", TaskStatus.failed)
+
+
+@pytest.mark.parametrize("error", [OSError(28, "No space left on device"), TimeoutError(), ConnectionError("docker")])
+async def test_an_error_of_the_run_that_looks_like_the_databases_does_not_run_it_again(error: Exception) -> None:
+    """The worker's disk was full when a finished run was written down: the agent ran six times, each one paid for."""
+    worker, _, memory, factory, _ = rig()
+
+    class Failing(FakeRunner):
+        async def run(self, *args: Any, **kwargs: Any) -> Any:
+            await super().run(*args, **kwargs)
+            raise error
+
+    made: list[Failing] = []
+
+    def make(sinks: Sequence[EventSink]) -> FakeRunner:
+        made.append(Failing(sinks))
+        return made[-1]
+
+    worker._runner_factory = make  # pyright: ignore[reportPrivateUsage]
+    await memory.create_task(github_spec("t"), owner="u1", title="t")
+    for _ in range(10):
+        await worker.drain()
+        await asyncio.sleep(0.02)
+    assert len(made) == 1 and factory.made == []
+    record = await memory.get_task("t")
+    assert record is not None and record.status is TaskStatus.failed
+    assert record.error is not None and record.error.code == "internal_error"
+
+
+async def test_an_error_of_the_push_does_not_push_again() -> None:
+    worker, _, memory, _, deliverer = rig()
+    tries: list[str] = []
+
+    async def deliver(record: TaskRecord, *, emit: Emit) -> DeliveryResult:
+        tries.append(record.id)
+        raise OSError(28, "No space left on device")
+
+    deliverer.deliver = deliver  # type: ignore[method-assign]
+    await memory.create_task(github_spec("t"), owner="u1", title="t")
+    await worker.drain()
+    await memory.approve("t")
+    for _ in range(5):
+        await worker.drain()
+        await asyncio.sleep(0.02)
+    assert tries == ["t"] and await has(memory, "t", TaskStatus.failed)
+
+
+@pytest.mark.parametrize("looks_again", [True, False])
+async def test_a_run_that_ends_just_after_an_outage_is_never_shown_and_then_replaced(
+    looks_again: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The outage was longer than the lease, and the reaper looked before the worker had renewed it."""
+    monkeypatch.setattr("codefactory.worker.reaper.SECOND_LOOK_S", 1.5 if looks_again else 0.0)
+    monkeypatch.setattr("codefactory.worker.reaper.REQUEUE_AFTER_S", 0.3)
+    gate = asyncio.Event()
+    worker, faulty, memory, factory, _ = rig(factory=Runners(gate=gate), lease_s=1.5)
+    await memory.create_task(github_spec("t"), owner="u1", title="t")
+    written: list[str] = []
+    update = memory.update_task
+
+    async def updated(task_id: str, **values: Any) -> TaskRecord:
+        written.append(getattr(values.get("status"), "value", ""))
+        return await update(task_id, **values)
+
+    monkeypatch.setattr(memory, "update_task", updated)
+
+    class Slow:
+        async def list(self) -> list[Any]:
+            await asyncio.sleep(0.5)  # Docker takes its time
+            return []
+
+    reaper = Reaper(store=memory, sandboxes=cast(Any, Slow()), deliverer=None, approval_ttl=timedelta(days=3))
+    stop = asyncio.Event()
+    working = asyncio.create_task(worker.run_forever(stop))
+    await until(lambda: bool(factory.made) and factory.made[0].started.is_set())
+    faulty.breaks = always
+    await asyncio.sleep(1.7)
+    faulty.breaks = never
+    sweeping = asyncio.create_task(reaper._orphaned_jobs(SweepReport()))  # pyright: ignore[reportPrivateUsage]
+    await asyncio.sleep(0.1)
+    gate.set()
+    await sweeping
+    await until(lambda: has(memory, "t", TaskStatus.awaiting_approval))
+    await until(lambda: _no_jobs(memory))
+    stop.set()
+    await asyncio.wait_for(working, 10)
+    assert written.count("awaiting_approval") == 1, written
+    if looks_again:
+        assert len(factory.made) == 1, "the worker was only slow to say that it is there"
 
 
 class Deliverer(FakeDeliverer):

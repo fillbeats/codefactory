@@ -97,6 +97,7 @@ class Worker:
         self._clock = clock or SystemClock()
         self._shutdown = asyncio.Event()
         self._given_back: Counter[str] = Counter()  # jobs, because the database went away before they ran
+        self._begun: set[str] = set()  # jobs whose agent or push has started: from then on nothing is done twice
         # Whether being stopped mid-task counts as one of a task's starts: a machine that went away does, a planned
         # restart (a deploy of this worker or of the gateway) does not.
         self.count_interrupted = config.machine_id is not None
@@ -183,8 +184,9 @@ class Worker:
             except _LeaseLost:
                 log.warning("lease_lost")
             except Exception as error:
-                if unreachable(error) and self._given_back[job.id] < STORE_TRIES:
-                    # Before the run or the push: nothing happened yet. (After it, ``_written`` waits.)
+                if job.id not in self._begun and unreachable(error) and self._given_back[job.id] < STORE_TRIES:
+                    # Before the run or the push: nothing happened yet. (After it, ``_written`` waits, and an error of
+                    # the same kind need not be the database's: a full disk is an ``OSError`` too.)
                     self._given_back[job.id] += 1
                     log.warning("job_given_back", reason="database_unreachable", error=type(error).__name__)
                     with contextlib.suppress(Exception):  # then the reaper does it once the lease has run out
@@ -205,6 +207,7 @@ class Worker:
                     )
                     await self._store.complete_job(job.id, worker_id=self._config.worker_id)
             finally:
+                self._begun.discard(job.id)
                 renew.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await renew
@@ -294,6 +297,7 @@ class Worker:
         user_cancel = asyncio.Event()
         watcher = asyncio.create_task(self._watch(record.id, cancel, user_cancel, lost))
         runner = self._runner_factory([StoreEventSink(self._store)])
+        self._begun.add(job.id)
         try:
             result = fit_result(
                 await runner.run(record.spec, cancel=cancel, first_seq=record.last_event_seq + 1, check_env=check_env)
@@ -321,8 +325,16 @@ class Worker:
             )
             await self._give_back(job, counted=self.count_interrupted)
             return
+        await self._written(job, lambda: self._still_ours(job))
         await self._written(job, lambda: self._finish_run(record, result, events))
         await self._written(job, lambda: self._complete(job))
+
+    async def _still_ours(self, job: Job) -> None:
+        """Before the outcome is written: while the database was away for longer than the lease, the reaper may have
+        put the task back in the queue. Written then, the outcome was shown to the user and replaced by the next run's.
+        From here on the job is this worker's for one more lease."""
+        if not await self._store.renew_lease(job.id, worker_id=self._config.worker_id, lease_s=self._config.lease_s):
+            raise _LeaseLost
 
     async def _give_back(self, job: Job, *, retry_in_s: float = 0, counted: bool = True) -> None:
         async def write() -> None:
@@ -487,6 +499,7 @@ class Worker:
             await self._complete(job)
             return
         await events.status(TaskStatus.pushing, f"Pushing {record.delivery.branch}", branch=record.delivery.branch)
+        self._begun.add(job.id)
         try:
             delivery = await self._deliverer.deliver(record, emit=events.emit)
         except CodeFactoryError as error:

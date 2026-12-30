@@ -34,6 +34,8 @@ ABANDONED_AFTER = timedelta(minutes=2)
 """How long after its last change of status a task's sandbox may still be needed: its run is being wound up."""
 REQUEUE_AFTER_S = 20.0
 """Until a job of a worker that is gone starts again: what is left of its sandbox is removed meanwhile."""
+SECOND_LOOK_S = 5.0
+"""Between finding a job whose worker says nothing and taking it away."""
 LEFT_BY_A_MACHINE = timedelta(hours=12)
 """A user's machine on the same computer (``codefactory up`` beside a worker) keeps an app past its sandbox's expiry
 and removes it itself. What is still there this long after it was left behind for good."""
@@ -219,6 +221,10 @@ class Reaper:
             await self._remove(sandbox_id, report)
 
     async def _orphaned_jobs(self, report: SweepReport) -> None:
+        if not await self._store.expired_jobs():
+            return
+        # Perhaps the database was away, not the workers: they renew what they have within two seconds of its return.
+        await asyncio.sleep(SECOND_LOOK_S)
         for job in await self._store.expired_jobs():
             events = TaskEvents(self._store, job.task_id, self._clock)
             record = await self._store.get_task(job.task_id)
@@ -236,11 +242,13 @@ class Reaper:
             # More tries for one that no worker began: it went out with an answer of the database that never came.
             more = job.kind == "run" and (job.machine_id is not None or record.status is TaskStatus.queued)
             limit = MACHINE_MAX_ATTEMPTS if more else self._max[job.kind]
+            again = job.attempts < limit
+            if again and job.kind == "run":
+                # At once: Docker takes its time below, and the next attempt may have begun, or ended, by then.
+                await self._store.update_task(job.task_id, status=TaskStatus.queued, clear_error=True)
             if job.kind == "run":
                 await self._remove_sandboxes_of(job.task_id, report)
-            if job.attempts < limit:
-                if job.kind == "run":
-                    await self._store.update_task(job.task_id, status=TaskStatus.queued, clear_error=True)
+            if again:
                 await events.emit(TaskEventKind.status, "The worker stopped responding; trying again", {"retry": True})
                 report.jobs_requeued.append(job.task_id)
             else:
