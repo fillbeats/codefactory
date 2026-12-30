@@ -1704,6 +1704,9 @@ A reviewer that had not seen the work read the changes since D-62 again and wrot
 - A worker that had lost its task could still write its outcome over the new one. It renews its claim first, and writes only if it
   still holds it. The reaper says "queued" before it removes the sandbox, not minutes later.
 - A machine's task was started although its record could not be read. It is told as not started.
+- Found afterwards by our own test with a database that comes and goes: a worker gave a job back, the answer got lost, and it took the
+  same job again while its first try went on. That one gave the job back once more, although it was running, so it ran twice. Each
+  start of a job has its own claim now, not only its worker.
 - A question to the database waits for an answer for one minute at most.
 
 **Keys.**

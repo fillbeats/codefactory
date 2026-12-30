@@ -14,16 +14,16 @@ from typing import Any, cast
 
 import pytest
 
-from codefactory.contracts import DeliveryResult, TaskEvent, TaskRecord, TaskStatus
+from codefactory.contracts import DeliveryResult, RunResult, TaskEvent, TaskRecord, TaskStatus
 from codefactory.core import RepoError
 from codefactory.core.testing import FakeClock
 from codefactory.runner import EventSink
 from codefactory.store import MemoryTaskStore, TaskStore
-from codefactory.worker.ports import Emit
+from codefactory.worker.ports import Emit, TaskNotStarted
 from codefactory.worker.reaper import Reaper, SweepReport
 from codefactory.worker.worker import Worker, WorkerConfig
 
-from .fakes import NOW, FakeDeliverer, FakeRunner, RunnerFactory, delivery_for, github_spec
+from .fakes import NOW, FakeDeliverer, FakeRunner, RunnerFactory, delivery_for, github_spec, run_result
 
 
 class Faulty:
@@ -386,6 +386,71 @@ async def test_a_run_that_ends_just_after_an_outage_is_never_shown_and_then_repl
         assert len(factory.made) == 1, "the worker was only slow to say that it is there"
 
 
+class SecondTry:
+    """Its first start or push does not happen, the second one takes its time."""
+
+    def __init__(self) -> None:
+        self.gate = asyncio.Event()
+        self.tries = 0
+
+    def __call__(self, sinks: Sequence[EventSink]) -> Any:
+        return self
+
+    async def run(self, spec: Any, **_: Any) -> RunResult:
+        self.tries += 1
+        if self.tries == 1:
+            raise TaskNotStarted("the machine is busy", retry_in_s=0)
+        await self.gate.wait()
+        return run_result(spec.id, TaskStatus.succeeded, delivery=delivery_for(spec.id))
+
+    async def deliver(self, record: TaskRecord, *, emit: Emit) -> DeliveryResult:
+        self.tries += 1
+        if self.tries == 1:
+            raise RepoError("push_failed", "GitHub is not answering.", retryable=True)
+        await self.gate.wait()
+        assert record.delivery is not None
+        return record.delivery.model_copy(update={"pushed": True})
+
+    async def discard(self, record: TaskRecord) -> None:
+        return None
+
+
+@pytest.mark.parametrize("reading_fails", [False, True])
+@pytest.mark.parametrize("kind", ["run", "deliver"])
+async def test_a_job_taken_again_is_not_the_earlier_handlers_any_more(kind: str, reading_fails: bool) -> None:
+    """The answer to "I give it back" got lost: this worker took the job again, and the one who had given it back went
+    on trying. The lease was the same worker's, so it gave back the job that was running now, which ran once more. And
+    an error before that second start was taken for one after it, and ended the task."""
+    second = SecondTry()
+    worker, faulty, memory, _, _ = rig(factory=cast(Any, second) if kind == "run" else None, slots=3)
+    await memory.create_task(github_spec("t", mode="branch", approval=False), owner="u1", title="t")
+    if kind == "deliver":
+        worker._deliverer = cast(Any, second)  # pyright: ignore[reportPrivateUsage]
+    lost: list[str] = []
+
+    def breaks(name: str) -> str | None:
+        if name == "release_job" and not lost:
+            lost.append(name)
+            return "after"
+        if reading_fails and name == "get_task" and lost == ["release_job"]:
+            lost.append(name)
+            return "before"
+        return None
+
+    faulty.breaks = breaks
+    stop = asyncio.Event()
+    working = asyncio.create_task(worker.run_forever(stop))
+    await until(lambda: second.tries == 2)
+    await asyncio.sleep(0.5)  # the first handler tries again after 0.1 s
+    assert second.tries == 2 and await memory.pending_jobs() == 0
+    second.gate.set()
+    await until(lambda: has(memory, "t", TaskStatus.succeeded))
+    await until(lambda: _no_jobs(memory))
+    stop.set()
+    await asyncio.wait_for(working, 10)
+    assert second.tries == 2
+
+
 class Deliverer(FakeDeliverer):
     """Pushes one of three only at the second try."""
 
@@ -405,6 +470,7 @@ async def test_a_database_that_fails_at_random(seed: int, monkeypatch: pytest.Mo
     """24 tasks, and for three seconds a database that goes and comes back, and loses an answer now and then, with a
     reaper that looks in between."""
     monkeypatch.setattr("codefactory.worker.reaper.REQUEUE_AFTER_S", 0.3)
+    monkeypatch.setattr("codefactory.worker.reaper.SECOND_LOOK_S", 0.6)  # as much of the lease as really, or more
     chance = random.Random(seed)  # noqa: S311
     away = [chance.random() < 0.5 for _ in range(40)]
     began = time.monotonic()
