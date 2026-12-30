@@ -3,6 +3,7 @@ name = "codefactory-contracts"
 version = "0.1.0"
 description = "Code Factory contracts: the Pydantic models every component agrees on."
 requires-python = ">=3.12"
+license = "PolyForm-Noncommercial-1.0.0"
 dependencies = [
     "pydantic>=2.11",
 ]

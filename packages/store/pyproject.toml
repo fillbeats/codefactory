@@ -3,6 +3,7 @@ name = "codefactory-store"
 version = "0.1.0"
 description = "Code Factory store: tasks, events and the job queue, in memory or Postgres."
 requires-python = ">=3.12"
+license = "PolyForm-Noncommercial-1.0.0"
 dependencies = [
     "codefactory-contracts",
     "codefactory-core",

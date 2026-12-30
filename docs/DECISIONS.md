@@ -800,7 +800,7 @@ stops a native run; the step limit (Codex's commands and file changes) and the t
 
 ## D-43. What running the factory for a day showed, fixed (2026-12-25)
 
-Fixes for what a day of real tasks (UcsCrm phases, the Swarna app, Superfill chat) showed. Each comes with a test.
+Fixes for what a day of real tasks (the phases of a CRM, a shop's app, Superfill chat) showed. Each comes with a test.
 
 - **Context compaction (claude-acp).** Phases grew to 180–205k tokens and every step re-read all of it: half of the
   day's model cost ($32 of $64), and 2 of 9 phases stopped at the $5 budget. Claude Code compacted on its own only near
@@ -1923,3 +1923,27 @@ other tasks' files there if somebody took it over; their changes and events are 
 
 **How it is checked.** `test_deploy_manifests.py`, `test_user_tokens.py`; C17 and K14 of `evals/deployments` ask the deployed API as
 Superfill does. C18 puts the README's Caddy in front and connects a user's computer through it.
+
+## D-84. A public repository, and an installer that needs no gateway (2026-12-30)
+
+**Why.** The code becomes public: anybody may use it, nobody may sell it. And a user should be able to install the command from one
+address that is always there, not only from a deployment's gateway.
+
+**Decision.**
+
+- **PolyForm Noncommercial 1.0.0**, unchanged, in `LICENSE.md`; whose it is and the licence of the OpenHands packages in `NOTICE`. The
+  usual open source licences all allow commercial use, and Creative Commons' noncommercial ones are not made for software.
+- **Contributions come with a licence for us that allows commercial use** (`CONTRIBUTING.md`). Without it we could not use them in
+  Superfill: they would be noncommercial for us too.
+- **`install.sh` in the repository installs from the latest GitHub release.** It is the gateway's script with another source, written by
+  `deploy/build_release.py`; a test fails when the two are apart. A release is one archive with the packages, an index of them,
+  constraints and the licences. The script checks its checksum, keeps it in `~/.local/share/codefactory` and gives uv that folder
+  as the first index, so our names are never looked for on PyPI (D-44).
+- **A tag makes a release** (`.github/workflows/release.yml`), after the command was installed on Linux (both processors) and macOS. It also
+  publishes the sandbox image for both, which Docker mode downloads (`CF_MACHINE_SANDBOX_IMAGE`).
+
+**What the first tries showed.** With a space in the home folder's name uv took half of the index's address and looked for our packages
+on PyPI. When the script installed uv itself, it did not say that the command was not in the user's PATH, and fetched uv again the
+next time. On Alpine it ended after minutes in a compiler's error; now it says at once that Alpine does not work.
+
+**How it is checked.** `test_installer.py`, and by hand on Debian, Ubuntu (Intel), Fedora and macOS.

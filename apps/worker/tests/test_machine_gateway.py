@@ -521,13 +521,13 @@ async def test_the_installer_and_its_package_index(env: Env) -> None:
         script = await http.get("/install.sh")
         assert script.status_code == 200
         assert f"GATEWAY={env.url}" in script.text
-        assert '--index "codefactory=$GATEWAY/dist/simple/"' in script.text
+        assert 'INDEX="$GATEWAY/dist/simple/"' in script.text
         projects = await http.get("/dist/simple/")
         assert 'href="codefactory-machine/"' in projects.text
         page = await http.get("/dist/simple/codefactory-machine/")
         digest = hashlib.sha256(b"wheel bytes").hexdigest()
         assert f"codefactory_machine-0.1.0-py3-none-any.whl#sha256={digest}" in page.text
-        assert '--constraints "$GATEWAY/dist/constraints.txt"' in script.text
+        assert 'CONSTRAINTS="$GATEWAY/dist/constraints.txt"' in script.text
         assert (await http.get("/dist/constraints.txt")).text == "httpx==0.28.1\n"
         wheel = await http.get("/dist/files/codefactory_machine-0.1.0-py3-none-any.whl")
         assert wheel.content == b"wheel bytes"

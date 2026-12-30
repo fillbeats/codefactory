@@ -1,0 +1,96 @@
+# A tag such as v0.2.0 makes a release (D-84): the `codefactory` command, which install.sh in the repository installs, and
+# the image that its Docker mode runs tasks in. The command is tried on Linux and macOS before anybody can get it.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/codefactory-sandbox
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: The tag is the version of the command
+        run: test "$GITHUB_REF_NAME" = "v$(uv version --short --package codefactory-machine)"
+      - run: uv run python deploy/build_release.py
+      - name: install.sh in the repository is the one that was built
+        run: git diff --exit-code -- install.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/release
+          if-no-files-found: error
+
+  try:
+    needs: build
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - run: CODEFACTORY_RELEASE_URL="file://$PWD/release" sh release/install.sh
+      - run: '"$HOME/.local/bin/codefactory" --version'
+
+  publish:
+    needs: try
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  image:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: sandbox-image/build.sh && sandbox-image/smoke.sh
+      - run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        env:
+          TOKEN: ${{ github.token }}
+      - run: |
+          docker tag codefactory-sandbox:local "$IMAGE:$GITHUB_REF_NAME-$ARCH"
+          docker push "$IMAGE:$GITHUB_REF_NAME-$ARCH"
+        env:
+          ARCH: ${{ matrix.arch }}
+
+  image-for-both:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        env:
+          TOKEN: ${{ github.token }}
+      - run: >-
+          docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME" -t "$IMAGE:latest"
+          "$IMAGE:$GITHUB_REF_NAME-amd64" "$IMAGE:$GITHUB_REF_NAME-arm64"

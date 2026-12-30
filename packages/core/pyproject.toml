@@ -3,6 +3,7 @@ name = "codefactory-core"
 version = "0.1.0"
 description = "Code Factory core: settings, logging, errors, ids and clock."
 requires-python = ">=3.12"
+license = "PolyForm-Noncommercial-1.0.0"
 dependencies = [
     "codefactory-contracts",
     "pydantic>=2.11",

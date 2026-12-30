@@ -3,6 +3,7 @@ name = "codefactory-worker"
 version = "0.1.0"
 description = "Code Factory worker: claims queued tasks and runs, delivers and cleans them up."
 requires-python = ">=3.12"
+license = "PolyForm-Noncommercial-1.0.0"
 dependencies = [
     "codefactory-contracts",
     "codefactory-core",

@@ -3,6 +3,7 @@ name = "codefactory-runner"
 version = "0.1.0"
 description = "Code Factory orchestrator: the TaskRunner that composes sandbox, repo, agent, checks and artifacts."
 requires-python = ">=3.12"
+license = "PolyForm-Noncommercial-1.0.0"
 dependencies = [
     "codefactory-contracts",
     "codefactory-core",

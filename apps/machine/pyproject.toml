@@ -3,6 +3,7 @@ name = "codefactory-machine"
 version = "0.2.0"
 description = "Code Factory on your own computer: the codefactory command (login, up, run --id) (D-44)."
 requires-python = ">=3.12"
+license = "PolyForm-Noncommercial-1.0.0"
 dependencies = [
     "codefactory-contracts",
     "codefactory-core",

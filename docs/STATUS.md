@@ -28,16 +28,17 @@ What works, what is needed before it goes live, and what is known to be open. Re
 | **Finished work is kept** | when the database goes away (D-68), when a file beside it cannot be written (D-73), byte for byte in any language (D-77). A push GitHub refuses says why (D-76), and a wrong answer of another server is one of our errors, tried again where that helps (D-72) |
 | **Cost of a task** | The profile `smart` lets Vizhi pick a cheap or a strong model for each task and sends a shorter prompt; users can save their own Vizhi token and pay for their own tasks ([`SMART_ROUTING.md`](SMART_ROUTING.md), D-100, D-101). Both are off until chosen or set up |
 | **Deployment** | Compose for one server, Kubernetes manifests with autoscaling (D-49, D-50) |
+| **Public repository** | PolyForm Noncommercial licence, contributor terms, `install.sh` that installs the command from a GitHub release, a workflow that makes the release (D-84). Not run on GitHub yet: that needs the first tag |
 
 ## How it was checked
 
 | Check | Last result |
 |---|---|
-| Unit tests, types, lint, import rules | 2,922 pass on macOS, 0 type errors; 2,919 on Linux just before the last three were added (2026-12-30) |
+| Unit tests, types, lint, import rules | 2,935 pass on macOS, 0 type errors; on Linux 2,919 of an earlier version the same day (2026-12-30) |
 | Tests with a real Docker | 104 pass (2026-12-30) |
 | `evals/machines` with real agents, a browser, attacks and outages | 43 of 43 in one run (2026-12-30). New since the last status: a machine that loses its network in the middle of a task |
 | Fuzzing, 13 targets, `cf-attack` against our four services among them (1,474 attacks) | no finding (2026-12-30) |
-| `evals/deployments`: Compose 17, Kubernetes 14 scenarios | all pass (2026-12-30) |
+| `evals/deployments`: Compose 19, Kubernetes 15 scenarios | all pass (2026-12-30, after the fixes of D-83) |
 | Since smart routing was merged in (`a4778cb`): real tasks on a machine and on the worker, with cancel and resume | 7 of 7 (2026-12-30). The unit tests above are of this version; the other rows are of `6229e57`, before the merge |
 | Projects built by the agent and judged by tests of our own (testfactory N1 to N6) | all pass; N2 at the second try, N5 at the third, N6 after the fix of D-79 and a correction of its own tests (2026-12-29 and 30) |
 

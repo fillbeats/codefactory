@@ -3,6 +3,7 @@ name = "codefactory-api"
 version = "0.1.0"
 description = "Code Factory HTTP API: Superfill's signed tool calls, tasks and events."
 requires-python = ">=3.12"
+license = "PolyForm-Noncommercial-1.0.0"
 dependencies = [
     "codefactory-contracts",
     "codefactory-core",

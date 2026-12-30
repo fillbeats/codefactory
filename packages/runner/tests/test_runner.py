@@ -774,7 +774,7 @@ async def test_code_factory_screenshots_a_running_app_when_the_agent_took_none(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Native Codex started the app with cf-live but often took no screenshots: the user saw nothing on the card."""
-    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":8081,"title":"Swarna"}')
+    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":8081,"title":"Shop"}')
     shots = tmp_path / "sandbox" / ".cf-previews"
     preview = tmp_path / "bin" / "cf-preview"
     preview.write_text(
@@ -797,7 +797,7 @@ async def test_code_factory_screenshots_a_running_app_when_the_agent_took_none(
 
 
 async def test_no_app_recorded_means_no_screenshots_are_taken(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":8081,"title":"Swarna"}')
+    calls = fake_cf_live(tmp_path, monkeypatch, '{"ok":true,"port":8081,"title":"Shop"}')
     rig = make_rig(tmp_path, Script(events=AGENT_EVENTS, act=write_hello, summary="Added HELLO.md"))
     result = await rig.runner.run(spec())
     assert result.previews == [] and not calls.exists()

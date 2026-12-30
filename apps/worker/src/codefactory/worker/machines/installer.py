@@ -13,6 +13,9 @@ that breaks off leaves the old command. (``--force``, for a computer that has no
 Our packages keep their version numbers from release to release: they are named to be installed again.
 
 Everything is in a function that the last line calls: a download that breaks off in the middle runs nothing.
+
+The same script, with another way to get the packages, is ``install.sh`` in the repository: it installs from a GitHub
+release, without a gateway (D-84). ``deploy/build_release.py`` writes both what it downloads and the script itself.
 """
 
 from __future__ import annotations
@@ -36,25 +39,36 @@ _SCRIPT = """#!/bin/sh
 # Then run `codefactory login` to connect this computer to your Code Factory account.
 set -eu
 
-GATEWAY={gateway}
+{source}
 
 say() {{ printf '%s\\n' "$*"; }}
 need() {{ command -v "$1" >/dev/null 2>&1; }}
 
 main() {{
+  case "$(uname -s 2>/dev/null || true)" in
+    MINGW*|MSYS*|CYGWIN*|Windows*)
+      say "codefactory: it runs on macOS and Linux. On Windows, run this inside WSL: https://aka.ms/wsl" >&2
+      exit 1 ;;
+  esac
+  if [ -e "${{CODEFACTORY_ROOT:-}}/etc/alpine-release" ]; then
+    say "codefactory: it does not run on Alpine Linux, which some packages it needs have no build for." >&2
+    say "Use another Linux (Debian, Ubuntu, Fedora...), or its Docker image." >&2
+    exit 1
+  fi
   if ! need curl; then
     say "codefactory: curl is needed to install." >&2
     exit 1
   fi
 
+  # The places where uv's installer puts it: a shell that was open before does not know them.
+  USERS_PATH="$PATH"
+  PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
+  PATH="$PATH${{XDG_BIN_HOME:+:$XDG_BIN_HOME}}${{XDG_DATA_HOME:+:$XDG_DATA_HOME/../bin}}"
+  PATH="$PATH${{UV_INSTALL_DIR:+:$UV_INSTALL_DIR:$UV_INSTALL_DIR/bin}}"
+  export PATH
   if ! need uv; then
     say "Installing uv (https://docs.astral.sh/uv/), which installs and updates codefactory..."
     curl -LsSf https://astral.sh/uv/install.sh | sh || true
-    # The places where its installer puts it.
-    PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-    PATH="${{XDG_BIN_HOME:+$XDG_BIN_HOME:}}${{XDG_DATA_HOME:+$XDG_DATA_HOME/../bin:}}$PATH"
-    PATH="${{UV_INSTALL_DIR:+$UV_INSTALL_DIR:$UV_INSTALL_DIR/bin:}}$PATH"
-    export PATH
     if ! need uv; then
       say "codefactory: uv could not be installed. Install it yourself and run this again:" >&2
       say "  https://docs.astral.sh/uv/getting-started/installation/" >&2
@@ -70,17 +84,18 @@ main() {{
       exit 1 ;;
   esac
 
-  case "$(uv tool list 2>/dev/null)" in
+{fetch}  case "$(uv tool list 2>/dev/null)" in
     "{package} "*|*"
-{package} "*) HOW="--upgrade{again}" ;;
+{package} "*)
+      HOW="--upgrade{again}"{more} ;;
     *) HOW=--force ;;
   esac
 
-  say "Installing codefactory from $GATEWAY ..."
+  say "Installing codefactory from $FROM ..."
   # shellcheck disable=SC2086 # several words, all of them written here
   if ! uv tool install $HOW --python 3.12 \\
-    --index "codefactory=$GATEWAY/dist/simple/" --index-strategy first-index \\
-    --constraints "$GATEWAY/dist/constraints.txt" \\
+    --index "codefactory=$INDEX" --index-strategy first-index \\
+    --constraints "$CONSTRAINTS" \\
     {package}
   then
     if [ "$HOW" = --force ]; then
@@ -94,9 +109,11 @@ main() {{
   BIN="$(uv tool dir --bin 2>/dev/null || printf '%s' "$HOME/.local/bin")"
   say ""
   say "Installed: $BIN/codefactory"
-  case ":$PATH:" in
+  case ":$USERS_PATH:" in
     *":$BIN:"*) ;;
-    *) say "Add it to your PATH:  export PATH=\\"$BIN:\\$PATH\\"" ;;
+    *)
+      say "Add it to your PATH:  export PATH=\\"$BIN:\\$PATH\\""
+      say "and for new terminals:  \\"$(command -v uv)\\" tool update-shell" ;;
   esac
   say ""
   say "Next:"
@@ -108,10 +125,70 @@ main "$@"
 """
 
 
+_FROM_GATEWAY = """GATEWAY={gateway}
+FROM="$GATEWAY"
+INDEX="$GATEWAY/dist/simple/"
+CONSTRAINTS="$GATEWAY/dist/constraints.txt\""""
+
+ARCHIVE = "codefactory-machine.tar.gz"
+"""What a release has: ``packages/`` with ``simple/`` (the index), ``files/``, ``constraints.txt`` and the licences."""
+
+_FROM_RELEASE = """# Another release: CODEFACTORY_RELEASE=v0.2.0
+REPOSITORY={repository}
+if [ -n "${{CODEFACTORY_RELEASE:-}}" ]; then
+  FROM="$REPOSITORY/releases/download/$CODEFACTORY_RELEASE"
+else
+  FROM="$REPOSITORY/releases/latest/download"
+fi
+FROM="${{CODEFACTORY_RELEASE_URL:-$FROM}}"
+# uv remembers where a tool came from, so the packages stay (about 3 MB).
+KEEP="${{XDG_DATA_HOME:-$HOME/.local/share}}/codefactory"
+# As an address: a space in it would end it, and uv would look for our packages elsewhere.
+INDEX="file://$(printf '%s' "$KEEP" | sed 's/%/%25/g; s/ /%20/g; s/#/%23/g; s/?/%3F/g')/packages/simple/"
+CONSTRAINTS="$KEEP/packages/constraints.txt\""""
+
+_FETCH_RELEASE = """  if need sha256sum; then SUM="sha256sum"; else SUM="shasum -a 256"; fi
+  say "Downloading $FROM/{archive} ..."
+  mkdir -p "$KEEP"
+  rm -rf "$KEEP/new"
+  mkdir "$KEEP/new"
+  if ! curl -fsSL --retry 3 "$FROM/{archive}" -o "$KEEP/new/{archive}" ||
+    ! curl -fsSL --retry 3 "$FROM/{archive}.sha256" -o "$KEEP/new/{archive}.sha256"
+  then
+    rm -rf "$KEEP/new"
+    say "codefactory: the download did not work (see above). Run this again later." >&2
+    exit 1
+  fi
+  if ! (cd "$KEEP/new" && $SUM -c "{archive}.sha256" >/dev/null 2>&1 && tar -xzf "{archive}"); then
+    rm -rf "$KEEP/new"
+    say "codefactory: what was downloaded is damaged or not complete. Run this again." >&2
+    exit 1
+  fi
+  rm -rf "$KEEP/packages"
+  mv "$KEEP/new/packages" "$KEEP/packages"
+  rm -rf "$KEEP/new"
+  say "Licence: PolyForm Noncommercial 1.0.0, no commercial use without permission ($KEEP/packages/LICENSE.md)."
+
+"""
+
+_AGAIN_FROM_RELEASE = """
+      for folder in "$KEEP"/packages/simple/*/; do
+        HOW="$HOW --reinstall-package $(basename "$folder")"
+      done"""
+
+
 def install_script(public_url: str, packages: Iterable[str] = (PACKAGE,)) -> str:
     """The installer, with this gateway's address in it. ``packages``: the ones it serves itself."""
     again = "".join(f" --reinstall-package {name}" for name in packages if _PROJECT.fullmatch(name))
-    return _SCRIPT.format(gateway=shlex.quote(public_url.rstrip("/")), package=PACKAGE, again=again)
+    source = _FROM_GATEWAY.format(gateway=shlex.quote(public_url.rstrip("/")))
+    return _SCRIPT.format(source=source, fetch="", package=PACKAGE, again=again, more="")
+
+
+def release_script(repository: str) -> str:
+    """The installer that needs no gateway: it installs from the latest release of a public GitHub repository."""
+    source = _FROM_RELEASE.format(repository=shlex.quote(repository.rstrip("/")))
+    fetch = _FETCH_RELEASE.format(archive=ARCHIVE)
+    return _SCRIPT.format(source=source, fetch=fetch, package=PACKAGE, again="", more=_AGAIN_FROM_RELEASE)
 
 
 def normalize(name: str) -> str:

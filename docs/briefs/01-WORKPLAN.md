@@ -22,7 +22,7 @@ All three sessions share one git repository but work in **separate folders (git 
 so their files, virtual environments and Docker builds never collide.
 
 ```bash
-cd /Users/sysone/projects/agent-army/codefactory
+cd codefactory
 git add -A && git commit -m "docs: architecture, decisions, brief 01 and work plan"
 git worktree add ../codefactory-ws1 -b ws1-foundation
 git worktree add ../codefactory-ws2 -b ws2-sandbox-repo-evals

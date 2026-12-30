@@ -4,6 +4,9 @@ Code Factory turns a coding request into a finished, reviewed change in a GitHub
 (OpenHands) coding agent in an isolated sandbox, checks the result, and pushes after the user approves. It is offered
 to users as a plugin in Superfill, on web and mobile.
 
+**Licence:** source available, [PolyForm Noncommercial 1.0.0](LICENSE.md). You may read, clone, run and change it for any
+noncommercial purpose. Commercial use needs our permission. See [Licence and contributing](#licence-and-contributing).
+
 **Status:** works from start to end on one computer, not live yet. What is completed, what is needed and what is open:
 [`docs/STATUS.md`](docs/STATUS.md).
 
@@ -130,7 +133,8 @@ A user can let their own computer (or a container on it) run their Code Factory 
 and approved in Superfill, and Code Factory still pushes; the machine does the work in between.
 
 ```bash
-curl -fsSL https://<machine gateway>/install.sh | sh   # installs `codefactory` for this user (uv, no root)
+# installs `codefactory` for this user, on macOS and Linux (uv, no root); run it again to update
+curl -fsSL https://raw.githubusercontent.com/fillbeats/codefactory/main/install.sh | sh
 codefactory login            # approve this computer in Superfill (check the code and the key's fingerprint)
 codefactory up               # run your tasks here until Ctrl-C; reconnects by itself
 codefactory run --id <task>  # run one queued task here now and show its progress (also: codefactory --id <task>)
@@ -180,3 +184,11 @@ The four `openhands-*` sources in `packages/agent/pyproject.toml` must use the s
 `pyproject.toml` repeats beats' `constraint-dependencies` from that commit. A unit test fails if the installed SDK
 version, the pinned commit and `VERSION` disagree. To upgrade: change all three together, run `uv lock`, rebuild the
 sandbox image, and run the evals.
+
+## Licence and contributing
+
+Code Factory is **source available**, not open source: the code is public and may be used, changed and shared for any
+noncommercial purpose under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). Using it for a business, at work included,
+needs our permission. What it is built on keeps its own licences ([NOTICE](NOTICE)).
+
+Contributions are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) says how, and which terms a contribution comes under.

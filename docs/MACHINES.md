@@ -11,10 +11,15 @@ This page is for two readers: whoever uses a machine (the first half), and whoev
 ## Start
 
 ```bash
-curl -fsSL https://<machine gateway>/install.sh | sh    # for this user only, no root
+# for this user only, no root; run it again to update
+curl -fsSL https://raw.githubusercontent.com/fillbeats/codefactory/main/install.sh | sh
 codefactory login                                       # opens Superfill; compare code and fingerprint, approve
 codefactory up                                          # waits for tasks until Ctrl-C
 ```
+
+It runs on macOS and Linux (not Alpine), and on Windows inside WSL. That is the latest release on GitHub;
+`CODEFACTORY_RELEASE=v0.2.0` before `sh` takes another one. Each deployment also serves the version that fits it, at
+`https://<machine gateway>/install.sh`.
 
 The plugin page in Superfill (Code Factory → machines) shows these commands with your addresses filled in, lists your
 machines, and removes one. Send tasks to a machine by saying so ("run it on my laptop"), or choose it once under "Run
