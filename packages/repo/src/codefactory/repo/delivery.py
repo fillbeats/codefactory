@@ -362,6 +362,61 @@ _TRANSIENT = (
 )
 
 
+_FOUND_AT = re.compile(r"\bpath: (\S{1,300})")
+_ALLOW_IT = re.compile(r"https://\S{1,300}/unblock-secret/\S{1,200}")
+_RULE = re.compile(r"(?m)^remote: {1,5}- ([A-Z][^\n]{5,200})$")
+_TOO_LARGE = re.compile(r"File (\S{1,300}) is (\S{1,20} [KMG]B); this exceeds")
+
+
+def refusal(stderr: str, branch: str) -> RepoError | None:
+    """What GitHub says when it does not take a push, as something the user can act on (D-76). Its own words stand far
+    above the last lines, which only say "failed to push some refs"."""
+    text = stderr.lower()
+    if "push cannot contain secrets" in text or "gh009" in text:
+        places = ", ".join(dict.fromkeys(_FOUND_AT.findall(stderr))) or "see the diff"
+        allow = _ALLOW_IT.search(stderr)
+        then = f" If it is not a real one, allow it at {allow[0]} and resume the task." if allow else ""
+        return RepoError(
+            "push_has_key",
+            f"GitHub found a key or password in the change and did not take it: {places[:200]}. Nothing was pushed."
+            f"{then}",
+        )
+    if "without `workflows` permission" in text:
+        return RepoError(
+            "workflows_not_allowed",
+            "The change adds or edits a file in .github/workflows, and Code Factory's GitHub App has no permission for "
+            "that. Nothing was pushed. Whoever runs the App can give it the permission Workflows (read and write), and "
+            "you accept it on GitHub; then resume the task. Or ask for the change without that file.",
+        )
+    if "archived so it is read-only" in text:
+        return RepoError(
+            "repository_archived", "The repository is archived on GitHub: nobody can push to it. Nothing was pushed."
+        )
+    if large := _TOO_LARGE.search(stderr):
+        return RepoError(
+            "file_too_large",
+            f"{large[1]} is {large[2]}, and GitHub takes no file over 100 MB. Nothing was pushed: ask for the change "
+            "without it.",
+        )
+    if "protected branch" in text or "protected-branch" in text:
+        return RepoError(
+            "branch_protected",
+            f"GitHub's branch protection does not allow pushing straight to {branch}. Nothing was pushed: deliver it "
+            "as a pull request instead.",
+        )
+    if "gh013" in text or "repository rule violations" in text:
+        rules = " ".join(dict.fromkeys(rule.strip() for rule in _RULE.findall(stderr)))[:300]
+        said = f"The repository's rules on GitHub do not allow this push to {branch}. Nothing was pushed. {rules}"
+        return RepoError("push_against_rules", said.strip())
+    if "write access to repository not granted" in text or re.search(r"permission to \S+ denied", text):
+        return RepoError(
+            "push_forbidden",
+            "Code Factory's GitHub App may not write to this repository. Nothing was pushed. Check on GitHub that the "
+            "App is installed on it with Contents (read and write), then resume the task.",
+        )
+    return None
+
+
 def _transient(stderr: str) -> bool:
     text = stderr.lower()
     return any(marker in text for marker in _TRANSIENT)
@@ -588,12 +643,8 @@ def _push(
                 log.info("pushed", branch=target_branch, sha=to_push, replayed=onto is not None)
                 return PushOutcome(commit_sha=to_push, already_there=False, branch=target_branch, rebased_onto=onto)
             stderr = pushed.stderr.lower()
-            if "protected branch" in stderr or "protected-branch" in stderr:
-                raise RepoError(
-                    "branch_protected",
-                    f"GitHub's branch protection does not allow pushing straight to {target_branch}. Nothing was "
-                    "pushed: deliver it as a pull request instead.",
-                )
+            if refused := refusal(scrub(pushed.stderr, token), target_branch):
+                raise refused
             moved = "non-fast-forward" in stderr or "fetch first" in stderr
             if not moved or attempt == MAX_PUSH_TRIES - 1:
                 detail = scrub(pushed.stderr.strip() or pushed.stdout.strip(), token).splitlines()[-3:]

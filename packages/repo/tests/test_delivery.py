@@ -27,6 +27,7 @@ from codefactory.repo.delivery import (
     PushOutcome,
     _git_env,  # pyright: ignore[reportPrivateUsage]
     bundle_prerequisites,
+    refusal,
 )
 from codefactory.repo.github import _begin  # pyright: ignore[reportPrivateUsage]
 from codefactory.repo.gitutil import FIRST_COMMIT
@@ -397,6 +398,98 @@ async def test_a_protected_branch_says_so(origin: tuple[Path, Path, str], tmp_pa
         )  # fmt: skip
     assert caught.value.code == "branch_protected"
     assert git(root / "acme" / "web.git", "rev-parse", "refs/heads/main") == base
+
+
+GITHUB_FOUND_A_KEY = """\
+remote: error: GH013: Repository rule violations found for refs/heads/codefactory/x.
+remote:
+remote: - GITHUB PUSH PROTECTION
+remote:   ------------------------------------------
+remote:     Resolve the following violations before pushing again
+remote:
+remote:     - Push cannot contain secrets
+remote:
+remote:      (?) Learn how to resolve a blocked push
+remote:      https://docs.github.com/code-security/secret-scanning/working-with-push-protection
+remote:
+remote:       -- Stripe API Key ------------------------
+remote:        locations:
+remote:          - commit: 8c3e0d9f0a1b2c3d4e5f60718293a4b5c6d7e8f9
+remote:            path: src/pay.ts:3
+remote:          - commit: 8c3e0d9f0a1b2c3d4e5f60718293a4b5c6d7e8f9
+remote:            path: .env:1
+remote:
+remote:        (?) To push, remove secret from commit(s) or follow this URL to allow the secret.
+remote:        https://github.com/acme/web/security/secret-scanning/unblock-secret/2abcDEF
+remote:
+To https://github.com/acme/web.git
+ ! [remote rejected] codefactory/x -> codefactory/x (push declined due to repository rule violations)
+error: failed to push some refs to 'https://github.com/acme/web.git'
+"""
+
+
+@pytest.mark.parametrize(
+    ("stderr", "code", "says"),
+    [
+        (GITHUB_FOUND_A_KEY, "push_has_key", ["src/pay.ts:3, .env:1", "unblock-secret/2abcDEF", "Nothing was pushed"]),
+        (
+            " ! [remote rejected] x -> x (refusing to allow a GitHub App to create or update workflow "
+            "`.github/workflows/ci.yml` without `workflows` permission)\nerror: failed to push some refs\n",
+            "workflows_not_allowed",
+            [".github/workflows", "resume the task"],
+        ),
+        (
+            "remote: This repository was archived so it is read-only.\nfatal: unable to access "
+            "'https://github.com/a/b/': The requested URL returned error: 403\n",
+            "repository_archived",
+            ["archived"],
+        ),
+        (
+            "remote: error: File data/dump.sql is 123.45 MB; this exceeds GitHub's file size limit of 100.00 MB\n"
+            "remote: error: GH001: Large files detected.\n ! [remote rejected] x -> x (pre-receive hook declined)\n",
+            "file_too_large",
+            ["data/dump.sql", "123.45 MB"],
+        ),
+        (
+            "remote: error: GH013: Repository rule violations found for refs/heads/x.\nremote:\n"
+            "remote: - Commits must have verified signatures.\nremote:   Found 1 violation:\n"
+            " ! [remote rejected] x -> x (push declined due to repository rule violations)\n",
+            "push_against_rules",
+            ["Commits must have verified signatures."],
+        ),
+        (
+            "remote: Permission to acme/web.git denied to code-factory[bot].\nfatal: unable to access "
+            "'https://github.com/acme/web.git/': The requested URL returned error: 403\n",
+            "push_forbidden",
+            ["may not write"],
+        ),
+    ],
+)
+def test_what_github_refuses_is_told_in_words(stderr: str, code: str, says: list[str]) -> None:
+    refused = refusal(stderr, "x")
+    assert refused is not None and (refused.code, refused.retryable) == (code, False)
+    assert all(words in refused.message for words in says) and len(refused.message) <= 500
+
+
+def test_other_failures_of_a_push_are_not_a_refusal() -> None:
+    for stderr in ("", "fatal: unable to access: Could not resolve host", "! [rejected] x -> x (non-fast-forward)"):
+        assert refusal(stderr, "x") is None
+
+
+async def test_a_push_with_a_key_in_it_says_where(origin: tuple[Path, Path, str], tmp_path: Path) -> None:
+    root, _, base = origin
+    path = await bundle(origin, tmp_path)
+    hook = root / "acme" / "web.git" / "hooks" / "pre-receive"
+    said = "\n".join(
+        line.removeprefix("remote: ").removeprefix("remote:") for line in GITHUB_FOUND_A_KEY.splitlines()[:-3]
+    )
+    hook.write_text(f"#!/bin/sh\ncat >&2 <<'E'\n{said}\nE\nexit 1\n")
+    hook.chmod(0o755)
+    with pytest.raises(RepoError) as caught:
+        await push_bundle(
+            path, repository="acme/web", base_sha=base, branch="codefactory/hello-1", token=None, git_url=str(root)
+        )
+    assert caught.value.code == "push_has_key" and "src/pay.ts:3" in caught.value.message
 
 
 def test_the_servers_git_streams_big_files_instead_of_loading_them(tmp_path: Path) -> None:

@@ -1747,3 +1747,14 @@ branch. The task failed with "Could not read the cloned commit", or, with a base
 **How it is checked.** `test_github_source.py`, `test_delivery.py` (a pull request, straight to main, two tasks at once, begun meanwhile
 by somebody else, tried again), `test_delivery_stage.py` from the clone to the branch, and `test_delivery_docker.py` with the
 sandbox's own git.
+
+## D-76. Why GitHub did not take a push (2026-12-30)
+
+**What was found.** When a push was refused, the task card showed the last three lines of git's output: "failed to push some refs". What
+GitHub had to say stood further up: a key its own scan had found, with the file and the line; a file in `.github/workflows` that the App
+may not change; a file over 100 MB; an archived repository; a rule of the repository.
+
+**Decision.** `refusal` (`repo/delivery.py`) knows these answers and says what it is, where it is and what to do about it. None of them is
+tried again by itself. The work is kept, so "resume" goes on from there once it is allowed.
+
+**How it is checked.** `test_delivery.py`: GitHub's own words for each, and a real push that a hook refuses with them.
