@@ -19,7 +19,8 @@ import itertools
 import posixpath
 import re
 import shlex
-from collections.abc import Awaitable, Mapping, Sequence
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, TypeVar, cast
@@ -118,9 +119,11 @@ EVENT_DRAIN_S = 10.0
 SANDBOX_LOG_TAIL = 500
 MIB = 1024 * 1024
 DISK_CHECK_S = 15.0
+ROOM_CHECK_S = 0.25  # it costs nothing, and a disk is filled in seconds
 # When a run failed, how often it is asked whether its sandbox ended: Kubernetes notes it a second or two later.
 EXPLAIN_AFTER_S = (0.0, 1.0, 2.0)
 STOPPED_EVENTS = {
+    "computer_disk_full": ("This computer's disk is almost full; stopping the agent", "disk_limit"),
     "sandbox_disk_limit": ("Disk limit reached; stopping the agent", "disk_limit"),
     "sandbox_memory_limit": ("Memory limit reached; the sandbox is gone", "memory_limit"),
     "sandbox_stopped": ("The sandbox has stopped", "sandbox_stopped"),
@@ -293,10 +296,15 @@ class TaskRunner:
         disk_check_s: float = DISK_CHECK_S,
         explain_after_s: Sequence[float] = EXPLAIN_AFTER_S,
         sandbox_env: Mapping[str, str] | None = None,
+        no_room: Callable[[], ErrorInfo | None] | None = None,
+        room_check_s: float = ROOM_CHECK_S,
     ) -> None:
         """``model_access`` (step 5): when given, the agent gets a per-task model-proxy token instead of the profile's
         key (D-16). ``sandbox_env``: more variables for the sandbox, which the agent can read (a user's own machine,
-        ``--pass-env``)."""
+        ``--pass-env``). ``no_room`` says why the task must stop when the disk under it is almost full, whoever fills
+        it (a user's own computer has other work to do); asked every ``room_check_s``."""
+        self._no_room = no_room
+        self._room_check_s = room_check_s
         self._sandbox_env = dict(sandbox_env or {})
         self._sandboxes = sandboxes
         self._engine = engine
@@ -874,9 +882,10 @@ class TaskRunner:
         tasks. Its package cache, which counts, goes too."""
         sandbox_id = handle.id
         for turn in itertools.count():
-            await asyncio.sleep(self._disk_check_s)
-            # The cache is measured less often: it takes longer.
-            stopped = await self._why_stopped(state, sandbox_id, limits, with_cache=turn % DISK_CACHE_EVERY == 0)
+            stopped = await self._room_runs_out(self._disk_check_s)
+            if stopped is None:
+                # The cache is measured less often: it takes longer.
+                stopped = await self._why_stopped(state, sandbox_id, limits, with_cache=turn % DISK_CACHE_EVERY == 0)
             if stopped is None:
                 continue
             log.warning(stopped.code, sandbox_id=sandbox_id[:12])
@@ -891,6 +900,20 @@ class TaskRunner:
                 log.error("sandbox_destroy_failed", sandbox_id=sandbox_id, error=type(e).__name__)
                 continue
             return
+
+    async def _room_runs_out(self, within_s: float) -> ErrorInfo | None:
+        """Wait this long, or until the disk is almost full."""
+        if self._no_room is None:
+            await asyncio.sleep(within_s)
+            return None
+        until = time.monotonic() + within_s
+        while True:
+            if (full := await asyncio.to_thread(self._no_room)) is not None:
+                return full
+            left = until - time.monotonic()
+            if left <= 0:
+                return None
+            await asyncio.sleep(min(left, self._room_check_s))
 
     async def _why_stopped(
         self, state: _RunState, sandbox_id: str, limits: SandboxSpec, *, with_cache: bool

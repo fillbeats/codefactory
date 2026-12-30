@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from codefactory.sandbox.process_provider import (
     AgentUser,
     ProcessSandboxProvider,
     add_tools,
+    folder_bytes,
     link_tools,
     processes,
     read_tail,
@@ -173,6 +175,8 @@ async def test_the_users_shell_settings_do_not_reach_what_the_agent_runs(tmp_pat
         assert sorted(p.name for p in me.iterdir()) == [".bashrc", ".gitconfig"]
         own = Path(env["HOME"])
         assert env["GRADLE_USER_HOME"] == f"{own}/.gradle" and f"-Duser.home={own}" in env["MAVEN_OPTS"]
+        if shutil.which("ssh") is None:
+            return
         ssh = [*shlex.split(env["GIT_SSH_COMMAND"]), "-G", "github.com"]  # -G: it only prints its settings
         asked = subprocess.run(ssh, env=env, capture_output=True, text=True, check=True).stdout.splitlines()  # noqa: S603, ASYNC221
         assert "identityfile none" in asked and "identityagent none" in asked
@@ -183,9 +187,13 @@ async def test_the_users_shell_settings_do_not_reach_what_the_agent_runs(tmp_pat
 
 async def test_a_server_built_on_a_users_computer_can_be_attacked_too(tmp_path: Path) -> None:
     """The prompt tells the agent to run cf-attack on what it built: in host mode the command was not there."""
-    if shutil.which("node") is None:
+    node = shutil.which("node")
+    if node is None:
         pytest.skip("needs node")
-    sandboxes = provider(tmp_path)
+    programs = tmp_path / "programs"  # as on a computer that is not our image, which has the command already
+    programs.mkdir()
+    (programs / "node").symlink_to(node)
+    sandboxes = provider(tmp_path, environ={"PATH": f"{programs}:/usr/bin:/bin", "HOME": "/home/me"})
     handle = await sandboxes.create(spec(), owner="u", task_id="t")
     try:
         await sandboxes.wait_ready(handle, timeout_s=20)
@@ -258,6 +266,23 @@ async def test_running_tasks_never_share_a_user(tmp_path: Path, monkeypatch: pyt
     await sandboxes.destroy(again.id)
 
 
+async def test_what_a_task_wrote_is_measured(tmp_path: Path) -> None:
+    """In host mode a task had no limit at all: one that writes without end filled the user's disk."""
+    sandboxes = provider(tmp_path)
+    handle = await sandboxes.create(spec(), owner="u", task_id="t")
+    try:
+        await sandboxes.wait_ready(handle, timeout_s=20)
+        before = await sandboxes.disk_used(handle.id)
+        (Path(handle.root) / "project" / "big").write_bytes(b"x" * 5_000_000)
+        after = await sandboxes.disk_used(handle.id)
+        assert before is not None and after is not None and 4_900_000 < after.total - before.total < 6_000_000
+        assert await sandboxes.disk_used(handle.id, with_cache=False) is None, "not each time: it takes a while"
+    finally:
+        await sandboxes.destroy(handle.id)
+    assert await sandboxes.disk_used(handle.id) is None
+    assert folder_bytes(tmp_path / "not-there") is None
+
+
 def test_only_a_plain_log_file_is_read_and_only_its_end(tmp_path: Path) -> None:
     log = tmp_path / "x.log"
     log.write_bytes(b"a" * 300_000 + b"the end")
@@ -304,6 +329,35 @@ async def test_a_process_that_left_its_group_ends_with_its_task(tmp_path: Path) 
     assert alive(detached.pid)
     await sandboxes.destroy(handle.id)
     assert await asyncio.wait_for(detached.wait(), timeout=10) == -signal.SIGKILL
+
+
+async def test_a_removal_that_is_cancelled_goes_on_to_its_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A task over a limit is removed by the runner's watch, which is cancelled when the run ends: what the task wrote,
+    and what it had started, stayed on the computer."""
+    import codefactory.sandbox.process_provider as module
+
+    began = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    ends = module.end_task_processes
+
+    def slowly(folder: Path, sessions: set[int] | None = None) -> int:
+        loop.call_soon_threadsafe(began.set)
+        time.sleep(0.2)
+        return ends(folder, sessions)
+
+    monkeypatch.setattr(module, "end_task_processes", slowly)
+    sandboxes = provider(tmp_path)
+    handle = await sandboxes.create(spec(), owner="u", task_id="t")
+    await sandboxes.wait_ready(handle, timeout_s=20)
+    server = module.task_sessions(Path(handle.root).parent)
+    assert server and all(alive(pid) for pid in server)
+    watch = asyncio.create_task(sandboxes.destroy(handle.id))
+    await began.wait()
+    watch.cancel()
+    await asyncio.wait({watch})
+    await sandboxes.destroy(handle.id)  # the end of the run: it waits for the removal that is under way
+    assert not folder_bytes(Path(handle.root)) and not any(alive(pid) for pid in server)
+    assert await sandboxes.list() == []
 
 
 async def test_programs_of_the_system_that_the_agent_left_running_end_with_its_task(tmp_path: Path) -> None:

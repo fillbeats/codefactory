@@ -56,11 +56,13 @@ class LocalApps:
         say: Callable[[str], None] = lambda _text: None,
         clock: Clock | None = None,
         check_every_s: float = CHECK_EVERY_S,
+        no_room: Callable[[], object | None] = lambda: None,
     ) -> None:
         """``sandboxes`` makes a provider of its own: the executor's is closed with each connection to Code Factory,
         and an app outlives those. ``owner``: whose sandboxes these are (``sandbox_owner``). ``keeps`` False: apps end
         with their task, and this only removes what tasks leave behind. ``say`` tells the user what started and what
-        stopped."""
+        stopped. ``no_room``: something, when this computer's disk is almost full."""
+        self._no_room = no_room
         self.keeps = keeps
         self._make = sandboxes
         self._sandboxes: SandboxProvider | None = None
@@ -186,6 +188,8 @@ class LocalApps:
     async def _over(self, kept: _Kept) -> str | None:
         if self._clock.now() >= kept.app.ends_at:
             return "its time is over"
+        if await asyncio.to_thread(self._no_room) is not None:
+            return "this computer's disk is almost full"
         provider = self._provider()
         ended = await provider.stopped_by(kept.sandbox_id)
         if ended is not None:

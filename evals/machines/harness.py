@@ -40,6 +40,8 @@ import browser
 import httpx
 import websockets
 from attacks import ATTACKS
+from full_disk import a_task_never_fills_the_disk, small_disk
+from full_disk import steps as full_disk_steps
 from host_mode import STEPS as HOST_STEPS
 from host_mode import a_task_meets_nothing_of_the_user
 from live_gateway import links_lead_only_to_their_app
@@ -50,6 +52,7 @@ from codefactory.api.signing import sign, tool_message
 from codefactory.contracts import (
     Delivery,
     DeliveryResult,
+    ErrorInfo,
     GitHubRepoSource,
     LimitOverrides,
     LocalApp,
@@ -1253,9 +1256,49 @@ async def w2_a_task_directly_on_this_computer(ctx: Ctx, live: Live) -> str:
             gateway.kill()
 
 
+async def w3_a_task_never_fills_the_disk(ctx: Ctx, live: Live) -> str:
+    """`codefactory up --mode host` on a small disk, and a scripted model that writes without end."""
+    async with small_disk() as disk:
+        if disk is None:
+            return "not run: only on macOS can a small disk be made without root"
+        with scripted_model(full_disk_steps(disk / "calm")) as model_url:
+            gateway = OwnGateway(CF_MOCK_MODEL_URL=model_url, CF_MOCK_MODEL_KEY="eval-key-of-the-scripted-model")
+            config, key, machine = await ctx.machine(owner=live.user, name=f"eval-disk-{new_id()[:6]}")
+
+            async def new_task() -> str:
+                spec = TaskSpec(
+                    id=new_id(),
+                    prompt="Write.",
+                    repo=GitHubRepoSource(repository=live.repo, user_id=live.user, connection_id=live.connection),
+                    profile="mock",
+                    runs_on=machine.id,
+                    checks=["true"],
+                )
+                ctx.live_tasks.append(spec.id)
+                return (await ctx.store.create_task(spec, owner=live.user, title="Eval: a full disk")).id
+
+            async def ended(task_id: str) -> tuple[str, ErrorInfo | None]:
+                status = await ctx.until(task_id, TERMINAL, 180)
+                return status, need(await ctx.store.get_task(task_id), "the task is gone").error
+
+            try:
+                await gateway.start()
+                return await a_task_never_fills_the_disk(
+                    disk=disk,
+                    config=config.model_copy(update={"gateway_url": OwnGateway.url}),
+                    key=key,
+                    gateway_url=OwnGateway.url,
+                    new_task=new_task,
+                    ended=ended,
+                )
+            finally:
+                gateway.kill()
+
+
 ON_THIS_COMPUTER: list[tuple[str, str, Callable[[Ctx, Live], Awaitable[str]]]] = [
     ("W1", "A task's app opens on this computer only", w1_an_app_opens_on_this_computer),
     ("W2", "A task directly on this computer meets nothing of the user", w2_a_task_directly_on_this_computer),
+    ("W3", "A task never fills this computer's disk", w3_a_task_never_fills_the_disk),
 ]
 """Need --live's settings, but no model cost and not its machine container."""
 

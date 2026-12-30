@@ -53,6 +53,7 @@ PROVIDER_NAME = "process"
 BIND_HOST = "127.0.0.1"
 STOP_GRACE_S = 5.0
 READY_POLL_S = 0.2
+DU_TIMEOUT_S = 60
 LOG_TAIL_BYTES = 256 * 1024
 MARKER = "CF_SANDBOX_ROOT"
 """In the environment of everything a task starts: its work folder."""
@@ -168,6 +169,7 @@ class ProcessSandboxProvider:
         self._unusable: set[int] = set()  # users whose processes could not all be ended
         self._taken: set[int] = set()  # users of tasks that are starting, running or being cleaned up
         self._preparing = asyncio.Lock()
+        self._ending: dict[str, asyncio.Task[None]] = {}
         self._starting = 0  # sandboxes on their way into ``_running``, which already use this provider's folder
         # One folder per process: a process that died (killed, power cut) leaves its tasks' folders behind, and the
         # next one removes them (they can hold a task's staged login or secrets for its checks).
@@ -258,20 +260,30 @@ class ProcessSandboxProvider:
         log.info("sandbox_ready", sandbox_id=handle.id)
 
     async def destroy(self, sandbox_id: str) -> None:
-        running = self._running.get(sandbox_id)
-        if running is None:
-            return
+        """Begun once and never cut off: whoever waits for it may be cancelled (a task that is over its limit is removed
+        by the runner's watch, which ends with the run), and half of it would leave files and processes for good."""
+        ending = self._ending.get(sandbox_id)
+        if ending is None:
+            running = self._running.get(sandbox_id)
+            if running is None:
+                return
+            ending = asyncio.create_task(self._end(sandbox_id, running), name=f"codefactory-end-{sandbox_id}")
+            self._ending[sandbox_id] = ending
+            ending.add_done_callback(lambda _task: self._ending.pop(sandbox_id, None))
+        await asyncio.shield(ending)
+
+    async def _end(self, sandbox_id: str, running: _Running) -> None:
         try:
-            sessions: set[int] = set()
-            if running.user is None:  # while they still run: what they started is told by whose session it is in
-                sessions = await asyncio.to_thread(task_sessions, running.folder, running.process.pid)
-            await _stop_group(running.process)
+            # Everything at once and without asking: nothing of it is needed any more, and a command that fills the disk
+            # would go on while the agent-server takes its time to end.
             if running.user is not None:
                 if not await asyncio.to_thread(end_user, running.user):
                     self._unusable.add(running.user.uid)
                 await asyncio.to_thread(remove_user_files, running.user)
-            else:
+            else:  # while they still run: what they started is told by whose session it is in
+                sessions = await asyncio.to_thread(task_sessions, running.folder, running.process.pid)
                 await asyncio.to_thread(end_task_processes, running.folder, sessions)
+            await _stop_group(running.process)
             await asyncio.to_thread(_remove_folder, self._instance, running.folder)
             running.log.unlink(missing_ok=True)
         finally:
@@ -312,8 +324,13 @@ class ProcessSandboxProvider:
         return None
 
     async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
-        """None: not measured. The disk is the user's own, or their machine container's."""
-        return None
+        """What is in the task's folder. Only when the caches are asked for too, which are in it (its home): counting
+        the files of a big project takes seconds. None in between."""
+        running = self._running.get(sandbox_id)
+        if running is None or not with_cache:
+            return None
+        written = await asyncio.to_thread(folder_bytes, running.folder)
+        return None if written is None else DiskUse(written)
 
     async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:
         """Never a limit: a task directly on the machine has none of its own."""
@@ -503,6 +520,22 @@ def read_tail(path: Path) -> str:
         return f.read(LOG_TAIL_BYTES).decode("utf-8", "replace")
 
 
+def folder_bytes(folder: Path) -> int | None:
+    """What the files in a folder take on the disk; None when it cannot be told in time. ``du`` says a number also
+    when it could not read everything (a file that has just gone)."""
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed command, our own folder
+            ["/usr/bin/du", "-skx", str(folder)],
+            capture_output=True,
+            text=True,
+            timeout=DU_TIMEOUT_S,
+            check=False,
+        )
+        return int(done.stdout.split("\t", 1)[0]) * 1024
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
 def add_tools(folder: Path, path: str | None) -> None:
     """Code Factory's own commands that need nothing but Node, for a computer that has not our image: cf-attack (D-48),
     so that a server built here is attacked before it is done, as one built in a container is."""
@@ -664,10 +697,11 @@ def end_task_processes(folder: Path, sessions: set[int] | None = None) -> int:
     ``sessions`` it had, or by where it works: in the task's folder, with nobody left who started it (a terminal the
     user opened there has a parent, and stays). Returns how many."""
     ended: set[int] = set()
-    for _ in range(5):  # one that is just being started is seen the next time
+    for turn in range(5):  # one that is just being started is seen the next time
         table = processes()
         left = marked(folder) | {pid for pid, p in table.items() if p.session in (sessions or ())}
-        left |= {pid for pid in working_in(folder) if pid in table and table[pid].parent <= 1}
+        if turn or not left:  # it takes longer to find these
+            left |= {pid for pid in working_in(folder) if pid in table and table[pid].parent <= 1}
         left = _with_children(left, table) - _ourselves(table)
         if not left:
             break

@@ -806,6 +806,23 @@ async def test_a_sandbox_over_its_disk_limit_is_removed_and_the_task_says_why(tm
     assert "disk_limit" in [e.data.get("stage") for e in rig.sink.events]
 
 
+async def test_a_disk_that_is_almost_full_stops_the_task_whoever_fills_it(tmp_path: Path) -> None:
+    """A user's own computer (D-65). In host mode nothing kept a task from filling it."""
+    looks: list[int] = []
+
+    def no_room() -> ErrorInfo | None:
+        looks.append(1)
+        return ErrorInfo(code="computer_disk_full", message="0.9 GB left") if len(looks) > 3 else None
+
+    rig = make_rig(tmp_path, Script(act=write_hello, hang=True))  # what it wrote is looked at every 15 s only
+    rig.runner._no_room, rig.runner._room_check_s = no_room, 0.02  # pyright: ignore[reportPrivateUsage]
+    result = await asyncio.wait_for(rig.runner.run(spec(checks=["true"])), 10)
+    assert result.status is TaskStatus.failed and result.checks == []
+    assert result.error is not None and result.error.code == "computer_disk_full"
+    assert rig.sandboxes.alive == set(), "what it wrote is gone, and there is room again"
+    assert "disk_limit" in [e.data.get("stage") for e in rig.sink.events]
+
+
 async def test_the_package_cache_counts_between_the_times_it_is_measured(tmp_path: Path) -> None:
     rig = make_rig(tmp_path, Script(act=write_hello, hang=True), disk_check_s=0.05)
     rig.sandboxes.disk = [DiskUse(1 * GB, cache=15 * GB), DiskUse(6 * GB)]

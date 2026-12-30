@@ -91,7 +91,7 @@ class SandboxProvider(Protocol):
 
     async def disk_used(self, sandbox_id: str, *, with_cache: bool = True) -> DiskUse | None:
         """What the sandbox has written to disk (D-46). None when it is gone, or when something else keeps it to its
-        limit (Kubernetes) or nothing does (a task running directly on the user's machine)."""
+        limit (Kubernetes), or when it is not measured this time (a task running directly on the user's machine)."""
         ...
 
     async def stopped_by(self, sandbox_id: str) -> StoppedBy | None:

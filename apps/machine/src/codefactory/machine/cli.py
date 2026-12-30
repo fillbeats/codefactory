@@ -44,8 +44,10 @@ from codefactory.machine.login import (
     machine_platform,
 )
 from codefactory.machine.passed_env import passed_env
+from codefactory.machine.room import Room, room_for
 from codefactory.machine.runtime import (
     build_runtime,
+    disk_folders,
     in_isolated_container,
     local_apps,
     pick_mode,
@@ -59,6 +61,7 @@ EXIT_INTERRUPTED = 130
 NO_LOGIN = {"machine_not_logged_in", "machine_config_invalid", "machine_key_exposed", "machine_key_invalid"}
 LOGIN_POLL_S = 2.0
 LOOK_AGAIN_S = 3600.0
+ROOM_POLL_S = 30.0
 DEBUG_ENV = "CODEFACTORY_DEBUG"
 RECONNECT_MAX_S = 60.0
 TURNED_AWAY_MAX = 8
@@ -467,7 +470,8 @@ async def _up(
     home = MachineHome.default()
     config, key = home.load()
     say(f"codefactory {cli_version()} · {config.machine_name} · {mode} mode · {slots} task(s) at a time")
-    apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say)
+    room = await asyncio.to_thread(room_for, mode, disk_folders(home.root))
+    apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say, room=room)
     try:
         return await _take_tasks(
             home,
@@ -480,6 +484,7 @@ async def _up(
             private=private,
             passed=passed,
             apps=apps,
+            room=room,
         )
     finally:
         if apps is not None:
@@ -498,6 +503,7 @@ async def _take_tasks(
     private: bool,
     passed: Mapping[str, str],
     apps: LocalApps | None,
+    room: Room,
 ) -> int:
     """Connected, and again after each break, until stopped. The apps of finished tasks outlive a connection."""
     stop = asyncio.Event()
@@ -506,6 +512,8 @@ async def _take_tasks(
     delay = 1.0
     swept = worked = False
     turned_away = 0
+    if not await _wait_for_room(room, stop):
+        return 0
     with contextlib.suppress(ConnectError):  # not reachable now: tried again below, with this
         await _get_image(config, key, mode, gateway=gateway, stop=stop)
     while not stop.is_set():
@@ -526,9 +534,7 @@ async def _take_tasks(
         )
         try:
             if worked:
-                await pick_mode(
-                    mode
-                )  # Docker is there: else a task could be sent here in the moment before it is missed
+                await _able(mode, room)  # else a task could be sent here in the moment before it is missed
             welcome = await _open(connection, stop)
             if welcome is None:
                 break
@@ -563,7 +569,8 @@ async def _take_tasks(
                 slots=slots,
                 apps=apps,
                 pass_env=passed,
-                able=partial(pick_mode, mode),
+                able=partial(_able, mode, room),
+                no_room=room.runs_out,
             )
             executor.bind(connection)
             slot.set(executor)
@@ -608,6 +615,32 @@ async def _take_tasks(
     return 0
 
 
+async def _able(mode: MachineMode, room: Room) -> None:
+    """Whether a task can run here now: Docker is there, and room on the disk."""
+    await pick_mode(mode)
+    await asyncio.to_thread(room.check)
+
+
+async def _wait_for_room(room: Room, stop: asyncio.Event) -> bool:
+    """A command somebody typed ends and says why. In the machine image it waits: Docker would start it again and again.
+    False: told to stop."""
+    said = False
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(room.check)
+        except ConfigError as error:
+            if not in_isolated_container():
+                raise
+            if not said:
+                warn(error.message)
+            said = True
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=ROOM_POLL_S)
+            continue
+        return True
+    return False
+
+
 async def _run_one(
     task_id: str, *, mode: MachineMode, gateway: str | None, share: bool, private: bool, passed: Mapping[str, str]
 ) -> int:
@@ -617,6 +650,8 @@ async def _run_one(
     slot = ExecutorSlot()
     stop = asyncio.Event()
     _on_signals(stop)
+    room = await asyncio.to_thread(room_for, mode, disk_folders(home.root))
+    room.check()
     await _get_image(config, key, mode, gateway=gateway, stop=stop)
     if stop.is_set():
         return EXIT_INTERRUPTED
@@ -650,7 +685,7 @@ async def _run_one(
     with contextlib.suppress(Exception):
         await sweep_leftovers(runtime, owner=sandbox_owner(config.machine_id), runs_dir=home.runs_dir)
     # Somebody who watches can open the task's app and end it with Ctrl-C; a script waits for the task only.
-    apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say, keeps=sys.stdout.isatty())
+    apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say, room=room, keeps=sys.stdout.isatty())
     executor = MachineExecutor(
         settings=runtime.settings,
         sandboxes=runtime.sandboxes,
@@ -664,6 +699,7 @@ async def _run_one(
         slots=1,
         apps=apps,
         pass_env=passed,
+        no_room=room.runs_out,
     )
     executor.bind(connection)
     slot.set(executor)

@@ -136,8 +136,11 @@ class Command:
 
 
 @contextlib.asynccontextmanager
-async def command(config: MachineConfig, key: MachineKey, gateway: str) -> AsyncGenerator[Command]:
-    with tempfile.TemporaryDirectory(prefix="cf-eval-home-") as folder:
+async def command(
+    config: MachineConfig, key: MachineKey, gateway: str, *, on: Path | None = None
+) -> AsyncGenerator[Command]:
+    """``on``: the folder its home is made in, else among the temporary files."""
+    with tempfile.TemporaryDirectory(prefix="cf-eval-home-", dir=on) as folder:
         MachineHome(Path(folder)).save(config, key)
         running = Command(Path(folder), gateway)
         try:

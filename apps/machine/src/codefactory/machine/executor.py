@@ -79,6 +79,7 @@ class MachineExecutor:
         pass_env: Mapping[str, str] | None = None,
         repo_sources: Callable[[GatewayConnection, str], RepoSourceFactory] | None = None,
         able: Callable[[], Awaitable[object]] | None = None,
+        no_room: Callable[[], ErrorInfo | None] | None = None,
     ) -> None:
         """``git_url``: the server's Git host (its welcome message). Only cloned from, never an exception in the
         firewall: a server must not open this computer's own network by naming an address in it.
@@ -86,6 +87,7 @@ class MachineExecutor:
         only); None: apps end with their task.
         ``pass_env``: variables of the user's shell that they want tasks to have (``passed_env``).
         ``able`` raises a ``ConfigError`` when this computer cannot run a task now (Docker went away).
+        ``no_room`` says why a running task must stop (this computer's disk is almost full: ``room``).
         ``repo_sources`` (tests): where a task's repository comes from, instead of a GitHub clone with a token
         from the gateway."""
         self._settings = settings
@@ -100,6 +102,7 @@ class MachineExecutor:
         self._keep_runs = keep_runs
         self._repo_sources = repo_sources
         self._able = able
+        self._no_room = no_room
         self._share_cli_logins = share_cli_logins
         self._pass_env = dict(pass_env or {})
         self._slots = max(1, slots)
@@ -263,6 +266,7 @@ class MachineExecutor:
             model_access=RemoteModelAccess(connection, job.task_id, docker_sandbox=self._mode == "docker"),
             keep_live=self._apps is not None and self._apps.keeps and job.keep_app_s > 0,
             sandbox_env=self._pass_env,
+            no_room=self._no_room,
         )
 
     async def _keep_app(self, job: RunJob, result: RunResult, live: LiveApp) -> RunResult:

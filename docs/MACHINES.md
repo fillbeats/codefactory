@@ -95,6 +95,7 @@ no harm on your computer.
 | **Your machine is taken over** | It gets, for a task it runs, a token that can only read that repository, and a model token with that task's budget. It never gets push rights, other tasks, other users' data or your workspace secrets. The change counts only on the task's own branch, after your approval |
 | **The server is taken over** | All it can send is a task, checked here before it starts, never more at once than you allowed. In Docker mode and the machine image a task stays in its container. In host mode it is as strong as you are |
 | **A repository tricks the agent** | In Docker mode it is in a container without rights, with limits on memory, disk and time, that cannot reach your computer or your network. When the task ends, its container is removed |
+| **A task fills your disk** | No task starts with less than 4 GB free, and a running one is stopped when 2 GB are left, before your other programs notice. `codefactory up` says so and goes on when there is room; the task waits |
 | **A key ends up on GitHub** | What you write in a request goes into the commit message and the pull request, without the keys and passwords in it. The whole change is searched, and a key in it is named, with file and line, before you approve |
 | **Your app is seen by others** | Its port is open on 127.0.0.1 only, and its name is random, so it does not share cookies with your other local pages |
 

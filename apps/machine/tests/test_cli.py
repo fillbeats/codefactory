@@ -21,6 +21,7 @@ from codefactory.core.machine_keys import MachineKey
 from codefactory.machine import cli
 from codefactory.machine.config import MachineConfig, MachineHome
 from codefactory.machine.connection import ConnectError, GatewayConnection
+from codefactory.machine.room import GB, Room
 from codefactory.machine.runtime import ISOLATED_ENV
 
 
@@ -245,7 +246,9 @@ class Turns:
             await ws.send(Bye(code=cast(Any, answer), message=f"said {answer}").model_dump_json())
 
 
-async def take_tasks(home: MachineHome, turns: Turns, mode: MachineMode = "host") -> ConnectError:
+async def take_tasks(
+    home: MachineHome, turns: Turns, mode: MachineMode = "host", *, room: Room | None = None
+) -> ConnectError:
     async with serve(turns.handle, "127.0.0.1", 0) as listening:
         turns.url = f"http://127.0.0.1:{next(iter(listening.sockets)).getsockname()[1]}"
         config = saved(home, turns.url)
@@ -253,7 +256,17 @@ async def take_tasks(home: MachineHome, turns: Turns, mode: MachineMode = "host"
         with pytest.raises(ConnectError) as ended:
             await asyncio.wait_for(
                 cli._take_tasks(  # pyright: ignore[reportPrivateUsage]
-                    home, config, key, mode, slots=1, gateway=None, share=False, private=False, passed={}, apps=None
+                    home,
+                    config,
+                    key,
+                    mode,
+                    slots=1,
+                    gateway=None,
+                    share=False,
+                    private=False,
+                    passed={},
+                    apps=None,
+                    room=room or Room(()),
                 ),
                 20,
             )
@@ -308,6 +321,46 @@ async def test_docker_that_restarts_does_not_end_the_command(
     output = capsys.readouterr()
     assert output.err.count("Docker is not reachable.") == 2 and output.err.count("Docker went away again.") == 1
     assert output.out.count("Connected to Code Factory") == 2, "not while Docker was away: a task would be lost"
+
+
+async def test_a_disk_that_fills_up_ends_the_connection_and_not_the_command(
+    home: MachineHome, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Connected, it would be sent tasks that it only gives back."""
+    free = [40, 2, 2, 40, 40]  # when it starts, then before each time it connects again
+
+    def soon(*_: float) -> float:
+        return 0.01
+
+    def left(_room: Room) -> int:
+        return free.pop(0) * GB
+
+    monkeypatch.setattr("codefactory.machine.cli.random.uniform", soon)
+    monkeypatch.setattr(Room, "free", left)
+    turns = Turns("in", "in", "revoked")
+    assert (await take_tasks(home, turns)).code == "revoked" and turns.answers == [] and free == []
+    output = capsys.readouterr()
+    assert output.err.count("has only 2 GB left") == 2 and output.out.count("Connected to Code Factory") == 2
+
+
+async def test_without_room_the_command_ends_and_in_the_machine_image_it_waits(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    free = [1, 1, 1, 40]
+
+    def left(_room: Room) -> int:
+        return free.pop(0) * GB
+
+    monkeypatch.setattr(Room, "free", left)
+    monkeypatch.setattr(cli, "ROOM_POLL_S", 0.01)
+    stop = asyncio.Event()
+    with pytest.raises(ConfigError, match="1 GB left"):
+        await cli._wait_for_room(Room(()), stop)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv(ISOLATED_ENV, "1")
+    assert await asyncio.wait_for(cli._wait_for_room(Room(()), stop), 5)  # pyright: ignore[reportPrivateUsage]
+    assert free == [] and capsys.readouterr().err.count("1 GB left") == 1, "said once"
+    stop.set()
+    assert not await cli._wait_for_room(Room(()), stop)  # pyright: ignore[reportPrivateUsage]
 
 
 async def test_a_second_command_of_a_machine_ends_at_once(home: MachineHome) -> None:

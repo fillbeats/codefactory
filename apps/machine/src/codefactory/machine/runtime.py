@@ -15,6 +15,7 @@ from codefactory.core import ConfigError, Settings
 from codefactory.machine.executor import TASK_ID, remove_run_folder
 from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.remote import sandbox_side_url
+from codefactory.machine.room import Room
 from codefactory.runner import SandboxProvider
 from codefactory.runner.composition import build_engine
 from codefactory.runner.safety import host_port
@@ -184,13 +185,21 @@ def build_runtime(
     return MachineRuntime(mode=mode, settings=settings, sandboxes=sandboxes, engine=build_engine(settings))
 
 
-def local_apps(mode: MachineMode, *, owner: str, say: Callable[[str], None], keeps: bool = True) -> LocalApps | None:
+def local_apps(
+    mode: MachineMode, *, owner: str, say: Callable[[str], None], room: Room, keeps: bool = True
+) -> LocalApps | None:
     """What keeps the apps that tasks leave running (``keeps``), and removes sandboxes they leave behind. None in host
     mode: there everything ends with its task."""
     if mode != "docker":
         return None
     limit = Settings(_env_file=None).sandbox_disk_mb * 1024 * 1024  # pyright: ignore[reportCallIssue]
-    return LocalApps(DockerSandboxProvider, owner=owner, disk_limit=limit, keeps=keeps, say=say)
+    return LocalApps(DockerSandboxProvider, owner=owner, disk_limit=limit, keeps=keeps, say=say, no_room=room.runs_out)
+
+
+def disk_folders(home: Path) -> tuple[Path, ...]:
+    """Where this command and its host-mode tasks write."""
+    work = os.environ.get(WORK_DIR_ENV)
+    return (home, Path(work)) if work else (home,)
 
 
 async def sweep_leftovers(runtime: MachineRuntime, *, owner: str, runs_dir: Path) -> int:

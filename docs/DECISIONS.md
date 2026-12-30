@@ -1507,3 +1507,25 @@ search, as it runs in the same sandbox. A password that is an ordinary word is m
 **How it is checked.** The reviewer's cases are tests now: `test_keys.py`, `test_keys_in_change.py` (with real git and grep),
 `test_mapping.py`, `test_passed_env.py`, `test_installer.py`, `test_cli.py`, `test_executor_safety.py`, `test_process_provider.py`,
 `test_servers.py`, `test_prompt_llm_toolcheck.py`; `broken-requests` in `evals/fuzz`.
+
+## D-65. A task never fills the user's disk (2026-12-30)
+
+**Context.** On Code Factory's workers a task may write 20 GB (D-46). On a user's own computer in host mode it had no limit at
+all, and in Docker mode 20 GB is more than many laptops have left. A command that writes without end (a log, a loop) then
+fills the disk under everything else the user has open.
+
+**Decision.**
+- **A task starts only while 4 GB are free, and a running one is stopped when 2 GB are left**, whoever fills the disk
+  (`machine/room.py`). It is looked at four times in a second: a laptop's disk takes more than 2 GB in one. Looked at are the
+  disks of `~/.codefactory` and, on Linux, of Docker's own folder.
+- **Without room no task is taken and none is lost.** `codefactory up` says why, leaves Code Factory, and comes back by itself when
+  there is room; the task waits. Typed on a full disk it ends and says so. In the machine image it waits.
+- **The 20 GB hold in host mode too:** the task's folder is measured once a minute (`ProcessSandboxProvider.disk_used`).
+- **Kept apps** are stopped at the same mark.
+- **What is over is ended at once.** A host-mode task was ended politely: its agent-server had five seconds, and the command that
+  filled the disk had them too. Everything is killed first now, and then the files go.
+- **A removal that has begun is never cut off.** The runner's watch removes a task that is over its limit, and is cancelled when the
+  run ends; in host mode the task's files and programs then stayed for good.
+
+**How it is checked.** `W3` in `evals/machines/harness.py`: a real `codefactory up` on a small disk of its own, a task that runs
+`cat /dev/zero > big`, then a disk with too little room for the next one. `test_room.py`, `test_process_provider.py`, `test_runner.py`.

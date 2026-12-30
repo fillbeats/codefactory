@@ -31,6 +31,7 @@ class Computer:
         self.clock = FakeClock()
         self.sandboxes = FakeSandboxProvider(clock=self.clock)
         self.said: list[str] = []
+        self.full: str | None = None
         self.apps = self.looks_after()
 
     def looks_after(self, *, keeps: bool = True) -> LocalApps:
@@ -43,6 +44,7 @@ class Computer:
             say=self.said.append,
             clock=self.clock,
             check_every_s=0.01,
+            no_room=lambda: self.full,
         )
 
     async def app(self, title: str = "Portfolio", *, task_id: str | None = None) -> LiveApp:
@@ -95,7 +97,14 @@ async def test_a_task_that_runs_again_replaces_its_app(computer: Computer) -> No
 
 
 @pytest.mark.parametrize(
-    ("what", "said"), [("time", "its time is over"), ("memory", "too much memory"), ("gone", "ended"), ("disk", "disk")]
+    ("what", "said"),
+    [
+        ("time", "its time is over"),
+        ("memory", "too much memory"),
+        ("gone", "ended"),
+        ("disk", "disk"),
+        ("full", "almost full"),
+    ],
 )
 async def test_an_app_ends_by_itself(computer: Computer, what: str, said: str) -> None:
     live = await computer.app()
@@ -106,6 +115,8 @@ async def test_an_app_ends_by_itself(computer: Computer, what: str, said: str) -
         computer.clock.advance(61)
     elif what == "disk":
         computer.sandboxes.disk[live.sandbox_id] = DiskUse(written=900, cache=101)
+    elif what == "full":
+        computer.full = "0.9 GB left"
     else:
         computer.sandboxes.stopped[live.sandbox_id] = cast(Any, what)
     await computer.until_gone()
