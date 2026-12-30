@@ -5,12 +5,13 @@ agent itself reads or prints of them is part of its conversation with the model,
 
 from __future__ import annotations
 
+import html
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from typing import cast
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from codefactory.core import ConfigError, hide_values, keys_said, looks_like_key, looks_random, signed_in_with, strong
+from codefactory.core import ConfigError, hide_values, keys_said, looks_like_key, looks_random, strong, text_in_base64
 from codefactory.core.text import parse_json
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
@@ -24,7 +25,20 @@ _SAYS_WHO_OR_WHERE = re.compile(
     r"(?i)user|login|name|mail|ur[li]|host|server|machine|type|region|zone|project|registry|endpoint|scope|version|path"
     r"|port|database|account|(?<![a-z])id(?![a-z])|_id"
 )
-_IN_CONNECTION_STRING = re.compile(r"(?P<key>[A-Za-z][\w .\-]{0,60})=(?P<value>[^;]+)")
+_IS_A_SETTING = re.compile(r"(?i)config|setting|option|polic(?:y|ies)|method|feature|scope|store|mode")
+"""``AUTH_CONFIG={"hash": "argon2id"}``: what stands in it is a secret only if it is called so or looks so."""
+_ORDINARY = re.compile(
+    r"(?i)\d{4}-\d\d-\d\d(?:[t ][\d:.+z\-]{0,30})?|\d{1,12}(?:ms|s|m|h|d|kb|mb|gb)?"
+    r"|(?:base64|sha|md5|aes|[rhep]s\d{3}|ed25519|argon2|bcrypt|pbkdf2|scrypt|oauth|jwt)[\w\-]{0,20}"
+)
+_IN_CONNECTION_STRING = re.compile(r"(?P<key>[A-Za-z][\w .\-]{0,60})=(?P<value>\{[^}]{0,4000}\}|[^;]+)")
+_IN_XML = re.compile(r"<(?P<key>[A-Za-z][\w:.\-]{0,60})>(?P<value>[^<>]{1,4000})</(?P=key)>")
+_IN_NUGET = re.compile(r"key=\"(?P<key>[^\"]{1,100})\"\s{1,20}value=\"(?P<value>[^\"]{1,4000})\"")
+_EXPORT = re.compile(r"\s{0,40}(?:export|set|setenv)\s{1,20}")
+_USER = r"[\w.+\-]{1,64}(?:@[\w.\-]{1,200})?"
+_WHO = re.compile(rf"\A{_USER}\Z")
+_USER_AND = re.compile(rf"\A{_USER}(?P<between>[\s,/|]{{1,3}})(?P<password>\S{{6,4000}})\Z")
+"""``ci Winter2024!``, ``ci/Winter2024!``"""
 _SCHEME = re.compile(r"(?i)(?:basic|bearer|token|negotiate)\s+(?P<value>\S+)")
 _IN_NETRC = re.compile(r"(?i)(?<![\w-])(?:password|passwd|account)\s{1,20}(?P<value>[^\s=:]\S{0,4000})")
 _NO_PASSWORD = "x-oauth-basic"  # noqa: S105 - what GitHub wants there when the token is the user
@@ -51,6 +65,8 @@ def passed_env(names: Sequence[str], environ: Mapping[str, str]) -> dict[str, st
         value = environ.get(name)
         if not value:
             raise ConfigError("bad_pass_env", f"--pass-env {name}: it is not set in this shell (export it first).")
+        if not _is_text(value):
+            raise ConfigError("bad_pass_env", f"--pass-env {name}: its value is not UTF-8 text.")
         if len(value) > MAX_VALUE_CHARS:
             raise ConfigError("bad_pass_env", f"--pass-env {name}: its value is too long.")
         passed[name] = value
@@ -64,7 +80,7 @@ def secrets_in(name: str, value: str) -> list[str]:
     failed", not the whole ``COMPOSER_AUTH``. Not ``AWS_REGION``, and not the password ``postgres``: masking
     ``eu-west-1`` or ``postgres`` wherever it stands would change the project's code in the saved diff."""
     found = _found(name, value, secret=_SAYS_SECRET.search(name) is not None, depth=0)
-    return [v for v in dict.fromkeys(found) if len(v) >= MIN_HIDDEN_CHARS]
+    return [v for v in dict.fromkeys(found) if len(v) >= MIN_HIDDEN_CHARS and _is_text(v)]
 
 
 def _found(name: str, value: str, *, secret: bool, depth: int) -> Iterator[str]:
@@ -79,8 +95,15 @@ def _found(name: str, value: str, *, secret: bool, depth: int) -> Iterator[str]:
     if depth < MAX_DEPTH:
         for key, part in _parts(name, value, secret=secret):
             says = _SAYS_SECRET.search(key) is not None
-            handed_down = secret and not _SAYS_WHO_OR_WHERE.search(key) and (strong(part) or part.isalpha())
+            handed_down = secret and not _SAYS_WHO_OR_WHERE.search(key) and _could_be_secret(name, part)
             yield from _found(key, part, secret=says or handed_down, depth=depth + 1)
+
+
+def _could_be_secret(name: str, part: str) -> bool:
+    """A part that nothing calls a secret, of a value whose ``name`` does."""
+    if part[:1] in ("{", "[") or looks_random(part):
+        return True
+    return not _IS_A_SETTING.search(name) and not _ORDINARY.fullmatch(part) and (strong(part) or part.isalpha())
 
 
 def _parts(name: str, value: str, *, secret: bool) -> Iterator[tuple[str, str]]:
@@ -91,12 +114,20 @@ def _parts(name: str, value: str, *, secret: bool) -> Iterator[tuple[str, str]]:
             return
         except ValueError:
             pass
+    if "<" in value and (in_xml := [*_IN_XML.finditer(value), *_IN_NUGET.finditer(value)]):
+        for given in in_xml:
+            yield given["key"], html.unescape(given["value"])
+        return
+    if secret and (inside := text_in_base64(value)):
+        yield name, inside  # {"password": ...}, "ci:Winter2024!", or the password alone, as Kubernetes keeps it
+        return
     if "\n" in value:  # AWS credentials, a private key, .npmrc, .netrc: each line may be shown without the others
         for line in value.splitlines():
             yield _pair(line) or (name, line)
     elif ";" in value and "=" in value:
         for pair in _IN_CONNECTION_STRING.finditer(value):
-            yield pair["key"], _unquoted(pair["value"])
+            in_braces = pair["value"][:1] == "{" and pair["value"][-1:] == "}"
+            yield pair["key"], pair["value"][1:-1] if in_braces else _unquoted(pair["value"])
     elif scheme := _SCHEME.fullmatch(value):
         yield name, scheme["value"]
     elif pair := _pair(value):
@@ -105,16 +136,21 @@ def _parts(name: str, value: str, *, secret: bool) -> Iterator[tuple[str, str]]:
         user, password = sign_in
         yield "password", password
         yield "password", password.rpartition(":")[2]  # .pgpass: host:port:database:user:password
+        yield "password", password.rpartition("@")[0]  # ci:Winter2024!@tcp(db:3306)/app
         if looks_random(user):
             yield "password", user
-    elif secret and (inside := signed_in_with(value)):
-        yield name, ":".join(inside)
+    elif secret and not _IS_A_SETTING.search(name) and (both := _USER_AND.match(value)):
+        password = both["password"]
+        file = both["between"] == "/" and re.search(r"\.[a-z0-9]{2,5}$", password)
+        if not file and (looks_like_key(password) or re.search(r"[!#$%^&*~?]", password)):  # not "memory,redis7"
+            yield "password", password
     for given in _IN_NETRC.finditer(value):
         yield "password", given["value"]
 
 
 def _pair(line: str) -> tuple[str, str] | None:
     """``name=value`` and ``name: value``."""
+    line = _EXPORT.sub("", line, count=1) if _EXPORT.match(line) else line
     if between := re.search(r"=|:(?=\s)", line[:300]):
         key, value = line[: between.start()].strip().strip("\"'"), _unquoted(line[between.end() :])
         if key and value and not re.search(r"[\s;\"']", key):
@@ -124,7 +160,18 @@ def _pair(line: str) -> tuple[str, str] | None:
 
 def _sign_in(value: str) -> tuple[str, str] | None:
     user, _, password = value.partition(":")
-    return (user, password) if user and password and not re.search(r"[\s/@\"']", user + password[:1]) else None
+    if not user or not password or re.search(r"[\s/\"']", user + password[:1]) or password[0] == "@":
+        return None
+    return (user, password) if "@" not in user or _WHO.match(user) else None
+
+
+def _is_text(value: str) -> bool:
+    """Not half a letter: a byte of the shell that is no UTF-8, or ``\\ud800`` in JSON. Nobody can be shown that."""
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _strings(name: str, data: object) -> Iterator[tuple[str, str]]:

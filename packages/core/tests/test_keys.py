@@ -70,6 +70,30 @@ GIVEN = [
     ("The pass is Winter2024!", "Winter2024"),
     ("AWS secret access key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"),
     ("License key ABCD-1234-EFGH-5678", "ABCD-1234"),
+    ("q7Rt9XzP2mLk4Vb8 - API key", "q7Rt9XzP2mLk4Vb8"),
+    ("q7Rt9XzP2mLk4Vb8 (that's the API key)", "q7Rt9XzP2mLk4Vb8"),
+    ("q7Rt9XzP2mLk4Vb8 (API key)", "q7Rt9XzP2mLk4Vb8"),
+    ("key(s): q7Rt9XzP2mLk4Vb8", "q7Rt9XzP2mLk4Vb8"),
+    ("Set the env var MAILGUN to q7Rt9XzP2mLk4Vb8", "q7Rt9XzP2mLk4Vb8"),
+    ("Set the environment variable MAILGUN=q7Rt9XzP2mLk4Vb8", "q7Rt9XzP2mLk4Vb8"),
+    ("access code q7Rt9XzP2mLk4Vb8", "q7Rt9XzP2mLk4Vb8"),
+    ("use q7Rt9XzP2mLk4Vb8 to authenticate", "q7Rt9XzP2mLk4Vb8"),
+    ("curl -H 'X-Auth: q7Rt9XzP2mLk4Vb8' https://x.example", "q7Rt9XzP2mLk4Vb8"),
+    ("login admin pw Winter2024!", "Winter2024"),
+    ("pw Winter2024!", "Winter2024"),
+    ("login: admin\nWinter2024!", "Winter2024"),
+    ("user admin, Winter2024!", "Winter2024"),
+    ("admin/Winter2024!", "Winter2024"),
+    ("The admin account uses Winter2024!", "Winter2024"),
+    ("ssh root@host, Winter2024!", "Winter2024"),
+    ("psql -W Winter2024!", "Winter2024"),
+    ("Kennwort: Winter2024!", "Winter2024"),
+    ("mot de passe : Winter2024!", "Winter2024"),
+    ("contrase\u00f1a: Winter2024!", "Winter2024"),
+    ("la clave es Winter2024!", "Winter2024"),
+    ("\u5bc6\u7801: Winter2024!", "Winter2024"),
+    ("\u5bc6\u7801\uff1aWinter2024!", "Winter2024"),
+    ("PIN: 948271", "948271"),
     ("deploy key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNza\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNza"),
 ]
 
@@ -109,6 +133,17 @@ def test_a_key_in_the_request_is_masked(request_text: str, secret: str) -> None:
         "The pass is over in section2, the test pass is green on Node18",
         "Log in as admin and check that Order2024 is shown; admin/Dashboard shows page 2",
         "docker run -p 8080:8080 app; then mysql -u root -p $MYSQL_PASSWORD and docker login -p ${PASS}",
+        "Sort by key a1b2c3d4, group by key b2c3d4e5 and order by key c3d4e5f6",
+        "The secret page is /admin/v2/x1y2z3",
+        "Bearer tokens2go; docker login -p 8080:8080 is wrong",
+        "The admin account uses Order2024 and node18; the root user, Ubuntu24",
+        "Pin the version: 948271 users; the pin is 12 px wide",
+        "Set the env var PORT to 8080 and NODE_ENV to production2",
+        "The password reset-mail-is-sent-twice bug; password must-be-changed is shown",
+        "Use OAuth2 to authenticate, use passport2 to log in",
+        "Read it from an env variable ([#167](https://github.com/x/y/issues/167)) ([92b52f6](https://github.com/x/y))",
+        "Authentication with Next.js: [Video (11 minutes)](https://www.youtube.com/watch?v=DJvM2lSPn6w).",
+        "RFC 4226 (HOTP Password Algorithm) and `RFC 6238 <https://tools.example/html/rfc6238>`_ (One-Time Password)",
         "Document the token: [Token Usage](https://docs.example.org/en/stable/oauth2/specs/rfc6750.html)",
     ],
 )
@@ -151,9 +186,11 @@ def test_a_long_request_is_read_at_once() -> None:
         "key to ",
         "docker login -p a",
     ]
+    many += ["admin A1a! ", "A1a!", "-H 'a: ", "auth. ", "\u5bc6\u7801", "PIN:", "(key", "- key "]
     many += ["pw:(", "a1", "a1b2c3 ", "x://a:", "key: https://", "pass,", "password: a1,", "`key` ", "is is is : "]
     lines = [word * (100_000 // len(word)) for word in many]
     lines += [f"key: {'a1' * 50_000}", f"key: {'(' * 50_000}{')' * 50_000}", "key:" + "'" * 100_000]
+    lines += [f"|{'key|' * 12_500}\n{'|a|' + chr(10)}" + "|a|\n" * 12_500]
     for text in lines:
         started = time.perf_counter()
         mask_keys(text)

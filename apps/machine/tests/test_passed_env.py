@@ -2,6 +2,8 @@
 
 import base64
 import json
+import random
+import time
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any, cast
@@ -106,7 +108,12 @@ def test_the_usual_ways_a_tool_shows_a_token(name: str, value: str, shown: str) 
 
 PULL = "Winter2024!pull"
 BASIC = base64.b64encode(f"ci:{PULL}".encode()).decode()
+IN_BASE64 = base64.b64encode(PULL.encode()).decode()
 LETTERS = "kfjwqpzmxnvbtyrueiwo"
+
+
+def _in_base64(data: object) -> str:
+    return base64.b64encode(json.dumps(data, indent=1).encode()).decode()
 
 
 @pytest.mark.parametrize(
@@ -132,6 +139,25 @@ LETTERS = "kfjwqpzmxnvbtyrueiwo"
         ("EXTRA_HEADERS", f"Authorization: Basic {BASIC}", [BASIC, PULL]),
         ("UPSTREAM", "https://tok[en123456789@pypi.example/simple", ["tok[en123456789"]),
         ("UPSTREAM", "postgres://app:Winter]2024x@db/app", ["Winter]2024x"]),
+        ("REGISTRY_CREDS", f"ci {PULL}", [PULL]),
+        ("REGISTRY_CREDS", f"ci,{PULL}", [PULL]),
+        ("REGISTRY_CREDS", f"ci/{PULL}", [PULL]),
+        ("REGISTRY_CREDS", f"ci|{PULL}", [PULL]),
+        ("SMTP_LOGIN", f"mailer@example.com:{PULL}", [PULL]),
+        ("SMTP_AUTH", f"mailer@example.com:{PULL}", [PULL]),
+        ("DB_DSN", f"ci:{PULL}@tcp(db:3306)/app", [PULL]),
+        ("DB_DSN", "ci:P@ss@word1@tcp(db:3306)/app", ["P@ss@word1"]),
+        ("DB_DSN", f"host=db user=ci password={PULL} dbname=x", [PULL]),
+        ("ODBC", f"Driver={{PG}};Uid=ci;Pwd={{{PULL}}};", [PULL]),
+        ("ODBC", "Driver={PG};Uid=ci;Pwd={Win;ter-2024};", ["Win;ter-2024"]),
+        ("MAVEN_SETTINGS", f"<server><username>ci</username><password>{PULL}</password></server>", [PULL]),
+        ("MAVEN_SETTINGS", "<server>\n <password>Win&amp;ter2024</password>\n</server>", ["Win&ter2024"]),
+        ("NUGET_CONFIG", f'<x>\n<add key="ClearTextPassword" value="{PULL}" />\n</x>', [PULL]),
+        ("NPMRC", f"//npm.example/:_password={IN_BASE64}\n//npm.example/:username=ci", [IN_BASE64, PULL]),
+        ("KUBE_SECRET", f"apiVersion: v1\ndata:\n  password: {IN_BASE64}\n", [IN_BASE64, PULL]),
+        ("ENV_FILE", f"export STAGING_PAT={LETTERS}\nexport A=1", [LETTERS]),
+        ("CREDS_B64", _in_base64({"user": "ci", "password": PULL}), [PULL]),
+        ("SA_KEY", _in_base64({"client_secret": "GqX-19fKd82jLs"}), ["GqX-19fKd82jLs"]),
     ],
 )
 def test_each_secret_inside_a_value_is_hidden(name: str, value: object, secrets: list[str]) -> None:
@@ -179,6 +205,82 @@ def test_what_is_no_secret_stays_readable() -> None:
     assert secrets_in("GOOGLE_CREDENTIALS", whole) == [whole], "no part of it"
     assert secrets_in("DEEP_SECRET", "[" * 20_000) == ["[" * 20_000]
     assert secrets_in("MAILHOST", "8f3a9b2c4d5e6f708192a3b4") == ["8f3a9b2c4d5e6f708192a3b4"]
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "ordinary"),
+    [
+        (
+            "AUTH_CONFIG",
+            '{"hash": "argon2id", "since": "2026-01-01", "flow": "implicitcodeflow"}',
+            ["argon2id", "2026-01-01", "implicitcodeflow"],
+        ),
+        ("SESSION_SETTINGS", "store=redis7;ttl=86400s;secure=true;sameSite=lax", ["redis7", "86400s"]),
+        ("TOKEN_POLICY", "audience: web2app-client\nformat: jwt-rs256", ["web2app-client", "jwt-rs256"]),
+        ("APP_SECRETS", '{"hash": "argon2id", "since": "2026-01-01"}', ["argon2id", "2026-01-01"]),
+        ("AUTH_METHODS", "basic,oauth2", ["oauth2"]),
+        ("SESSION_STORES", "memory,redis7", ["redis7"]),
+        ("API_TOKEN_SCOPES", "read:user write:repo2", ["write:repo2"]),
+        ("GOOGLE_CREDENTIALS_FILE", "certs/acme-prod-2026b.json", ["acme-prod-2026b.json"]),
+    ],
+)
+def test_a_setting_beside_a_secret_is_no_secret(name: str, value: str, ordinary: list[str]) -> None:
+    """``argon2id`` hidden: it is replaced in the saved change, and the change "seems to contain a key"."""
+    assert not set(ordinary) & set(secrets_in(name, value))
+
+
+def test_a_value_that_is_no_text_is_refused_and_half_a_letter_in_json_is_not_fatal() -> None:
+    with pytest.raises(ConfigError, match="UTF-8"):
+        passed_env(["NPM_TOKEN"], {"NPM_TOKEN": "abc\udcff123456"})
+    value = '{"password": "Winter2024!\\ud800pull"}'
+    passed_env(["SOME_AUTH"], {"SOME_AUTH": value})
+    assert "Winter2024!" not in redact_text(f"it says {value}")
+
+
+def test_any_value_can_be_read() -> None:
+    pieces = [
+        "password",
+        "=",
+        ":",
+        ";",
+        "{",
+        "}",
+        "[",
+        "]",
+        '"',
+        "<a>",
+        "</a>",
+        'key="k" value="v"',
+        "\n",
+        " ",
+        ",",
+        "@",
+    ]
+    pieces += [
+        "/",
+        "https://",
+        "ci",
+        PULL,
+        IN_BASE64,
+        TOKEN,
+        "export ",
+        "\\ud800",
+        "Basic ",
+        "login ",
+        "%",
+        "\x00",
+        "é",
+        "|",
+    ]
+    rnd = random.Random(7)  # noqa: S311
+    for _ in range(4000):
+        value = "".join(rnd.choice(pieces) for _ in range(rnd.randrange(1, 25)))
+        for name in ("SOME_AUTH", "AUTH_CONFIG", "PLAIN"):
+            assert all(len(secret) >= 6 for secret in secrets_in(name, value))
+    started = time.perf_counter()
+    for piece in pieces:
+        secrets_in("SOME_AUTH", (piece * 32_000)[:32_000])
+    assert time.perf_counter() - started < 3
 
 
 def test_the_executor_gives_them_to_its_tasks(tmp_path: Path) -> None:

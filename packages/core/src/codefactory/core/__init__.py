@@ -11,7 +11,7 @@ from codefactory.core.errors import (
 )
 from codefactory.core.files import write_all
 from codefactory.core.ids import new_id
-from codefactory.core.keys import keys_said, looks_like_key, looks_random, mask_keys, signed_in_with, strong
+from codefactory.core.keys import keys_said, looks_like_key, looks_random, mask_keys, strong, text_in_base64
 from codefactory.core.logging import (
     KEY_ACROSS_LINES,
     KEY_IN_BASE64,
@@ -72,10 +72,10 @@ __all__ = [
     "redact_text",
     "redact_tokens",
     "redact_value",
-    "signed_in_with",
     "split_url",
     "storable_json",
     "storable_text",
     "strong",
+    "text_in_base64",
     "write_all",
 ]
