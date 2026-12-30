@@ -56,7 +56,7 @@ READY_POLL_S = 0.2
 DU_TIMEOUT_S = 60
 CLOCK_S = 2.0
 """How far the age of a process may be off: ``ps`` counts whole seconds."""
-_AGE = re.compile(r"(?:(?P<days>\d+)-)?(?:(?P<hours>\d+):)?(?P<minutes>-?\d+):(?P<seconds>-?\d+)")
+_AGE = re.compile(r"(?:(?P<days>\d{1,9})-)?(?:(?P<hours>\d{1,9}):)?(?P<minutes>-?\d{1,9}):(?P<seconds>-?\d{1,9})")
 APPLICATIONS = ("/Applications/", "/System/Applications/", "/System/Library/CoreServices/", "~/Applications/")
 """Where a Mac's applications are. Xcode's hold the developer tools too (git, python3), which are none."""
 BEGAN_NAME = "began"

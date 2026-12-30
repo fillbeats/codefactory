@@ -5,13 +5,13 @@ agent itself reads or prints of them is part of its conversation with the model,
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from typing import cast
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from codefactory.core import ConfigError, hide_values, keys_said, looks_like_key, looks_random, signed_in_with, strong
+from codefactory.core.text import parse_json
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 # What a task's sandbox sets itself, or what changes which code its own programs load.
@@ -87,9 +87,9 @@ def _parts(name: str, value: str, *, secret: bool) -> Iterator[tuple[str, str]]:
     """What a value consists of, each with what it is called."""
     if value[:1] in ("{", "["):
         try:
-            yield from _strings(name, json.loads(value))
+            yield from _strings(name, parse_json(value))
             return
-        except (ValueError, RecursionError):
+        except ValueError:
             pass
     if "\n" in value:  # AWS credentials, a private key, .npmrc, .netrc: each line may be shown without the others
         for line in value.splitlines():

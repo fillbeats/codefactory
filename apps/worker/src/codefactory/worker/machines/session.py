@@ -64,7 +64,15 @@ from codefactory.contracts.machines import (
     TaskParams,
     TasksList,
 )
-from codefactory.core import CodeFactoryError, get_logger, log_context, printable, redact_record, user_settings
+from codefactory.core import (
+    CodeFactoryError,
+    get_logger,
+    log_context,
+    printable,
+    redact_record,
+    user_settings,
+    write_all,
+)
 from codefactory.core.event_limits import MAX_EVENT_DATA_BYTES, MAX_EVENTS_PER_RUN, fit_event_data, json_size
 from codefactory.repo import GitToken
 from codefactory.repo.delivery import default_branch
@@ -1015,7 +1023,7 @@ def _append(path: str, chunk: bytes) -> None:
     """Never creates the file: a chunk written after its upload was dropped would leave one nobody removes."""
     fd = os.open(path, os.O_WRONLY | os.O_APPEND)
     try:
-        os.write(fd, chunk)
+        write_all(fd, chunk)
     finally:
         os.close(fd)
 

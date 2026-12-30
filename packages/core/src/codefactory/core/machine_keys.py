@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 from codefactory.contracts.machines import public_key_bytes
 from codefactory.core.errors import ConfigError
+from codefactory.core.files import write_all
 
 
 def _b64url(raw: bytes) -> str:
@@ -59,7 +60,7 @@ class MachineKey:
         tmp = path.with_name(path.name + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, pem)
+            write_all(fd, pem)
         finally:
             os.close(fd)
         os.chmod(tmp, 0o600)

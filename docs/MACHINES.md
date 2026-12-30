@@ -91,7 +91,7 @@ no harm on your computer.
 | **A fake server, or somebody in the middle** | TLS is required for anything but this computer. Each connection signs a one-time challenge together with the server's address, so a signature works once, and only at the address you approved |
 | **A web page in your browser connects** | Browsers always say where they come from, and the gateway refuses every connection that does. The command itself waits for no connection; it only makes one |
 | **Floods, giant or broken messages, idle connections** | Limits on connections, message size, frames, memory and waiting time, below the WebSocket library; a client that breaks the protocol is cut off |
-| **A lost or sold computer** | Remove it on the plugin page: it is cut off at once, in the middle of a task too |
+| **A lost or sold computer** | Remove it on the plugin page: it is cut off at once, in the middle of a task too. The token it cloned its last repository with can only read that one, and ends within the hour |
 | **Your machine is taken over** | It gets, for a task it runs, a token that can only read that repository, and a model token with that task's budget. It never gets push rights, other tasks, other users' data or your workspace secrets. The change counts only on the task's own branch, after your approval |
 | **The server is taken over** | All it can send is a task, checked here before it starts, never more at once than you allowed. In Docker mode and the machine image a task stays in its container. In host mode it is as strong as you are |
 | **A repository tricks the agent** | In Docker mode it is in a container without rights, with limits on memory, disk and time, that cannot reach your computer or your network. When the task ends, its container is removed |

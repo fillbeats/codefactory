@@ -437,4 +437,5 @@ async def test_whoever_has_not_signed_in_holds_one_short_message(env: Env) -> No
         await ws.recv()  # the challenge
         with pytest.raises(websockets.ConnectionClosed):
             await asyncio.wait_for(ws.send(begin_message(400_000)), 10)
+            await asyncio.wait_for(ws.recv(), 10)  # it may all have been on its way before the server closed
     assert LEDGER.total < 64 * 1024

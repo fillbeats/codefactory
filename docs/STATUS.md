@@ -61,14 +61,15 @@ Steps: [`deploy/README.md`](../deploy/README.md).
 
 ## Known and open
 
-**To fix next**
-- The second independent security review was interrupted; only its first findings are in.
-
 **Limits by design**
 - **Host mode:** the agent has the user's own rights. It is kept from what it would meet by accident, not from what it would do on
   purpose. For code you do not trust, use Docker mode.
 - An app kept running on a user's computer can be opened by other pages in their browser, and with Docker before 28 on Linux by
   the local network.
+- A machine's token for cloning can read one repository for up to an hour. It is not taken back when the machine is removed, because
+  Superfill gives the same one to all tasks on that repository.
+- A page of one live app can set a cookie that the browser also sends to the other live apps (it can never read theirs). Browsers stop
+  that for domains on the [Public Suffix List](https://publicsuffix.org/): put the domain for live apps on it.
 - The egress allow-list cannot see a name that is encrypted (ECH).
 - Dependencies without a fixed version yet: `orjson`, `pillow`; packages of the base images (Trivy: API 53, worker 81, high).
 

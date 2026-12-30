@@ -9,6 +9,7 @@ from codefactory.core.errors import (
     RepoError,
     SandboxError,
 )
+from codefactory.core.files import write_all
 from codefactory.core.ids import new_id
 from codefactory.core.keys import keys_said, looks_like_key, looks_random, mask_keys, signed_in_with, strong
 from codefactory.core.logging import (
@@ -73,4 +74,5 @@ __all__ = [
     "storable_json",
     "storable_text",
     "strong",
+    "write_all",
 ]

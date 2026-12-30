@@ -14,7 +14,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from codefactory.core import ConfigError
+from codefactory.core import ConfigError, write_all
 from codefactory.core.machine_keys import MachineKey
 
 DEFAULT_SERVER = "https://superfill.fillbeats.com"
@@ -104,7 +104,7 @@ class MachineHome:
         tmp = self.config_path.with_name("machine.json.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, json.dumps(config.model_dump(), indent=2).encode() + b"\n")
+            write_all(fd, json.dumps(config.model_dump(), indent=2).encode() + b"\n")
         finally:
             os.close(fd)
         os.replace(tmp, self.config_path)
