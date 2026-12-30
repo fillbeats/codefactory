@@ -144,7 +144,7 @@ async def test_a_dead_workers_job_is_retried_then_failed() -> None:
             assert report.jobs_requeued == ["t-dead"]
             record = await store.get_task("t-dead")
             assert record is not None and record.status is TaskStatus.queued
-            clock.advance(15)
+            clock.advance(25)
         else:
             assert report.tasks_failed == ["t-dead"]
     record = await store.get_task("t-dead")

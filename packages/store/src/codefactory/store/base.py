@@ -185,7 +185,8 @@ class TaskStore(Protocol):
         ...
 
     async def renew_lease(self, job_id: str, *, worker_id: str, lease_s: float) -> bool:
-        """Extend the lease. False when the job is no longer this worker's (lease lost): stop working on it."""
+        """Extend the lease, also one that ran out while nobody could reach the database: as long as nobody else took
+        the job, its work goes on. False when it is no longer this worker's (lease lost): stop working on it."""
         ...
 
     async def complete_job(self, job_id: str, *, worker_id: str) -> None:
@@ -201,8 +202,8 @@ class TaskStore(Protocol):
         """Jobs whose lease ran out (their worker died). The caller fails or re-enqueues them."""
         ...
 
-    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> None:
-        """Make an expired job claimable again."""
+    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> bool:
+        """Make an expired job claimable again. False: it is not expired any more, its worker is back."""
         ...
 
     async def drop_job(self, job_id: str) -> None:

@@ -22,15 +22,18 @@ from pathlib import Path
 from codefactory.contracts import ErrorInfo, TaskEventKind, TaskStatus
 from codefactory.contracts.machines import MACHINE_OWNER_PREFIX
 from codefactory.core import Clock, SystemClock, get_logger
-from codefactory.store import MACHINE_MAX_ATTEMPTS, MACHINE_REVOKED, TaskStore
+from codefactory.store import MACHINE_MAX_ATTEMPTS, MACHINE_REVOKED, RUN_STATUSES, TaskStore
 from codefactory.worker.events import TaskEvents
 from codefactory.worker.ports import Deliverer, SandboxInfoLike, SandboxSweeper
+from codefactory.worker.worker import approve_if_nobody_is_asked
 
 log = get_logger(__name__)
 
 CACHES_CHECK_EVERY = timedelta(hours=1)
 ABANDONED_AFTER = timedelta(minutes=2)
 """How long after its last change of status a task's sandbox may still be needed: its run is being wound up."""
+REQUEUE_AFTER_S = 20.0
+"""Until a job of a worker that is gone starts again: what is left of its sandbox is removed meanwhile."""
 LEFT_BY_A_MACHINE = timedelta(hours=12)
 """A user's machine on the same computer (``codefactory up`` beside a worker) keeps an app past its sandbox's expiry
 and removes it itself. What is still there this long after it was left behind for good."""
@@ -219,16 +222,25 @@ class Reaper:
         for job in await self._store.expired_jobs():
             events = TaskEvents(self._store, job.task_id, self._clock)
             record = await self._store.get_task(job.task_id)
-            if record is None or record.status.is_terminal:
+            if (
+                record is None
+                or record.status.is_terminal
+                or (job.kind == "run" and record.status not in RUN_STATUSES)  # it ran, and its worker could not say so
+            ):
+                if record is not None:
+                    await approve_if_nobody_is_asked(self._store, record)
                 await self._store.drop_job(job.id)
                 continue
-            limit = MACHINE_MAX_ATTEMPTS if job.kind == "run" and job.machine_id is not None else self._max[job.kind]
+            if not await self._store.requeue_job(job.id, retry_in_s=REQUEUE_AFTER_S):
+                continue  # its worker is back: the database was away, not the worker
+            # More tries for one that no worker began: it went out with an answer of the database that never came.
+            more = job.kind == "run" and (job.machine_id is not None or record.status is TaskStatus.queued)
+            limit = MACHINE_MAX_ATTEMPTS if more else self._max[job.kind]
             if job.kind == "run":
                 await self._remove_sandboxes_of(job.task_id, report)
             if job.attempts < limit:
                 if job.kind == "run":
                     await self._store.update_task(job.task_id, status=TaskStatus.queued, clear_error=True)
-                await self._store.requeue_job(job.id, retry_in_s=10)
                 await events.emit(TaskEventKind.status, "The worker stopped responding; trying again", {"retry": True})
                 report.jobs_requeued.append(job.task_id)
             else:

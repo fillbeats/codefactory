@@ -33,7 +33,8 @@ from sqlalchemy import (
 )
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.sql import ColumnElement
 
@@ -70,6 +71,20 @@ _TERMINAL = [status for status in TaskStatus if status.is_terminal]
 _CLAIM_CANDIDATES = 10
 REVOKED_CHANNEL = "codefactory_machine_revoked"
 """How many candidates one ``claim_job`` call tries before giving up (each one lost to a fairness race)."""
+
+
+_AWAY = ("08", "57", "53")
+"""The first two characters of Postgres' error codes for: the connection broke, the server is stopping or starting, it
+has no connection (or memory, or disk) left."""
+
+
+def unreachable(error: BaseException) -> bool:
+    """The database is away for now, and what was asked of it may work in a moment. Not: what was asked is wrong."""
+    if isinstance(error, DBAPIError):
+        return error.connection_invalidated or isinstance(error, OperationalError)
+    if isinstance(error, OSError | PoolTimeout):
+        return True
+    return str(getattr(error, "sqlstate", None) or "")[:2] in _AWAY  # asyncpg's own, while it connects
 
 
 def async_database_url(url: str) -> str:
@@ -506,7 +521,7 @@ class PostgresTaskStore:
         async with self._engine.begin() as conn:
             result = await conn.execute(
                 update(jobs)
-                .where(jobs.c.id == job_id, jobs.c.worker_id == worker_id, jobs.c.lease_until > now)
+                .where(jobs.c.id == job_id, jobs.c.worker_id == worker_id)
                 .values(lease_until=now + timedelta(seconds=lease_s))
                 .returning(jobs.c.id)
             )
@@ -534,9 +549,13 @@ class PostgresTaskStore:
         async with self._engine.connect() as conn:
             return [_job(row) for row in (await conn.execute(query)).mappings()]
 
-    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> None:
+    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> bool:
+        expired = and_(jobs.c.id == job_id, jobs.c.lease_until <= self._clock.now())
         async with self._engine.begin() as conn:
-            await conn.execute(update(jobs).where(jobs.c.id == job_id).values(self._unclaimed(retry_in_s)))
+            requeued = await conn.execute(
+                update(jobs).where(expired).values(self._unclaimed(retry_in_s)).returning(jobs.c.id)
+            )
+            return requeued.first() is not None
 
     async def drop_job(self, job_id: str) -> None:
         async with self._engine.begin() as conn:

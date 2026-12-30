@@ -401,7 +401,9 @@ async def test_deliver_jobs_ignore_the_running_limit(store: TaskStore) -> None:
     assert deliver is not None and deliver.kind == "deliver" and deliver.task_id == task_id
 
 
-async def test_renew_lease_only_for_the_holder_and_before_expiry(store: TaskStore, clock: FakeClock) -> None:
+async def test_renew_lease_only_for_the_holder_and_until_somebody_else_has_the_job(
+    store: TaskStore, clock: FakeClock
+) -> None:
     await create(store)
     job = await store.claim_job(worker_id="w1", lease_s=30, per_user_running=1)
     assert job is not None
@@ -411,6 +413,11 @@ async def test_renew_lease_only_for_the_holder_and_before_expiry(store: TaskStor
     clock.advance(29)
     assert await store.renew_lease(job.id, worker_id="w1", lease_s=30)  # renewed at t=20 until t=50, now until t=79
     clock.advance(31)
+    assert await store.renew_lease(job.id, worker_id="w1", lease_s=30)  # the database was away; nobody took it
+    assert await store.expired_jobs() == []
+    assert not await store.requeue_job(job.id), "a job whose worker is back stays with it"
+    clock.advance(31)
+    assert await store.requeue_job(job.id)
     assert not await store.renew_lease(job.id, worker_id="w1", lease_s=30)  # lost
     assert not await store.renew_lease("no-such-job", worker_id="w1", lease_s=30)
 
@@ -457,7 +464,8 @@ async def test_expired_jobs_requeue_and_drop(store: TaskStore, clock: FakeClock)
     assert [j.id for j in await store.expired_jobs()] == [job1.id, job2.id]
     assert [j.id for j in await store.expired_jobs(limit=1)] == [job1.id]
 
-    await store.requeue_job(job1.id, retry_in_s=5)
+    assert await store.requeue_job(job1.id, retry_in_s=5)
+    assert not await store.requeue_job("no-such-job")
     await store.drop_job(job2.id)
     assert await store.expired_jobs() == []
     assert await store.pending_jobs() == 1

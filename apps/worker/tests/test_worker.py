@@ -199,7 +199,8 @@ async def test_lost_lease_leaves_the_task_alone(lease_s: float) -> None:
     await store.create_task(github_spec("t-lease"), owner="u1", title="t")
     job = await store.claim_job(worker_id="w1", lease_s=lease_s, per_user_running=1)
     assert job is not None
-    clock.advance(3600)  # the lease runs out before the first renewal: another worker may own the job now
+    clock.advance(3600)  # the lease runs out before the first renewal, and the reaper gives the job to somebody else
+    assert await store.requeue_job(job.id)
     await asyncio.wait_for(worker.handle(job), 5)
     record = await store.get_task("t-lease")
     assert record is not None and record.status is TaskStatus.running_agent, "not touched after the lease was lost"

@@ -1568,3 +1568,23 @@ came up with the test for them.
 - **A private key in base64 is one**, as Kubernetes keeps it in a secret, and so is a PGP key. Certificates and public keys are not.
 
 **How it is checked.** `test_keys_in_change.py` and `test_logging.py`.
+
+## D-68. A database that goes away ends no task (2026-12-30)
+
+**Context.** A run costs minutes and money, and a push cannot be taken back. Both were written down with one call to the
+database. When exactly that call failed (Postgres restarts, a network breaks for a second), the finished task became "failed", or
+the job stayed behind and the reaper ran everything again. A pull request could be open on a task that said it had failed.
+
+**Decision** (`worker.py`, `reaper.py`, `store`).
+- **The outcome of a run or a push waits for the database**, for up to ten minutes (10 s when the worker is told to stop). Each
+  write is right a second time, because its answer can be lost after it was carried out.
+- **Before a run or a push nothing has happened yet:** the job goes back to the queue. That is no attempt of the task.
+- **A lease that ran out while nobody could reach the database is still the worker's**, as long as nobody else took the job. The
+  reaper takes one back only if it is still out at that moment, and removes the sandbox after that, not before.
+- **A run job whose task is already waiting for approval, or being pushed, is only removed.** The reaper used to start it again.
+- **A change to push without asking is approved by whoever finds it** when its worker died between writing it down and approving.
+- `store.unreachable(error)` tells a database that is away from a request that is wrong.
+
+**How it is checked.** `test_worker_faults.py`: each call fails before or after it was carried out, and a database that goes and
+comes back at random under 24 tasks, a worker and a reaper. No task may be lost, and none may run twice. Eleven of these tests fail
+on the version before. `test_database_outage_docker.py` kills a real Postgres (`-m docker`).

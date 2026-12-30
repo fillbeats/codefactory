@@ -294,7 +294,7 @@ class MemoryTaskStore:
         async with self._lock:
             now = self._clock.now()
             job = self._jobs.get(job_id)
-            if job is None or job.worker_id != worker_id or job.lease_until is None or job.lease_until <= now:
+            if job is None or job.worker_id != worker_id:
                 return False
             self._jobs[job_id] = replace(job, lease_until=now + timedelta(seconds=lease_s))
             return True
@@ -321,11 +321,13 @@ class MemoryTaskStore:
             )
             return [j.to_job() for j in expired[: max(limit, 0)]]
 
-    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> None:
+    async def requeue_job(self, job_id: str, *, retry_in_s: float = 0) -> bool:
         async with self._lock:
             job = self._jobs.get(job_id)
-            if job is not None:
-                self._jobs[job_id] = self._unclaimed(job, retry_in_s)
+            if job is None or job.lease_until is None or job.lease_until > self._clock.now():
+                return False
+            self._jobs[job_id] = self._unclaimed(job, retry_in_s)
+            return True
 
     async def drop_job(self, job_id: str) -> None:
         async with self._lock:
