@@ -5,15 +5,13 @@ agent itself reads or prints of them is part of its conversation with the model,
 
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from typing import cast
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from codefactory.core import ConfigError, hide_values, keys_said, looks_like_key, looks_random, strong
+from codefactory.core import ConfigError, hide_values, keys_said, looks_like_key, looks_random, signed_in_with, strong
 
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 # What a task's sandbox sets itself, or what changes which code its own programs load.
@@ -29,7 +27,6 @@ _SAYS_WHO_OR_WHERE = re.compile(
 _IN_CONNECTION_STRING = re.compile(r"(?P<key>[A-Za-z][\w .\-]{0,60})=(?P<value>[^;]+)")
 _SCHEME = re.compile(r"(?i)(?:basic|bearer|token|negotiate)\s+(?P<value>\S+)")
 _IN_NETRC = re.compile(r"(?i)(?<![\w-])(?:password|passwd|account)\s{1,20}(?P<value>[^\s=:]\S{0,4000})")
-_BASE64 = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
 _NO_PASSWORD = "x-oauth-basic"  # noqa: S105 - what GitHub wants there when the token is the user
 _THIS_COMPUTER = ("localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal")  # noqa: S104
 MIN_HIDDEN_CHARS = 6
@@ -110,8 +107,8 @@ def _parts(name: str, value: str, *, secret: bool) -> Iterator[tuple[str, str]]:
         yield "password", password.rpartition(":")[2]  # .pgpass: host:port:database:user:password
         if looks_random(user):
             yield "password", user
-    elif secret and _BASE64.fullmatch(value) and (inside := _decoded(value)):
-        yield name, inside
+    elif secret and (inside := signed_in_with(value)):
+        yield name, ":".join(inside)
     for given in _IN_NETRC.finditer(value):
         yield "password", given["value"]
 
@@ -141,15 +138,6 @@ def _strings(name: str, data: object) -> Iterator[tuple[str, str]]:
             todo += [(k if re.fullmatch(r"\w[\w-]*", k) else key, v) for k, v in cast("dict[str, object]", one).items()]
         elif isinstance(one, list):
             todo += [(key, v) for v in cast("list[object]", one)]
-
-
-def _decoded(value: str) -> str:
-    """The ``user:password`` that npm, Docker and ``Authorization: Basic`` keep in base64."""
-    try:
-        text = base64.b64decode(value.replace("-", "+").replace("_", "/") + "=" * (-len(value) % 4)).decode()
-    except (binascii.Error, ValueError):
-        return ""
-    return text if text.isprintable() and _sign_in(text) else ""
 
 
 def _unquoted(value: str) -> str:

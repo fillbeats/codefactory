@@ -8,6 +8,8 @@ translation, and "log in with admin / Tr0ub4dor-3" says neither key nor password
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 from collections.abc import Iterator
 
@@ -26,9 +28,14 @@ _WORD = re.compile(
     r"|(?:keys?|tokens?|secrets?|credentials?))(?![a-z0-9])(?:[_\-]\w{1,40})?"
 )
 _SAYS = re.compile(
-    r"[\"'`]{0,2}(?:\s{0,3}[:=]{1,2}|\s{1,3}(?:is|was|are|were|will be|ist|sind|lautet|lauten)\b\s{0,3}:?)"
+    r"[\"'`]{0,2}(?:\s{0,3}(?:[:=]{1,2}|\|)|\s{1,3}(?:is|was|are|were|will be|ist|sind|lautet|lauten)\b\s{0,3}:?)"
 )
-_SAYS_LATER = re.compile(r"\s(?:is|are|was|were|ist|lautet)\b\s{0,3}:?|[:=]")
+_SAYS_LATER = re.compile(
+    r"\s(?:is|are|was|were|ist|lautet|to|auf|(?:should|must|shall|will|can)\sbe|(?:has|needs)\sto\sbe)\b\s{0,3}:?"
+    r"|[:=]>?|->|\u2192"
+)
+_SAYS_BEFORE = frozenset({"as", "is", "are", "for", "als", "ist", "=", "->", "\u2192"})
+"""``Use X as the key``, ``X is our key``."""
 _NEAR = 100
 """How far a key may stand from the word: "the password for the admin user of the staging server is ..."."""
 _SENTENCE_ENDS = re.compile(r"[.!?](?=\s|$)|\n")
@@ -43,6 +50,15 @@ _CURL_USER = re.compile(r"(?:^|\s)(?:-u|--user)[\s=]{1,3}[\"']?[^\s:\"']{1,100}:
 _ADDRESS = re.compile(
     r"(?P<before>[A-Za-z][A-Za-z0-9+.\-]{1,20}://)(?P<user>[^\s/:@\"'`]{0,300})(?::(?P<password>[^\s/@\"'`]{0,300}))?@"
 )
+_FENCE = re.compile(r"\s{0,20}```[\w-]{0,20}[ \t]{0,5}\r?\n")
+_SCHEME = re.compile(r"(?i)\b(?:bearer|basic)\s{1,3}[\"'`]?(?P<value>[^\s\"'`]{8,4000})")
+_LICENCE = re.compile(r"(?:[A-Z0-9]{4,8}-){2,7}[A-Z0-9]{4,8}")
+_WHO = re.compile(r"(?i)\b(?:user(?:name)?|login|admin|root|account|e-?mail|benutzer(?:name)?)\b")
+_SOMEONE = frozenset({"admin", "administrator", "root", "user", "username", "test", "demo", "guest", "sa"})
+_COMMAND = re.compile(
+    r"\b(?:mysql\w{0,10}|mariadb[\w-]{0,10}|mongo\w{0,10}|redis-cli|sshpass|(?:docker|podman|helm|az|oc) login)\s"
+)
+_COMMAND_PASSWORD = re.compile(r"\s-[pa]\s?[\"']?(?P<value>[^\s\"'`-][^\s\"'`]{5,200})")
 _LINK = re.compile(r"[a-z]{2,10}://\S*")
 _LONG = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{20,200}(?![A-Za-z0-9])")
 _UUID = re.compile(r"(?i)[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
@@ -61,6 +77,7 @@ _ABOUT = re.compile(
 _NAME_PART = re.compile(r"[A-Za-z]+|[A-Za-z]{3,}\d{1,2}|[A-Za-z]{1,2}\d|v\d{1,3}|\d{1,8}")
 _SEPARATORS = re.compile(r"[._:/\\\-+#@()\[\]]+")
 _ODD = re.compile(r"[!#$%^&*+=~?@]")
+_BASE64 = re.compile(r"[A-Za-z0-9+/_-]{8,4000}={0,2}")
 _MAIL = re.compile(r"[\w.+\-]{1,64}@[\w\-]{1,63}(?:\.[\w\-]{1,63}){1,5}")
 
 
@@ -77,13 +94,23 @@ def keys_said(request: str) -> list[str]:
             found.update(_after(request, word))
     for given in _CURL_USER.finditer(request):
         found.add(given["value"])
+    for given in _SCHEME.finditer(request):  # "Authorization: Bearer ..."
+        value = _bare(given["value"])
+        if looks_like_key(value) or signed_in_with(value):
+            found.add(value)
+    for command in _COMMAND.finditer(request):
+        rest = request[command.end() - 1 : command.end() + 300].partition("\n")[0]
+        found.update(v for m in _COMMAND_PASSWORD.finditer(rest) if not _is_variable(v := m["value"]))
+    found.update(_in_columns(request))
     for address in _ADDRESS.finditer(request):
         found.update(_strong_in(address))
     start = 0
     for end in [*(e.end() for e in _SENTENCE_ENDS.finditer(request)), len(request)]:
         sentence, start = request[start:end], end
         if _SIGNS_IN.search(sentence):  # "log in with admin / Tr0ub4dor-3"
-            found.update(w for w in map(_bare, sentence.split()) if looks_random(w) and not _UUID.fullmatch(w))
+            words = sentence.split()
+            found.update(w for w in map(_bare, words) if looks_random(w) and not _UUID.fullmatch(w))
+            found.update(_someones(words))
     for word in _LONG.findall(_PUBLIC_LINK.sub(" ", request)):
         if looks_random(word) and sum(c.isdigit() for c in word) >= 4:
             found.add(word)
@@ -119,10 +146,18 @@ def _after(text: str, word: re.Match[str]) -> Iterator[str]:
     password, short = bool(word["password"]), bool(word["short"])
 
     def fits_word(value: str) -> bool:
-        return _is_password(value) and not (short and _is_name(value)) if password or short else looks_like_key(value)
+        if password or short:
+            return _is_password(value) and not (short and _is_name(value))
+        return looks_like_key(value) or _is_licence(value)
 
+    yield from _said_before(text, word.start(), password=password)
     said = _SAYS.match(text, word.end())
-    if said is not None and not (short and said[0].strip(_QUOTES + " ")[:1] not in (":", "=")):
+    if said is not None and short and said[0].strip(_QUOTES + " ")[:1] not in (":", "=", "|"):
+        value, _ = _value(text, said.end())  # "the pass is Winter2024!", and not "the pass is over"
+        if _mixed(value):
+            yield value
+        return
+    if said is not None:
         at = said.end()
         for _ in range(MAX_LISTED):
             value, at = _value(text, at)
@@ -136,8 +171,10 @@ def _after(text: str, word: re.Match[str]) -> Iterator[str]:
     if short or text[word.end() : word.end() + 1] not in tuple(_QUOTES + " \n\t"):
         return
     value, _ = _value(text, word.end())  # "the key wJalr...", "use the token `q1w2...`"
-    quoted = text[word.end() : word.end() + 4].strip()[:1] in tuple(_QUOTES)
-    if looks_random(value) or _UUID.fullmatch(value) or (quoted and looks_like_key(value)):
+    quoted = text[word.end() : word.end() + 5].strip(" \n\t*")[:1] in tuple(_QUOTES)
+    named = password and (_mixed(value) or (_is_password(value) and looks_like_key(value) and _with_a_name(text, word)))
+    named = named or (password and quoted and _is_password(value) and _odd(value))  # "the password `Demo@1234`"
+    if _by_itself(value) or (quoted and looks_like_key(value)) or named:
         yield value
         return
     near = text[word.end() : word.end() + _NEAR]
@@ -145,13 +182,98 @@ def _after(text: str, word: re.Match[str]) -> Iterator[str]:
     near = _LINK.sub(lambda m: "x" * len(m[0]), near[: end.start()] if end else near)  # its ":" and "=" say nothing
     for says in _SAYS_LATER.finditer(near):  # "our key for the mail service is ..."
         value, _ = _value(text, word.end() + says.end())
-        if looks_random(value) or _UUID.fullmatch(value) or (password and looks_like_key(value)):
+        if _by_itself(value) or (password and looks_like_key(value)):
             yield from _pieces(value)
             return
 
 
+def _said_before(text: str, at: int, *, password: bool) -> Iterator[str]:
+    """``Use X as the API key``, ``X is our key for the maps``."""
+    words = text[max(0, at - 2 * _NEAR) : at].split()
+    for back in range(1, min(5, len(words))):
+        if words[-back].lower() in _SAYS_BEFORE:
+            value = _bare(words[-back - 1])
+            if _by_itself(value) or (password and looks_like_key(value)):
+                yield value
+            return
+        if words[-back][-1] in ".!?:;,":
+            return
+
+
+def _with_a_name(text: str, word: re.Match[str]) -> bool:
+    """``username ci and password ...``, ``--password ...``"""
+    before = text[max(0, word.start() - 60) : word.start()]
+    return before.endswith("--") or _WHO.search(before) is not None
+
+
+def _someones(words: list[str]) -> Iterator[str]:
+    """In a sentence about signing in: ``ci / Winter2024!``, ``a@example.com and ...``, ``admin:Winter2024!``."""
+    for at, word in enumerate(words):
+        who, between, value = re.split(r"([/:])", word, maxsplit=1) if re.search(r"\w[/:]\S", word) else ("", "", "")
+        if between:
+            sure = _bare(who).lower() in _SOMEONE or _MAIL.fullmatch(_bare(who)) is not None
+        elif at >= 2:
+            who, between, value = _bare(words[at - 2]), words[at - 1].lower(), word
+            joined = between in ("and", "with", "und", "mit", "&", ",")
+            mail = _MAIL.fullmatch(who) is not None
+            sure = between in ("/", ":", "|") or (joined and (mail or (who.lower() in _SOMEONE and _odd(value))))
+        else:
+            continue
+        if sure and strong(value) and looks_like_key(_bare(value)):
+            yield _bare(value)
+
+
+def _in_columns(text: str) -> Iterator[str]:
+    """A table whose head says "password" or "key"."""
+    columns: dict[int, bool] = {}
+    for line in text.split("\n") if "|" in text else ():
+        cells = line.strip().strip("|").split("|") if line.count("|") >= 2 else []
+        if not cells:
+            columns = {}
+        elif not columns:
+            columns = {n: bool(m["password"]) for n, cell in enumerate(cells) if (m := _WORD.search(cell[:100]))}
+        for column, password in columns.items():
+            value = _bare(cells[column].strip()) if column < len(cells) else ""
+            if value and not _SPACE.search(value) and (_by_itself(value) or (password and looks_like_key(value))):
+                yield value
+
+
+def _by_itself(value: str) -> bool:
+    """Its look alone says that it is a key, once something near it speaks of one."""
+    if looks_random(value) or _UUID.fullmatch(value) or _is_licence(value):
+        return True
+    return len(value) >= 30 and _mixed(value) and "://" not in value and not re.search(r"\.[a-z]{2,5}$", value)
+
+
+def _is_licence(value: str) -> bool:
+    """``ABCD-1234-EFGH-5678``"""
+    return _LICENCE.fullmatch(value) is not None and any(c.isdigit() for c in value) and any(c.isalpha() for c in value)
+
+
+def _mixed(value: str) -> bool:
+    return looks_like_key(value) and value.lower() != value and value.upper() != value
+
+
+def _odd(value: str) -> bool:
+    return _ODD.search(value) is not None
+
+
+def signed_in_with(value: str) -> tuple[str, str] | None:
+    """The user and the password that npm, Docker and ``Authorization: Basic`` keep in base64."""
+    if not _BASE64.fullmatch(value):
+        return None
+    try:
+        text = base64.b64decode(value.replace("-", "+").replace("_", "/") + "=" * (-len(value) % 4)).decode()
+    except (binascii.Error, ValueError):
+        return None
+    user, _, password = text.partition(":")
+    return (user, password) if user and password and text.isprintable() and not _SPACE.search(user) else None
+
+
 def _value(text: str, at: int) -> tuple[str, int]:
     """The next word, or what stands in quotes; and where it ends."""
+    if fence := _FENCE.match(text, at):
+        at = fence.end()
     while at < len(text) and text[at].isspace():
         at += 1
     if text[at : at + 1] in tuple(_QUOTES):
@@ -169,6 +291,8 @@ def _bare(word: str) -> str:
     while word != before:
         before = word
         word = word.strip("\"'`\\").rstrip(".,;:!?")
+        if word.startswith("**") and word.endswith("**"):
+            word = word[2:-2]
         for opens, closes in ("()", "[]", "{}", "<>"):
             if word.endswith(closes) and opens not in word:
                 word = word[:-1]

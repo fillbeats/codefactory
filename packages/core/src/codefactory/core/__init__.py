@@ -10,7 +10,7 @@ from codefactory.core.errors import (
     SandboxError,
 )
 from codefactory.core.ids import new_id
-from codefactory.core.keys import keys_said, looks_like_key, looks_random, mask_keys, strong
+from codefactory.core.keys import keys_said, looks_like_key, looks_random, mask_keys, signed_in_with, strong
 from codefactory.core.logging import (
     KEY_WORDS,
     REDACTED,
@@ -67,6 +67,7 @@ __all__ = [
     "redact_text",
     "redact_tokens",
     "redact_value",
+    "signed_in_with",
     "storable_json",
     "storable_text",
     "strong",

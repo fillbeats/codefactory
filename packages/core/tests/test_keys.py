@@ -47,6 +47,29 @@ GIVEN = [
     ("The database is postgres://app:secretword@db.example.com/app", "secretword"),
     ("Das Passwort lautet Sommer2026!", "Sommer2026"),
     ("The password is P@ssword", "P@ssword"),
+    ("Set API_KEY to q7Rt9XzP2mLk4Vb8", "q7Rt9XzP2mLk4Vb8"),
+    ("Use q7Rt9XzP2mLk4Vb8 as the API key", "q7Rt9XzP2mLk4Vb8"),
+    ("q7Rt9XzP2mLk4Vb8 is our key for the maps", "q7Rt9XzP2mLk4Vb8"),
+    ("The API key should be q7Rt9XzP2mLk4Vb8", "q7Rt9XzP2mLk4Vb8"),
+    ("API key:\n```\nq7Rt9XzP2mLk4Vb8\n```", "q7Rt9XzP2mLk4Vb8"),
+    ("API key:\n\n```text\nq7Rt9XzP2mLk4Vb8\n```", "q7Rt9XzP2mLk4Vb8"),
+    ("Send Authorization: Bearer q7Rt9XzP2mLk4Vb8", "q7Rt9XzP2mLk4Vb8"),
+    ("Send Authorization: Basic Y2k6V2ludGVyMjAyNCFwdWxs", "Y2k6V2ludGVyMjAyNCFwdWxs"),
+    ("| password | Winter2024! |", "Winter2024"),
+    ("| user | password |\n| --- | --- |\n| ci | Winter2024! |", "Winter2024"),
+    ("Username admin and password Winter2024", "Winter2024"),
+    ("Start it with --password hunter2hunter", "hunter2hunter"),
+    ("Every account uses the password **`Demo@1234`**.", "Demo@1234"),
+    ("Use Winter2024! as the password", "Winter2024"),
+    ("Change the password to Winter2024!", "Winter2024"),
+    ("Log in with admin@example.com and Winter2024!", "Winter2024"),
+    ("Log in with ci / Winter2024!", "Winter2024"),
+    ("Log in with admin:Winter2024!", "Winter2024"),
+    ("mysql -u root -pWinter2024!", "Winter2024"),
+    ("docker login -u ci -p hunterhunter registry.example", "hunterhunter"),
+    ("The pass is Winter2024!", "Winter2024"),
+    ("AWS secret access key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"),
+    ("License key ABCD-1234-EFGH-5678", "ABCD-1234"),
     ("deploy key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNza\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNza"),
 ]
 
@@ -79,6 +102,14 @@ def test_a_key_in_the_request_is_masked(request_text: str, secret: str) -> None:
         "Set password = hash2(password, salt) and the token to user2.token",
         "The password column is varchar255, its token is a uuid",
         "The password is sent to admin@example.com; the password: admin@mail.example.com",
+        "Use order_id_2026 as the key, bcrypt as the password hash and OAuth2PKCE as the password flow",
+        "Change the primary key to user_id_2 and the token to at least 32 characters",
+        "| column | type |\n| --- | --- |\n| password | varchar(255) |\n| api_key | text |",
+        "Bearer authentication, basic authentication2 and a bearer token",
+        "The pass is over in section2, the test pass is green on Node18",
+        "Log in as admin and check that Order2024 is shown; admin/Dashboard shows page 2",
+        "docker run -p 8080:8080 app; then mysql -u root -p $MYSQL_PASSWORD and docker login -p ${PASS}",
+        "Document the token: [Token Usage](https://docs.example.org/en/stable/oauth2/specs/rfc6750.html)",
     ],
 )
 def test_ordinary_words_stay(request_text: str) -> None:
@@ -101,6 +132,24 @@ def test_a_long_request_is_read_at_once() -> None:
         "password for x ",
         "-u a:",
         "key=",
+    ]
+    many += [
+        "| key ",
+        "| password | a1b2c3d4 |\n",
+        "x as key ",
+        "as ",
+        "bearer ",
+        "bearer a1b2c3d4 ",
+        "mysql -p ",
+        "```\nkey:\n",
+    ]
+    many += [
+        "a1b2c3d4 as the password ",
+        "login / ",
+        "login admin:a1b2c3d4 ",
+        "ABCD-1234-",
+        "key to ",
+        "docker login -p a",
     ]
     many += ["pw:(", "a1", "a1b2c3 ", "x://a:", "key: https://", "pass,", "password: a1,", "`key` ", "is is is : "]
     lines = [word * (100_000 // len(word)) for word in many]
@@ -152,6 +201,7 @@ def test_an_ordinary_word_used_as_a_password_stays_an_ordinary_word() -> None:
 def test_anything_can_stand_in_a_request() -> None:
     pieces = ["key", "password is", "the token for", ":", "=", "'", '"', "`", "(", "<", ">", "{", "$", "-u a:", "://"]
     pieces += ["@", "/", "a1b2c3d4e5", "\n", ". ", "\x00", "\ud800", "é", "\u3000", "login", ",", "and", "\\", "SG."]
+    pieces += ["|", "```", "as the", "to", "bearer", "basic", "mysql ", " -p", "ABCD-1234-EFGH", "**", "Y2k6V2ludGVy"]
     rnd = random.Random(5)  # noqa: S311
     for _ in range(3000):
         text = "".join(rnd.choice(pieces) + rnd.choice(["", " "]) for _ in range(rnd.randrange(1, 30)))
