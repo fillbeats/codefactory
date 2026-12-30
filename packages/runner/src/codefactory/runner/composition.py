@@ -9,10 +9,9 @@ model proxy. Tests pass their own ``sandboxes``, ``repo_sources`` and ``model_ac
 from __future__ import annotations
 
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from codefactory.agent import AgentEngine
-from codefactory.core import Settings
+from codefactory.core import Settings, split_url
 from codefactory.modelproxy import ModelProxy
 from codefactory.repo import RepoSources, SuperfillBroker, repo_source_for
 from codefactory.runner.artifacts import LocalArtifactStore
@@ -90,6 +89,6 @@ def default_repo_sources(settings: Settings) -> RepoSourceFactory:
 def _proxy_hosts(settings: Settings) -> dict[str, str] | None:
     """With the model proxy on the host as ``host.docker.internal`` (the default), sandboxes need that name; Docker
     Desktop has it, Linux needs the ``host-gateway`` entry. Otherwise sandboxes get no route to the host (WS-2)."""
-    if settings.model_proxy and urlsplit(settings.model_proxy_url).hostname == "host.docker.internal":
+    if settings.model_proxy and split_url(settings.model_proxy_url).hostname == "host.docker.internal":
         return {"host.docker.internal": "host-gateway"}
     return None

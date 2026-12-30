@@ -1668,3 +1668,20 @@ gateway, the Kubernetes API, the model in the doctor) an empty body, a proxy's e
 
 **How it is checked.** `test_github_api.py`, `test_broker.py`, `test_login.py`, `test_remote.py`, `test_kubernetes_provider.py`,
 `test_urls.py` and `test_text.py`: each status with each body gives one of our errors, never the token in it.
+
+## D-73. Each call of a task fails once, in a test (2026-12-30)
+
+**What was found** by making each of the 70 calls of a normal task (sandbox, repository, agent, model access, artifacts, sinks) fail
+once, and by stopping the task or the worker at each of them:
+- When a check's log, `task.json` or `result.json` could not be written, the finished task failed with "internal error", or the runner
+  raised instead of giving its result.
+- A worker that ended during a task's clean-up did not wait for it. The sandbox stayed until the reaper came. One with a running app
+  stayed until its time was over, although nobody had its link.
+- A cancellation that came while the agent's last events were read was swallowed.
+
+**Decision** (`runner.py`).
+- What is only a record beside the work is written if it can be. The diff and the bundle still have to be: nobody can approve what
+  they cannot see.
+- A clean-up is waited for, also when the cancellation comes in the middle of it. A second cancellation does not wait.
+
+**How it is checked.** `test_each_call_fails.py`. With `CF_FAULTS_ALL=5` each call fails in five ways instead of one.

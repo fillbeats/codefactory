@@ -214,6 +214,19 @@ class _RunState:
     cache_bytes: int = 0  # its package cache, when last measured
 
 
+async def to_its_end(work: Awaitable[object]) -> None:
+    """Wait until ``work`` (a clean-up) is done, also when this task is cancelled meanwhile; the cancellation comes
+    after it. ``asyncio.shield`` alone only lets it go on: a worker that ends does not wait for that, and the sandbox
+    stayed. Whoever cancels a second time does not want to wait."""
+    task = asyncio.ensure_future(work)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not task.done():
+            await asyncio.shield(task)
+        raise
+
+
 class _Emitter:
     """Assigns gapless ``seq`` numbers and fans events out to the sinks. A failing sink never fails the run."""
 
@@ -352,7 +365,7 @@ class TaskRunner:
         files: dict[str, str | bytes] = dict(check_files or {})
         with log_context(task_id=spec.id):
             try:
-                await self._artifacts.write_json(spec.id, "task.json", spec.model_dump(mode="json"))
+                await self._keep(spec.id, "task.json", spec.model_dump(mode="json"))
                 await self._execute(spec, state, emitter, cancel, files, dict(check_env or {}))
             except _Cancelled:
                 state.cancelled = True
@@ -361,16 +374,33 @@ class TaskRunner:
                 log.warning("task_failed", code=e.code)
             except asyncio.CancelledError:
                 state.cancelled = True
-                await asyncio.shield(self._cleanup(spec, state, emitter, keep_sandbox))
+                state.live = None  # nobody will know of it
+                await to_its_end(self._cleanup(spec, state, emitter, keep_sandbox))
                 raise
             except Exception:
                 log.exception("task_crashed")
                 state.error = ErrorInfo(code="internal_error", message="Something went wrong inside Code Factory.")
-            await asyncio.shield(self._cleanup(spec, state, emitter, keep_sandbox))
-            result = self._result(spec, state, started)
-            await emitter.status(result.status, _final_summary(result))
-            await self._artifacts.write_json(spec.id, "result.json", result.model_dump(mode="json"))
+            try:
+                await to_its_end(self._cleanup(spec, state, emitter, keep_sandbox))
+                result = self._result(spec, state, started)
+                await emitter.status(result.status, _final_summary(result))
+                await self._keep(spec.id, "result.json", result.model_dump(mode="json"))
+            except asyncio.CancelledError:
+                if state.live is not None:  # kept for a user who will never hear of it: the task runs again
+                    await to_its_end(self._sandboxes.destroy(state.live.sandbox_id))
+                raise
             return result
+
+    async def _keep(self, task_id: str, name: str, value: dict[str, Any] | str) -> None:
+        """A record beside the work (the task, a check's output, the result, which is also returned): without it the
+        work is no worse, so a full disk does not lose what was finished."""
+        try:
+            if isinstance(value, str):
+                await self._artifacts.write_text(task_id, name, value)
+            else:
+                await self._artifacts.write_json(task_id, name, value)
+        except Exception as e:
+            log.error("artifact_not_written", artifact=name, error=type(e).__name__)
 
     # ----------------------------------------------------------------------------------------------- stages
 
@@ -768,7 +798,7 @@ class TaskRunner:
                 break
             result, output = await run_check(ws, command, env_file=env_file, secrets=secrets)
             checks.append(result)
-            await self._artifacts.write_text(spec.id, f"checks/{n}.log", f"$ {command}\n{output}")
+            await self._keep(spec.id, f"checks/{n}.log", f"$ {command}\n{output}")
             verdict = "timed out" if result.timed_out else f"exit {result.exit_code}"
             await emitter.emit(
                 TaskEventKind.check,
@@ -847,9 +877,9 @@ class TaskRunner:
                 with contextlib.suppress(Exception):
                     await asyncio.shield(session.cancel())
                 waiter.cancel()
-            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
-                await asyncio.wait_for(asyncio.shield(pump), EVENT_DRAIN_S)
-            if not pump.done():
+            try:  # a cancellation that comes now is not ours to swallow
+                await asyncio.wait({pump}, timeout=EVENT_DRAIN_S)
+            finally:
                 pump.cancel()
         if state.stopped is not None:
             raise SandboxError(state.stopped.code, state.stopped.message)  # it is gone: nothing to collect

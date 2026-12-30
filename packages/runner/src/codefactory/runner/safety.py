@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit
-
 from codefactory.contracts import AgentProfile, NetworkPolicy, SandboxSpec
-from codefactory.core import Settings, get_logger, lookup_env
+from codefactory.core import Settings, get_logger, lookup_env, split_url
 from codefactory.sandbox.warm_pool import DEFAULT_POOL_TTL_S
 
 log = get_logger(__name__)
@@ -112,7 +110,7 @@ def _private_allow(settings: Settings, profile: AgentProfile | None) -> list[str
 
 def host_port(url: str) -> str | None:
     """``host:port`` of a URL (the scheme's port when it names none)."""
-    parts = urlsplit(url)
+    parts = split_url(url)
     default = {"https": 443, "http": 80, "git": 9418}.get(parts.scheme)
     if not parts.hostname or default is None:
         return None
