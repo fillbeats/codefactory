@@ -24,7 +24,7 @@ import resource
 import time
 from collections.abc import Sequence
 from functools import partial
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import h11
 from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -191,6 +191,18 @@ class LimitedHTTP(H11Protocol):
     def handle_websocket_upgrade(self, event: h11.Request) -> None:
         self.places.leave(self)  # the timer stays: it ends a WebSocket too that is closed and whose rest nobody reads
         super().handle_websocket_upgrade(event)
+        websocket = cast(Any, self.transport.get_protocol())
+        if websocket is self:
+            return
+
+        def connection_lost(exc: Exception | None) -> None:
+            """Only the new protocol is told of the end. The timer took two minutes to notice, and kept all of the
+            connection until then: 300 short ones a second were 36,000 that nobody had any more."""
+            self._stop()
+            del websocket.connection_lost
+            websocket.connection_lost(exc)
+
+        websocket.connection_lost = connection_lost
 
     def pause_writing(self) -> None:
         self._unread_since = self.loop.time()

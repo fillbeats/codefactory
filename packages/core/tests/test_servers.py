@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import resource
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -231,6 +232,33 @@ async def test_a_websocket_is_left_alone_and_does_not_count_as_waiting() -> None
         assert await ws.recv() == "still here"
         assert len(held) == 10
         assert not http.places.waiting
+
+
+async def test_nothing_of_a_websocket_stays_when_it_has_ended(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each was kept for two minutes, and then noted as one whose rest nobody had read."""
+    monkeypatch.setattr(servers, "STALLED_S", 60)
+    configure_logging(Settings(_env_file=None))  # pyright: ignore[reportCallIssue]
+
+    async def closed(uri: str) -> None:
+        async with connect(uri) as ws:
+            await ws.send("x")
+            await ws.recv()
+
+    async def broken_off(uri: str) -> None:
+        ws = await connect(uri)
+        ws.transport.abort()
+
+    async with serving() as (port, http):
+        for how in (closed, broken_off):
+            await asyncio.gather(*(how(f"ws://127.0.0.1:{port}/") for _ in range(10)))
+        await asyncio.sleep(0.3)
+        gc.collect()
+        assert [one for one in gc.get_objects() if isinstance(one, http)] == []
+        monkeypatch.setattr(servers, "STALLED_S", 0)
+        await asyncio.sleep(0.2)
+    assert "connections_ended" not in capsys.readouterr().err
 
 
 async def test_requests_one_after_the_other_on_one_connection() -> None:

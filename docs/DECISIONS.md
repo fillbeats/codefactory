@@ -1271,6 +1271,11 @@ allowed, at most 65,536.
 **How it is checked.** `idle-connections` in the fuzzer: 2,048 connections of six kinds against each service, started
 with a limit of 1,024 files. Without the change every service stops answering.
 
+**Added 2026-12-30.** A WebSocket that had ended was noticed only by the timer that looks for closed connections nobody reads, two
+minutes later. Until then all of it was kept, and then it was logged as one we had ended. In four minutes of fuzzing the machine
+gateway grew by 246 MB. The end of a WebSocket now ends its timer. Found by looking at the memory after 240 s instead of 45, and by
+counting what is left after rounds of the same work; `test_servers.py` counts too.
+
 ## D-57. The model proxy passes on only what cannot change the model or its price (2026-12-29)
 
 **What was found.** It checked `model` and passed the rest of the body on. Providers and gateways take more: `models` and
