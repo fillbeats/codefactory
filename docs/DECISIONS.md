@@ -961,6 +961,11 @@ egress proxy connects to the address it checked, so a name cannot be pointed ins
 **Kubernetes refuses the same networks** (2026-12-29): the NetworkPolicy now takes its list from the same place, with
 `CF_SANDBOX_BLOCK` added; before, it left out the metadata services of Oracle and Azure and ignored that setting.
 
+**IPv6 is tried on a real network** (2026-12-30, `test_firewall_docker.py`). With IPv6 the other computers of a home or an office
+have public addresses, so the whole network the worker's computer is in is refused, not only its own address. IPv6 addresses that
+hold an IPv4 one (6to4, Teredo, the second NAT64 range) are refused too, and a name server with an IPv6 address stays reachable. A
+worker in a container cannot see that network: name it in `CF_SANDBOX_BLOCK` when Docker has IPv6 turned on.
+
 ## D-46. What a sandbox can take from its host has a limit (2026-12-29)
 
 **What was found.** The worker trusted a sandbox to be small. Everything in it runs as the agent's user, so a hostile

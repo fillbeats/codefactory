@@ -91,5 +91,9 @@ def test_the_hosts_own_public_addresses_are_found(tmp_path: Path) -> None:
     (tmp_path / "fib_trie").write_text("\n".join(fib))
     inet6 = ["2a00145040010830000000000000200e 02 40 00 80 eth0", "0" * 31 + "1 01 80 10 80 lo"]
     (tmp_path / "if_inet6").write_text("\n".join(inet6))
-    assert own_addresses(tmp_path) == ("8.8.4.4", "2a00:1450:4001:830::200e")
+    assert own_addresses(tmp_path) == ("8.8.4.4", "2a00:1450:4001:830::/64")
+    inet6 = ["2a001450400108300000000000002010 02 80 00 80 eth0", "fe800000000000000000000000000001 02 40 20 80 eth0"]
+    inet6 += ["2a001450400000000000000000000001 03 20 00 80 eth1", "nonsense"]
+    (tmp_path / "if_inet6").write_text("\n".join(inet6))
+    assert own_addresses(tmp_path) == ("8.8.4.4", "2a00:1450:4001:830::/64", "2a00:1450:4000::/48")
     assert own_addresses(tmp_path / "nowhere") == ()

@@ -21,7 +21,7 @@ from codefactory.runner.composition import build_engine
 from codefactory.runner.safety import host_port
 from codefactory.sandbox import DockerSandboxProvider
 from codefactory.sandbox.connection import connect
-from codefactory.sandbox.firewall import UNPRIVILEGED, firewall_args
+from codefactory.sandbox.firewall import UNPRIVILEGED, firewall_args, own_addresses
 from codefactory.sandbox.process_provider import AgentUser, ProcessSandboxProvider
 
 ISOLATED_ENV = "CODEFACTORY_ISOLATED"
@@ -82,7 +82,7 @@ def block_private_network(targets: list[str]) -> None:
         return
     try:
         done = subprocess.run(  # noqa: S603 - fixed script, checked arguments
-            ["/bin/sh", *firewall_args(targets, who=UNPRIVILEGED)],
+            ["/bin/sh", *firewall_args(targets, who=UNPRIVILEGED, block=own_addresses())],
             capture_output=True,
             text=True,
             timeout=60,

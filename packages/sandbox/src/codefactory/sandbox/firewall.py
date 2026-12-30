@@ -33,7 +33,17 @@ BLOCKED_V4 = (
     "224.0.0.0/4",
     "240.0.0.0/4",
 )
-BLOCKED_V6 = ("fc00::/7", "fe80::/10", "ff00::/8", "64:ff9b::/96", "::ffff:0:0/96")
+BLOCKED_V6 = (
+    "fc00::/7",
+    "fe80::/10",
+    "fec0::/10",  # what fc00::/7 was before
+    "ff00::/8",
+    "64:ff9b::/96",  # an IPv4 address in an IPv6 one, a private one too: NAT64, here and in the next line
+    "64:ff9b:1::/48",
+    "2002::/16",  # 6to4
+    "2001::/32",  # Teredo
+    "::ffff:0:0/96",
+)
 EVERY_USER = "-"
 UNPRIVILEGED = "1-4294967294"
 """Everyone but root: in the machine image, whatever user a task runs as."""
@@ -72,7 +82,14 @@ if [ -n "$has_v6" ]; then
   v6 -A "$new" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 fi
 for ns in $(sed -n 's/^nameserver[[:space:]]*//p' /etc/resolv.conf); do
-  case $ns in *:*) continue;; esac
+  case $ns in
+    *:*)
+      if [ -n "$has_v6" ]; then
+        v6 -A "$new" -d "${{ns%%%*}}" -p udp --dport 53 -j RETURN
+        v6 -A "$new" -d "${{ns%%%*}}" -p tcp --dport 53 -j RETURN
+      fi
+      continue;;
+  esac
   v4 -A "$new" -d "$ns" -p udp --dport 53 -j RETURN
   v4 -A "$new" -d "$ns" -p tcp --dport 53 -j RETURN
 done
@@ -133,8 +150,9 @@ def firewall_args(targets: Iterable[str], *, who: str = EVERY_USER, block: Itera
 
 def own_addresses(proc_net: Path = Path("/proc/net")) -> tuple[str, ...]:
     """This computer's own addresses (Linux). A sandbox on it reaches a public one directly, from inside: past the
-    provider's firewall that keeps the internet out. Empty where it cannot be read (macOS, a worker in a container
-    with a network of its own: list them in ``CF_SANDBOX_BLOCK``)."""
+    provider's firewall that keeps the internet out. With IPv6 the other computers of a home or an office have
+    public addresses as well, so there it is the whole network the computer is in. Empty where it cannot be read
+    (macOS, a worker in a container with a network of its own: list them in ``CF_SANDBOX_BLOCK``)."""
     found: list[str] = []
     try:
         lines = (proc_net / "fib_trie").read_text().splitlines()
@@ -145,9 +163,11 @@ def own_addresses(proc_net: Path = Path("/proc/net")) -> tuple[str, ...]:
         pass
     try:
         for line in (proc_net / "if_inet6").read_text().splitlines():
-            digits = line.split()[0]
-            found.append(str(ipaddress.IPv6Address(int(digits, 16))))
-    except (OSError, ValueError, IndexError):
+            digits, _, prefix = line.split()[:3]
+            # An address by itself (/128, as DHCP gives it out) is in a /64 like the others.
+            length = min(int(prefix, 16), 64)
+            found.append(str(ipaddress.IPv6Network((int(digits, 16), max(length, 48)), strict=False)))
+    except (OSError, ValueError):
         pass
-    public = [a for a in found if ipaddress.ip_address(a).is_global]
+    public = [a for a in found if ipaddress.ip_network(a).network_address.is_global]
     return tuple(dict.fromkeys(public))
