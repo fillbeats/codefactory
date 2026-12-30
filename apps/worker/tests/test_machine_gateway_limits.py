@@ -435,7 +435,12 @@ async def test_whoever_has_not_signed_in_holds_one_short_message(env: Env) -> No
     """Strangers held 256 connections of two megabytes each, without a key."""
     async with websockets.connect(f"{env.url.replace('http', 'ws')}{CONNECT_PATH}", ping_interval=None) as ws:
         await ws.recv()  # the challenge
-        with pytest.raises(websockets.ConnectionClosed):
-            await asyncio.wait_for(ws.send(begin_message(400_000)), 10)
-            await asyncio.wait_for(ws.recv(), 10)  # it may all have been on its way before the server closed
-    assert LEDGER.total < 64 * 1024
+        sending = asyncio.create_task(ws.send(begin_message(400_000)))
+        await asyncio.wait_for(ws.wait_closed(), 3)  # long before the time for a sign-in is over
+        sending.cancel()
+        await asyncio.wait({sending})
+    await eventually(lambda: _holds_less(64 * 1024))
+
+
+async def _holds_less(than: int) -> bool:
+    return LEDGER.total < than
