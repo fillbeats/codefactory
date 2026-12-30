@@ -1643,6 +1643,8 @@ task's app starts. All of them fail on the version before.
 
 **What is left.** An application that is opened past our `open` (`osascript`, or `/usr/bin/open` with its full path) and starts a
 server that leaves both its parent and its session, like `tmux` does, looks like the task's own. That server is ended.
+A browser that a test started and left behind (`chrome-launcher`, on a Mac) stays, because nothing tells it from the user's own. And
+so does what a task started without its environment, in a session and a folder of its own (D-74).
 
 **How it is checked.** `test_process_provider.py`: made-up process tables, 3,000 random ones among them, in which everything is said
 to be the task's. The tests that end real processes come after them, and only end what they have started.
@@ -1691,3 +1693,36 @@ once, and by stopping the task or the worker at each of them:
 - A clean-up is waited for, also when the cancellation comes in the middle of it. A second cancellation does not wait.
 
 **How it is checked.** `test_each_call_fails.py` (runner) and `test_executor_faults.py` (machine), `test_logging.py`. With `CF_FAULTS_ALL=5` each call fails in five ways instead of one.
+
+## D-74. What the second review found (2026-12-30)
+
+A reviewer that had not seen the work read the changes since D-62 again and wrote a proof for each finding. All eleven are fixed.
+
+**The outcome of a task.**
+- An error inside our own code was taken for "the database is away", and the worker waited for it. Only the database's own errors count
+  now. "Read-only" is one of them: that is what a database says while another one takes over.
+- A worker that had lost its task could still write its outcome over the new one. It renews its claim first, and writes only if it
+  still holds it. The reaper says "queued" before it removes the sandbox, not minutes later.
+- A machine's task was started although its record could not be read. It is told as not started.
+- A question to the database waits for an answer for one minute at most.
+
+**Keys.**
+- A private key in base64, wrapped to lines of 76 letters or shown in a diff, in a log with a time before each line, or quoted: the
+  lines after the first stayed readable. Fifteen ways of showing one are tested, with four kinds of keys.
+- `--pass-env`: a password stayed readable by itself when user and password had a space or a comma between them, in Go's and ODBC's
+  connection strings, in XML, and in base64. On the other hand, `argon2id` in an `AUTH_CONFIG` was hidden everywhere: it was replaced in
+  the saved change, which then "seemed to contain a key". In a value that is called a setting, only what is called a secret or looks
+  like one is hidden.
+- Requests: more ways to say what a key is, and "password" in ten languages. A table with 25,000 columns took 11 s and takes 0.1 s.
+
+**Programs on the user's computer.**
+- A program out of an application that is not open (Postgres.app's `postgres`, a Gradle daemon on Android Studio's Java) was taken for
+  the application's helper and was never ended. It is the task's now, if it has the task's environment.
+- The user's own `tmux` or `screen`, started in the folder of a task to look at its work, was ended with the task. What shows an
+  environment that is not the task's is the user's now, and so is what keeps terminals open there.
+
+**What is left.** `password correct-horse-battery-staple` and "the password is correct horse battery staple" stay readable in a request:
+nothing tells them from "password reset-mail-is-sent-twice". A four-digit PIN stays too: it would be replaced in every other number.
+
+**How it is checked.** Each has a test that failed before. The rules for keys are also compared with the ones before on 60,000 paragraphs
+of documentation: no paragraph is masked that was not before.

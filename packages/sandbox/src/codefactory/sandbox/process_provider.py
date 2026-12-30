@@ -59,6 +59,10 @@ CLOCK_S = 2.0
 _AGE = re.compile(r"(?:(?P<days>\d{1,9})-)?(?:(?P<hours>\d{1,9}):)?(?P<minutes>-?\d{1,9}):(?P<seconds>-?\d{1,9})")
 APPLICATIONS = ("/Applications/", "/System/Applications/", "/System/Library/CoreServices/", "~/Applications/")
 """Where a Mac's applications are. Xcode's hold the developer tools too (git, python3), which are none."""
+_BUNDLE = re.compile(r".{0,1000}?\.app/")
+_BY_THE_SYSTEM = re.compile(r"\.(?:appex|xpc)/|/Contents/Library/")
+HOLD_TERMINALS = ("screen", "tmux")
+"""What a user starts to keep terminals open. A Mac does not show the environment of its own ``screen``."""
 BEGAN_NAME = "began"
 """In a process's own folder: when it began, for whoever tidies up after it."""
 LOG_TAIL_BYTES = 256 * 1024
@@ -752,6 +756,27 @@ def marked(folder: Path) -> set[int]:
     return pids
 
 
+def started_elsewhere(folder: Path) -> set[int]:
+    """The processes that show their environment, and it is not that of this task: the user's own, wherever they work.
+    One without even a ``PATH`` or ``HOME`` shows nothing."""
+    needle = f"{MARKER}={str(folder).rstrip('/')}/".encode()
+    known = re.compile(rb"(?:^|[ \0])(?:PATH|HOME)=")
+    proc = Path("/proc")
+    if (proc / "self" / "environ").exists():
+        shown: dict[int, bytes] = {}
+        for entry in proc.iterdir():
+            if entry.name.isdigit():
+                with contextlib.suppress(OSError):
+                    shown[int(entry.name)] = (entry / "environ").read_bytes()
+    else:
+        plain, whole = (
+            {int(ln.split(None, 1)[0]): ln for ln in _listed(["/bin/ps", options, "-o", "pid=,command="])}
+            for options in ("-axww", "-axEww")
+        )
+        shown = {pid: ln[len(plain[pid]) :] for pid, ln in whole.items() if pid in plain and ln.startswith(plain[pid])}
+    return {pid for pid, env in shown.items() if known.search(env) and needle not in env}
+
+
 def working_in(folder: Path) -> set[int]:
     """The user's processes whose current folder is ``folder`` or inside it."""
     place = os.path.realpath(folder)
@@ -802,8 +827,10 @@ def _of_applications(table: Mapping[int, Process], sessions: set[int]) -> set[in
     """What the user's applications run: everything below one that is not below this process too (an editor's helpers, a
     shell in a terminal, whoever has opened that), what is in a session with it (put in the background there), and an
     application's helper that has left it, unless it is in one of the task's ``sessions``. Only by where it comes from:
-    ``ps`` does not show the environment of the applications that come with macOS."""
+    ``ps`` does not show the environment of the applications that come with macOS. A program out of an application that
+    is not open (Postgres.app's ``postgres``) is no helper of it."""
     us = os.getpid()
+    opened = {_bundle(p.program) for p in table.values() if p.session <= 1 or _is_itself(p.program)} - {""}
     found: set[int] = set()
     for pid in table:
         way: list[int] = []
@@ -811,7 +838,7 @@ def _of_applications(table: Mapping[int, Process], sessions: set[int]) -> set[in
         while at > 1 and at != us and at in table and at not in way:
             way.append(at)
             one = table[at]
-            left_it = one.parent <= 1 and one.session not in sessions and _is_application(one.program)
+            left_it = one.parent <= 1 and one.session not in sessions and _is_helper(one.program, opened)
             if at in found or one.session <= 1 or left_it:
                 found.update(way)
                 break
@@ -820,8 +847,26 @@ def _of_applications(table: Mapping[int, Process], sessions: set[int]) -> set[in
     return found | {pid for pid, p in table.items() if p.session in theirs}
 
 
-def _is_application(program: str) -> bool:
-    return program.startswith(tuple(map(os.path.expanduser, APPLICATIONS))) and "/Contents/Developer/" not in program
+def _bundle(program: str) -> str:
+    """The application whose file this is: ``/Applications/Postgres.app/``."""
+    if not program.startswith(tuple(map(os.path.expanduser, APPLICATIONS))) or "/Contents/Developer/" in program:
+        return ""
+    bundle = _BUNDLE.match(program)
+    return bundle[0] if bundle else program
+
+
+def _is_helper(program: str, opened: set[str]) -> bool:
+    """Of an application that is open, or one that the system starts for it (an extension, a service)."""
+    bundle = _bundle(program)
+    return bundle in opened or (
+        bool(bundle) and (program.startswith("/System/") or _BY_THE_SYSTEM.search(program) is not None)
+    )
+
+
+def _is_itself(program: str) -> bool:
+    """The application, not one of the programs it brings along."""
+    bundle = _bundle(program)
+    return bool(bundle) and program.startswith(f"{bundle}Contents/MacOS/")
 
 
 def task_sessions(folder: Path, server: int | None = None, *, since: float) -> set[int]:
@@ -836,7 +881,8 @@ def task_sessions(folder: Path, server: int | None = None, *, since: float) -> s
 def end_task_processes(folder: Path, sessions: set[int] | None = None, *, since: float) -> int:
     """On a bare computer tasks run as the user. Ends what a task left running since it began (``of_the_task``), told
     by its environment, by the ``sessions`` it had, or by where it works: in the task's folder, with nobody left who
-    started it (a terminal the user opened there has a parent, and stays). Returns how many."""
+    started it (a terminal the user opened there has a parent, and stays), and nothing that says it is the user's: an
+    environment that is not the task's, or that it keeps terminals open. Returns how many."""
     ended: set[int] = set()
     for turn in range(5):  # one that is just being started is seen the next time
         table = processes()
@@ -846,7 +892,9 @@ def end_task_processes(folder: Path, sessions: set[int] | None = None, *, since:
 
         found = own(set())
         if turn or not found:  # it takes longer to find these
-            found = own({pid for pid in working_in(folder) if pid in table and table[pid].parent <= 1})
+            alone = {pid for pid in working_in(folder) if pid in table and table[pid].parent <= 1}
+            alone = {pid for pid in alone if Path(table[pid].program).name.lower() not in HOLD_TERMINALS}
+            found = own(alone - started_elsewhere(folder) if alone else alone)
         if not found:
             break
         for pid in found:

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -30,9 +31,11 @@ from codefactory.sandbox.process_provider import (
     end_user,
     folder_bytes,
     link_tools,
+    marked,
     of_the_task,
     processes,
     read_tail,
+    started_elsewhere,
     user_processes,
     write_profile,
 )
@@ -386,6 +389,80 @@ def test_a_terminal_the_task_opened_is_spared_though_nothing_says_that_it_did(mo
     assert ended_of(table, marked={400, 540, 541, 550}) == {400, 410, 411, 540, 541, 550}
 
 
+def test_a_program_out_of_an_application_that_does_not_run_is_the_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Postgres.app's ``postgres`` and a Gradle daemon on Android Studio's Java were taken for an application's
+    helpers, and stayed for ever. They are, only while it is open. An application itself is never ended."""
+    postgres = "/Applications/Postgres.app/Contents/Versions/16/bin/postgres"
+    java = "/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java"
+    chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    table = computer(monkeypatch) | {
+        560: Process(1, 560, 1030, postgres),
+        561: Process(560, 560, 1031, postgres),
+        570: Process(1, 570, 1032, java),
+        580: Process(1, 580, 1033, chrome),
+        581: Process(580, 580, 1034, chrome.replace("MacOS", "Frameworks")),
+        590: Process(1, 590, 1035, "/System/Library/CoreServices/Siri.app/Contents/Helpers/x"),
+        591: Process(1, 591, 1036, "/Applications/Wall.app/Contents/Extensions/W.appex/Contents/MacOS/W"),
+        592: Process(1, 592, 1037, "/Applications/Wall.app/Contents/Library/LoginItems/Start.app/Contents/MacOS/Start"),
+    }
+    task, both = {400, 410, 411, 420}, {560, 561, 570}
+    assert ended_of(table, marked=task | both | {580, 581, 590, 591, 592}) == task | both
+    table[601] = Process(1, 1, 5, "/Applications/Postgres.app/Contents/MacOS/PostgresMenuHelper")
+    table[602] = Process(1, 602, 5, "/Applications/Android Studio.app/Contents/MacOS/studio")
+    assert ended_of(table, marked=task | both | {580, 581, 590, 591, 592}) == task
+
+
+def test_a_users_own_programs_in_the_folder_of_a_task_are_theirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``cd <the task's folder>; tmux``, to look at its work: the server has no parent, like what a task left there."""
+    import codefactory.sandbox.process_provider as module
+
+    table = {pid: one for pid, one in computer(monkeypatch).items() if pid < 400} | {
+        700: Process(1, 700, 1100, "/opt/homebrew/bin/tmux"),
+        701: Process(700, 701, 1101, "-zsh"),
+        710: Process(1, 710, 1102, "/usr/bin/screen"),
+        711: Process(710, 711, 1103, "-zsh"),
+        720: Process(1, 720, 1104, "/bin/sleep"),  # nothing is known of it but where it works
+        730: Process(1, 730, 1105, "/opt/homebrew/bin/node"),
+    }
+    ended: list[int] = []
+
+    def end(pid: int, _signal: int) -> None:
+        ended.append(pid)
+        table.pop(pid)
+
+    def told(pids: set[int]) -> Callable[[Path], set[int]]:
+        return lambda _folder: pids
+
+    monkeypatch.setattr(module, "processes", lambda: dict(table))
+    monkeypatch.setattr(module, "marked", told(set()))
+    monkeypatch.setattr(module, "working_in", told({700, 701, 710, 711, 720, 730}))
+    monkeypatch.setattr(module, "started_elsewhere", told({700, 730}))
+    monkeypatch.setattr(os, "kill", end)
+    module.end_task_processes(tmp_path, set(), since=1000)
+    assert ended == [720]
+
+
+async def test_what_shows_that_no_task_started_it_is_told(tmp_path: Path) -> None:
+    here = {"PATH": "/usr/bin:/bin"}
+    waits = [sys.executable, "-c", "import time; print(1, flush=True); time.sleep(60)"]
+    started = [
+        await asyncio.create_subprocess_exec(*waits, env=env, stdout=asyncio.subprocess.PIPE)
+        for env in (here, here | {"CF_SANDBOX_ROOT": f"{tmp_path}/x"}, {"SOME": "thing"})
+    ]
+    try:
+        for one in started:
+            assert one.stdout is not None and await one.stdout.readline()
+        theirs, the_tasks, nobody_knows = (one.pid for one in started)
+        assert the_tasks in marked(tmp_path) and theirs not in marked(tmp_path)
+        assert {theirs, the_tasks, nobody_knows} & started_elsewhere(tmp_path) == {theirs}
+    finally:
+        for one in started:
+            one.kill()
+            await one.wait()
+
+
 def test_nothing_of_an_application_is_ever_a_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Any tree of processes, and everything in it is said to be the task's."""
     monkeypatch.setattr(os, "getpid", lambda: 3)
@@ -615,8 +692,9 @@ async def test_what_a_killed_command_left_running_ends_with_the_next_start(tmp_p
     dead.mkdir(parents=True)
     script = "nohup /bin/sleep 294 >/dev/null 2>&1 & echo $!"
     shell = await asyncio.create_subprocess_exec(
-        "/bin/sh", "-c", script, cwd=dead, stdout=asyncio.subprocess.PIPE, start_new_session=True
-    )
+        "/bin/sh", "-c", script, cwd=dead, env={"CF_SANDBOX_ROOT": str(dead)},
+        stdout=asyncio.subprocess.PIPE, start_new_session=True,
+    )  # fmt: skip
     said, _ = await shell.communicate()
     assert alive(int(said))
     provider(tmp_path).sweep_stale()
