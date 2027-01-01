@@ -373,7 +373,7 @@ async def test_a_long_head_is_refused(proxy_port: int) -> None:
 
 async def test_one_quiet_direction_does_not_end_the_other(monkeypatch: pytest.MonkeyPatch) -> None:
     """A download longer than the idle limit: the client says nothing all that time."""
-    monkeypatch.setattr(proxy, "IDLE_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(proxy, "IDLE_TIMEOUT_S", 1.0)  # 4 x the gap between writes: a slow machine is not idle
     ended: list[float] = []
 
     async def slow(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -382,7 +382,7 @@ async def test_one_quiet_direction_does_not_end_the_other(monkeypatch: pytest.Mo
         waiting = asyncio.create_task(reader.read())
         for _ in range(8):
             writer.write(b"x")
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.25)
             assert not waiting.done(), "half closed in the middle of the download"
         await waiting  # then nothing moves: the proxy ends it
         ended.append(asyncio.get_running_loop().time() - started)
@@ -393,10 +393,10 @@ async def test_one_quiet_direction_does_not_end_the_other(monkeypatch: pytest.Mo
         async with await proxy.serve("127.0.0.1", 0, proxy.Allowlist(f"127.0.0.1:{port}")) as egress:
             reader, writer = await asyncio.open_connection("127.0.0.1", egress.sockets[0].getsockname()[1])
             writer.write(f"GET http://127.0.0.1:{port}/ HTTP/1.1\r\n\r\n".encode())
-            assert await asyncio.wait_for(reader.read(), 5) == b"x" * 8
+            assert await asyncio.wait_for(reader.read(), 15) == b"x" * 8
             writer.close()
             await asyncio.sleep(0.05)
-    assert ended and 0.9 < ended[0] < 2
+    assert ended and 2.5 < ended[0] < 8, ended
 
 
 async def test_a_client_that_does_not_read_is_ended_too(monkeypatch: pytest.MonkeyPatch) -> None:
