@@ -1998,7 +1998,7 @@ sandbox -> per-task model proxy (the computer) -> ACP bridge (in the codefactory
 - **The server** needs no change beyond offering the profile (`CF_USER_PROFILES`). Without the option, a `claude-acp` task
   asks the server for its model as before.
 
-**Not done.** The npm package is pinned (`claude-agent-acp@0.119.0`) but its dependencies are resolved by npm on the computer.
+**Then open, closed by D-106:** the npm package was pinned but npm chose its dependencies on the computer.
 
 ## D-103. `codefactory update`, and a notice when there is one (2027-01-01)
 
@@ -2037,3 +2037,24 @@ Beside Claude as the model of the Beats agent (D-102), users asked for Claude Co
   accepted its Commercial Terms.
 
 **Not done.** Not yet run against the real Anthropic API, with a key or a token. A user's token is not renewed.
+
+## D-105. `codefactory up` as a service (2027-01-02)
+
+After a reboot a computer took no tasks until its user started `codefactory up` again.
+
+- **A service of the user's account,** not of the system: a LaunchAgent on macOS, a systemd user unit on Linux. No root,
+  and it has the user's rights and logins and no more.
+- **No secret is written.** The service keeps where programs and Docker are (`PATH`, `DOCKER_HOST`, ...) and no other
+  variable: no `--pass-env`, API key or setup token. So Claude Code as the whole agent (D-104) does not run in it. Saving
+  a key for the service is left open until somebody needs it.
+- **Docker mode unless asked otherwise.** Host mode needs `--yes`: after a reboot nobody is there to be asked.
+- **Containers** have their restart policy instead.
+
+## D-106. The Claude bridge from a lock file (2027-01-02)
+
+`npx -y claude-agent-acp@0.119.0` fixed one package; npm chose the 117 under it on each computer, on the day.
+`codefactory` now ships `claude_bridge/package-lock.json` and installs it with `npm ci --ignore-scripts`: every package
+at one version, checked against its checksum, and none runs a script at install. The bridge is started with `node`.
+Updating the bridge means making a new lock file in that folder (`npm install --package-lock-only`) and reading what
+changed. The CLIs in the sandbox image are still pinned at their top package only.
+

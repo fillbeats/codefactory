@@ -1,0 +1,9 @@
+{
+  "name": "codefactory-claude-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "What codefactory installs to use Claude Code as a model (D-102). package-lock.json fixes every package.",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.119.0"
+  }
+}

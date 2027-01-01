@@ -35,7 +35,7 @@ from codefactory.contracts import TaskStatus
 from codefactory.contracts.machines import MAX_SLOTS, MachineMode, Welcome, clean_label, sandbox_owner
 from codefactory.core import CodeFactoryError, ConfigError, SandboxError, Settings, configure_logging, printable
 from codefactory.core.machine_keys import MachineKey
-from codefactory.machine.claude import CREDENTIAL_ENV, ClaudeCode, bind_host, credential
+from codefactory.machine.claude import CREDENTIAL_ENV, ClaudeCode, bind_host, bridge_command, credential
 from codefactory.machine.config import DEFAULT_SERVER, SERVER_ENV, MachineConfig, MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.executor import TASK_ID, ExecutorSlot, MachineExecutor, ensure_runs_dir
@@ -675,6 +675,7 @@ async def _claude(
     agent = agent or subscription
     host = await asyncio.to_thread(bind_host, needs_node=login)
     if login:
+        await bridge_command(MachineHome.default().root, environ)  # installed now: a task should not wait, or fail
         say(
             "Tasks on a Claude profile use this computer's Claude Code login. It stays here, and uses your Claude "
             "limits."

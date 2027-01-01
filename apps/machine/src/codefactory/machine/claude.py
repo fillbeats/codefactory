@@ -12,7 +12,9 @@ environment variables.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import hashlib
 import os
 import secrets
 import shutil
@@ -20,6 +22,7 @@ import socket
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 from pydantic import SecretStr
@@ -28,6 +31,7 @@ from codefactory.acpmodel import AcpClient, Bridge, create_app
 from codefactory.acpmodel.bridge import MODEL_ALIASES
 from codefactory.contracts import AgentProfile, ModelRef
 from codefactory.core import ConfigError, Settings, get_logger
+from codefactory.machine.config import MachineHome
 from codefactory.modelproxy import ClaudeAuth, ClaudeGrant, ClaudePassthrough, ModelProxy, Upstream
 from codefactory.modelproxy.grants import Grant
 from codefactory.sandbox.host import proxy_bind
@@ -39,10 +43,14 @@ CLAUDE_KEY_ENV = "CF_ACP_BRIDGE_KEY"
 
 CLAUDE_MODELS = frozenset({"acp-default", *MODEL_ALIASES})
 
-# Fixed here: a server names the model, never the program.
-AGENT_COMMAND = ("npx", "-y", "@agentclientprotocol/claude-agent-acp@0.119.0")
+# Fixed here: a server names the model, never the program. The folder's package-lock.json names every package under it
+# at one version with its checksum (D-106); `npx` took whatever npm had that day.
+BRIDGE_FILES = Path(__file__).with_name("claude_bridge")
+BRIDGE_ENTRY = Path("node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
+NEEDED_PROGRAMS = ("node", "npm")
+INSTALL_TIMEOUT_S = 600.0
 
-# npx and Claude Code get these and no others: the user's shell may hold tokens that are none of their business.
+# npm, node and Claude Code get these and no others: the user's shell may hold tokens that are none of their business.
 AGENT_ENV_KEPT = (
     "PATH",
     "HOME",
@@ -136,8 +144,10 @@ class ClaudeCodeAccess:
 def bind_host(*, needs_node: bool = True) -> str:
     """The address on this computer that a Docker sandbox reaches as ``host.docker.internal``. Never every address:
     others on the network could try the port. Asks Docker, so call it in a thread."""
-    if needs_node and shutil.which(AGENT_COMMAND[0]) is None:
-        raise ConfigError("claude_needs_node", "Claude on this computer needs Node.js (npx). Install it and try again.")
+    if needs_node and any(shutil.which(name) is None for name in NEEDED_PROGRAMS):
+        raise ConfigError(
+            "claude_needs_node", "Claude on this computer needs Node.js (node and npm). Install it and try again."
+        )
     # Only these matter to it; no settings file or variable of the user's decides where this listens.
     asked = Settings.model_construct(
         sandbox_provider="docker", model_proxy_url="http://host.docker.internal:8790", model_proxy_bind=None
@@ -150,6 +160,48 @@ def bind_host(*, needs_node: bool = True) -> str:
             "network. Claude with your own login is not available here.",
         )
     return host
+
+
+async def bridge_command(
+    root: Path, environ: Mapping[str, str], *, files: Path = BRIDGE_FILES, npm: str = "npm"
+) -> tuple[str, ...]:
+    """What runs the Claude bridge, installed under ``root`` the first time. ``npm ci`` installs exactly what the lock
+    file lists, checks each package against its checksum, and here runs no package's own scripts. A new lock file gets
+    a folder of its own; a folder has its name only when the install in it succeeded."""
+    manifest, lock = files / "package.json", files / "package-lock.json"
+    folder = root / "claude-bridge" / hashlib.sha256(lock.read_bytes()).hexdigest()[:16]
+    command = ("node", str(folder / BRIDGE_ENTRY))
+    if (folder / BRIDGE_ENTRY).is_file():
+        return command
+    folder.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staging = Path(tempfile.mkdtemp(prefix="installing-", dir=folder.parent))
+    try:
+        shutil.copy(manifest, staging)
+        shutil.copy(lock, staging)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                npm, "ci", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund",
+                cwd=staging,
+                env=agent_environment(environ),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )  # fmt: skip
+            async with asyncio.timeout(INSTALL_TIMEOUT_S):
+                _, errors = await process.communicate()
+        except (OSError, TimeoutError) as error:
+            raise ConfigError("claude_not_installed", "The Claude bridge could not be installed with npm.") from error
+        if process.returncode != 0:
+            last = errors.decode("utf-8", "replace").strip().splitlines()[-1:]
+            raise ConfigError(
+                "claude_not_installed", f"npm could not install the Claude bridge: {' '.join(last)[:300]}"
+            )
+        with contextlib.suppress(OSError):  # another task installed it meanwhile
+            staging.rename(folder)  # noqa: ASYNC240 - one local rename
+        if not (folder / BRIDGE_ENTRY).is_file():
+            raise ConfigError("claude_not_installed", "The installed Claude bridge is not complete.")
+        return command
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def _free_port(host: str) -> int:
@@ -166,12 +218,12 @@ class ClaudeModelAccess:
         task_id: str,
         *,
         host: str,
-        command: Sequence[str] = AGENT_COMMAND,
+        command: Sequence[str] | None = None,
         environ: Callable[[], Mapping[str, str]] = lambda: os.environ,
     ) -> None:
         self._task_id = task_id
         self._host = host
-        self._command = list(command)
+        self._command = None if command is None else list(command)
         self._environ = environ
         self._port = _free_port(host)
         self._proxy: ModelProxy | None = None
@@ -190,7 +242,12 @@ class ClaudeModelAccess:
             return await self._proxy.grant(task_id=task_id, owner=owner, model=model, budget_usd=budget_usd)
         key = SecretStr(secrets.token_urlsafe(32))  # between the proxy and the bridge, in this process only
         self._folder = tempfile.TemporaryDirectory(prefix="cf-claude-", ignore_cleanup_errors=True)
-        self._client = AcpClient(self._command, env=agent_environment(self._environ()), cwd=self._folder.name)
+        try:
+            command = self._command or list(await bridge_command(MachineHome.default().root, self._environ()))
+        except ConfigError:
+            await self.revoke(task_id)
+            raise
+        self._client = AcpClient(command, env=agent_environment(self._environ()), cwd=self._folder.name, kind="claude")
         app = create_app(Bridge(self._client), api_key=key.get_secret_value())
         upstream = Upstream(base_url=_BRIDGE_URL, api_key=key)
         self._proxy = ModelProxy(

@@ -91,6 +91,11 @@ add `--pass-env SSL_CERT_FILE`, so that the agent trusts it too. Without that a 
   Factory has another version (D-103); nothing is installed unless you ask. A computer whose `codefactory` has no `update`
   command yet runs the install command once more. With the machine image: `docker pull` it, remove the container and run
   the second command again; the login is in the volume and stays.
+- **Run again after a reboot.** `codefactory service install` (add `--share-cli-logins` or `--use-claude-login` if you
+  use them) starts `codefactory up` now and again after a reboot or a crash (D-105). `codefactory service status`,
+  `restart` (after `codefactory update`) and `uninstall`. On a Mac it starts when you log in; set Docker Desktop to start
+  at login. On Linux, `loginctl enable-linger` once starts it at boot. API keys and setup tokens are never saved, so a
+  service does not run Claude Code as the whole agent: run `codefactory up` yourself for that.
 - **Your CLI logins stay yours.** A task whose agent is Codex uses this computer's login only with `--share-cli-logins`.
 - **Claude with your own login.** With `codefactory up --use-claude-login` (Docker mode, Node.js installed, signed in to Claude
   Code), tasks on a Claude profile get their replies from Claude on this computer. The login stays here, and the tasks

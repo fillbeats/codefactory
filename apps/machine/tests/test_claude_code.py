@@ -19,6 +19,10 @@ def _host(monkeypatch: pytest.MonkeyPatch) -> None:
     def outside() -> bool:
         return False
 
+    async def bridge_command(root: object, environ: object) -> tuple[str, ...]:
+        return ("node", "bridge.js")
+
+    monkeypatch.setattr(cli, "bridge_command", bridge_command)
     monkeypatch.setattr(cli, "bind_host", bind_host)
     monkeypatch.setattr(cli, "in_isolated_container", outside)
 
