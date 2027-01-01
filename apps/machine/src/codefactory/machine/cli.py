@@ -5,6 +5,7 @@
     codefactory run --id TASK                        run one queued task here now, showing its progress
     codefactory --id TASK                            the same
     codefactory tasks | logs --id | approve --id | cancel --id
+    codefactory service install | status | restart | uninstall    run "up" again after a reboot (D-105)
     codefactory status | logout
 
 Exit codes: 0 done (run: the task succeeded), 1 failed, 2 not logged in or misconfigured, 130 interrupted.
@@ -16,6 +17,7 @@ import asyncio
 import contextlib
 import os
 import random
+import shutil
 import signal
 import sys
 import time
@@ -24,6 +26,7 @@ from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from typing import Annotated, Any, cast
 
 import typer
@@ -56,6 +59,7 @@ from codefactory.machine.runtime import (
     sweep_leftovers,
     tidy_docker,
 )
+from codefactory.machine.service import Service, environment
 from codefactory.machine.update import install, newer_build
 from codefactory.sandbox.images import has_image, pull_image
 
@@ -308,7 +312,10 @@ async def _update() -> int:
     code = await install(config.gateway_url)
     if code != 0:
         return EXIT_FAILED
-    say("If codefactory up is running, stop it (Ctrl-C) and start it again.")
+    if sys.platform in ("darwin", "linux") and Service.here().installed():
+        say("Start the new version: codefactory service restart")
+    else:
+        say("If codefactory up is running, stop it (Ctrl-C) and start it again.")
     return 0
 
 
@@ -394,6 +401,121 @@ def up(
 
     chosen = _mode(mode)
     _execute(_up_and_stay(chosen, work) if in_isolated_container() else _ask_first(chosen, yes, work))
+
+
+service_app = typer.Typer(
+    name="service",
+    help="Keep codefactory up running: started again after a reboot or a crash.",
+    add_completion=False,
+    no_args_is_help=True,
+)
+app.add_typer(service_app)
+
+
+def service_command(
+    program: str, *, mode: MachineMode, slots: int, share: bool, claude_login: bool, private: bool
+) -> list[str]:
+    """What the service runs. ``--yes``: nobody is there to be asked (host mode was confirmed at install)."""
+    command = [program, "up", "--mode", mode, "--slots", str(slots), "--yes"]
+    flags = {"--share-cli-logins": share, "--use-claude-login": claude_login, "--allow-private-network": private}
+    return command + [flag for flag, wanted in flags.items() if wanted]
+
+
+@service_app.command("install")
+def service_install(
+    mode: Annotated[str, typer.Option("--mode", help="docker or host (see codefactory up).")] = "docker",
+    slots: Annotated[int, typer.Option("--slots", min=1, max=MAX_SLOTS, help="Tasks at the same time.")] = 1,
+    yes: Annotated[bool, typer.Option("--yes", help="Needed with --mode host: tasks run directly here.")] = False,
+    share_cli_logins: Annotated[
+        bool, typer.Option("--share-cli-logins", help="See codefactory up --share-cli-logins.")
+    ] = False,
+    use_claude_login: Annotated[
+        bool,
+        typer.Option(
+            "--use-claude-login",
+            help="See codefactory up. For Claude profiles of the Beats agent only: a setup token is not saved.",
+        ),
+    ] = False,
+    allow_private_network: Annotated[
+        bool, typer.Option("--allow-private-network", help="See codefactory up --allow-private-network.")
+    ] = False,
+) -> None:
+    """Start codefactory up now, and again after each reboot, with these options."""
+    _logging()
+    chosen = _mode(mode) or "docker"
+    if chosen == "host" and not yes:
+        warn("In host mode tasks run with your rights and nobody is asked after a reboot. Add --yes if you mean it.")
+        raise typer.Exit(EXIT_CONFIG)
+
+    program = shutil.which("codefactory") or str(Path(sys.argv[0]).absolute())
+
+    async def install_it() -> int:
+        if in_isolated_container():
+            warn("In a container the restart policy does this: docker run --restart unless-stopped.")
+            return EXIT_CONFIG
+        MachineHome.default().load()  # logged in, or it would only fail again and again
+        command = service_command(
+            program,
+            mode=chosen,
+            slots=slots,
+            share=share_cli_logins,
+            claude_login=use_claude_login,
+            private=allow_private_network,
+        )
+        service = Service.here()
+        say("If codefactory up is already running somewhere, stop it: one computer connects once.")
+        await service.install(command, environment(os.environ))
+        say(f"Installed and started. It says what it does in: {service.log}")
+        if service.mac:
+            say("It starts again when you log in. Keep Docker Desktop set to start at login.")
+        else:
+            say("To start it at boot without logging in, run once: loginctl enable-linger")
+        say("API keys and setup tokens are not saved, so a service does not run Claude Code as the agent.")
+        return 0
+
+    _execute(install_it())
+
+
+@service_app.command("status")
+def service_status() -> None:
+    """Whether the service is there and running."""
+    _logging()
+
+    async def look() -> int:
+        service = Service.here()
+        if not service.installed():
+            say("No service. Make one with: codefactory service install")
+            return EXIT_FAILED
+        running = await service.running()
+        say(f"{'Running' if running else 'Installed, not running'}. Log: {service.log}")
+        return 0 if running else EXIT_FAILED
+
+    _execute(look())
+
+
+@service_app.command("restart")
+def service_restart() -> None:
+    """Stop and start it again, for example after codefactory update."""
+    _logging()
+
+    async def again() -> int:
+        await Service.here().restart()
+        say("Restarted.")
+        return 0
+
+    _execute(again())
+
+
+@service_app.command("uninstall")
+def service_uninstall() -> None:
+    """Stop the service and remove it. Your login stays."""
+    _logging()
+
+    async def remove() -> int:
+        say("Removed." if await Service.here().uninstall() else "There was no service.")
+        return 0
+
+    _execute(remove())
 
 
 @app.command()
