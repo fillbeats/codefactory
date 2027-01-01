@@ -1127,9 +1127,11 @@ name = "codefactory-machine"
 version = "0.2.1"
 source = { editable = "apps/machine" }
 dependencies = [
+    { name = "codefactory-acpmodel" },
     { name = "codefactory-agent" },
     { name = "codefactory-contracts" },
     { name = "codefactory-core" },
+    { name = "codefactory-modelproxy" },
     { name = "codefactory-repo" },
     { name = "codefactory-runner" },
     { name = "codefactory-sandbox" },
@@ -1143,9 +1145,11 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "codefactory-acpmodel", editable = "packages/acpmodel" },
     { name = "codefactory-agent", editable = "packages/agent" },
     { name = "codefactory-contracts", editable = "packages/contracts" },
     { name = "codefactory-core", editable = "packages/core" },
+    { name = "codefactory-modelproxy", editable = "packages/modelproxy" },
     { name = "codefactory-repo", editable = "packages/repo" },
     { name = "codefactory-runner", editable = "packages/runner" },
     { name = "codefactory-sandbox", editable = "packages/sandbox" },

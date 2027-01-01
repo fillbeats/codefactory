@@ -24,6 +24,7 @@ from codefactory.agent import AgentEngine
 from codefactory.contracts import PREVIEWS_ARTIFACT_DIR, ErrorInfo, LiveApp, RunMetrics, RunResult, TaskStatus
 from codefactory.contracts.machines import TASK_ID_PATTERN, CancelJob, Finished, MachineMode, RunJob, sandbox_owner
 from codefactory.core import ConfigError, Settings, get_logger, log_context, printable
+from codefactory.machine.claude import ClaudeModelAccess, uses_claude
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.remote import (
@@ -51,6 +52,7 @@ log = get_logger(__name__)
 DIFF_ARTIFACT = "diff.patch"
 TASK_ID = re.compile(TASK_ID_PATTERN)
 CHECK_LOGS_DIR = "checks"
+CLAUDE_HINT = " To use your own Claude login, start codefactory up with --use-claude-login (Docker mode)."
 UNFINISHED_KEEP_S = 7 * 24 * 3600.0
 """How long the change of an interrupted task waits here for its next start. A task that was cancelled meanwhile, or
 ran in the cloud instead, never comes back for it."""
@@ -80,6 +82,7 @@ class MachineExecutor:
         console: bool = False,
         keep_runs: bool = False,
         share_cli_logins: bool = False,
+        claude_host: str | None = None,
         slots: int = 1,
         apps: LocalApps | None = None,
         pass_env: Mapping[str, str] | None = None,
@@ -91,6 +94,8 @@ class MachineExecutor:
         firewall: a server must not open this computer's own network by naming an address in it.
         ``apps`` keeps the web apps that tasks leave running and removes sandboxes they leave behind (Docker mode
         only); None: apps end with their task.
+        ``claude_host``: set when the user lets tasks on a Claude profile use this computer's Claude login (D-102);
+        the address their sandboxes reach it at (``claude.bind_host``).
         ``pass_env``: variables of the user's shell that they want tasks to have (``passed_env``).
         ``able`` raises a ``ConfigError`` when this computer cannot run a task now (Docker went away).
         ``no_room`` says why a running task must stop (this computer's disk is almost full: ``room``).
@@ -110,6 +115,7 @@ class MachineExecutor:
         self._able = able
         self._no_room = no_room
         self._share_cli_logins = share_cli_logins
+        self._claude_host = claude_host
         self._pass_env = dict(pass_env or {})
         self._slots = max(1, slots)
         self._apps = apps if mode == "docker" else None
@@ -259,6 +265,15 @@ class MachineExecutor:
         sinks: list[EventSink] = [GatewaySink(connection, job.run_id), JsonlSink(self._artifacts)]
         if self._console:
             sinks.append(ConsoleSink())
+        settings = self._settings
+        model_access: ClaudeModelAccess | RemoteModelAccess
+        if self._claude_host is not None and self._mode == "docker" and uses_claude(job.profile):
+            model_access = ClaudeModelAccess(job.task_id, host=self._claude_host)
+            allowed = [*settings.sandbox_private_allow, model_access.sandbox_target]
+            settings = settings.model_copy(update={"sandbox_private_allow": allowed})  # this task's sandbox only
+        else:
+            hint = CLAUDE_HINT if uses_claude(job.profile) else ""
+            model_access = RemoteModelAccess(connection, job.task_id, docker_sandbox=self._mode == "docker", hint=hint)
         return TaskRunner(
             sandboxes=self._sandboxes,
             engine=self._engine,
@@ -270,9 +285,9 @@ class MachineExecutor:
             profiles=FixedProfiles(job.profile),
             sinks=sinks,
             artifacts=RemoteReadArtifacts(self._artifacts, connection, job.task_id),
-            settings=self._settings,
+            settings=settings,
             owner=self._owner,
-            model_access=RemoteModelAccess(connection, job.task_id, docker_sandbox=self._mode == "docker"),
+            model_access=model_access,
             keep_live=self._apps is not None and self._apps.keeps and job.keep_app_s > 0,
             sandbox_env=self._pass_env,
             no_room=self._no_room,
