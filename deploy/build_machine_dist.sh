@@ -47,5 +47,8 @@ uv export --quiet --directory "$ROOT" --frozen --package codefactory-machine --n
   --no-emit-workspace --no-header --no-annotate \
   | grep -v '^openhands-' | grep -v ' @ ' | grep -v '^-e ' > "$OUT/constraints.txt"
 
+# What `codefactory up` compares its own files with, to say that there is an update (D-103).
+python3 "$ROOT/apps/machine/src/codefactory/machine/build.py" "$OUT" > "$OUT/build.txt"
+
 rm -f "$OUT/.gitignore"
 ls -1 "$OUT"

@@ -56,6 +56,7 @@ from codefactory.machine.runtime import (
     sweep_leftovers,
     tidy_docker,
 )
+from codefactory.machine.update import install, newer_build
 from codefactory.sandbox.images import has_image, pull_image
 
 EXIT_FAILED = 1
@@ -289,6 +290,36 @@ async def _status() -> int:
 
 
 # ---------------------------------------------------------------------------------------------------------- running
+
+
+@app.command()
+def update() -> None:
+    """Install the version of codefactory that your Code Factory has now."""
+    _logging()
+    _execute(_update())
+
+
+async def _update() -> int:
+    if in_isolated_container():
+        warn("In the machine image: docker pull the new image, then make the container again. Your login stays.")
+        return EXIT_CONFIG
+    config, _key = MachineHome.default().load()
+    say(f"Updating from {config.gateway_url} ...")
+    code = await install(config.gateway_url)
+    if code != 0:
+        return EXIT_FAILED
+    say("If codefactory up is running, stop it (Ctrl-C) and start it again.")
+    return 0
+
+
+async def _say_if_outdated(gateway_url: str, said: set[str]) -> None:
+    """Once for each build the server gets: a redeployed server reconnects every computer, which looks again."""
+    build = await newer_build(gateway_url)
+    if build is None or build in said:
+        return
+    said.add(build)
+    how = "pull the new machine image" if in_isolated_container() else "run: codefactory update"
+    say(f"Your Code Factory has another version of codefactory than this computer. To update, {how}")
 
 
 @app.command()
@@ -553,6 +584,7 @@ async def _take_tasks(
     delay = 1.0
     swept = worked = False
     turned_away = 0
+    told: set[str] = set()  # builds of the server's that an update was already mentioned for
     if not await _wait_for_room(room, stop):
         return 0
     with contextlib.suppress(ConnectError):  # not reachable now: tried again below, with this
@@ -619,6 +651,7 @@ async def _take_tasks(
             executor.bind(connection)
             slot.set(executor)
             say(f"Connected to Code Factory. Waiting for tasks ({_now()}).")
+            await _say_if_outdated(gateway or config.gateway_url, told)
             delay = 1.0
             worked = True
             turned_away = TURNED_AWAY_MAX
@@ -730,6 +763,7 @@ async def _run_one(
     welcome = await _open(connection, stop)
     if welcome is None:
         return EXIT_INTERRUPTED
+    await _say_if_outdated(gateway or config.gateway_url, set())
     runtime = build_runtime(
         mode=mode,
         sandbox_image=welcome.sandbox_image,

@@ -30,6 +30,7 @@ from pathlib import Path
 PACKAGE = "codefactory-machine"
 OURS = ("codefactory-", "openhands-")
 CONSTRAINTS = "constraints.txt"
+BUILD = "build.txt"
 # One way to split a name (anyone can ask for any file name, and the time must not grow with its square).
 _FILE = re.compile(r"\A(?P<name>[A-Za-z0-9_.]++)-[0-9][A-Za-z0-9_.+!-]*\.(?:whl|tar\.gz)\Z")
 _PROJECT = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -235,6 +236,11 @@ class PackageIndex:
     def constraints(self) -> Path | None:
         """``constraints.txt``: every other dependency at the version the release was tested with."""
         path = self._folder / CONSTRAINTS
+        return path if path.is_file() and not path.is_symlink() else None
+
+    def build(self) -> Path | None:
+        """``build.txt``: which build of each of our packages this is (D-103)."""
+        path = self._folder / BUILD
         return path if path.is_file() and not path.is_symlink() else None
 
     def file(self, name: str) -> Path | None:

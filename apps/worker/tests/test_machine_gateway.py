@@ -529,6 +529,7 @@ async def test_the_installer_and_its_package_index(env: Env) -> None:
         assert f"codefactory_machine-0.1.0-py3-none-any.whl#sha256={digest}" in page.text
         assert 'CONSTRAINTS="$GATEWAY/dist/constraints.txt"' in script.text
         assert (await http.get("/dist/constraints.txt")).text == "httpx==0.28.1\n"
+        assert (await http.get("/dist/build.txt")).text == "codefactory-machine 0\n"
         wheel = await http.get("/dist/files/codefactory_machine-0.1.0-py3-none-any.whl")
         assert wheel.content == b"wheel bytes"
         for bad in ("/dist/files/..%2Fsecret.whl", "/dist/files/.hidden.whl", "/dist/simple/Bad_Name/"):

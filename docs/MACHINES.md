@@ -77,6 +77,7 @@ add `--pass-env SSL_CERT_FILE`, so that the agent trusts it too. Without that a 
 | `codefactory logs --id <task> -f` | a task's steps, as they happen |
 | `codefactory approve --id <task>` / `cancel --id <task>` | as in Superfill. When the change seems to contain a key, it shows where and asks first (`--yes`: approve all the same) |
 | `codefactory status` | who this computer is, and whether Code Factory answers |
+| `codefactory update` | installs the version your Code Factory has now |
 | `codefactory logout` | removes this computer from your account and deletes its key |
 
 - **The app a task builds opens on your computer.** In Docker mode it stays up after the task, at a link like
@@ -86,8 +87,10 @@ add `--pass-env SSL_CERT_FILE`, so that the agent trusts it too. Without that a 
   such starts it is stopped, and you are told.
 - **Ctrl-C** stops the running task and removes its containers. What a killed command left is removed by its next start.
 - **Logging in again** gives this computer a new key. Its earlier login works until the new one is saved, then it is removed.
-- **To update,** run the install command again, then start `codefactory up` again. With the machine image: `docker pull`
-  it, remove the container and run the second command again; the login is in the volume and stays.
+- **To update,** stop `codefactory up`, run `codefactory update`, and start it again. `codefactory up` says when your Code
+  Factory has another version (D-103); nothing is installed unless you ask. A computer whose `codefactory` has no `update`
+  command yet runs the install command once more. With the machine image: `docker pull` it, remove the container and run
+  the second command again; the login is in the volume and stays.
 - **Your CLI logins stay yours.** A task whose agent is Codex uses this computer's login only with `--share-cli-logins`.
 - **Claude with your own login.** With `codefactory up --use-claude-login` (Docker mode, Node.js installed, signed in to Claude
   Code), tasks on a Claude profile get their replies from Claude on this computer. The login stays here, and the tasks

@@ -1999,3 +1999,17 @@ sandbox -> per-task model proxy (the computer) -> ACP bridge (in the codefactory
   asks the server for its model as before.
 
 **Not done.** The npm package is pinned (`claude-agent-acp@0.119.0`) but its dependencies are resolved by npm on the computer.
+
+## D-103. `codefactory update`, and a notice when there is one (2027-01-01)
+
+Users had to find the install command again to get a new version, and could not tell that there was one.
+
+- **`codefactory update`** runs the install script of the Code Factory this computer is logged in to: what the first install
+  ran, from the same address, without redirects.
+- **A notice.** `codefactory up` and `run` compare a hash of each installed package's code with `/dist/build.txt`, which
+  `deploy/build_machine_dist.sh` writes, and say once per build that there is another version. The version numbers do not
+  change with each deployment, so they are not used. No protocol change: an older server has no `build.txt`, and nothing is said.
+- **Not automatic.** A server that was taken over would otherwise put its code on every connected computer. An opt-in
+  automatic update can come later.
+
+**Not noticed:** a deployment that changes only third-party dependencies, and none of Code Factory's own code.

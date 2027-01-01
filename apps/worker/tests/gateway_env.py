@@ -119,6 +119,7 @@ async def open_env(tmp_path: Path, *, user_tokens: UserTokens | None = None) -> 
     dist.mkdir()
     (dist / "codefactory_machine-0.1.0-py3-none-any.whl").write_bytes(b"wheel bytes")
     (dist / "constraints.txt").write_text("httpx==0.28.1\n")
+    (dist / "build.txt").write_text("codefactory-machine 0\n")
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         machine_public_url=url,
