@@ -59,10 +59,11 @@ class _Endpoint:
 class RemoteModelAccess:
     """A ``ModelAccess`` for one task: a per-task token for Code Factory's model proxy, behind the gateway."""
 
-    def __init__(self, connection: GatewayConnection, task_id: str, *, docker_sandbox: bool) -> None:
+    def __init__(self, connection: GatewayConnection, task_id: str, *, docker_sandbox: bool, hint: str = "") -> None:
         self._connection = connection
         self._task_id = task_id
         self._docker = docker_sandbox
+        self._hint = hint
 
     async def grant(self, *, task_id: str, owner: str, model: ModelRef, budget_usd: float | None) -> _Endpoint:
         if task_id != self._task_id:
@@ -70,7 +71,9 @@ class RemoteModelAccess:
         try:
             data = await self._connection.call("model_grant", {"task_id": task_id})
         except (CallFailed, ConnectError) as error:
-            raise ConfigError("model_unavailable", f"Code Factory's model is not available: {error}") from None
+            raise ConfigError(
+                "model_unavailable", f"Code Factory's model is not available: {error}{self._hint}"
+            ) from None
         try:
             base_url, api_key = str(data["base_url"]), SecretStr(str(data["api_key"]))
         except KeyError:

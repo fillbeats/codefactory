@@ -1979,3 +1979,23 @@ been welcomed, which ends another way. CI now names the failed tests as annotati
 **How it is checked.** `evals/deployments/laptops.py`: the file changed as Coolify changes it, behind Traefik with Coolify's labels. A computer connects, does a
 task, and after the approval its change becomes a pull request on a stand-in for GitHub; no token that can push is asked for
 before. After an update it connects again by itself. `test_deploy_manifests.py` fails when a service could get a secret it does not need.
+
+## D-102. Claude with your own login, on your own computer (2027-01-01)
+
+A user's computer can be the model of the Beats agent for tasks on a `claude-acp` profile: `codefactory up --use-claude-login`.
+
+```
+sandbox -> per-task model proxy (the computer) -> ACP bridge (in the codefactory process) -> claude-agent-acp (stdio)
+```
+
+- **The login stays on the computer.** Unlike Codex native (D-42), nothing of it is copied into the sandbox. The sandbox gets
+  a token for this task's model and budget, on the one `host:port` its firewall opens for it.
+- **One listening port.** The bridge is called in-process, so it listens nowhere. The proxy binds loopback (Docker Desktop) or
+  Docker's own bridge address (Linux), never every address; when that address is not known, the option is refused.
+- **Claude as a model only.** No tools, no settings files (so no hooks or plugins of the user's), no MCP servers, an empty
+  folder, and an allow-list of environment variables. The server names the model from a fixed set, never the program.
+- **Off by default, Docker mode only.** One bridge and proxy per task, gone when the task ends.
+- **The server** needs no change beyond offering the profile (`CF_USER_PROFILES`). Without the option, a `claude-acp` task
+  asks the server for its model as before.
+
+**Not done.** The npm package is pinned (`claude-agent-acp@0.119.0`) but its dependencies are resolved by npm on the computer.

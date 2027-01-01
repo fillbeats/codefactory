@@ -11,6 +11,9 @@ dependencies = [
     "codefactory-sandbox",
     "codefactory-repo",
     "codefactory-agent",
+    # Claude with this computer's own login as the model of a task (D-102).
+    "codefactory-acpmodel",
+    "codefactory-modelproxy",
     # The agent-server a host-mode machine starts per task (the same pinned beats build as the sandbox image).
     "openhands-agent-server==1.73.1",
     "typer>=0.16",
@@ -38,4 +41,6 @@ codefactory-runner = { workspace = true }
 codefactory-sandbox = { workspace = true }
 codefactory-repo = { workspace = true }
 codefactory-agent = { workspace = true }
+codefactory-acpmodel = { workspace = true }
+codefactory-modelproxy = { workspace = true }
 openhands-agent-server = { git = "https://github.com/fillbeats/beats", subdirectory = "openhands-agent-server", rev = "e677905b39d15d3a112caa5f046aa98a39c72a1a" }

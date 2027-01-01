@@ -32,6 +32,7 @@ from codefactory.contracts import TaskStatus
 from codefactory.contracts.machines import MAX_SLOTS, MachineMode, Welcome, clean_label, sandbox_owner
 from codefactory.core import CodeFactoryError, ConfigError, SandboxError, Settings, configure_logging, printable
 from codefactory.core.machine_keys import MachineKey
+from codefactory.machine.claude import bind_host
 from codefactory.machine.config import DEFAULT_SERVER, SERVER_ENV, MachineConfig, MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.executor import TASK_ID, ExecutorSlot, MachineExecutor, ensure_runs_dir
@@ -157,7 +158,9 @@ def main_callback(
         _logging()
         _execute(
             _ask_first(
-                None, False, lambda m: _run_one(task_id, mode=m, gateway=None, share=False, private=False, passed={})
+                None,
+                False,
+                lambda m: _run_one(task_id, mode=m, gateway=None, share=False, claude=False, private=False, passed={}),
             )
         )
 
@@ -310,6 +313,13 @@ def up(
             help="Let tasks whose agent is a CLI (Codex) use this computer's own login for it. Off: such tasks fail.",
         ),
     ] = False,
+    use_claude_login: Annotated[
+        bool,
+        typer.Option(
+            "--use-claude-login",
+            help="Tasks on a Claude profile use this computer's own Claude Code login, which stays here (Docker mode).",
+        ),
+    ] = False,
     allow_private_network: Annotated[
         bool,
         typer.Option(
@@ -336,6 +346,7 @@ def up(
             slots=slots,
             gateway=gateway,
             share=share_cli_logins,
+            claude=use_claude_login,
             private=allow_private_network,
             passed=passed,
         )
@@ -354,6 +365,9 @@ def run(
     gateway: Annotated[str | None, typer.Option("--gateway", hidden=True)] = None,
     share_cli_logins: Annotated[
         bool, typer.Option("--share-cli-logins", help="See codefactory up --share-cli-logins.")
+    ] = False,
+    use_claude_login: Annotated[
+        bool, typer.Option("--use-claude-login", help="See codefactory up --use-claude-login.")
     ] = False,
     allow_private_network: Annotated[
         bool,
@@ -376,6 +390,7 @@ def run(
             mode=chosen,
             gateway=gateway,
             share=share_cli_logins,
+            claude=use_claude_login,
             private=allow_private_network,
             passed=passed,
         )
@@ -466,12 +481,34 @@ async def _another_login(home: MachineHome, before: bytes) -> bool:
     return False
 
 
+async def _claude_host(use: bool, mode: MachineMode) -> str | None:
+    """Where sandboxes reach Claude on this computer; None when the user did not ask for it (D-102)."""
+    if not use:
+        return None
+    if mode != "docker" or in_isolated_container():
+        raise ConfigError(
+            "claude_needs_docker_mode",
+            "--use-claude-login works with codefactory up on your computer itself, in Docker mode.",
+        )
+    host = await asyncio.to_thread(bind_host)
+    say("Tasks on a Claude profile use this computer's Claude Code login. It stays here, and uses your Claude limits.")
+    return host
+
+
 async def _up(
-    mode: MachineMode, *, slots: int, gateway: str | None, share: bool, private: bool, passed: Mapping[str, str]
+    mode: MachineMode,
+    *,
+    slots: int,
+    gateway: str | None,
+    share: bool,
+    claude: bool = False,
+    private: bool,
+    passed: Mapping[str, str],
 ) -> int:
     home = MachineHome.default()
     config, key = home.load()
     say(f"codefactory {cli_version()} · {config.machine_name} · {mode} mode · {slots} task(s) at a time")
+    claude_host = await _claude_host(claude, mode)
     room = await asyncio.to_thread(room_for, mode, disk_folders(home.root))
     apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say, room=room)
     try:
@@ -483,6 +520,7 @@ async def _up(
             slots=slots,
             gateway=gateway,
             share=share,
+            claude_host=claude_host,
             private=private,
             passed=passed,
             apps=apps,
@@ -502,6 +540,7 @@ async def _take_tasks(
     slots: int,
     gateway: str | None,
     share: bool,
+    claude_host: str | None = None,
     private: bool,
     passed: Mapping[str, str],
     apps: LocalApps | None,
@@ -570,6 +609,7 @@ async def _take_tasks(
                 machine_id=config.machine_id,
                 git_url=welcome.git_url,
                 share_cli_logins=share,
+                claude_host=claude_host,
                 slots=slots,
                 apps=apps,
                 pass_env=passed,
@@ -651,9 +691,17 @@ async def _wait_for_room(room: Room, stop: asyncio.Event) -> bool:
 
 
 async def _run_one(
-    task_id: str, *, mode: MachineMode, gateway: str | None, share: bool, private: bool, passed: Mapping[str, str]
+    task_id: str,
+    *,
+    mode: MachineMode,
+    gateway: str | None,
+    share: bool,
+    claude: bool = False,
+    private: bool,
+    passed: Mapping[str, str],
 ) -> int:
     task_id = _task_id(task_id)
+    claude_host = await _claude_host(claude, mode)
     home = MachineHome.default()
     config, key = home.load()
     slot = ExecutorSlot()
@@ -705,6 +753,7 @@ async def _run_one(
         git_url=welcome.git_url,
         console=True,
         share_cli_logins=share,
+        claude_host=claude_host,
         slots=1,
         apps=apps,
         pass_env=passed,

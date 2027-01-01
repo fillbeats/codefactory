@@ -89,6 +89,9 @@ add `--pass-env SSL_CERT_FILE`, so that the agent trusts it too. Without that a 
 - **To update,** run the install command again, then start `codefactory up` again. With the machine image: `docker pull`
   it, remove the container and run the second command again; the login is in the volume and stays.
 - **Your CLI logins stay yours.** A task whose agent is Codex uses this computer's login only with `--share-cli-logins`.
+- **Claude with your own login.** With `codefactory up --use-claude-login` (Docker mode, Node.js installed, signed in to Claude
+  Code), tasks on a Claude profile get their replies from Claude on this computer. The login stays here, and the tasks
+  count against your Claude usage limits (D-102). The server has to offer the profile (`claude-acp` in `CF_USER_PROFILES`).
 
 ## How it is kept safe
 

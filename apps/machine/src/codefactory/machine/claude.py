@@ -1,0 +1,171 @@
+"""Claude, with this computer's own Claude Code login, as the model of the Beats agent (D-102).
+
+For one task on a ``claude-acp`` profile::
+
+    sandbox -> per-task model proxy (this computer) -> ACP bridge (in this process) -> claude-agent-acp (stdio)
+
+The login stays with Claude Code on this computer: the sandbox gets a token that is good for this task's model and
+budget only, on the one port its firewall opens for it. The bridge listens nowhere. Claude runs with no tools, no
+settings files and no MCP servers (``codefactory.acpmodel.client``), in an empty folder, with few of the user's
+environment variables.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import secrets
+import shutil
+import socket
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+
+import httpx
+from pydantic import SecretStr
+
+from codefactory.acpmodel import AcpClient, Bridge, create_app
+from codefactory.acpmodel.bridge import MODEL_ALIASES
+from codefactory.contracts import AgentProfile, ModelRef
+from codefactory.core import ConfigError, Settings, get_logger
+from codefactory.modelproxy import ModelProxy, Upstream
+from codefactory.modelproxy.grants import Grant
+from codefactory.sandbox.host import proxy_bind
+
+log = get_logger(__name__)
+
+CLAUDE_KEY_ENV = "CF_ACP_BRIDGE_KEY"
+"""What marks a profile as Claude over ACP (``profiles/claude-acp*.yaml``)."""
+
+CLAUDE_MODELS = frozenset({"acp-default", *MODEL_ALIASES})
+
+# Fixed here: a server names the model, never the program.
+AGENT_COMMAND = ("npx", "-y", "@agentclientprotocol/claude-agent-acp@0.119.0")
+
+# npx and Claude Code get these and no others: the user's shell may hold tokens that are none of their business.
+AGENT_ENV_KEPT = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "XDG_CONFIG_HOME",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+)
+
+_BRIDGE_URL = "http://claude.bridge"  # never resolved: requests go to the app in this process
+_EVERY_ADDRESS = frozenset({"0.0.0.0", "::", "[::]"})  # noqa: S104 - what is refused
+
+
+def uses_claude(profile: AgentProfile) -> bool:
+    return (
+        profile.engine == "beats"
+        and profile.model.api_key_env == CLAUDE_KEY_ENV
+        and profile.model.model in CLAUDE_MODELS
+    )
+
+
+def agent_environment(base: Mapping[str, str]) -> dict[str, str]:
+    return {name: base[name] for name in AGENT_ENV_KEPT if name in base}
+
+
+def bind_host() -> str:
+    """The address on this computer that a Docker sandbox reaches as ``host.docker.internal``. Never every address:
+    others on the network could try the port. Asks Docker, so call it in a thread."""
+    if shutil.which(AGENT_COMMAND[0]) is None:
+        raise ConfigError("claude_needs_node", "Claude on this computer needs Node.js (npx). Install it and try again.")
+    # Only these matter to it; no settings file or variable of the user's decides where this listens.
+    asked = Settings.model_construct(
+        sandbox_provider="docker", model_proxy_url="http://host.docker.internal:8790", model_proxy_bind=None
+    )
+    host = proxy_bind(asked).rpartition(":")[0]
+    if host in _EVERY_ADDRESS:
+        raise ConfigError(
+            "claude_no_private_address",
+            "Docker's own address on this computer is not known, so the model for Claude would be open to your "
+            "network. Claude with your own login is not available here.",
+        )
+    return host
+
+
+def _free_port(host: str) -> int:
+    with socket.socket() as probe:
+        probe.bind((host, 0))
+        return int(probe.getsockname()[1])
+
+
+class ClaudeModelAccess:
+    """A ``ModelAccess`` for one task: its own Claude session and its own proxy, both gone when it is revoked."""
+
+    def __init__(
+        self,
+        task_id: str,
+        *,
+        host: str,
+        command: Sequence[str] = AGENT_COMMAND,
+        environ: Callable[[], Mapping[str, str]] = lambda: os.environ,
+    ) -> None:
+        self._task_id = task_id
+        self._host = host
+        self._command = list(command)
+        self._environ = environ
+        self._port = _free_port(host)
+        self._proxy: ModelProxy | None = None
+        self._client: AcpClient | None = None
+        self._folder: tempfile.TemporaryDirectory[str] | None = None
+
+    @property
+    def sandbox_target(self) -> str:
+        """The one ``host:port`` of this computer that this task's sandbox may reach for its model."""
+        return f"host.docker.internal:{self._port}"
+
+    async def grant(self, *, task_id: str, owner: str, model: ModelRef, budget_usd: float | None) -> Grant:
+        if task_id != self._task_id:
+            raise ConfigError("wrong_task", "This model access belongs to another task.")
+        if self._proxy is not None:
+            return await self._proxy.grant(task_id=task_id, owner=owner, model=model, budget_usd=budget_usd)
+        key = SecretStr(secrets.token_urlsafe(32))  # between the proxy and the bridge, in this process only
+        self._folder = tempfile.TemporaryDirectory(prefix="cf-claude-", ignore_cleanup_errors=True)
+        self._client = AcpClient(self._command, env=agent_environment(self._environ()), cwd=self._folder.name)
+        app = create_app(Bridge(self._client), api_key=key.get_secret_value())
+        upstream = Upstream(base_url=_BRIDGE_URL, api_key=key)
+        self._proxy = ModelProxy(
+            public_base_url=f"http://{self.sandbox_target}",
+            host=self._host,
+            port=self._port,
+            upstream_for=lambda _model: upstream,
+            transport=httpx.ASGITransport(app=app),
+        )
+        try:
+            await self._client.start()
+            return await self._proxy.grant(task_id=task_id, owner=owner, model=model, budget_usd=budget_usd)
+        except Exception as error:
+            await self.revoke(task_id)
+            log.warning("claude_not_started", error=type(error).__name__)
+            raise ConfigError(
+                "claude_unavailable",
+                "Claude did not start on this computer. Check that Node.js works and that you are signed in to "
+                "Claude Code (run `claude` once).",
+            ) from None
+
+    async def revoke(self, task_id: str, *, api_key: SecretStr | None = None) -> None:
+        proxy, self._proxy = self._proxy, None
+        client, self._client = self._client, None
+        folder, self._folder = self._folder, None
+        if proxy is not None:
+            with contextlib.suppress(Exception):
+                await proxy.close()
+        if client is not None:
+            await client.aclose()  # the agent stops, with whatever reply it was still making
+        if folder is not None:
+            folder.cleanup()

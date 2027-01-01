@@ -10,6 +10,7 @@ from typing import Any, cast
 
 import pytest
 
+from codefactory.contracts import AgentProfile, ModelRef
 from codefactory.core import ConfigError, Settings, redact_patch, redact_record, redact_text
 from codefactory.core import logging as core_logging
 from codefactory.machine.executor import MachineExecutor
@@ -293,6 +294,18 @@ def test_the_executor_gives_them_to_its_tasks(tmp_path: Path) -> None:
         machine_id="m",
         pass_env={"NPM_TOKEN": "abc"},
     )
-    job = cast(Any, type("Job", (), {"task_id": "t", "run_id": "r", "profile": None, "keep_app_s": 0}))
+    job = cast(
+        Any,
+        type(
+            "Job",
+            (),
+            {
+                "task_id": "t",
+                "run_id": "r",
+                "profile": AgentProfile(name="p", model=ModelRef(model="m")),
+                "keep_app_s": 0,
+            },
+        ),
+    )
     runner = executor._runner(cast(Any, None), job)  # pyright: ignore[reportPrivateUsage]
     assert runner._sandbox_env == {"NPM_TOKEN": "abc"}  # pyright: ignore[reportPrivateUsage]
