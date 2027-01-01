@@ -19,6 +19,7 @@ import shutil
 import socket
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 
 import httpx
 from pydantic import SecretStr
@@ -27,7 +28,7 @@ from codefactory.acpmodel import AcpClient, Bridge, create_app
 from codefactory.acpmodel.bridge import MODEL_ALIASES
 from codefactory.contracts import AgentProfile, ModelRef
 from codefactory.core import ConfigError, Settings, get_logger
-from codefactory.modelproxy import ModelProxy, Upstream
+from codefactory.modelproxy import ClaudeAuth, ClaudeGrant, ClaudePassthrough, ModelProxy, Upstream
 from codefactory.modelproxy.grants import Grant
 from codefactory.sandbox.host import proxy_bind
 
@@ -79,10 +80,63 @@ def agent_environment(base: Mapping[str, str]) -> dict[str, str]:
     return {name: base[name] for name in AGENT_ENV_KEPT if name in base}
 
 
-def bind_host() -> str:
+CREDENTIAL_ENV: Mapping[ClaudeAuth, str] = {
+    "subscription": "CLAUDE_CODE_OAUTH_TOKEN",
+    "api_key": "ANTHROPIC_API_KEY",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ClaudeCredential:
+    """What Claude Code as the whole agent (D-104) is billed to. It stays in this process."""
+
+    auth: ClaudeAuth
+    secret: SecretStr
+
+
+@dataclass(frozen=True, slots=True)
+class ClaudeCode:
+    """The user lets tasks run Claude Code on this computer (D-104): billed to ``credential``, its pass-through on
+    ``host``."""
+
+    host: str
+    credential: ClaudeCredential
+
+
+def runs_claude_code(profile: AgentProfile) -> bool:
+    return profile.engine == "native" and profile.native is not None and profile.native.cli == "claude"
+
+
+def credential(auth: ClaudeAuth, environ: Mapping[str, str]) -> ClaudeCredential | None:
+    value = environ.get(CREDENTIAL_ENV[auth], "").strip()
+    return ClaudeCredential(auth=auth, secret=SecretStr(value)) if value else None
+
+
+class ClaudeCodeAccess:
+    """A ``ModelAccess`` for one task run by Claude Code: its own pass-through, gone when it is revoked."""
+
+    def __init__(self, *, host: str, credential: ClaudeCredential) -> None:
+        port = _free_port(host)
+        self.sandbox_target = f"host.docker.internal:{port}"
+        self._passthrough = ClaudePassthrough(
+            credential=credential.secret,
+            auth=credential.auth,
+            public_base_url=f"http://{self.sandbox_target}",
+            host=host,
+            port=port,
+        )
+
+    async def grant(self, *, task_id: str, owner: str, model: ModelRef, budget_usd: float | None) -> ClaudeGrant:
+        return await self._passthrough.grant(task_id=task_id, owner=owner, model=model, budget_usd=budget_usd)
+
+    async def revoke(self, task_id: str, *, api_key: SecretStr | None = None) -> None:
+        await self._passthrough.revoke(task_id)
+
+
+def bind_host(*, needs_node: bool = True) -> str:
     """The address on this computer that a Docker sandbox reaches as ``host.docker.internal``. Never every address:
     others on the network could try the port. Asks Docker, so call it in a thread."""
-    if shutil.which(AGENT_COMMAND[0]) is None:
+    if needs_node and shutil.which(AGENT_COMMAND[0]) is None:
         raise ConfigError("claude_needs_node", "Claude on this computer needs Node.js (npx). Install it and try again.")
     # Only these matter to it; no settings file or variable of the user's decides where this listens.
     asked = Settings.model_construct(

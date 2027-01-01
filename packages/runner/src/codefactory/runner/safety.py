@@ -11,6 +11,7 @@ log = get_logger(__name__)
 # The hosts a native CLI (D-42) talks to with the user's login: its model service and its sign-in service.
 NATIVE_CLI_HOSTS: dict[str, tuple[str, ...]] = {
     "codex": ("chatgpt.com", "*.chatgpt.com", "api.openai.com", "auth.openai.com"),
+    "claude": (),  # it talks to the pass-through on the user's computer (D-104), not to the internet
 }
 
 

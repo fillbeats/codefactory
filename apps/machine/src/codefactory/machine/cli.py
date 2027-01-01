@@ -32,7 +32,7 @@ from codefactory.contracts import TaskStatus
 from codefactory.contracts.machines import MAX_SLOTS, MachineMode, Welcome, clean_label, sandbox_owner
 from codefactory.core import CodeFactoryError, ConfigError, SandboxError, Settings, configure_logging, printable
 from codefactory.core.machine_keys import MachineKey
-from codefactory.machine.claude import bind_host
+from codefactory.machine.claude import CREDENTIAL_ENV, ClaudeCode, bind_host, credential
 from codefactory.machine.config import DEFAULT_SERVER, SERVER_ENV, MachineConfig, MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.executor import TASK_ID, ExecutorSlot, MachineExecutor, ensure_runs_dir
@@ -348,7 +348,16 @@ def up(
         bool,
         typer.Option(
             "--use-claude-login",
-            help="Tasks on a Claude profile use this computer's own Claude Code login, which stays here (Docker mode).",
+            help="Tasks on a Claude profile use your Claude subscription; the login stays on this computer (Docker "
+            "mode). For Claude Code as the whole agent, set CLAUDE_CODE_OAUTH_TOKEN (from claude setup-token).",
+        ),
+    ] = False,
+    use_anthropic_key: Annotated[
+        bool,
+        typer.Option(
+            "--use-anthropic-key",
+            help="Tasks whose agent is Claude Code use your ANTHROPIC_API_KEY, which stays on this computer and is "
+            "billed to you (Docker mode).",
         ),
     ] = False,
     allow_private_network: Annotated[
@@ -378,6 +387,7 @@ def up(
             gateway=gateway,
             share=share_cli_logins,
             claude=use_claude_login,
+            anthropic_key=use_anthropic_key,
             private=allow_private_network,
             passed=passed,
         )
@@ -399,6 +409,9 @@ def run(
     ] = False,
     use_claude_login: Annotated[
         bool, typer.Option("--use-claude-login", help="See codefactory up --use-claude-login.")
+    ] = False,
+    use_anthropic_key: Annotated[
+        bool, typer.Option("--use-anthropic-key", help="See codefactory up --use-anthropic-key.")
     ] = False,
     allow_private_network: Annotated[
         bool,
@@ -422,6 +435,7 @@ def run(
             gateway=gateway,
             share=share_cli_logins,
             claude=use_claude_login,
+            anthropic_key=use_anthropic_key,
             private=allow_private_network,
             passed=passed,
         )
@@ -512,18 +526,47 @@ async def _another_login(home: MachineHome, before: bytes) -> bool:
     return False
 
 
-async def _claude_host(use: bool, mode: MachineMode) -> str | None:
-    """Where sandboxes reach Claude on this computer; None when the user did not ask for it (D-102)."""
-    if not use:
-        return None
+async def _claude(
+    login: bool, api_key: bool, mode: MachineMode, environ: Mapping[str, str]
+) -> tuple[str | None, ClaudeCode | None]:
+    """What the user lets tasks use of Claude: where sandboxes reach it as the Beats agent's model (D-102), and Claude
+    Code as the whole agent with what it is billed to (D-104). Neither unless asked for."""
+    if not login and not api_key:
+        return None, None
+    flags = "--use-claude-login and --use-anthropic-key"
     if mode != "docker" or in_isolated_container():
         raise ConfigError(
-            "claude_needs_docker_mode",
-            "--use-claude-login works with codefactory up on your computer itself, in Docker mode.",
+            "claude_needs_docker_mode", f"{flags} work with codefactory up on your computer itself, in Docker mode."
         )
-    host = await asyncio.to_thread(bind_host)
-    say("Tasks on a Claude profile use this computer's Claude Code login. It stays here, and uses your Claude limits.")
-    return host
+    agent = credential("api_key", environ) if api_key else None
+    if api_key and agent is None:
+        raise ConfigError(
+            "claude_key_missing", f"--use-anthropic-key needs {CREDENTIAL_ENV['api_key']} set in this shell."
+        )
+    subscription = credential("subscription", environ) if login else None
+    if agent is not None and subscription is not None:
+        raise ConfigError(
+            "claude_choose_one",
+            "Claude Code as the agent is billed to your API key or to your subscription, not both: leave out "
+            f"--use-claude-login or {CREDENTIAL_ENV['subscription']}.",
+        )
+    agent = agent or subscription
+    host = await asyncio.to_thread(bind_host, needs_node=login)
+    if login:
+        say(
+            "Tasks on a Claude profile use this computer's Claude Code login. It stays here, and uses your Claude "
+            "limits."
+        )
+        warn(
+            "Anthropic's terms do not clearly allow using a Claude subscription through another product. The risk to "
+            "your Claude account is yours. --use-anthropic-key uses an API key instead."
+        )
+        if subscription is None:
+            say(f"Claude Code as the whole agent is off: set {CREDENTIAL_ENV['subscription']} (claude setup-token).")
+    if agent is not None:
+        billed = "your Anthropic API key, billed to you" if agent.auth == "api_key" else "your Claude subscription"
+        say(f"Tasks whose agent is Claude Code use {billed}. It stays on this computer.")
+    return host if login else None, ClaudeCode(host, agent) if agent is not None else None
 
 
 async def _up(
@@ -533,13 +576,14 @@ async def _up(
     gateway: str | None,
     share: bool,
     claude: bool = False,
+    anthropic_key: bool = False,
     private: bool,
     passed: Mapping[str, str],
 ) -> int:
     home = MachineHome.default()
     config, key = home.load()
     say(f"codefactory {cli_version()} · {config.machine_name} · {mode} mode · {slots} task(s) at a time")
-    claude_host = await _claude_host(claude, mode)
+    claude_host, claude_code = await _claude(claude, anthropic_key, mode, os.environ)
     room = await asyncio.to_thread(room_for, mode, disk_folders(home.root))
     apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say, room=room)
     try:
@@ -552,6 +596,7 @@ async def _up(
             gateway=gateway,
             share=share,
             claude_host=claude_host,
+            claude_code=claude_code,
             private=private,
             passed=passed,
             apps=apps,
@@ -572,6 +617,7 @@ async def _take_tasks(
     gateway: str | None,
     share: bool,
     claude_host: str | None = None,
+    claude_code: ClaudeCode | None = None,
     private: bool,
     passed: Mapping[str, str],
     apps: LocalApps | None,
@@ -642,6 +688,7 @@ async def _take_tasks(
                 git_url=welcome.git_url,
                 share_cli_logins=share,
                 claude_host=claude_host,
+                claude_code=claude_code,
                 slots=slots,
                 apps=apps,
                 pass_env=passed,
@@ -730,11 +777,12 @@ async def _run_one(
     gateway: str | None,
     share: bool,
     claude: bool = False,
+    anthropic_key: bool = False,
     private: bool,
     passed: Mapping[str, str],
 ) -> int:
     task_id = _task_id(task_id)
-    claude_host = await _claude_host(claude, mode)
+    claude_host, claude_code = await _claude(claude, anthropic_key, mode, os.environ)
     home = MachineHome.default()
     config, key = home.load()
     slot = ExecutorSlot()
@@ -788,6 +836,7 @@ async def _run_one(
         console=True,
         share_cli_logins=share,
         claude_host=claude_host,
+        claude_code=claude_code,
         slots=1,
         apps=apps,
         pass_env=passed,

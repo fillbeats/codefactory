@@ -11,6 +11,7 @@ import posixpath
 from collections.abc import Awaitable, Callable
 
 from codefactory.agent.native import HOME_ROOT, HostCliLogins, NativeCodexSession, NativeLogins
+from codefactory.agent.native_claude import NativeClaudeSession, claude_login
 from codefactory.agent.types import AgentEngine, AgentWorkspace, ModelEndpoint, OpenedAgent
 from codefactory.contracts import AgentProfile, Limits, SandboxHandle
 from codefactory.core import AgentError, ConfigError
@@ -77,6 +78,30 @@ class NativeEngine:
         native = profile.native
         if native is None:
             raise ConfigError("native_profile_invalid", f"Profile {profile.name!r} has no native section.")
+        if native.cli == "claude":
+            # D-104: no login to copy. Only a user's own computer can run it: its pass-through holds the credential.
+            if model_endpoint is None:
+                raise ConfigError(
+                    "claude_needs_your_computer",
+                    f"Profile {profile.name!r} runs Claude Code with your own login or API key, on your own computer: "
+                    "start codefactory up with --use-claude-login or --use-anthropic-key.",
+                )
+            login = claude_login(
+                base_url=model_endpoint.base_url,
+                pass_token=model_endpoint.api_key.get_secret_value(),
+                auth=getattr(model_endpoint, "auth", "api_key"),
+                model=profile.model.model,
+            )
+            workspace = await self._workspaces(sandbox, workdir)
+            claude = NativeClaudeSession(
+                workspace=workspace,
+                login=login,
+                model=profile.model.model,
+                effort=native.effort,
+                limits=limits,
+                home_root=login_home_root(sandbox),
+            )
+            return OpenedAgent(session=claude, workspace=workspace)
         if not self._enabled:
             raise ConfigError(
                 "native_logins_off",

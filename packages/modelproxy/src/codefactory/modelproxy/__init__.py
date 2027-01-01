@@ -6,6 +6,7 @@ port. ``ModelProxyApp`` is the ASGI app on its own, ``ModelGrants`` the grant ta
 """
 
 from codefactory.modelproxy.app import DEFAULT_MAX_REQUEST_BYTES, ModelProxyApp, merged_tags
+from codefactory.modelproxy.claude import ClaudeAuth, ClaudeGrant, ClaudePassthrough
 from codefactory.modelproxy.grants import TOKEN_PREFIX, Grant, GrantState, ModelGrants, UpstreamResolver
 from codefactory.modelproxy.server import ModelProxy, ModelProxyServer, UserKey, parse_bind
 from codefactory.modelproxy.upstream import Upstream, upstream_from_env, upstream_with_key
@@ -13,6 +14,9 @@ from codefactory.modelproxy.upstream import Upstream, upstream_from_env, upstrea
 __all__ = [
     "DEFAULT_MAX_REQUEST_BYTES",
     "TOKEN_PREFIX",
+    "ClaudeAuth",
+    "ClaudeGrant",
+    "ClaudePassthrough",
     "Grant",
     "GrantState",
     "ModelGrants",

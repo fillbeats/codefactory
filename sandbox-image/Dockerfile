@@ -16,6 +16,7 @@ ARG PNPM_VERSION=12.30.1
 ARG YARN_VERSION=1.22.22
 ARG PLAYWRIGHT_CORE_VERSION=1.66.1
 ARG CODEX_VERSION=0.180.0
+ARG CLAUDE_CODE_VERSION=2.1.358
 
 USER root
 
@@ -91,6 +92,13 @@ RUN npm install -g --no-audit --no-fund --loglevel=error "@openai/codex@${CODEX_
     && codex --version \
     && npm cache clean --force
 
+# Claude Code, for native profiles (D-104), installed as Anthropic publishes it (its license terms apply to whoever
+# ships this image). It is never signed in here: a task gets a pass to the user's computer, which holds the login.
+RUN npm install -g --no-audit --no-fund --loglevel=error --allow-scripts=@anthropic-ai/claude-code \
+        "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+    && claude --version \
+    && npm cache clean --force
+
 # Read by `cf doctor` to compare the image with the installed SDK without starting a container.
 LABEL org.opencontainers.image.title="codefactory-sandbox" \
       org.opencontainers.image.description="Code Factory sandbox: beats agent-server plus coding toolchains" \
@@ -98,7 +106,8 @@ LABEL org.opencontainers.image.title="codefactory-sandbox" \
       codefactory.agent_server_version="${AGENT_SERVER_VERSION}" \
       codefactory.beats_commit="${BEATS_COMMIT}" \
       codefactory.package_cache="1" \
-      codefactory.codex_version="${CODEX_VERSION}"
+      codefactory.codex_version="${CODEX_VERSION}" \
+      codefactory.claude_code_version="${CLAUDE_CODE_VERSION}"
 
 # Back to the base image's non-root user. The entrypoint (tini + agent-server) is inherited unchanged.
 USER openhands

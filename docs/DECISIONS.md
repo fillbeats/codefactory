@@ -2013,3 +2013,27 @@ Users had to find the install command again to get a new version, and could not 
   automatic update can come later.
 
 **Not noticed:** a deployment that changes only third-party dependencies, and none of Code Factory's own code.
+
+## D-104. Claude Code as the whole agent, on a user's own computer (2027-01-01)
+
+Beside Claude as the model of the Beats agent (D-102), users asked for Claude Code as the agent itself.
+
+- **The unmodified program, run directly:** `claude -p --output-format stream-json` in the task's sandbox, read and
+  stopped as the Codex CLI is (D-42). Not through ACP or the Agent SDK: one runner for both CLIs, and no adapter.
+- **No credential in the sandbox.** Unlike Codex native, nothing is copied in. Claude Code gets a pass for the task and
+  the address of a pass-through in the `codefactory` process, which swaps the pass for the real API key or token and
+  forwards to `api.anthropic.com` only. Verified with a fake Anthropic: Claude Code sends the same headers there as it
+  would to Anthropic, so only the credential is changed.
+- **What a pass is good for** (the task's code can read it): the task's one model, until the task ends, within the
+  budget when billed to an API key; no tools that run at Anthropic, no paid extras, and no file or image by address,
+  which would have led around the sandbox's network rules.
+- **The user chooses what pays:** `--use-anthropic-key` (`ANTHROPIC_API_KEY`) or `--use-claude-login`
+  (`CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`). Code Factory reads only these variables, never a Keychain or a
+  login file.
+- **Terms.** Anthropic asks products to use API keys and forbids them to route requests through subscription credentials.
+  The owner decided to offer the subscription as each user's own opt-in, as OpenHands does, with the API key beside it,
+  and to say so: `codefactory up` warns, and `MACHINES.md` says it. D-102 has the same question and the same answer.
+- **Shipping the sandbox image** now ships Claude Code. Anthropic allows preinstalling it in a product to those who have
+  accepted its Commercial Terms.
+
+**Not done.** Not yet run against the real Anthropic API, with a key or a token. A user's token is not renewed.

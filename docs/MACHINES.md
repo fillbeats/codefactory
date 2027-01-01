@@ -95,6 +95,17 @@ add `--pass-env SSL_CERT_FILE`, so that the agent trusts it too. Without that a 
 - **Claude with your own login.** With `codefactory up --use-claude-login` (Docker mode, Node.js installed, signed in to Claude
   Code), tasks on a Claude profile get their replies from Claude on this computer. The login stays here, and the tasks
   count against your Claude usage limits (D-102). The server has to offer the profile (`claude-acp` in `CF_USER_PROFILES`).
+- **Claude Code as the whole agent.** Claude Code works in the task's sandbox with its own tools (D-104). Choose what it
+  is billed to; the key or token stays on your computer, and the sandbox gets a pass that is good for one task:
+  - **An API key (within Anthropic's terms):** `export ANTHROPIC_API_KEY=…`, then `codefactory up --use-anthropic-key`.
+    Billed per use; each task stops at its budget.
+  - **Your subscription:** run `claude setup-token` once, `export CLAUDE_CODE_OAUTH_TOKEN=…`, then
+    `codefactory up --use-claude-login`.
+
+  Docker mode only. The server has to offer the profiles (`claude-native`, `claude-native-opus` in `CF_USER_PROFILES`).
+- **Before using a Claude subscription here:** Anthropic's [terms](https://code.claude.com/docs/en/legal-and-compliance)
+  do not clearly allow using it through another product, and they ask developers to use API keys. Anthropic may enforce
+  this without notice. The choice, and the risk to your Claude account, are yours.
 
 ## How it is kept safe
 
