@@ -424,8 +424,8 @@ UNREPORTABLE = ErrorInfo(
 )
 OUTDATED = ErrorInfo(
     code="machine_outdated",
-    message="The codefactory command on this machine is too old for this task. Update it with the install command on "
-    "the Code Factory plugin page, then start the task again.",
+    message="The codefactory command on this machine is too old for this task. Update it with codefactory update, then "
+    "start the task again.",
 )
 
 

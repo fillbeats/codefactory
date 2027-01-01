@@ -143,6 +143,7 @@ class Gateway:
                 Route("/dist/simple/{project}/", self._dist_project, methods=["GET"]),
                 Route("/dist/files/{name}", self._dist_file, methods=["GET"]),
                 Route("/dist/constraints.txt", self._dist_constraints, methods=["GET"]),
+                Route("/dist/build.txt", self._dist_build, methods=["GET"]),
                 WebSocketRoute(CONNECT_PATH, self._connect),
                 Mount("/model", app=model_app.asgi),
             ],
@@ -320,6 +321,12 @@ class Gateway:
 
     async def _dist_constraints(self, _request: Request) -> Response:
         path = self._dist.constraints() if self._dist else None
+        if path is None:
+            return PlainTextResponse("Not found\n", status_code=404)
+        return FileResponse(path, media_type="text/plain; charset=utf-8", headers={"Cache-Control": "no-cache"})
+
+    async def _dist_build(self, _request: Request) -> Response:
+        path = self._dist.build() if self._dist else None
         if path is None:
             return PlainTextResponse("Not found\n", status_code=404)
         return FileResponse(path, media_type="text/plain; charset=utf-8", headers={"Cache-Control": "no-cache"})
