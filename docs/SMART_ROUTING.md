@@ -56,6 +56,11 @@ task without one says so.
 - **Recognised everywhere.** `vz_live_…` is a key by its shape (D-55, D-67): it is hidden in logs, errors and commit messages, and a
   change that has one in it is named before approval.
 
+**Users' computers only (2027-01-01).** There the server needs no Vizhi key at all: `VIZHI_API_KEY` may stay empty, and
+each user saves a token. Two things in `docker-compose.laptops.yml` kept this from working under Coolify: the worker,
+which runs no task, ended on seeing the public key without the private one, and the API was told neither the Vizhi
+address nor that the model proxy is on, so it never offered the field. L8 of `evals/deployments/laptops.py` covers both.
+
 **Not done.** The token is not tried when it is saved: the API calls nobody. A wrong one shows with the first task. A new
 pair of keys makes saved tokens unreadable, and users have to save them again.
 

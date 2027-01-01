@@ -52,7 +52,12 @@ def _proxy_hosts(settings: Settings) -> dict[str, str] | None:
 
 
 def own_key_lookup(settings: Settings, store: TaskStore) -> UserKey | None:
-    """How the model proxy finds the key a task's user saved for its model (D-101); None: users have none here."""
+    """How the model proxy finds the key a task's user saved for its model (D-101); None: users have none here.
+
+    A worker that runs no task (D-85) needs neither key: its machine gateway has them. Coolify hands it the public one
+    anyway, which is not a mistake in the set-up."""
+    if not settings.cloud_tasks:
+        return None
     tokens: UserTokens | None = tokens_from_settings(settings, store)
     if tokens is None:
         return None

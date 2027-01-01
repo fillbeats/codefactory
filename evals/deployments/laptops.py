@@ -50,6 +50,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from codefactory.store.user_tokens import new_keys
+
 FILE = "docker-compose.laptops.yml"
 UUID = "k8w0cs4ggk0ckgo4s8co4ssw"  # what Coolify calls the application, its project and its network
 PROXY = "coolify-proxy"
@@ -252,8 +254,11 @@ def containers() -> dict[str, dict[str, Any]]:
     return {c["Config"]["Labels"]["com.docker.compose.service"]: c for c in found}
 
 
-def start() -> None:
-    write(f"/srv/deploy/{FILE}", as_coolify((ROOT / "deploy" / FILE).read_text(), variables()))
+def start(env: dict[str, str] | None = None) -> None:
+    """Deploy, with other variables than the ones set so far when ``env`` is given."""
+    if env is not None:
+        write("/srv/deploy/.env", "\n".join(f"{k}='{v}'" for k, v in env.items()))
+    write(f"/srv/deploy/{FILE}", as_coolify((ROOT / "deploy" / FILE).read_text(), env or variables()))
     coolify("up", "-d", "--no-build")
 
     def up() -> bool:
@@ -485,9 +490,41 @@ def l7_quiet_and_small() -> str:
     return ", ".join(re.sub(rf"-{UUID}\S*", "", line).split(" / ")[0] for line in sorted(used))
 
 
+def l8_each_user_pays_their_own() -> str:
+    """Without a key of the server's, a task needs the user's own saved token, and runs with it."""
+    connected()
+    private, public = new_keys()
+    env = {
+        **variables(),
+        "VIZHI_API_KEY": "",
+        "USER_TOKENS_KEY": private,
+        "CF_USER_TOKENS_PUBLIC_KEY": public,
+        # The scripted model where Vizhi would be: only a Vizhi profile takes a user's own token.
+        "CF_VIZHI_BASE_URL": "http://127.0.0.1:8899",
+        "CF_DEFAULT_PROFILE": "default",
+    }
+    start(env)
+    start_model()
+    connected()
+    asked = {"repository": "acme/site", "task": "Make a small site. SCRIPT=slow"}
+    said = tool("create_task", asked)
+    check(said["ok"], f"create_task: {said}")
+    without = ended(said["data"]["task_id"])
+    check(without["status"] == "failed" and "Vizhi token" in json.dumps(without), f"without a token: {without}")
+    saved = tool("save_settings", {"values": {"vizhi_token": "vz_live_throwaway0users0own0token"}})
+    check(saved["ok"], f"save_settings: {saved}")
+    said = tool("create_task", asked)
+    check(said["ok"], f"create_task: {said}")
+    ready = ended(said["data"]["task_id"])
+    check(ready["status"] == "awaiting_approval", f"with a token it is {json.dumps(ready)[:700]}")
+    tool("cancel_task", {"task_id": said["data"]["task_id"]})
+    return "no server key: refused without a token, done with the user's own"
+
+
 SCENARIOS = numbered(
     l1_who_reaches_what, l2_each_has_only_its_secrets, l3_without_a_computer, l4_a_task_and_its_pull_request,
     l5_it_stays_connected, l6_an_update, l7_quiet_and_small,
+    l8_each_user_pays_their_own,
 )  # fmt: skip
 
 

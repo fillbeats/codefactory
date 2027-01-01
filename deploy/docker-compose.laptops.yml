@@ -92,6 +92,9 @@ services:
       CF_DEFAULT_PROFILE: ${CF_DEFAULT_PROFILE:-default}
       CF_USER_PROFILES: ${CF_USER_PROFILES:-["default","smart"]}
       CF_USER_TOKENS_PUBLIC_KEY: ${CF_USER_TOKENS_PUBLIC_KEY:-}
+      # It asks neither; it offers users the field for their own Vizhi token only where that would be used (D-101).
+      CF_VIZHI_BASE_URL: ${CF_VIZHI_BASE_URL:?}
+      CF_MODEL_PROXY: "true"
       CF_ARTIFACTS_DIR: /data/runs
       CF_LOG_FORMAT: json
     volumes:
@@ -143,7 +146,8 @@ services:
       CF_SUPERFILL_URL: ${CF_SUPERFILL_URL:?}
       CF_INTERNAL_SERVICE_TOKEN: ${SUPERFILL_SERVICE_TOKEN:?}
       CF_VIZHI_BASE_URL: ${CF_VIZHI_BASE_URL:?}
-      CF_VIZHI_API_KEY: ${VIZHI_API_KEY:?}
+      # Empty: there is no key of the server's, and each user saves their own (D-101: both token keys are needed then).
+      CF_VIZHI_API_KEY: ${VIZHI_API_KEY:-}
       CF_USER_TOKENS_KEY: ${USER_TOKENS_KEY:-}
       CF_USER_TOKENS_PUBLIC_KEY: ${CF_USER_TOKENS_PUBLIC_KEY:-}
       CF_MODEL_PROXY: "true"

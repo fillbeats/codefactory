@@ -256,7 +256,7 @@ Docker socket. `docker-compose.laptops.yml` is for a server that Coolify manages
    POSTGRES_PASSWORD=          # letters and digits: openssl rand -hex 24
    SUPERFILL_SECRET=           # openssl rand -hex 32; Superfill's CODE_FACTORY_SECRET
    SUPERFILL_SERVICE_TOKEN=    # openssl rand -hex 32; Superfill's INTERNAL_SERVICE_TOKEN
-   VIZHI_API_KEY=              # a token of its own for Code Factory
+   VIZHI_API_KEY=              # a token of its own for Code Factory; empty when users bring their own (below)
    CF_VIZHI_BASE_URL=          # the host of the Vizhi API, https://…
    CF_SUPERFILL_URL=https://superfill.example.com
    CF_MACHINE_PUBLIC_URL=https://machines.example.com
@@ -269,7 +269,9 @@ Docker socket. `docker-compose.laptops.yml` is for a server that Coolify manages
 6. **Try it:** `https://machines.<your domain>/healthz` says ok, and Superfill's plugin page shows Code Factory's settings.
 
 Where Superfill's network is not called `coolify`, set `SUPERFILL_NETWORK`. For users' own Vizhi tokens (D-101) add
-`USER_TOKENS_KEY` and `CF_USER_TOKENS_PUBLIC_KEY`, the pair from `cf secrets keygen --user-tokens`.
+`USER_TOKENS_KEY` and `CF_USER_TOKENS_PUBLIC_KEY`, the pair from `cf secrets keygen --user-tokens`. With them `VIZHI_API_KEY`
+may stay empty: then each user saves a token on the plugin page before their first task, and the server pays for none.
+Without either, Coolify deploys but no task gets a model.
 
 The tasks and the changes waiting for approval are in two volumes, `pgdata` and `artifacts`: Coolify asks about them when the resource
 is deleted, and does not back them up by itself.

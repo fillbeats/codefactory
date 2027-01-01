@@ -66,8 +66,8 @@ server that runs tasks itself.
    (Compose) or `CF_LIVE_DATABASE_URL` (Kubernetes).
 7. **GitHub App:** home page and callback on the production address instead of `localhost`.
 8. **Only for users' own Vizhi tokens:** the pair from `cf secrets keygen --user-tokens`, the public key for the API and both for the worker and
-   the machine gateway. Merge Superfill's branch `code-factory-vizhi-token` first: without it the field for the token is an ordinary
-   text box that shows what is typed.
+   the machine gateway. Superfill needs the commit from `code-factory-vizhi-token` (on `main` since 2027-01-01), which hides what is typed.
+   With users' computers only, `VIZHI_API_KEY` may then stay empty.
 
 Steps: [`deploy/README.md`](../deploy/README.md).
 

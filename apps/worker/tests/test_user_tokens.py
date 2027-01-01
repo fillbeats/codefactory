@@ -61,6 +61,13 @@ def test_the_worker_does_not_start_where_saved_tokens_would_not_be_used() -> Non
     assert own_key_lookup(Settings(_env_file=None), MemoryTaskStore()) is None  # pyright: ignore[reportCallIssue]
 
 
+def test_a_worker_that_runs_no_task_starts_with_only_the_public_key() -> None:
+    """Coolify gives every container every variable: the laptops deployment's worker ended again and again."""
+    public_only = server(cloud_tasks=False, model_proxy=False).model_copy(update={"user_tokens_key": None})
+    assert public_only.user_tokens_public_key
+    assert own_key_lookup(public_only, MemoryTaskStore()) is None
+
+
 @pytest.mark.parametrize("readable", [True, False])
 async def test_a_task_on_the_users_machine_uses_it_too(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, readable: bool
