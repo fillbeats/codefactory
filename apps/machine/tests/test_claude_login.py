@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -89,3 +92,52 @@ async def test_another_tasks_grant_is_refused() -> None:
     access = ClaudeModelAccess(TASK, host="127.0.0.1")
     with pytest.raises(ConfigError):
         await access.grant(task_id="other", owner="u", model=MODEL, budget_usd=None)
+
+
+def _fake_npm(folder: Path, *, works: bool) -> str:
+    npm = folder / "npm"
+    install = f"mkdir -p {claude.BRIDGE_ENTRY.parent} && echo ok > {claude.BRIDGE_ENTRY}" if works else "exit 1"
+    npm.write_text(f'#!/bin/sh\necho "$@ token=$SECRET_TOKEN" >> {folder}/asked\n{install}\n')
+    npm.chmod(0o755)
+    return str(npm)
+
+
+async def test_the_bridge_is_installed_once_from_the_lock_file_without_scripts(tmp_path: Path) -> None:
+    npm = _fake_npm(tmp_path, works=True)
+    env = {"PATH": "/usr/bin:/bin", "SECRET_TOKEN": "x"}
+    first = await claude.bridge_command(tmp_path / "home", env, npm=npm)
+    assert first == await claude.bridge_command(tmp_path / "home", env, npm=npm)
+    assert first[0] == "node" and Path(first[1]).is_file()  # noqa: ASYNC240
+    assert (tmp_path / "asked").read_text() == "ci --ignore-scripts --omit=dev --no-audit --no-fund token=\n"
+    assert (Path(first[1]).parents[4] / "package-lock.json").is_file()
+
+
+async def test_a_failed_install_leaves_nothing_that_looks_installed(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError) as refused:
+        await claude.bridge_command(tmp_path / "home", {"PATH": "/usr/bin:/bin"}, npm=_fake_npm(tmp_path, works=False))
+    assert refused.value.code == "claude_not_installed"
+    assert list((tmp_path / "home" / "claude-bridge").iterdir()) == []
+
+
+def test_the_lock_file_fixes_every_package_with_a_checksum() -> None:
+    lock = json.loads((claude.BRIDGE_FILES / "package-lock.json").read_text())
+    packages = {name: entry for name, entry in lock["packages"].items() if name}
+    assert packages and all(entry["integrity"].startswith("sha512-") for entry in packages.values())
+    assert all(entry["resolved"].startswith("https://registry.npmjs.org/") for entry in packages.values())
+    assert not any(entry.get("hasInstallScript") for entry in packages.values())
+
+
+async def test_an_install_that_is_cancelled_does_not_leave_npm_running(tmp_path: Path) -> None:
+    npm = tmp_path / "npm"
+    npm.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\nexec sleep 30\n")
+    npm.chmod(0o755)
+    install = asyncio.create_task(claude.bridge_command(tmp_path / "home", {"PATH": "/usr/bin:/bin"}, npm=str(npm)))
+    async with asyncio.timeout(10):
+        while not (tmp_path / "pid").is_file() or not (tmp_path / "pid").read_text().strip():  # noqa: ASYNC110
+            await asyncio.sleep(0.05)
+    pid = int((tmp_path / "pid").read_text())
+    install.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await install
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

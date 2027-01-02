@@ -24,7 +24,13 @@ from codefactory.agent import AgentEngine
 from codefactory.contracts import PREVIEWS_ARTIFACT_DIR, ErrorInfo, LiveApp, RunMetrics, RunResult, TaskStatus
 from codefactory.contracts.machines import TASK_ID_PATTERN, CancelJob, Finished, MachineMode, RunJob, sandbox_owner
 from codefactory.core import ConfigError, Settings, get_logger, log_context, printable
-from codefactory.machine.claude import ClaudeModelAccess, uses_claude
+from codefactory.machine.claude import (
+    ClaudeCode,
+    ClaudeCodeAccess,
+    ClaudeModelAccess,
+    runs_claude_code,
+    uses_claude,
+)
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.local_apps import LocalApps
 from codefactory.machine.remote import (
@@ -83,6 +89,7 @@ class MachineExecutor:
         keep_runs: bool = False,
         share_cli_logins: bool = False,
         claude_host: str | None = None,
+        claude_code: ClaudeCode | None = None,
         slots: int = 1,
         apps: LocalApps | None = None,
         pass_env: Mapping[str, str] | None = None,
@@ -116,6 +123,7 @@ class MachineExecutor:
         self._no_room = no_room
         self._share_cli_logins = share_cli_logins
         self._claude_host = claude_host
+        self._claude_code = claude_code
         self._pass_env = dict(pass_env or {})
         self._slots = max(1, slots)
         self._apps = apps if mode == "docker" else None
@@ -213,7 +221,9 @@ class MachineExecutor:
             app_told = False  # Code Factory knows of the app the task left running
             told = False  # Code Factory knows how the task ended
             try:
-                refusal = refuse(job, share_cli_logins=self._share_cli_logins)
+                refusal = refuse(
+                    job, share_cli_logins=self._share_cli_logins, claude_code=self._claude_code is not None
+                )
                 if refusal is not None:
                     result = failed_result(job.task_id, refusal, self._artifacts.location(job.task_id))
                 else:
@@ -266,8 +276,12 @@ class MachineExecutor:
         if self._console:
             sinks.append(ConsoleSink())
         settings = self._settings
-        model_access: ClaudeModelAccess | RemoteModelAccess
-        if self._claude_host is not None and self._mode == "docker" and uses_claude(job.profile):
+        model_access: ClaudeCodeAccess | ClaudeModelAccess | RemoteModelAccess
+        if self._claude_code is not None and self._mode == "docker" and runs_claude_code(job.profile):
+            model_access = ClaudeCodeAccess(host=self._claude_code.host, credential=self._claude_code.credential)
+            allowed = [*settings.sandbox_private_allow, model_access.sandbox_target]
+            settings = settings.model_copy(update={"sandbox_private_allow": allowed})  # this task's sandbox only
+        elif self._claude_host is not None and self._mode == "docker" and uses_claude(job.profile):
             model_access = ClaudeModelAccess(job.task_id, host=self._claude_host)
             allowed = [*settings.sandbox_private_allow, model_access.sandbox_target]
             settings = settings.model_copy(update={"sandbox_private_allow": allowed})  # this task's sandbox only
@@ -403,14 +417,22 @@ class ExecutorSlot:
             await self._executor.on_unreadable(task_id, run_id)
 
 
-def refuse(job: RunJob, *, share_cli_logins: bool = False) -> ErrorInfo | None:
+def refuse(job: RunJob, *, share_cli_logins: bool = False, claude_code: bool = False) -> ErrorInfo | None:
     """What this machine never runs, whatever the server says (the message's own checks repeated here: they guard the
     user's files). None: it may run."""
     if not TASK_ID.fullmatch(job.task_id) or job.spec.id != job.task_id:
         return ErrorInfo(code="machine_refused", message="The task's id is not valid.")
     if job.spec.repo.kind != "github" or job.spec.hidden_checks_dir is not None:
         return ErrorInfo(code="machine_refused", message="A machine runs GitHub repositories only.")
-    if job.profile.engine == "native" and not share_cli_logins:
+    if runs_claude_code(job.profile):
+        if not claude_code:
+            return ErrorInfo(
+                code="claude_not_shared",
+                message="This task's agent is Claude Code with your own login or API key. Start codefactory up in "
+                "Docker mode with --use-anthropic-key, or with --use-claude-login and CLAUDE_CODE_OAUTH_TOKEN set, or "
+                "pick another model.",
+            )
+    elif job.profile.engine == "native" and not share_cli_logins:
         return ErrorInfo(
             code="cli_login_not_shared",
             message="This task's agent signs in with the machine's own CLI login, which this machine does not share. "

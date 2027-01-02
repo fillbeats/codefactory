@@ -104,6 +104,11 @@ class GrantState:
             self._in_flight[self._tickets] = (now, least_usd)
             return self._tickets
 
+    def busy(self) -> bool:
+        """Whether a call is under way."""
+        with self._lock:
+            return bool(self._in_flight)
+
     def leave(self, ticket: int) -> None:
         with self._lock:
             self._in_flight.pop(ticket, None)

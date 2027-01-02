@@ -288,7 +288,10 @@ class NativeAgent(_Input):
     """A coding CLI that is the whole agent, with its own tools, run inside the task's sandbox (``engine: native``,
     D-42). It signs in with this machine's CLI login, copied into the sandbox for the run and deleted after it."""
 
-    cli: Literal["codex"] = Field(description="Which CLI: codex (OpenAI's Codex CLI).")
+    cli: Literal["codex", "claude"] = Field(
+        description="Which CLI: codex (OpenAI's Codex CLI) or claude (Claude Code, D-104: it signs in through a "
+        "pass-through on a user's own computer, and no credential goes into the sandbox)."
+    )
     effort: Literal["minimal", "low", "medium", "high", "xhigh", "max"] | None = Field(
         default=None, description="Reasoning effort; None keeps the CLI's default."
     )

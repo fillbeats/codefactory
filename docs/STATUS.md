@@ -1,6 +1,6 @@
-# Status of Code Factory, 2026-12-30
+# Status of Code Factory, 2027-01-02
 
-What works, what is needed before it goes live, and what is known to be open. Reasons and details are in
+What works, what is live, and what is known to be open. Reasons and details are in
 [`DECISIONS.md`](DECISIONS.md) (the D-numbers below).
 
 ## In short
@@ -10,7 +10,10 @@ What works, what is needed before it goes live, and what is known to be open. Re
 - **New: machines.** A user runs their tasks on their own computer or server: `install.sh`, `codefactory login`, `codefactory up`,
   in Docker or directly on the host. Guide: [`MACHINES.md`](MACHINES.md); to show it to others, open
   [`machines-overview.html`](machines-overview.html) in a browser.
-- **Not live yet.** It needs addresses with TLS, images in a registry and the matching Superfill version: see "Needed".
+- **Live since 2027-01-01**, beside Superfill, with users' computers only: `https://codefactory.fillbeats.com`. The server runs
+  no task itself. A new version reaches it when it is deployed again by hand.
+- **On `main`, not deployed yet:** Claude Code as the whole agent with an API key or a Claude login (D-104), `codefactory
+  service` to run again after a reboot (D-105), and the Claude bridge installed from a lock file (D-106).
 
 ## Completed
 
@@ -34,7 +37,7 @@ What works, what is needed before it goes live, and what is known to be open. Re
 
 | Check | Last result |
 |---|---|
-| Unit tests, types, lint, import rules | 2,946 pass on macOS and on Linux, there in one process as on GitHub; 0 type errors (2026-12-30) |
+| Unit tests, types, lint, import rules | 3,018 pass on macOS, 1 skipped; 0 type errors (2027-01-02). Last on Linux: 2,946 (2026-12-30) |
 | Tests with a real Docker | 104 pass (2026-12-30) |
 | `evals/machines` with real agents, a browser, attacks and outages | 43 of 43 in one run (2026-12-30). New since the last status: a machine that loses its network in the middle of a task |
 | Fuzzing, 13 targets, `cf-attack` against our four services among them (1,474 attacks) | no finding (2026-12-30) |
@@ -43,11 +46,15 @@ What works, what is needed before it goes live, and what is known to be open. Re
 | Since smart routing was merged in (`a4778cb`): real tasks on a machine and on the worker, with cancel and resume | 7 of 7 (2026-12-30). The unit tests above are of this version; the other rows are of `6229e57`, before the merge |
 | Projects built by the agent and judged by tests of our own (testfactory N1 to N6) | all pass; N2 at the second try, N5 at the third, N6 after the fix of D-79 and a correction of its own tests (2026-12-29 and 30) |
 
-## Needed before it goes live
+## To deploy what is on `main`
 
-**With users' computers only, beside Superfill in Coolify,** the way it goes live first, the list is short: "Option 3" in
-[`deploy/README.md`](../deploy/README.md), a published release, both images public, and points 1 and 7 below. The rest is for a
-server that runs tasks itself.
+1. Release a new sandbox image. It now holds Claude Code, so accept Anthropic's Commercial Terms first (D-104).
+2. Deploy again, and add `claude-native` to `CF_USER_PROFILES`.
+3. On each computer: `codefactory update`, then `docker pull` of the new sandbox image.
+
+## Needed for a server that runs tasks itself
+
+The live deployment ("Option 3" in [`deploy/README.md`](../deploy/README.md)) does not need these.
 
 1. **Superfill.** The plugin page, the machine login and the task cards are on Superfill's `main` (from `4b68c1f` on, which also
    repairs the update of a database that already has access control). Its migrations do not run by themselves: run
@@ -87,7 +94,20 @@ Steps: [`deploy/README.md`](../deploy/README.md).
   only what an earlier interruption had saved.
 - Some passwords in a request stay readable: four digits, a sentence that is a passphrase, `password word-word-word`.
 - Git LFS files are neither fetched nor uploaded; the agent is told (D-78).
-- Dependencies without a fixed version yet: `orjson`, `pillow`, and in Superfill `linkedom` (npm audit: 3 high, 1 moderate); packages of the base images (Trivy: API 53, worker 81, high).
+- Dependencies without a fixed version yet: `orjson`, `pillow`; packages of the base images (Trivy: API 53, worker 81, high).
+  In Superfill, the high findings under `linkedom` are fixed on its `main`. The
+  moderate ones under `drizzle-kit`, a development tool, remain.
+
+**Open since going live**
+- Claude Code as the whole agent has run against a stand-in for Anthropic's API, not against the real one, and not on Linux.
+- A Claude subscription login used through this product is outside Anthropic's terms for products; the account can be
+  limited (D-102, D-104). An API key is the allowed way.
+- Antigravity as a bridge answers and reads, but its file and command requests are refused, and Antigravity's terms forbid
+  that use. Antigravity as the whole agent is not built: sign-in inside the sandbox is not solved.
+- Claude with a user's own login or key does not run in the container install (clusters): how it gets the credential is
+  not decided.
+- One runner test, how much memory a 150 MB output costs, failed once in the whole Docker run on a Mac (157 MB, limit 100)
+  and passes alone and in its file.
 
 **Not tested**
 - A managed Kubernetes cluster with several nodes, gVisor or Kata, KEDA, real TLS proxies in front.

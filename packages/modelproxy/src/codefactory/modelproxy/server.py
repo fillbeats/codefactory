@@ -11,10 +11,12 @@ import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Generator
 from types import TracebackType
+from typing import Protocol
 
 import httpx
 import uvicorn
 from pydantic import SecretStr
+from starlette.applications import Starlette
 
 from codefactory.contracts import ModelRef
 from codefactory.core import ConfigError, Settings, get_logger
@@ -39,6 +41,11 @@ def parse_bind(bind: str) -> tuple[str, int]:
     return host.strip("[]"), int(port)
 
 
+class _Asgi(Protocol):
+    @property
+    def asgi(self) -> Starlette: ...
+
+
 class _EmbeddedServer(uvicorn.Server):
     """uvicorn without its signal handlers: the host process (worker, ``cf run``) owns Ctrl-C and SIGTERM."""
 
@@ -50,7 +57,7 @@ class _EmbeddedServer(uvicorn.Server):
 class ModelProxyServer:
     """uvicorn serving an ASGI app on an asyncio task in the current loop. ``start`` returns once it listens."""
 
-    def __init__(self, app: ModelProxyApp, *, host: str, port: int) -> None:
+    def __init__(self, app: _Asgi, *, host: str, port: int) -> None:
         self._app = app
         self._host = host
         self._port = port

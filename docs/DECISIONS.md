@@ -1998,7 +1998,7 @@ sandbox -> per-task model proxy (the computer) -> ACP bridge (in the codefactory
 - **The server** needs no change beyond offering the profile (`CF_USER_PROFILES`). Without the option, a `claude-acp` task
   asks the server for its model as before.
 
-**Not done.** The npm package is pinned (`claude-agent-acp@0.119.0`) but its dependencies are resolved by npm on the computer.
+**Then open, closed by D-106:** the npm package was pinned but npm chose its dependencies on the computer.
 
 ## D-103. `codefactory update`, and a notice when there is one (2027-01-01)
 
@@ -2013,3 +2013,54 @@ Users had to find the install command again to get a new version, and could not 
   automatic update can come later.
 
 **Not noticed:** a deployment that changes only third-party dependencies, and none of Code Factory's own code.
+
+## D-104. Claude Code as the whole agent, on a user's own computer (2027-01-01)
+
+Beside Claude as the model of the Beats agent (D-102), users asked for Claude Code as the agent itself.
+
+- **The unmodified program, run directly:** `claude -p --output-format stream-json` in the task's sandbox, read and
+  stopped as the Codex CLI is (D-42). Not through ACP or the Agent SDK: one runner for both CLIs, and no adapter.
+- **No credential in the sandbox.** Unlike Codex native, nothing is copied in. Claude Code gets a pass for the task and
+  the address of a pass-through in the `codefactory` process, which swaps the pass for the real API key or token and
+  forwards to `api.anthropic.com` only. Verified with a fake Anthropic: Claude Code sends the same headers there as it
+  would to Anthropic, so only the credential is changed.
+- **What a pass is good for** (the task's code can read it): the task's one model, until the task ends, within the
+  budget when billed to an API key; no tools that run at Anthropic, no paid extras, and no file or image by address,
+  which would have led around the sandbox's network rules.
+- **Tightened in review, before the merge (2027-01-02).** Only the `anthropic-beta` values Claude Code was recorded to
+  send go on; a tool added in the middle of a conversation must be the task's own; context may be cleared but not
+  compacted by Anthropic, which is billed apart. A call is counted before it is sent, at the most it can cost, and
+  corrected from its usage, so hanging up does not make it free; of a task with a budget, one call gets at most 32,000
+  output tokens and no more than the budget still covers. `--pass-env` refuses the Claude credential itself. A new Claude
+  Code version in the image means recording its requests again: a beta it needs and is not listed is dropped.
+- **The user chooses what pays:** `--use-anthropic-key` (`ANTHROPIC_API_KEY`) or `--use-claude-login`
+  (`CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`). Code Factory reads only these variables, never a Keychain or a
+  login file.
+- **Terms.** Anthropic asks products to use API keys and forbids them to route requests through subscription credentials.
+  The owner decided to offer the subscription as each user's own opt-in, as OpenHands does, with the API key beside it,
+  and to say so: `codefactory up` warns, and `MACHINES.md` says it. D-102 has the same question and the same answer.
+- **Shipping the sandbox image** now ships Claude Code. Anthropic allows preinstalling it in a product to those who have
+  accepted its Commercial Terms.
+
+**Not done.** Not yet run against the real Anthropic API, with a key or a token. A user's token is not renewed.
+
+## D-105. `codefactory up` as a service (2027-01-02)
+
+After a reboot a computer took no tasks until its user started `codefactory up` again.
+
+- **A service of the user's account,** not of the system: a LaunchAgent on macOS, a systemd user unit on Linux. No root,
+  and it has the user's rights and logins and no more.
+- **No secret is written.** The service keeps where programs and Docker are (`PATH`, `DOCKER_HOST`, ...) and no other
+  variable: no `--pass-env`, API key or setup token. So Claude Code as the whole agent (D-104) does not run in it. Saving
+  a key for the service is left open until somebody needs it.
+- **Docker mode unless asked otherwise.** Host mode needs `--yes`: after a reboot nobody is there to be asked.
+- **Containers** have their restart policy instead.
+
+## D-106. The Claude bridge from a lock file (2027-01-02)
+
+`npx -y claude-agent-acp@0.119.0` fixed one package; npm chose the 117 under it on each computer, on the day.
+`codefactory` now ships `claude_bridge/package-lock.json` and installs it with `npm ci --ignore-scripts`: every package
+at one version, checked against its checksum, and none runs a script at install. The bridge is started with `node`.
+Updating the bridge means making a new lock file in that folder (`npm install --package-lock-only`) and reading what
+changed. The CLIs in the sandbox image are still pinned at their top package only.
+

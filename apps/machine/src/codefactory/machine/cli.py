@@ -5,6 +5,7 @@
     codefactory run --id TASK                        run one queued task here now, showing its progress
     codefactory --id TASK                            the same
     codefactory tasks | logs --id | approve --id | cancel --id
+    codefactory service install | status | restart | uninstall    run "up" again after a reboot (D-105)
     codefactory status | logout
 
 Exit codes: 0 done (run: the task succeeded), 1 failed, 2 not logged in or misconfigured, 130 interrupted.
@@ -16,6 +17,7 @@ import asyncio
 import contextlib
 import os
 import random
+import shutil
 import signal
 import sys
 import time
@@ -24,6 +26,7 @@ from collections.abc import Callable, Coroutine, Mapping
 from datetime import datetime
 from functools import partial
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from typing import Annotated, Any, cast
 
 import typer
@@ -32,7 +35,7 @@ from codefactory.contracts import TaskStatus
 from codefactory.contracts.machines import MAX_SLOTS, MachineMode, Welcome, clean_label, sandbox_owner
 from codefactory.core import CodeFactoryError, ConfigError, SandboxError, Settings, configure_logging, printable
 from codefactory.core.machine_keys import MachineKey
-from codefactory.machine.claude import bind_host
+from codefactory.machine.claude import CREDENTIAL_ENV, ClaudeCode, bind_host, bridge_command, credential
 from codefactory.machine.config import DEFAULT_SERVER, SERVER_ENV, MachineConfig, MachineHome
 from codefactory.machine.connection import CallFailed, ConnectError, GatewayConnection
 from codefactory.machine.executor import TASK_ID, ExecutorSlot, MachineExecutor, ensure_runs_dir
@@ -56,6 +59,7 @@ from codefactory.machine.runtime import (
     sweep_leftovers,
     tidy_docker,
 )
+from codefactory.machine.service import Service, environment
 from codefactory.machine.update import install, newer_build
 from codefactory.sandbox.images import has_image, pull_image
 
@@ -308,7 +312,10 @@ async def _update() -> int:
     code = await install(config.gateway_url)
     if code != 0:
         return EXIT_FAILED
-    say("If codefactory up is running, stop it (Ctrl-C) and start it again.")
+    if sys.platform in ("darwin", "linux") and Service.here().installed():
+        say("Start the new version: codefactory service restart")
+    else:
+        say("If codefactory up is running, stop it (Ctrl-C) and start it again.")
     return 0
 
 
@@ -348,7 +355,16 @@ def up(
         bool,
         typer.Option(
             "--use-claude-login",
-            help="Tasks on a Claude profile use this computer's own Claude Code login, which stays here (Docker mode).",
+            help="Tasks on a Claude profile use your Claude subscription; the login stays on this computer (Docker "
+            "mode). For Claude Code as the whole agent, set CLAUDE_CODE_OAUTH_TOKEN (from claude setup-token).",
+        ),
+    ] = False,
+    use_anthropic_key: Annotated[
+        bool,
+        typer.Option(
+            "--use-anthropic-key",
+            help="Tasks whose agent is Claude Code use your ANTHROPIC_API_KEY, which stays on this computer and is "
+            "billed to you (Docker mode).",
         ),
     ] = False,
     allow_private_network: Annotated[
@@ -378,12 +394,128 @@ def up(
             gateway=gateway,
             share=share_cli_logins,
             claude=use_claude_login,
+            anthropic_key=use_anthropic_key,
             private=allow_private_network,
             passed=passed,
         )
 
     chosen = _mode(mode)
     _execute(_up_and_stay(chosen, work) if in_isolated_container() else _ask_first(chosen, yes, work))
+
+
+service_app = typer.Typer(
+    name="service",
+    help="Keep codefactory up running: started again after a reboot or a crash.",
+    add_completion=False,
+    no_args_is_help=True,
+)
+app.add_typer(service_app)
+
+
+def service_command(
+    program: str, *, mode: MachineMode, slots: int, share: bool, claude_login: bool, private: bool
+) -> list[str]:
+    """What the service runs. ``--yes``: nobody is there to be asked (host mode was confirmed at install)."""
+    command = [program, "up", "--mode", mode, "--slots", str(slots), "--yes"]
+    flags = {"--share-cli-logins": share, "--use-claude-login": claude_login, "--allow-private-network": private}
+    return command + [flag for flag, wanted in flags.items() if wanted]
+
+
+@service_app.command("install")
+def service_install(
+    mode: Annotated[str, typer.Option("--mode", help="docker or host (see codefactory up).")] = "docker",
+    slots: Annotated[int, typer.Option("--slots", min=1, max=MAX_SLOTS, help="Tasks at the same time.")] = 1,
+    yes: Annotated[bool, typer.Option("--yes", help="Needed with --mode host: tasks run directly here.")] = False,
+    share_cli_logins: Annotated[
+        bool, typer.Option("--share-cli-logins", help="See codefactory up --share-cli-logins.")
+    ] = False,
+    use_claude_login: Annotated[
+        bool,
+        typer.Option(
+            "--use-claude-login",
+            help="See codefactory up. For Claude profiles of the Beats agent only: a setup token is not saved.",
+        ),
+    ] = False,
+    allow_private_network: Annotated[
+        bool, typer.Option("--allow-private-network", help="See codefactory up --allow-private-network.")
+    ] = False,
+) -> None:
+    """Start codefactory up now, and again after each reboot, with these options."""
+    _logging()
+    chosen = _mode(mode) or "docker"
+    if chosen == "host" and not yes:
+        warn("In host mode tasks run with your rights and nobody is asked after a reboot. Add --yes if you mean it.")
+        raise typer.Exit(EXIT_CONFIG)
+
+    program = shutil.which("codefactory") or str(Path(sys.argv[0]).absolute())
+
+    async def install_it() -> int:
+        if in_isolated_container():
+            warn("In a container the restart policy does this: docker run --restart unless-stopped.")
+            return EXIT_CONFIG
+        MachineHome.default().load()  # logged in, or it would only fail again and again
+        command = service_command(
+            program,
+            mode=chosen,
+            slots=slots,
+            share=share_cli_logins,
+            claude_login=use_claude_login,
+            private=allow_private_network,
+        )
+        service = Service.here()
+        say("If codefactory up is already running somewhere, stop it: one computer connects once.")
+        await service.install(command, environment(os.environ))
+        say(f"Installed and started. It says what it does in: {service.log}")
+        if service.mac:
+            say("It starts again when you log in. Keep Docker Desktop set to start at login.")
+        else:
+            say("To start it at boot without logging in, run once: loginctl enable-linger")
+        say("API keys and setup tokens are not saved, so a service does not run Claude Code as the agent.")
+        return 0
+
+    _execute(install_it())
+
+
+@service_app.command("status")
+def service_status() -> None:
+    """Whether the service is there and running."""
+    _logging()
+
+    async def look() -> int:
+        service = Service.here()
+        if not service.installed():
+            say("No service. Make one with: codefactory service install")
+            return EXIT_FAILED
+        running = await service.running()
+        say(f"{'Running' if running else 'Installed, not running'}. Log: {service.log}")
+        return 0 if running else EXIT_FAILED
+
+    _execute(look())
+
+
+@service_app.command("restart")
+def service_restart() -> None:
+    """Stop and start it again, for example after codefactory update."""
+    _logging()
+
+    async def again() -> int:
+        await Service.here().restart()
+        say("Restarted.")
+        return 0
+
+    _execute(again())
+
+
+@service_app.command("uninstall")
+def service_uninstall() -> None:
+    """Stop the service and remove it. Your login stays."""
+    _logging()
+
+    async def remove() -> int:
+        say("Removed." if await Service.here().uninstall() else "There was no service.")
+        return 0
+
+    _execute(remove())
 
 
 @app.command()
@@ -399,6 +531,9 @@ def run(
     ] = False,
     use_claude_login: Annotated[
         bool, typer.Option("--use-claude-login", help="See codefactory up --use-claude-login.")
+    ] = False,
+    use_anthropic_key: Annotated[
+        bool, typer.Option("--use-anthropic-key", help="See codefactory up --use-anthropic-key.")
     ] = False,
     allow_private_network: Annotated[
         bool,
@@ -422,6 +557,7 @@ def run(
             gateway=gateway,
             share=share_cli_logins,
             claude=use_claude_login,
+            anthropic_key=use_anthropic_key,
             private=allow_private_network,
             passed=passed,
         )
@@ -512,18 +648,59 @@ async def _another_login(home: MachineHome, before: bytes) -> bool:
     return False
 
 
-async def _claude_host(use: bool, mode: MachineMode) -> str | None:
-    """Where sandboxes reach Claude on this computer; None when the user did not ask for it (D-102)."""
-    if not use:
-        return None
+def _no_credential_passed(claude: bool, passed: Mapping[str, str]) -> None:
+    """``--pass-env`` would put into the sandbox what Claude's pass-through is there to keep out of it."""
+    names = [name for name in passed if name in CREDENTIAL_ENV.values()]
+    if claude and names:
+        raise ConfigError(
+            "claude_credential_passed",
+            f"--pass-env {names[0]} would give tasks your Claude credential. Leave it out: Claude in a task works "
+            "without it.",
+        )
+
+
+async def _claude(
+    login: bool, api_key: bool, mode: MachineMode, environ: Mapping[str, str]
+) -> tuple[str | None, ClaudeCode | None]:
+    """What the user lets tasks use of Claude: where sandboxes reach it as the Beats agent's model (D-102), and Claude
+    Code as the whole agent with what it is billed to (D-104). Neither unless asked for."""
+    if not login and not api_key:
+        return None, None
+    flags = "--use-claude-login and --use-anthropic-key"
     if mode != "docker" or in_isolated_container():
         raise ConfigError(
-            "claude_needs_docker_mode",
-            "--use-claude-login works with codefactory up on your computer itself, in Docker mode.",
+            "claude_needs_docker_mode", f"{flags} work with codefactory up on your computer itself, in Docker mode."
         )
-    host = await asyncio.to_thread(bind_host)
-    say("Tasks on a Claude profile use this computer's Claude Code login. It stays here, and uses your Claude limits.")
-    return host
+    agent = credential("api_key", environ) if api_key else None
+    if api_key and agent is None:
+        raise ConfigError(
+            "claude_key_missing", f"--use-anthropic-key needs {CREDENTIAL_ENV['api_key']} set in this shell."
+        )
+    subscription = credential("subscription", environ) if login else None
+    if agent is not None and subscription is not None:
+        raise ConfigError(
+            "claude_choose_one",
+            "Claude Code as the agent is billed to your API key or to your subscription, not both: leave out "
+            f"--use-claude-login or {CREDENTIAL_ENV['subscription']}.",
+        )
+    agent = agent or subscription
+    host = await asyncio.to_thread(bind_host, needs_node=login)
+    if login:
+        await bridge_command(MachineHome.default().root, environ)  # installed now: a task should not wait, or fail
+        say(
+            "Tasks on a Claude profile use this computer's Claude Code login. It stays here, and uses your Claude "
+            "limits."
+        )
+        warn(
+            "Anthropic's terms do not clearly allow using a Claude subscription through another product. The risk to "
+            "your Claude account is yours. --use-anthropic-key uses an API key instead."
+        )
+        if subscription is None:
+            say(f"Claude Code as the whole agent is off: set {CREDENTIAL_ENV['subscription']} (claude setup-token).")
+    if agent is not None:
+        billed = "your Anthropic API key, billed to you" if agent.auth == "api_key" else "your Claude subscription"
+        say(f"Tasks whose agent is Claude Code use {billed}. It stays on this computer.")
+    return host if login else None, ClaudeCode(host, agent) if agent is not None else None
 
 
 async def _up(
@@ -533,13 +710,15 @@ async def _up(
     gateway: str | None,
     share: bool,
     claude: bool = False,
+    anthropic_key: bool = False,
     private: bool,
     passed: Mapping[str, str],
 ) -> int:
     home = MachineHome.default()
     config, key = home.load()
     say(f"codefactory {cli_version()} · {config.machine_name} · {mode} mode · {slots} task(s) at a time")
-    claude_host = await _claude_host(claude, mode)
+    _no_credential_passed(claude or anthropic_key, passed)
+    claude_host, claude_code = await _claude(claude, anthropic_key, mode, os.environ)
     room = await asyncio.to_thread(room_for, mode, disk_folders(home.root))
     apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say, room=room)
     try:
@@ -552,6 +731,7 @@ async def _up(
             gateway=gateway,
             share=share,
             claude_host=claude_host,
+            claude_code=claude_code,
             private=private,
             passed=passed,
             apps=apps,
@@ -572,6 +752,7 @@ async def _take_tasks(
     gateway: str | None,
     share: bool,
     claude_host: str | None = None,
+    claude_code: ClaudeCode | None = None,
     private: bool,
     passed: Mapping[str, str],
     apps: LocalApps | None,
@@ -642,6 +823,7 @@ async def _take_tasks(
                 git_url=welcome.git_url,
                 share_cli_logins=share,
                 claude_host=claude_host,
+                claude_code=claude_code,
                 slots=slots,
                 apps=apps,
                 pass_env=passed,
@@ -730,11 +912,13 @@ async def _run_one(
     gateway: str | None,
     share: bool,
     claude: bool = False,
+    anthropic_key: bool = False,
     private: bool,
     passed: Mapping[str, str],
 ) -> int:
     task_id = _task_id(task_id)
-    claude_host = await _claude_host(claude, mode)
+    _no_credential_passed(claude or anthropic_key, passed)
+    claude_host, claude_code = await _claude(claude, anthropic_key, mode, os.environ)
     home = MachineHome.default()
     config, key = home.load()
     slot = ExecutorSlot()
@@ -788,6 +972,7 @@ async def _run_one(
         console=True,
         share_cli_logins=share,
         claude_host=claude_host,
+        claude_code=claude_code,
         slots=1,
         apps=apps,
         pass_env=passed,

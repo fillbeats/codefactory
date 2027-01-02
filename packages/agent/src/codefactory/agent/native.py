@@ -317,7 +317,9 @@ class _Run:
 
 class NativeCodexSession:
     """``AgentSession`` for the Codex CLI in the sandbox: ``codex exec --json``, run in the background, its event
-    stream read from a file in the run's private folder."""
+    stream read from a file in the run's private folder. Another CLI overrides what is said to and read from it."""
+
+    label = "Codex"
 
     def __init__(
         self,
@@ -353,7 +355,7 @@ class NativeCodexSession:
         if self._task is not None:
             raise AgentError("already_started", "The agent was already started.")
         try:
-            await self._stage(f"{prompt.rstrip()}\n\n{NATIVE_NOTE}\n")
+            await self._stage(f"{prompt.rstrip()}\n\n{self._note()}\n")
             await self._launch()
         except BaseException:
             await self._cleanup()
@@ -398,7 +400,7 @@ class NativeCodexSession:
             raise AgentError("native_setup_failed", "Could not prepare the native agent's folder in the sandbox.")
         for rel, data in {
             **self._login.files,
-            "config.toml": CODEX_CONFIG.encode(),
+            **self._config_files(),
             "prompt.md": prompt.encode(),
         }.items():
             await self._ws.upload(data, f"{self._home}/{rel}")
@@ -406,18 +408,28 @@ class NativeCodexSession:
         if not locked:
             raise AgentError("native_setup_failed", "Could not protect the native agent's login in the sandbox.")
 
-    async def _launch(self) -> None:
-        home = shlex.quote(self._home)
+    def _note(self) -> str:
+        return NATIVE_NOTE
+
+    def _config_files(self) -> dict[str, bytes]:
+        return {"config.toml": CODEX_CONFIG.encode()}
+
+    def _command(self, home: str) -> str:
+        """The shell words that run the CLI, its prompt on standard input. ``home``: the run's folder, quoted."""
         args = [
             shlex.quote(self._codex), "exec", "--json", "--skip-git-repo-check", "--sandbox", "danger-full-access",
             "-m", shlex.quote(self._model),
         ]  # fmt: skip
         if self._effort:
             args += ["--effort", shlex.quote(self._effort)]
+        return f"CODEX_HOME={home} {' '.join(args)} -"
+
+    async def _launch(self) -> None:
+        home = shlex.quote(self._home)
         # ``began`` before ``pid``: whoever sees the number can also read when that process started.
         inner = (
             f"{_STARTED_AT} -p $$ > {home}/began 2>/dev/null; echo $$ > {home}/pid; "
-            f"CODEX_HOME={home} {' '.join(args)} - < {home}/prompt.md "
+            f"{self._command(home)} < {home}/prompt.md "
             f"> {home}/events.jsonl 2> {home}/stderr.txt; echo $? > {home}/exit"
         )
         # Its own process group, so that stopping it stops the CLI and everything it started, and only that. A Mac has
@@ -428,7 +440,7 @@ class NativeCodexSession:
         )
         started, _ = await self._sh(launcher)
         if not started:
-            raise AgentError("native_start_failed", "Could not start Codex in the sandbox.")
+            raise AgentError("native_start_failed", f"Could not start {self.label} in the sandbox.")
         for _ in range(100):
             ok, out = await self._sh(f"cat {home}/pid 2>/dev/null && cat {home}/began")
             pid, _, began = out.partition("\n")
@@ -436,7 +448,7 @@ class NativeCodexSession:
                 self._run.pid, self._run.began = pid, began.strip()
                 return
             await asyncio.sleep(0.1)
-        raise AgentError("native_start_failed", "Codex did not start in the sandbox.")
+        raise AgentError("native_start_failed", f"{self.label} did not start in the sandbox.")
 
     async def _follow(self) -> AgentOutcome:
         try:
@@ -456,7 +468,7 @@ class NativeCodexSession:
         except Exception as error:
             code = error.code if isinstance(error, AgentError) else "native_cli_failed"
             log.warning("native_follow_failed", error=type(error).__name__, code=code)
-            message = error.message if isinstance(error, AgentError) else "Lost track of Codex in the sandbox."
+            message = error.message if isinstance(error, AgentError) else f"Lost track of {self.label} in the sandbox."
             outcome = AgentOutcome(
                 kind=OutcomeKind.error,
                 summary=None,
@@ -489,7 +501,7 @@ class NativeCodexSession:
                 failures += 1
                 log.warning("native_poll_failed", error=type(error).__name__, failures=failures)
                 if failures >= POLL_FAILURES:
-                    raise AgentError("native_poll_failed", "Lost track of Codex in the sandbox.") from error
+                    raise AgentError("native_poll_failed", f"Lost track of {self.label} in the sandbox.") from error
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), self._poll_s * 2**failures)
 
@@ -508,7 +520,7 @@ class NativeCodexSession:
             )
             status, first, body = look.data.partition(b"\n")
             if not look.ok or not first:
-                raise AgentError("native_poll_failed", "Could not read Codex's progress.")
+                raise AgentError("native_poll_failed", f"Could not read {self.label}'s progress.")
             lines, end, rest = body.rpartition(b"\n")
             if end:
                 run.offset += len(lines) + 1
@@ -553,16 +565,39 @@ class NativeCodexSession:
             run.over_limit = True
             return
         run.seen.add(kind)
-        if kind in ("thread.started", "turn.started") and not run.login_removed:
+        if self._starts(kind, event) and not run.login_removed:
             await self._remove_login_file()
+        mapped_events = self._read(kind, event)
+        if run.iterations > self._limits.max_iterations:
+            run.over_limit = True
+        now = datetime.now(UTC)
+        for mapped in mapped_events:
+            self._queue.put_nowait(
+                AgentEvent(
+                    at=now,
+                    kind=mapped.kind,
+                    summary=self._scrub.text(mapped.summary),
+                    data=cast(dict[str, Any], self._scrub.value(mapped.data)),
+                    raw={
+                        "_class": f"{self.label.split()[0].lower()}.{kind}",
+                        **cast(dict[str, Any], self._scrub.value(event)),
+                    },
+                )
+            )
+
+    def _starts(self, kind: str, event: Mapping[str, Any]) -> bool:
+        """Whether this event shows the CLI is running, its login read."""
+        return kind in ("thread.started", "turn.started")
+
+    def _read(self, kind: str, event: Mapping[str, Any]) -> list[Mapped]:
+        """Notes what one event says about the run, and returns what to show of it."""
+        run = self._run
         item = event.get("item")
         item = cast(dict[str, Any], item) if isinstance(item, dict) else {}
         if kind == "item.completed" and item.get("type") == "agent_message" and str(item.get("text") or "").strip():
             run.last_message = str(item["text"]).strip()
         if kind == "item.completed" and is_step(item):
             run.iterations += 1
-            if run.iterations > self._limits.max_iterations:
-                run.over_limit = True
         if kind == "turn.completed":
             run.turn_completed = True
             usage = event.get("usage")
@@ -574,17 +609,7 @@ class NativeCodexSession:
             error = event.get("error")
             message = cast(dict[str, Any], error).get("message") if isinstance(error, dict) else event.get("message")
             run.failure = self._scrub.text(str(message or "Codex stopped with an error."))
-        now = datetime.now(UTC)
-        for mapped in map_codex_event(event):
-            self._queue.put_nowait(
-                AgentEvent(
-                    at=now,
-                    kind=mapped.kind,
-                    summary=self._scrub.text(mapped.summary),
-                    data=cast(dict[str, Any], self._scrub.value(mapped.data)),
-                    raw={"_class": f"codex.{kind}", **cast(dict[str, Any], self._scrub.value(event))},
-                )
-            )
+        return map_codex_event(event)
 
     async def _remove_login_file(self) -> None:
         names = " ".join(shlex.quote(f"{self._home}/{rel}") for rel in self._login.files)
@@ -683,18 +708,24 @@ class NativeCodexSession:
             error = ErrorInfo(code="max_iterations", message="Stopped: the step limit for this task was reached.")
             return AgentOutcome(kind=OutcomeKind.max_iterations, summary=summary, error=error, **metrics)
         if run.failure is not None:
-            return AgentOutcome(kind=OutcomeKind.error, summary=summary, error=_error_for(run.failure), **metrics)
+            return AgentOutcome(kind=OutcomeKind.error, summary=summary, error=self._error(run.failure), **metrics)
         if run.turn_completed and run.exit_code == 0:
             return AgentOutcome(kind=OutcomeKind.finished, summary=summary, error=None, **metrics)
-        detail = "Codex exited without finishing its turn."
-        if "thread.started" not in run.seen:
-            detail = "Codex did not start (is it installed in the sandbox image?)."
+        detail = f"{self.label} exited without finishing its turn."
+        if not self._started():
+            detail = f"{self.label} did not start (is it installed in the sandbox image?)."
         return AgentOutcome(
             kind=OutcomeKind.error,
             summary=summary,
             error=ErrorInfo(code="native_cli_failed", message=detail),
             **metrics,
         )
+
+    def _started(self) -> bool:
+        return "thread.started" in self._run.seen
+
+    def _error(self, message: str) -> ErrorInfo:
+        return _error_for(message)
 
     async def _iter_events(self) -> AsyncIterator[AgentEvent]:
         while True:

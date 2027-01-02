@@ -1,8 +1,8 @@
 """Which build of each Code Factory package a wheel or an installation holds (D-103).
 
 The version numbers do not change with every deployment, so the code itself is compared: a hash of each package's
-``.py`` files, taken from the wheels a server serves (``deploy/build_machine_dist.sh`` runs this file, which is why it
-needs only the standard library) and from what is installed here.
+``.py`` and ``.json`` files, taken from the wheels a server serves (``deploy/build_machine_dist.sh`` runs this file,
+which is why it needs only the standard library) and from what is installed here.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ def _digest(files: Iterable[tuple[str, bytes]]) -> str:
 
 
 def _ours(path: str) -> bool:
-    return path.startswith("codefactory/") and path.endswith(".py")
+    return path.startswith("codefactory/") and path.endswith((".py", ".json"))  # .json: the bridge's lock file
 
 
 def of_wheels(folder: Path) -> dict[str, str]:

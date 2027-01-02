@@ -462,8 +462,10 @@ class TaskRunner:
 
             await emitter.status(TaskStatus.preparing_repo, "Copying the repository in")
             endpoint: ModelEndpoint | None = None
-            # A native CLI (D-42) talks to its own service with the user's CLI login: no model proxy grant.
-            if self._model_access is not None and profile.engine == "beats":
+            # Codex as the agent (D-42) talks to its own service with its login: no model proxy grant. Claude Code as
+            # the agent (D-104) gets one, for the pass-through that holds the credential.
+            grants = profile.engine == "beats" or (profile.native is not None and profile.native.cli == "claude")
+            if self._model_access is not None and grants:
                 state.model_granted = True  # set first: a grant interrupted half-way is still revoked
                 endpoint = await self._model_access.grant(
                     task_id=spec.id, owner=self._owner, model=profile.model, budget_usd=limits.max_budget_usd
