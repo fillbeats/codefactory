@@ -260,7 +260,9 @@ class Bridge:
         transcripts: Path | None = None,
         clock: Callable[[], float] = time.monotonic,
         compact_at_tokens: int = COMPACT_AT_TOKENS,
+        call_format: str = "json",
     ) -> None:
+        self._call_format = call_format
         self._backend = backend
         self._compact_at = compact_at_tokens
         self._max_sessions = max_sessions
@@ -340,7 +342,7 @@ class Bridge:
                     break
                 stats.corrections += 1
                 log.info("acp reply unusable; asking again", task=task, errors=errors[:3])
-                outcome = await self._prompt(session, correction(errors))
+                outcome = await self._prompt(session, correction(errors, self._call_format))
                 outcomes.append(outcome)
                 parsed = parse_reply(outcome.text, tool_names, schemas)
                 errors = own_tool_errors(outcome, parsed) or self._denied(parsed, tools)
@@ -421,7 +423,14 @@ class Bridge:
                         break
                     session.busy = True
                     del self._by_prefix[prints[i]]
-                    text = "\n\n".join(p for p in (harness_note(session.notes), *(render(m) for m in rest)) if p)
+                    text = "\n\n".join(
+                        p
+                        for p in (
+                            harness_note(session.notes, self._call_format),
+                            *(render(m, self._call_format) for m in rest),
+                        )
+                        if p
+                    )
                     session.notes = []
                     self._drop(session)
                     return session, text, "continue", rest
@@ -457,7 +466,11 @@ class Bridge:
             session.busy = True
             session.system = system
             self._drop(session)
-            parts = (note, harness_note(session.notes), *(render(m) for m in rest))
+            parts = (
+                note,
+                harness_note(session.notes, self._call_format),
+                *(render(m, self._call_format) for m in rest),
+            )
             session.notes = []
             return session, "\n\n".join(p for p in parts if p), "chat", rest
         return None
@@ -474,12 +487,12 @@ class Bridge:
         """A new session for the whole history: the session, the prompt text, and ``new``."""
         try:
             session_id = await self._backend.new_session(
-                cwd=self._cwd, system_prompt=system_prompt(messages, tools), model=model
+                cwd=self._cwd, system_prompt=system_prompt(messages, tools, self._call_format), model=model
             )
         except AcpError as error:
             raise _bridge_error(error) from error
         session = _Session(id=session_id, model=model, busy=True)
-        return session, render_all(messages) or "[user]\n(continue)", "new"
+        return session, render_all(messages, self._call_format) or "[user]\n(continue)", "new"
 
     async def _prompt(self, session: _Session, text: str | list[dict[str, Any]]) -> PromptOutcome:
         try:

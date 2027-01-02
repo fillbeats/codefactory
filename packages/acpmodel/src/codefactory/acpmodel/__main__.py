@@ -23,6 +23,7 @@ import uvicorn
 from codefactory.acpmodel.app import create_app
 from codefactory.acpmodel.bridge import COMPACT_AT_TOKENS, PROMPT_TIMEOUT_S, Bridge
 from codefactory.acpmodel.client import AcpClient
+from codefactory.acpmodel.protocol import CALL_FORMATS
 from codefactory.core import Settings, configure_logging
 from codefactory.core.servers import limited_http
 
@@ -43,6 +44,12 @@ def main(argv: list[str] | None = None) -> int:
         default=COMPACT_AT_TOKENS,
         help="compact a Claude session past this many tokens (0: never)",
     )
+    parser.add_argument(
+        "--call-format",
+        choices=CALL_FORMATS,
+        default=os.environ.get("CF_ACP_CALL_FORMAT", "json"),
+        help="how the model is asked to write tool calls",
+    )
     parser.add_argument("--transcripts", type=Path, default=None, help="write prompts and replies per task (debug)")
     args = parser.parse_args(argv)
 
@@ -58,6 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         prompt_timeout_s=args.timeout,
         transcripts=args.transcripts,
         compact_at_tokens=args.compact_at,
+        call_format=args.call_format,
     )
     app = create_app(bridge, api_key=key)
 

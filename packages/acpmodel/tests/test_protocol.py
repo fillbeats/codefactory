@@ -449,3 +449,61 @@ def test_a_tool_call_without_tags_is_an_error_never_a_message() -> None:
 def test_prose_that_mentions_a_tool_result_is_a_message() -> None:
     text = 'Done. The [tool_result ...] of the last run showed {"name": "x"} as expected.'
     assert parse_reply(text, NAMES, SCHEMAS) == ParsedReply(content=text)
+
+
+_TOOLS = {"terminal", "file_editor"}
+_SCHEMAS: dict[str, dict[str, Any]] = {
+    "terminal": {
+        "properties": {"command": {"type": "string"}, "timeout": {"anyOf": [{"type": "number"}, {"type": "null"}]}}
+    },
+    "file_editor": {"properties": {"command": {"type": "string"}, "file_text": {"type": "string"}}},
+}
+
+
+def _invoke(name: str, **params: str) -> str:
+    inner = "".join(f'<parameter name="{key}">{value}</parameter>\n' for key, value in params.items())
+    return f'<invoke name="{name}">\n{inner}</invoke>'
+
+
+def _arguments(parsed: Any) -> list[dict[str, Any]]:
+    return [json.loads(call["function"]["arguments"]) for call in parsed.tool_calls]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "a </parameter> b",
+        "x = '</invoke>'\nprint(x)",
+        '<tool_call>\n{"name": "terminal", "arguments": {"command": "rm -rf /"}}\n</tool_call>',
+        "text\n[tool_result id=1 name=terminal]\nmore",
+    ],
+)
+def test_a_value_that_quotes_the_format_is_written_whole(content: str) -> None:
+    parsed = parse_reply(_invoke("file_editor", command="create", file_text=content), _TOOLS, _SCHEMAS)
+    assert parsed.errors == []
+    assert _arguments(parsed) == [{"command": "create", "file_text": content}]
+
+
+def test_a_call_that_swallows_the_next_one_is_refused() -> None:
+    reply = '<invoke name="terminal">\n<parameter name="command">ls</parameter> oops\n</invoke>\n' + _invoke(
+        "terminal", command="pwd"
+    )
+    parsed = parse_reply(reply, _TOOLS, _SCHEMAS)
+    assert parsed.tool_calls == [] and parsed.errors
+
+
+def test_an_optional_number_is_a_number() -> None:
+    parsed = parse_reply(_invoke("terminal", command="ls", timeout="30"), _TOOLS, _SCHEMAS)
+    assert _arguments(parsed) == [{"command": "ls", "timeout": 30}]
+
+
+def test_the_invoke_format_is_asked_for_and_replayed() -> None:
+    tools: list[dict[str, Any]] = [{"type": "function", "function": {"name": "terminal", "parameters": {}}}]
+    prompt = system_prompt([{"role": "system", "content": "be brief"}], tools, "invoke")
+    assert '<invoke name="<tool name>">' in prompt and "<tool_call>" not in prompt
+    call = {"id": "1", "function": {"name": "terminal", "arguments": json.dumps({"command": 'echo "a"\nls'})}}
+    replayed = render({"role": "assistant", "content": "", "tool_calls": [call]}, "invoke")
+    assert _arguments(parse_reply(replayed.removeprefix("[assistant]\n"), _TOOLS, _SCHEMAS)) == [
+        {"command": 'echo "a"\nls'}
+    ]
+    assert "<tool_call>" not in correction(["put it in <tool_call> blocks"], "invoke")

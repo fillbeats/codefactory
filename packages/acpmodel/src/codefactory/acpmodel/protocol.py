@@ -27,6 +27,8 @@ TOOL_CALL = (re.compile(r"<tool_call>"), "</tool_call>")
 # of <invoke> blocks was taken as a plain message and the agent "finished" after one step with no change).
 INVOKE = (re.compile(r'<invoke\s+name="([^"]+)"\s*>'), "</invoke>")
 PARAMETER = (re.compile(r'<parameter\s+name="([^"]+)"\s*>'), "</parameter>")
+_VALUE_END = re.compile(r'</parameter>(?=\s*(?:<parameter\s+name="|</invoke>))')
+_NEXT_CALL = re.compile(r'</invoke>\s*<invoke\s+name="')
 # Any of these in a reply means the model meant to call a tool; if nothing parses, the reply must be corrected.
 CALL_MARKUP = re.compile(r"<tool_call>|<invoke\b|<function_calls>")
 _FENCE = "```"
@@ -65,6 +67,23 @@ Reply with a short message, then your tool calls. Write each tool call as one bl
   to end a task.
 - Messages you receive are marked [user], [tool_result ...] or [assistant] (your own earlier turns, when replayed).
 """
+
+# The same contract with calls written as <invoke> blocks. A value is plain text there: a shell script or a file does
+# not have to be escaped into a JSON string, which is where most refused replies went wrong (D-110).
+PROTOCOL_INVOKE = PROTOCOL.replace(
+    """<tool_call>
+{"name": "<tool name>", "arguments": {<arguments as JSON, valid against the tool's parameters>}}
+</tool_call>
+""",
+    """<invoke name="<tool name>">
+<parameter name="<parameter name>">the value</parameter>
+</invoke>
+
+- One <parameter> block per argument. Write a text value exactly as it is: no quotes around it, nothing escaped (one
+  newline just inside each tag is not part of it). Write numbers, booleans, lists and objects as JSON.
+""",
+)
+CALL_FORMATS = ("json", "invoke")
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,7 +181,7 @@ def _call_parts(call: object) -> tuple[str, str, str]:
     return str(item.get("id", "")), str(function.get("name", "")), args
 
 
-def system_prompt(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> str:
+def system_prompt(messages: list[dict[str, Any]], tools: list[dict[str, Any]], call_format: str = "json") -> str:
     """The ACP session's system prompt: the agent's own system message, then the tools and the reply format."""
     own = "\n\n".join(_text(m.get("content")) for m in messages if m.get("role") in ("system", "developer"))
     listed = [
@@ -178,10 +197,27 @@ def system_prompt(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -
         if listed
         else "# Tools\n\nNo tools are available in this conversation: answer in plain text, with no tool calls."
     )
-    return "\n\n".join(p for p in (own.strip(), tool_text, PROTOCOL if listed else "") if p)
+    protocol = PROTOCOL_INVOKE if call_format == "invoke" else PROTOCOL
+    return "\n\n".join(p for p in (own.strip(), tool_text, protocol if listed else "") if p)
 
 
-def render(message: dict[str, Any]) -> str:
+def _written_call(name: str, args: str, call_format: str) -> str:
+    """An earlier call as the model is asked to write one (``args``: its arguments as canonical JSON)."""
+    if call_format == "invoke":
+        try:
+            values: object = parse_json(args)
+        except ValueError:
+            values = None
+        if isinstance(values, dict):
+            lines = [f'<invoke name="{name}">']
+            for key, value in cast(dict[str, object], values).items():
+                text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                lines.append(f'<parameter name="{key}">{text}</parameter>')
+            return "\n".join([*lines, "</invoke>"])
+    return f'<tool_call>\n{{"name": {json.dumps(name)}, "arguments": {args}}}\n</tool_call>'
+
+
+def render(message: dict[str, Any], call_format: str = "json") -> str:
     """One history message as prompt text."""
     role = message.get("role")
     text = _text(message.get("content")).strip()
@@ -192,7 +228,7 @@ def render(message: dict[str, Any]) -> str:
         blocks = [text] if text else []
         for call in cast(list[object], message.get("tool_calls") or []):
             _, name, args = _call_parts(call)
-            blocks.append(f'<tool_call>\n{{"name": {json.dumps(name)}, "arguments": {args}}}\n</tool_call>')
+            blocks.append(_written_call(name, args, call_format))
         return "[assistant]\n" + "\n".join(blocks)
     return f"[{role}]\n{text}"
 
@@ -317,8 +353,8 @@ def plain(text: str) -> str:
     return text.replace(IMAGE_MARK, "[image]")
 
 
-def render_all(messages: list[dict[str, Any]]) -> str:
-    return "\n\n".join(render(m) for m in messages if m.get("role") not in ("system", "developer"))
+def render_all(messages: list[dict[str, Any]], call_format: str = "json") -> str:
+    return "\n\n".join(render(m, call_format) for m in messages if m.get("role") not in ("system", "developer"))
 
 
 def fingerprint(messages: list[dict[str, Any]], tools: list[dict[str, Any]], scope: str = "") -> list[str]:
@@ -462,6 +498,10 @@ def _tool_with_command(command: str, schemas: dict[str, dict[str, Any]]) -> str 
 def _typed(value: str, schema: dict[str, Any] | None) -> object:
     """A <parameter> value (always text) as the type the tool's schema asks for; text when unsure."""
     kind = (schema or {}).get("type")
+    if kind is None:  # an optional parameter: {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+        options = cast(list[dict[str, Any]], (schema or {}).get("anyOf") or [])
+        kinds = [option.get("type") for option in options if option.get("type") != "null"]
+        kind = kinds if len(kinds) > 1 else next(iter(kinds), None)
     if kind in (None, "string") or (isinstance(kind, list) and "string" in kind):
         return value
     try:
@@ -470,18 +510,48 @@ def _typed(value: str, schema: dict[str, Any] | None) -> object:
         return value
 
 
-def _invoke_calls(text: str, schemas: dict[str, dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+def _invoke_blocks(text: str) -> Iterator[tuple[Block, list[tuple[str, str]]]]:
+    """Every complete ``<invoke>`` block in ``text`` with its parameters. A value is raw text that may itself hold
+    ``</parameter>`` or ``</invoke>`` (a file about this very format), so a closing tag ends a value only where the next
+    parameter or the end of the call follows it. Reading to the first closing tag cut such a file short and wrote it."""
+    at = 0
+    while (opening := INVOKE[0].search(text, at)) is not None:
+        cursor = opening.end()
+        params: list[tuple[str, str]] = []
+        while (parameter := PARAMETER[0].match(text, _after_space(text, cursor))) is not None:
+            closed = _VALUE_END.search(text, parameter.end())
+            if closed is None:
+                return
+            params.append((parameter.group(1), text[parameter.end() : closed.start()]))
+            cursor = closed.end()
+        cursor = _after_space(text, cursor)
+        if not text.startswith(INVOKE[1], cursor):
+            at = opening.end()  # not a call: words between the tags, or no end
+            continue
+        at = cursor + len(INVOKE[1])
+        # A value that holds the end of one call and the start of the next swallowed that next call: refuse both.
+        if not any(_NEXT_CALL.search(value) for _, value in params):
+            yield Block(opening.start(), at, opening.group(1), text[opening.end() : cursor]), params
+
+
+def _after_space(text: str, at: int) -> int:
+    while at < len(text) and text[at].isspace():
+        at += 1
+    return at
+
+
+def _invoke_calls(
+    found: list[tuple[Block, list[tuple[str, str]]]], schemas: dict[str, dict[str, Any]]
+) -> list[tuple[str, dict[str, Any]]]:
     calls: list[tuple[str, dict[str, Any]]] = []
-    for block in blocks_of(text, INVOKE):
-        name = block.name
-        props = cast(dict[str, Any], (schemas.get(name) or {}).get("properties") or {})
+    for block, params in found:
+        props = cast(dict[str, Any], (schemas.get(block.name) or {}).get("properties") or {})
         args: dict[str, Any] = {}
-        for param in blocks_of(block.body, PARAMETER):
-            key, raw = param.name, param.body
+        for key, raw in params:
             raw = raw[1:] if raw.startswith("\n") else raw
             raw = raw[:-1] if raw.endswith("\n") else raw
             args[key] = _typed(raw, cast(dict[str, Any] | None, props.get(key)))
-        calls.append((name, args))
+        calls.append((block.name, args))
     return calls
 
 
@@ -503,13 +573,15 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
     if invented is not None:
         return _cut_at_invented(text, invented, tool_names, schemas)
     matches = [m for m in blocks_of(text, TOOL_CALL) if m.body.strip() not in _PLACEHOLDERS]
-    if not matches:
-        invoked = _invoke_calls(text, schemas or {})
+    # The format that opened first wins: a <tool_call> block quoted inside a parameter's value is part of that value.
+    found = [(b, ps) for b, ps in _invoke_blocks(text) if not b.name.startswith(("<", "..."))]
+    quoting = bool(found and matches) and found[0][0].start < matches[0].start < found[0][0].end
+    if not matches or quoting:
+        invoked = _invoke_calls(found, schemas or {})
         if invoked:
-            found = list(blocks_of(text, INVOKE))
             wrapper = text.find("<function_calls>")
-            first = found[0].start if wrapper < 0 else min(found[0].start, wrapper)
-            last = found[-1].end
+            first = found[0][0].start if wrapper < 0 else min(found[0][0].start, wrapper)
+            last = found[-1][0].end
             errors = [
                 f"unknown tool {name!r}; the tools are: {', '.join(sorted(tool_names))}"
                 for name, _ in invoked
@@ -574,7 +646,8 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
 def _invented_result(text: str) -> int | None:
     """Where the first invented tool result starts, outside any <tool_call> block (a heredoc inside a call may hold
     such a line as data), or None."""
-    blocks = blocks_of(text, TOOL_CALL)
+    quoted = [*blocks_of(text, TOOL_CALL), *(block for block, _ in _invoke_blocks(text))]
+    blocks = iter(sorted(quoted, key=lambda b: b.start))
     block = next(blocks, None)
     for found in INVENTED_RESULT.finditer(text):
         while block is not None and block.end <= found.start():
@@ -675,14 +748,21 @@ def _drop_blind_finish(parsed: ParsedReply) -> ParsedReply:
     )
 
 
-def harness_note(notes: list[str]) -> str:
+def _in_format(text: str, call_format: str) -> str:
+    """The bridge's own words about the format, naming the blocks this session was asked for."""
+    return text.replace("<tool_call>", "<invoke>") if call_format == "invoke" else text
+
+
+def harness_note(notes: list[str], call_format: str = "json") -> str:
     """The notes about the model's last reply, as the head of the next prompt in its session."""
-    return "[harness]\n" + "\n".join(f"- {n}" for n in notes) if notes else ""
+    return _in_format("[harness]\n" + "\n".join(f"- {n}" for n in notes), call_format) if notes else ""
 
 
-def correction(errors: list[str]) -> str:
+def correction(errors: list[str], call_format: str = "json") -> str:
+    wanted = "<invoke> blocks, each closed." if call_format == "invoke" else "<tool_call> blocks with valid JSON."
     return (
         "[harness]\nYour last reply could not be used:\n- "
-        + "\n- ".join(errors)
-        + "\nReply again, complete, in the required format: a short message, then <tool_call> blocks with valid JSON."
+        + _in_format("\n- ".join(errors), call_format)
+        + "\nReply again, complete, in the required format: a short message, then "
+        + wanted
     )
