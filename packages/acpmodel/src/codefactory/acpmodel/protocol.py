@@ -86,6 +86,12 @@ PROTOCOL_INVOKE = PROTOCOL.replace(
 CALL_FORMATS = ("json", "invoke")
 
 
+def default_call_format(agent_kind: str) -> str:
+    """Claude writes <invoke> blocks even when asked for JSON (D-110), so it is asked for them. The other agents'
+    models have not been tried with it."""
+    return "invoke" if agent_kind == "claude" else "json"
+
+
 @dataclass(frozen=True, slots=True)
 class Block:
     """One marked part of a reply: where it is, the name its opening gives, and what is inside."""

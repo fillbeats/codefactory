@@ -6,6 +6,7 @@ import pytest
 from codefactory.acpmodel.protocol import (
     ParsedReply,
     correction,
+    default_call_format,
     fingerprint,
     images_of,
     parse_reply,
@@ -507,3 +508,8 @@ def test_the_invoke_format_is_asked_for_and_replayed() -> None:
         {"command": 'echo "a"\nls'}
     ]
     assert "<tool_call>" not in correction(["put it in <tool_call> blocks"], "invoke")
+
+
+def test_only_claude_is_asked_for_invoke_blocks_by_default() -> None:
+    assert default_call_format("claude") == "invoke"
+    assert {default_call_format(kind) for kind in ("opencode", "codex", "antigravity")} == {"json"}

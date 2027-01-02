@@ -23,7 +23,7 @@ import uvicorn
 from codefactory.acpmodel.app import create_app
 from codefactory.acpmodel.bridge import COMPACT_AT_TOKENS, PROMPT_TIMEOUT_S, Bridge
 from codefactory.acpmodel.client import AcpClient
-from codefactory.acpmodel.protocol import CALL_FORMATS
+from codefactory.acpmodel.protocol import CALL_FORMATS, default_call_format
 from codefactory.core import Settings, configure_logging
 from codefactory.core.servers import limited_http
 
@@ -47,8 +47,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--call-format",
         choices=CALL_FORMATS,
-        default=os.environ.get("CF_ACP_CALL_FORMAT", "json"),
-        help="how the model is asked to write tool calls",
+        default=os.environ.get("CF_ACP_CALL_FORMAT") or None,
+        help="how the model is asked to write tool calls (default: invoke for Claude, json for other agents)",
     )
     parser.add_argument("--transcripts", type=Path, default=None, help="write prompts and replies per task (debug)")
     args = parser.parse_args(argv)
@@ -65,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         prompt_timeout_s=args.timeout,
         transcripts=args.transcripts,
         compact_at_tokens=args.compact_at,
-        call_format=args.call_format,
+        call_format=args.call_format or default_call_format(client.kind),
     )
     app = create_app(bridge, api_key=key)
 

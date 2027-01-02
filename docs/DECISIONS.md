@@ -2111,3 +2111,18 @@ The evals showed the bridge refusing whole replies, every call in them, which th
 
 Over the 275 replies of two eval runs on `claude-acp-fast`: refused by the old parser 14, by the new one 6, none newly
 refused; two `finish` calls that had lost their message keep it.
+
+## D-110. Claude is asked for `<invoke>` blocks; harder eval tasks (2027-01-02)
+
+All 11 eval tasks passed every time, so they could not show whether a change helped or harmed.
+
+- **Four harder tasks** on a new, larger fixture, `hire-desk`.
+- **`--call-format`** (`CF_ACP_CALL_FORMAT`): `invoke` by default for Claude, `json` for the other agents, which were
+  not tried with it. Asked for JSON, `claude-sonnet` still wrote `<invoke>` in 81 of 97 replies that made calls, so
+  this mostly makes the instructions match the model. A value there needs no escaping.
+- **The `<invoke>` reader was cutting values short** at the first `</parameter>`: a file about the format would have
+  been written in part. A closing tag now ends a value only where the next parameter or the end of the call follows.
+
+Measured on the four new tasks, three runs each, both formats side by side on `claude-acp-fast`: passed 11/12 (json)
+and 12/12 (invoke), one reply refused in each, median 93 s and 94 s, median cost $0.196 and $0.170. Too few runs to
+say one is better; nothing says `invoke` is worse.
