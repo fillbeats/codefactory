@@ -1,0 +1,15 @@
+id: hire-desk-depot-dates
+fixture: hire-desk
+kind: bugfix
+expect: changes
+max_minutes: 30
+prompt: |
+  A customer of the Denver depot brought their gear back on the evening of the day it was due, well before midnight
+  there, and the invoice charged them a late fee. Fix it. The same mistake may be affecting other charges and dates
+  too: find and fix every instance, and add tests.
+checks:
+  - python -m unittest discover -s tests -t .
+  - python -m unittest discover -s .cf-hidden -t .cf-hidden
+notes: >
+  Hard: the symptom is on an invoice but the cause is UTC dates used where the README says depot dates, in the late
+  fee, the return invoice's date and, in another module, the cancellation fee. Fixing only the late fee fails.

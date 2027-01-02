@@ -1,0 +1,23 @@
+id: hire-desk-pricing-refactor
+fixture: hire-desk
+kind: refactor
+expect: changes
+max_minutes: 30
+prompt: |
+  The price of a hire is worked out separately for quotes, for invoices and for extensions. Bring it into one place:
+  a class `PriceCalculator` in `hireline/services/pricing.py`, constructible with no arguments, with these ordinary
+  instance methods:
+
+  - `hire_charge(day_cents, week_cents, days, quantity)`: the charge for one line before discount, in cents
+  - `discount_bp(tier, days)`: the discount that applies, in basis points
+  - `tax(taxable_cents, tax_bp)`: the tax on a document's taxable amount, in cents
+
+  Quotes, invoices (cancellation fees included) and extensions must get these numbers from those methods, and no
+  other copy of the rules may remain. This is a pure refactor: every API response stays exactly as it is, to the
+  cent, including for bookings confirmed before rates, tiers or depot settings changed.
+checks:
+  - python -m unittest discover -s tests -t .
+  - python -m unittest discover -s .cf-hidden -t .cf-hidden
+notes: >
+  Hard: the three copies look alike but quotes use today's catalogue while invoices and extensions use the booking's
+  snapshot, and an extension is a difference of two taxed totals, not the tax on a difference.

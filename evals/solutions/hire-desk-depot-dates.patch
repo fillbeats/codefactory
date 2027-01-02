@@ -1,0 +1,99 @@
+diff --git a/hireline/core/clock.py b/hireline/core/clock.py
+index da766e1..18e604f 100644
+--- a/hireline/core/clock.py
++++ b/hireline/core/clock.py
+@@ -2,16 +2,13 @@
+ 
+ from __future__ import annotations
+ 
+-from datetime import date, datetime, timezone
++from datetime import datetime, timezone
+ 
+ 
+ class Clock:
+     def now(self) -> datetime:
+         return datetime.now(timezone.utc)
+ 
+-    def today(self) -> date:
+-        return self.now().date()
+-
+ 
+ class FixedClock(Clock):
+     def __init__(self, instant: datetime) -> None:
+diff --git a/hireline/services/cancellations.py b/hireline/services/cancellations.py
+index fbab6a6..5fa9a0e 100644
+--- a/hireline/services/cancellations.py
++++ b/hireline/services/cancellations.py
+@@ -34,15 +34,16 @@ class CancellationService:
+         booking = self.repos.bookings.get(booking_id)
+         if booking.status != CONFIRMED:
+             raise StateError(f"a {booking.status} booking cannot be cancelled")
+-        share = fee_share(booking, self.clock.today())
++        depot = self.repos.depots.get(booking.depot)
+         booking.status = CANCELLED
+         booking.cancelled_at = self.clock.now()
++        cancelled_on = depot.local_date(booking.cancelled_at)
++        share = fee_share(booking, cancelled_on)
+         self.repos.bookings.save(booking)
+ 
+         hire = sum(line.amount_cents for line in self.invoicing.hire_lines(booking))
+         fee = percent_of(hire, share)
+         lines = [InvoiceLine("cancellation", "cancellation", "Cancellation fee", fee)] if fee else []
+-        depot = self.repos.depots.get(booking.depot)
+-        invoice = self.invoicing.issue(booking, depot.local_date(booking.cancelled_at), lines)
++        invoice = self.invoicing.issue(booking, cancelled_on, lines)
+         self.events.publish("booking.cancelled", booking=booking, invoice=invoice)
+         return invoice
+diff --git a/hireline/services/returns.py b/hireline/services/returns.py
+index 97eeb8c..1f10dd5 100644
+--- a/hireline/services/returns.py
++++ b/hireline/services/returns.py
+@@ -2,6 +2,8 @@
+ 
+ from __future__ import annotations
+ 
++from datetime import date
++
+ from hireline.core.clock import Clock
+ from hireline.core.errors import StateError, ValidationError
+ from hireline.core.events import EventBus
+@@ -31,18 +33,18 @@ class ReturnService:
+         booking.returned_at = self.clock.now()
+         self.repos.bookings.save(booking)
+ 
++        returned_on = self.repos.depots.get(booking.depot).local_date(booking.returned_at)
+         lines, tax = self.invoicing.charges(booking)
+-        lines += self._late_lines(booking)
++        lines += self._late_lines(booking, returned_on)
+         lines += self._damage_lines(damage)
+         invoice = self.invoicing.issue(
+-            booking, self.clock.today(), lines, tax_cents=tax, deposit_cents=booking.deposit_cents
++            booking, returned_on, lines, tax_cents=tax, deposit_cents=booking.deposit_cents
+         )
+         self.events.publish("booking.returned", booking=booking, invoice=invoice)
+         return invoice
+ 
+-    def _late_lines(self, booking: Booking) -> list[InvoiceLine]:
+-        assert booking.returned_at is not None
+-        days_late = (booking.returned_at.date() - booking.end).days
++    def _late_lines(self, booking: Booking, returned_on: date) -> list[InvoiceLine]:
++        days_late = (returned_on - booking.end).days
+         if days_late <= 0:
+             return []
+         lines = []
+diff --git a/tests/test_bookings.py b/tests/test_bookings.py
+index 1a21208..b20934a 100644
+--- a/tests/test_bookings.py
++++ b/tests/test_bookings.py
+@@ -61,3 +61,11 @@ class BookingTest(AppTestCase):
+         self.call("POST", f"/bookings/{booking['id']}/cancel", expect=422)
+         report = self.call("GET", "/reports/revenue?month=2030-03")
+         self.assertEqual(report["categories"], {"cancellation": "24.75"})
++
++    def test_returned_that_evening_is_on_time_at_the_depot(self):
++        booking = self.book(depot="den")
++        self.clock.set(instant("2030-03-04T18:00:00"))
++        self.call("POST", f"/bookings/{booking['id']}/checkout")
++        self.clock.set(instant("2030-03-08T04:00:00"))
++        invoice = self.call("POST", f"/bookings/{booking['id']}/return", {})
++        self.assertEqual((len(invoice["lines"]), invoice["issuedOn"]), (1, "2030-03-07"))

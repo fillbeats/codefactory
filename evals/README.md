@@ -21,9 +21,10 @@ evals/
 | `node-api` | A todo JSON API on Node's built-in `http` module | `npm test` (`node:test`) |
 | `python-cli` | `ledger`, a CLI for CSV bank statements, standard library only | `python -m unittest discover -s tests -t .` |
 | `web-ui` | A static shopping-list page; logic and rendering in pure modules | `npm test` (`node:test`, no browser) |
+| `hire-desk` | `hireline`, an equipment-hire back office in layers (about 35 modules), standard library only | `python -m unittest discover -s tests -t .` |
 
 None of them has dependencies, so a run measures the agent and not the network. Each has a README, like a real
-repository. Two contain a seeded bug that their visible tests do not catch (see the bugfix tasks' `notes`).
+repository. Three contain a seeded bug that their visible tests do not catch (see the bugfix tasks' `notes`).
 
 ## Tasks
 
@@ -40,6 +41,10 @@ repository. Two contain a seeded bug that their visible tests do not catch (see 
 | `python-cli-where` | python-cli | feature | Hard: a query language for `filter --where`, with exact error positions |
 | `node-api-safe-writes` | node-api | multi_file | Hard: ETag/If-Match and idempotency keys |
 | `web-ui-brand-colours` | web-ui | ambiguous | "Use our new brand colours", with no colours given |
+| `hire-desk-depot-dates` | hire-desk | bugfix | Hard: a wrong late fee; the same UTC-date mistake is in other places |
+| `hire-desk-damage-waiver` | hire-desk | multi_file | Hard: an optional waiver through pricing, storage, returns, reports and CLI |
+| `hire-desk-pricing-refactor` | hire-desk | refactor | Hard: three copies of the pricing rules become one; every response unchanged |
+| `hire-desk-next-available` | hire-desk | feature | Hard: next bookable date, agreeing exactly with what booking accepts |
 
 ### Task file format
 

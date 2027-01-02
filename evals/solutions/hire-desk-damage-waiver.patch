@@ -1,0 +1,332 @@
+diff --git a/README.md b/README.md
+index a98b8ec..2e5879e 100644
+--- a/README.md
++++ b/README.md
+@@ -44,6 +44,10 @@ python -m hireline --data shop.json serve --port 8080
+ - Delivery is never discounted. Tax applies to hire and delivery, and is rounded once per document, not per line.
+ - A late return costs 150% of the daily rate per unit per day late. Damage charges and late fees are not taxed.
+ 
++## Damage waiver
++
++Optional. 9% of the discounted hire charges (at least 3.00), taxed; damage charges are then capped at 50.00.
++
+ ## Cancellation
+ 
+ Only a confirmed booking can be cancelled. With 7 or more days' notice it is free; with 2 to 6 days it costs 25% of
+diff --git a/hireline/api/handlers.py b/hireline/api/handlers.py
+index 2897f4d..9d4e9a0 100644
+--- a/hireline/api/handlers.py
++++ b/hireline/api/handlers.py
+@@ -28,14 +28,14 @@ def register(router: Router, services: Services) -> None:
+     def create_quote(query: Query, body: Any) -> tuple[int, Any]:
+         request = validation.hire_request(body)
+         quote = services.quotes.quote(
+-            request.depot, request.customer, request.period, request.items, delivery=request.delivery
++            request.depot, request.customer, request.period, request.items, delivery=request.delivery, waiver=request.waiver
+         )
+         return 200, views.quote_view(quote)
+ 
+     def create_booking(query: Query, body: Any) -> tuple[int, Any]:
+         request = validation.hire_request(body)
+         booking = services.bookings.create(
+-            request.depot, request.customer, request.period, request.items, delivery=request.delivery
++            request.depot, request.customer, request.period, request.items, delivery=request.delivery, waiver=request.waiver
+         )
+         return 201, views.booking_view(booking)
+ 
+diff --git a/hireline/api/validation.py b/hireline/api/validation.py
+index 1a7407e..e38c9e9 100644
+--- a/hireline/api/validation.py
++++ b/hireline/api/validation.py
+@@ -20,6 +20,7 @@ class HireRequest:
+     period: Period
+     items: dict[str, int]
+     delivery: bool
++    waiver: bool
+ 
+ 
+ def require_object(body: Any, allowed: set[str]) -> dict[str, Any]:
+@@ -51,7 +52,7 @@ def flag(body: dict[str, Any], name: str) -> bool:
+ 
+ 
+ def hire_request(body: Any) -> HireRequest:
+-    body = require_object(body, {"depot", "customer", "start", "days", "items", "delivery"})
++    body = require_object(body, {"depot", "customer", "start", "days", "items", "delivery", "waiver"})
+     start = parse_date(body.get("start"), "start")
+     days = positive_int(body.get("days"), "days")
+     if days > MAX_DAYS:
+@@ -70,6 +71,7 @@ def hire_request(body: Any) -> HireRequest:
+         period=Period(start, start + timedelta(days=days)),
+         items=items,
+         delivery=flag(body, "delivery"),
++        waiver=flag(body, "waiver"),
+     )
+ 
+ 
+diff --git a/hireline/api/views.py b/hireline/api/views.py
+index 9cff392..e2b7a77 100644
+--- a/hireline/api/views.py
++++ b/hireline/api/views.py
+@@ -40,6 +40,7 @@ def quote_view(quote: Quote) -> dict[str, Any]:
+             for line in quote.lines
+         ],
+         "delivery": show(quote.delivery_cents),
++        "waiverFee": show(quote.waiver_cents),
+         "tax": show(quote.tax_cents),
+         "total": show(quote.total_cents),
+         "deposit": show(quote.deposit_cents),
+@@ -55,6 +56,7 @@ def booking_view(booking: Booking) -> dict[str, Any]:
+         "end": booking.end.isoformat(),
+         "status": booking.status,
+         "delivery": booking.delivery_cents > 0,
++        "waiver": booking.waiver,
+         "items": [{"sku": line.sku, "quantity": line.quantity} for line in booking.lines],
+     }
+ 
+diff --git a/hireline/cli.py b/hireline/cli.py
+index 2853132..f792111 100644
+--- a/hireline/cli.py
++++ b/hireline/cli.py
+@@ -35,6 +35,7 @@ def _parser() -> argparse.ArgumentParser:
+         command.add_argument("--days", required=True, type=int)
+         command.add_argument("--item", required=True, action="append", type=_item)
+         command.add_argument("--delivery", action="store_true")
++        command.add_argument("--waiver", action="store_true")
+     for name in ("checkout", "return", "cancel"):
+         commands.add_parser(name).add_argument("booking")
+     extend = commands.add_parser("extend")
+@@ -55,6 +56,7 @@ def _request(args: argparse.Namespace) -> tuple[str, str, Any]:
+             "days": args.days,
+             "items": args.item,
+             "delivery": args.delivery,
++            "waiver": args.waiver,
+         }
+         return "POST", "/quotes" if args.command == "quote" else "/bookings", body
+     if args.command in ("checkout", "return", "cancel"):
+diff --git a/hireline/domain/booking.py b/hireline/domain/booking.py
+index b89f7a3..95b1198 100644
+--- a/hireline/domain/booking.py
++++ b/hireline/domain/booking.py
+@@ -40,6 +40,7 @@ class Booking:
+     checked_out_at: datetime | None = None
+     returned_at: datetime | None = None
+     cancelled_at: datetime | None = None
++    waiver: bool = False
+ 
+     @property
+     def period(self) -> Period:
+diff --git a/hireline/services/amendments.py b/hireline/services/amendments.py
+index bfd6f86..d70a85e 100644
+--- a/hireline/services/amendments.py
++++ b/hireline/services/amendments.py
+@@ -10,6 +10,7 @@ from hireline.core.events import EventBus
+ from hireline.core.money import percent_of
+ from hireline.domain.booking import ACTIVE, Booking
+ from hireline.services.availability import AvailabilityService
++from hireline.services.waiver import waiver_fee
+ from hireline.services.tables import LONG_HIRE_DISCOUNTS, TIER_DISCOUNTS
+ from hireline.storage.repositories import Repositories
+ 
+@@ -33,11 +34,12 @@ class AmendmentService:
+         for threshold, basis_points in LONG_HIRE_DISCOUNTS:
+             if days >= threshold and basis_points > discount_bp:
+                 discount_bp = basis_points
+-        subtotal = booking.delivery_cents
++        hire = 0
+         for line in booking.lines:
+             weeks, rest = days // 7, days % 7
+             gross = line.quantity * (weeks * line.week_cents + min(line.week_cents, rest * line.day_cents))
+-            subtotal += gross - percent_of(gross, discount_bp)
++            hire += gross - percent_of(gross, discount_bp)
++        subtotal = hire + booking.delivery_cents + (waiver_fee(hire) if booking.waiver else 0)
+         return subtotal + percent_of(subtotal, booking.tax_bp)
+ 
+     def extend(self, booking_id: str, new_end: date) -> Extension:
+diff --git a/hireline/services/bookings.py b/hireline/services/bookings.py
+index 6f21bc2..07f2ce3 100644
+--- a/hireline/services/bookings.py
++++ b/hireline/services/bookings.py
+@@ -21,7 +21,7 @@ class BookingService:
+         self.events = events
+ 
+     def create(
+-        self, depot_id: str, customer_id: str, period: Period, items: dict[str, int], *, delivery: bool
++        self, depot_id: str, customer_id: str, period: Period, items: dict[str, int], *, delivery: bool, waiver: bool = False
+     ) -> Booking:
+         depot = self.repos.depots.get(depot_id)
+         customer = self.repos.customers.get(customer_id)
+@@ -44,6 +44,7 @@ class BookingService:
+             tax_bp=depot.tax_bp,
+             delivery_cents=depot.delivery_cents if delivery else 0,
+             lines=lines,
++            waiver=waiver,
+             created_at=self.clock.now(),
+         )
+         self.repos.bookings.save(booking)
+diff --git a/hireline/services/invoicing.py b/hireline/services/invoicing.py
+index ca01a94..459189d 100644
+--- a/hireline/services/invoicing.py
++++ b/hireline/services/invoicing.py
+@@ -7,6 +7,7 @@ from datetime import date
+ from hireline.core.money import percent_of
+ from hireline.domain.booking import Booking
+ from hireline.domain.invoice import Invoice, InvoiceLine
++from hireline.services.waiver import waiver_fee
+ from hireline.services.tables import LONG_HIRE_DISCOUNTS, TIER_DISCOUNTS
+ from hireline.storage.repositories import Repositories
+ 
+@@ -34,8 +35,11 @@ class InvoicingService:
+     def charges(self, booking: Booking) -> tuple[list[InvoiceLine], int]:
+         """Hire and delivery lines, and the tax on them."""
+         lines = self.hire_lines(booking)
++        fee = waiver_fee(sum(line.amount_cents for line in lines)) if booking.waiver else 0
+         if booking.delivery_cents:
+             lines.append(InvoiceLine("delivery", "delivery", "Delivery", booking.delivery_cents))
++        if fee:
++            lines.append(InvoiceLine("waiver", "waiver", "Damage waiver", fee))
+         tax = percent_of(sum(line.amount_cents for line in lines), booking.tax_bp)
+         return lines, tax
+ 
+diff --git a/hireline/services/quotes.py b/hireline/services/quotes.py
+index 86ebbd1..60e4dad 100644
+--- a/hireline/services/quotes.py
++++ b/hireline/services/quotes.py
+@@ -6,6 +6,7 @@ from dataclasses import dataclass
+ 
+ from hireline.core.dates import Period
+ from hireline.core.money import percent_of
++from hireline.services.waiver import waiver_fee
+ from hireline.services.tables import LONG_HIRE_DISCOUNTS, TIER_DISCOUNTS
+ from hireline.storage.repositories import Repositories
+ 
+@@ -28,10 +29,11 @@ class Quote:
+     delivery_cents: int
+     tax_cents: int
+     deposit_cents: int
++    waiver_cents: int = 0
+ 
+     @property
+     def total_cents(self) -> int:
+-        return sum(line.net_cents for line in self.lines) + self.delivery_cents + self.tax_cents
++        return sum(line.net_cents for line in self.lines) + self.delivery_cents + self.waiver_cents + self.tax_cents
+ 
+ 
+ class QuoteService:
+@@ -39,7 +41,7 @@ class QuoteService:
+         self.repos = repos
+ 
+     def quote(
+-        self, depot_id: str, customer_id: str, period: Period, items: dict[str, int], *, delivery: bool
++        self, depot_id: str, customer_id: str, period: Period, items: dict[str, int], *, delivery: bool, waiver: bool = False
+     ) -> Quote:
+         depot = self.repos.depots.get(depot_id)
+         customer = self.repos.customers.get(customer_id)
+@@ -60,5 +62,7 @@ class QuoteService:
+             deposit += sku.deposit_cents * quantity
+ 
+         delivery_cents = depot.delivery_cents if delivery else 0
+-        taxable = sum(line.net_cents for line in lines) + delivery_cents
+-        return Quote(lines, delivery_cents, percent_of(taxable, depot.tax_bp), deposit)
++        hire = sum(line.net_cents for line in lines)
++        fee = waiver_fee(hire) if waiver else 0
++        tax = percent_of(hire + delivery_cents + fee, depot.tax_bp)
++        return Quote(lines, delivery_cents, tax, deposit, fee)
+diff --git a/hireline/services/returns.py b/hireline/services/returns.py
+index 97eeb8c..bf2fe97 100644
+--- a/hireline/services/returns.py
++++ b/hireline/services/returns.py
+@@ -9,7 +9,7 @@ from hireline.core.money import percent_of
+ from hireline.domain.booking import OUT, RETURNED, Booking
+ from hireline.domain.invoice import Invoice, InvoiceLine
+ from hireline.services.invoicing import InvoicingService
+-from hireline.services.tables import LATE_FEE_BP
++from hireline.services.tables import LATE_FEE_BP, WAIVER_DAMAGE_CAP_CENTS
+ from hireline.storage.repositories import Repositories
+ 
+ 
+@@ -33,7 +33,7 @@ class ReturnService:
+ 
+         lines, tax = self.invoicing.charges(booking)
+         lines += self._late_lines(booking)
+-        lines += self._damage_lines(damage)
++        lines += self._damage_lines(damage, WAIVER_DAMAGE_CAP_CENTS if booking.waiver else None)
+         invoice = self.invoicing.issue(
+             booking, self.clock.today(), lines, tax_cents=tax, deposit_cents=booking.deposit_cents
+         )
+@@ -52,9 +52,12 @@ class ReturnService:
+             lines.append(InvoiceLine("late", sku.category, f"{sku.name}: {days_late} days late", fee))
+         return lines
+ 
+-    def _damage_lines(self, damage: list[tuple[str, int]]) -> list[InvoiceLine]:
++    def _damage_lines(self, damage: list[tuple[str, int]], cap: int | None) -> list[InvoiceLine]:
+         lines = []
+         for sku_id, cents in damage:
+             sku = self.repos.skus.get(sku_id)
++            if cap is not None:
++                cents = min(cents, cap)
++                cap -= cents
+             lines.append(InvoiceLine("damage", sku.category, f"Damage to {sku.name}", cents))
+         return lines
+diff --git a/hireline/services/tables.py b/hireline/services/tables.py
+index 041cd71..a28acdf 100644
+--- a/hireline/services/tables.py
++++ b/hireline/services/tables.py
+@@ -7,6 +7,10 @@ LONG_HIRE_DISCOUNTS = ((14, 500), (28, 1200))
+ 
+ LATE_FEE_BP = 15000
+ 
++WAIVER_BP = 900
++WAIVER_MINIMUM_CENTS = 300
++WAIVER_DAMAGE_CAP_CENTS = 5000
++
+ # (minimum days of notice, share of the discounted hire charged)
+ CANCELLATION_SCALE = ((7, 0), (2, 2500))
+ CANCELLATION_LATE_BP = 5000
+diff --git a/hireline/services/waiver.py b/hireline/services/waiver.py
+new file mode 100644
+index 0000000..c288ed4
+--- /dev/null
++++ b/hireline/services/waiver.py
+@@ -0,0 +1,10 @@
++"""The optional damage waiver."""
++
++from __future__ import annotations
++
++from hireline.core.money import percent_of
++from hireline.services.tables import WAIVER_BP, WAIVER_MINIMUM_CENTS
++
++
++def waiver_fee(discounted_hire_cents: int) -> int:
++    return max(percent_of(discounted_hire_cents, WAIVER_BP), WAIVER_MINIMUM_CENTS)
+diff --git a/hireline/storage/codecs.py b/hireline/storage/codecs.py
+index 85f2e11..0a8be94 100644
+--- a/hireline/storage/codecs.py
++++ b/hireline/storage/codecs.py
+@@ -98,6 +98,7 @@ def encode_booking(booking: Booking) -> Document:
+         "checked_out_at": _instant(booking.checked_out_at),
+         "returned_at": _instant(booking.returned_at),
+         "cancelled_at": _instant(booking.cancelled_at),
++        "waiver": booking.waiver,
+     }
+ 
+ 
+@@ -117,6 +118,7 @@ def decode_booking(doc: Document) -> Booking:
+         checked_out_at=_read_instant(doc["checked_out_at"]),
+         returned_at=_read_instant(doc["returned_at"]),
+         cancelled_at=_read_instant(doc["cancelled_at"]),
++        waiver=doc.get("waiver", False),
+     )
+ 
+ 
+diff --git a/tests/test_quotes.py b/tests/test_quotes.py
+index 566dfb1..ab44539 100644
+--- a/tests/test_quotes.py
++++ b/tests/test_quotes.py
+@@ -22,3 +22,7 @@ class QuoteTest(AppTestCase):
+         self.call("POST", "/quotes", self.hire(items=[]), expect=400)
+         self.call("POST", "/quotes", self.hire(colour="red"), expect=400)
+         self.call("POST", "/quotes", self.hire(customer="nobody"), expect=404)
++
++    def test_waiver(self):
++        quote = self.call("POST", "/quotes", self.hire(waiver=True))
++        self.assertEqual((quote["waiverFee"], quote["total"]), ("8.91", "124.10"))

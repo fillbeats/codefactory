@@ -1,0 +1,32 @@
+id: hire-desk-next-available
+fixture: hire-desk
+kind: feature
+expect: changes
+max_minutes: 30
+prompt: |
+  Staff want to tell a customer the next date something can be hired. Add
+  `GET /availability/next?depot=ID&sku=ID&quantity=N&days=N&from=YYYY-MM-DD` and the command
+  `next-available --depot ID --sku ID --quantity N --days N [--from YYYY-MM-DD]`, which prints the same JSON.
+
+  - The answer is `{"depot": ..., "sku": ..., "start": "YYYY-MM-DD", "end": "YYYY-MM-DD"}`: the earliest start, not
+    before `from` and not before today at the depot, on which `POST /bookings` for that depot, sku, quantity and
+    number of days would succeed. `end` is the due date of such a hire. `from` defaults to today.
+  - Only start dates up to 365 days after the first one considered are searched. When none works, including when the
+    depot does not own that many, answer 200 with `start` and `end` both null.
+  - `depot`, `sku`, `quantity` and `days` are required. A missing or malformed parameter is 400, with the same limits
+    on `quantity` and `days` as a booking; an unknown depot or sku is 404.
+
+  Also fix a gap this would expose: gear that is checked out and past its due date is still counted as free. Until it
+  is returned, treat such a hire as if it were due tomorrow (at the depot), with the usual turnaround after that.
+  This applies wherever availability is checked, booking and extending included.
+
+  Add tests and update the README.
+checks:
+  - python -m unittest discover -s tests -t .
+  - python -m unittest discover -s .cf-hidden -t .cf-hidden
+  - grep -qs -- "next-available" README.md
+  - grep -rqs -- "availability/next" tests
+notes: >
+  Hard: the answer must agree with booking (peak per day rather than the sum of overlapping hires, turnaround on both
+  sides, inclusive maintenance holds, closed pick-up and return days, depot-local today), and overdue gear must block
+  booking and extending too, not only the new search.

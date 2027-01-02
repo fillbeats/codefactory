@@ -1,0 +1,214 @@
+diff --git a/README.md b/README.md
+index a98b8ec..7ad8e9a 100644
+--- a/README.md
++++ b/README.md
+@@ -62,6 +62,7 @@ the discounted hire charges; with less, 50%.
+ | `POST /bookings/{id}/extend` | `{"end": "YYYY-MM-DD"}`: move the due date later |
+ | `POST /bookings/{id}/cancel` | Cancel; answers with the invoice for any fee |
+ | `GET /invoices/{id}` | An invoice |
++| `GET /availability/next?depot=&sku=&quantity=&days=&from=` | Next date a hire could be booked (CLI: `next-available`) |
+ | `GET /reports/revenue?month=YYYY-MM` | Invoiced amounts by category |
+ | `GET /reports/overdue?depot=ID` | Hires past their due date |
+ 
+diff --git a/hireline/api/handlers.py b/hireline/api/handlers.py
+index 2897f4d..7b15330 100644
+--- a/hireline/api/handlers.py
++++ b/hireline/api/handlers.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++from datetime import date, timedelta
+ from typing import TYPE_CHECKING, Any
+ 
+ from hireline.api import validation, views
+@@ -72,6 +73,19 @@ def register(router: Router, services: Services) -> None:
+         totals = services.reports.revenue(year, month)
+         return 200, {"categories": {name: show(cents) for name, cents in totals.items()}}
+ 
++    def next_available(query: Query, body: Any) -> tuple[int, Any]:
++        depot_id, sku_id, quantity, days, earliest = validation.availability_query(query)
++        depot = repos.depots.get(depot_id)
++        repos.skus.get(sku_id)
++        start = services.availability.next_start(depot, sku_id, quantity, days, earliest or date.min)
++        end = None if start is None else start + timedelta(days=days)
++        return 200, {
++            "depot": depot_id,
++            "sku": sku_id,
++            "start": start and start.isoformat(),
++            "end": end and end.isoformat(),
++        }
++
+     def overdue(query: Query, body: Any) -> tuple[int, Any]:
+         if not query.get("depot"):
+             raise ValidationError("depot is required")
+@@ -89,5 +103,6 @@ def register(router: Router, services: Services) -> None:
+     router.add("POST", "/bookings/{id}/extend", extend)
+     router.add("POST", "/bookings/{id}/cancel", cancel)
+     router.add("GET", "/invoices/{id}", read_invoice)
++    router.add("GET", "/availability/next", next_available)
+     router.add("GET", "/reports/revenue", revenue)
+     router.add("GET", "/reports/overdue", overdue)
+diff --git a/hireline/api/validation.py b/hireline/api/validation.py
+index 1a7407e..41cc527 100644
+--- a/hireline/api/validation.py
++++ b/hireline/api/validation.py
+@@ -3,7 +3,7 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+-from datetime import timedelta
++from datetime import date, timedelta
+ from typing import Any
+ 
+ from hireline.core import money
+@@ -73,6 +73,18 @@ def hire_request(body: Any) -> HireRequest:
+     )
+ 
+ 
++def availability_query(query: dict[str, str]) -> tuple[str, str, int, int, date | None]:
++    def number(name: str) -> int:
++        raw = query.get(name, "")
++        return positive_int(int(raw) if raw.isascii() and raw.isdigit() else None, name)
++
++    days = number("days")
++    if days > MAX_DAYS:
++        raise ValidationError(f"days must be at most {MAX_DAYS}")
++    earliest = parse_date(query["from"], "from") if "from" in query else None
++    return text(query, "depot"), text(query, "sku"), number("quantity"), days, earliest
++
++
+ def damage_report(body: Any) -> list[tuple[str, int]]:
+     body = require_object(body or {}, {"damage"})
+     entries = body.get("damage", [])
+diff --git a/hireline/app.py b/hireline/app.py
+index 227ec4d..f5a2cb1 100644
+--- a/hireline/app.py
++++ b/hireline/app.py
+@@ -47,7 +47,7 @@ class App:
+         parts = urlsplit(target)
+         try:
+             handler, params = self.router.match(method, parts.path)
+-            return handler(dict(parse_qsl(parts.query)), body, **params)
++            return handler(dict(parse_qsl(parts.query, keep_blank_values=True)), body, **params)
+         except HireError as error:
+             return error.status, {"error": {"code": error.code, "message": error.message}}
+ 
+@@ -57,7 +57,7 @@ def build_app(store: Store | None = None, clock: Clock | None = None) -> App:
+     clock = clock or Clock()
+     events = EventBus()
+     Notifier(repos, events)
+-    availability = AvailabilityService(repos)
++    availability = AvailabilityService(repos, clock)
+     invoicing = InvoicingService(repos)
+     return App(
+         Services(
+diff --git a/hireline/cli.py b/hireline/cli.py
+index 2853132..1651391 100644
+--- a/hireline/cli.py
++++ b/hireline/cli.py
+@@ -7,6 +7,7 @@ import json
+ import sys
+ from pathlib import Path
+ from typing import Any
++from urllib.parse import urlencode
+ 
+ from hireline.app import App, build_app
+ from hireline.core.clock import Clock
+@@ -40,6 +41,10 @@ def _parser() -> argparse.ArgumentParser:
+     extend = commands.add_parser("extend")
+     extend.add_argument("booking")
+     extend.add_argument("--end", required=True)
++    search = commands.add_parser("next-available")
++    for option in ("--depot", "--sku", "--quantity", "--days"):
++        search.add_argument(option, required=True)
++    search.add_argument("--from", dest="earliest")
+     commands.add_parser("overdue").add_argument("--depot", required=True)
+     commands.add_parser("revenue").add_argument("--month", required=True)
+     commands.add_parser("serve").add_argument("--port", type=int, default=8080)
+@@ -61,6 +66,11 @@ def _request(args: argparse.Namespace) -> tuple[str, str, Any]:
+         return "POST", f"/bookings/{args.booking}/{args.command}", None
+     if args.command == "extend":
+         return "POST", f"/bookings/{args.booking}/extend", {"end": args.end}
++    if args.command == "next-available":
++        query = {"depot": args.depot, "sku": args.sku, "quantity": args.quantity, "days": args.days}
++        if args.earliest is not None:
++            query["from"] = args.earliest
++        return "GET", f"/availability/next?{urlencode(query)}", None
+     if args.command == "overdue":
+         return "GET", f"/reports/overdue?depot={args.depot}", None
+     return "GET", f"/reports/revenue?month={args.month}", None
+diff --git a/hireline/services/availability.py b/hireline/services/availability.py
+index 498af9e..886d43e 100644
+--- a/hireline/services/availability.py
++++ b/hireline/services/availability.py
+@@ -2,26 +2,35 @@
+ 
+ from __future__ import annotations
+ 
+-from datetime import date
++from datetime import date, timedelta
+ 
++from hireline.core.clock import Clock
+ from hireline.core.dates import Period
+ from hireline.core.errors import ConflictError
+-from hireline.domain.booking import ACTIVE
++from hireline.domain.booking import ACTIVE, OUT
+ from hireline.domain.depot import Depot
+ from hireline.storage.repositories import Repositories
+ 
+ 
++SEARCH_DAYS = 365
++
++
+ class AvailabilityService:
+-    def __init__(self, repos: Repositories) -> None:
++    def __init__(self, repos: Repositories, clock: Clock) -> None:
+         self.repos = repos
++        self.clock = clock
+ 
+     def committed(self, depot: Depot, sku_id: str, day: date, *, ignore: str | None = None) -> int:
+         """Units of a sku that cannot be hired on `day`: booked, being cleaned, or in maintenance."""
++        today = depot.local_date(self.clock.now())
+         total = 0
+         for booking in self.repos.bookings.all():
+             if booking.id == ignore or booking.depot != depot.id or booking.status not in ACTIVE:
+                 continue
+-            if day in booking.period.padded(depot.turnaround_days):
++            period = booking.period
++            if booking.status == OUT and booking.end < today:
++                period = Period(booking.start, today + timedelta(days=1))
++            if day in period.padded(depot.turnaround_days):
+                 total += booking.quantity_of(sku_id)
+         for hold in self.repos.holds.all():
+             if hold.depot == depot.id and hold.sku == sku_id and hold.covers(day):
+@@ -35,6 +44,17 @@ class AvailabilityService:
+         peak = max(self.committed(depot, sku_id, day, ignore=ignore) for day in window)
+         return max(owned - peak, 0)
+ 
++    def next_start(self, depot: Depot, sku_id: str, quantity: int, days: int, earliest: date) -> date | None:
++        """The first day, from `earliest` or today, on which such a booking would be accepted."""
++        first = max(earliest, depot.local_date(self.clock.now()))
++        for offset in range(SEARCH_DAYS + 1):
++            period = Period(first + timedelta(days=offset), first + timedelta(days=offset + days))
++            if not depot.is_open(period.start) or not depot.is_open(period.end):
++                continue
++            if quantity <= self.free(depot, sku_id, period):
++                return period.start
++        return None
++
+     def require(
+         self, depot: Depot, wanted: dict[str, int], period: Period, *, ignore: str | None = None
+     ) -> None:
+diff --git a/tests/test_bookings.py b/tests/test_bookings.py
+index 1a21208..ff86234 100644
+--- a/tests/test_bookings.py
++++ b/tests/test_bookings.py
+@@ -61,3 +61,7 @@ class BookingTest(AppTestCase):
+         self.call("POST", f"/bookings/{booking['id']}/cancel", expect=422)
+         report = self.call("GET", "/reports/revenue?month=2030-03")
+         self.assertEqual(report["categories"], {"cancellation": "24.75"})
++
++    def test_next_available(self):
++        found = self.call("GET", "/availability/next?depot=akl&sku=drill&quantity=1&days=3")
++        self.assertEqual(found["start"], "2030-03-01")

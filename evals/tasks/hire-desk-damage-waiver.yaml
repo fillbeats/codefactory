@@ -1,0 +1,31 @@
+id: hire-desk-damage-waiver
+fixture: hire-desk
+kind: multi_file
+expect: changes
+max_minutes: 30
+prompt: |
+  Add an optional damage waiver to hires.
+
+  - `POST /quotes` and `POST /bookings` take `"waiver": true` or `false` (the default); anything else is invalid.
+    `quote` and `book` on the command line take `--waiver`.
+  - The waiver costs 9% of the discounted hire charges of the whole document (not line by line; delivery does not
+    count), rounded half up to the cent, and never less than 3.00. It is not discounted, and it is taxed.
+  - A quote shows it as `"waiverFee"` (`"0.00"` without a waiver) and includes it in `tax` and `total`. A booking
+    shows `"waiver": true` or `false`.
+  - Like the rest of a confirmed booking, the choice stays with the booking: its invoice has a line of kind
+    `waiver`, and extending the hire recalculates the fee and charges the difference.
+  - With a waiver, damage charges on a booking add up to at most 50.00: when the reported damage is more, the
+    invoice's damage lines total exactly 50.00. Late fees are not affected.
+  - Cancellation fees stay a share of the hire charges only; a cancelled booking is not charged for the waiver.
+  - The revenue report counts waiver fees under the category `waiver`.
+  - Data files written before this change must still load; their bookings have no waiver.
+
+  Add tests and update the README.
+checks:
+  - python -m unittest discover -s tests -t .
+  - python -m unittest discover -s .cf-hidden -t .cf-hidden
+  - grep -qis -- "waiver" README.md
+  - grep -rqs -- "waiver" tests
+notes: >
+  Hard: one field through validation, three separate pricing paths, storage codecs, views, returns, reports and the
+  CLI. Easy misses: extensions, persistence, old data, the per-document (not per-line) fee and the damage cap.

@@ -1,0 +1,184 @@
+diff --git a/hireline/app.py b/hireline/app.py
+index 227ec4d..a53cceb 100644
+--- a/hireline/app.py
++++ b/hireline/app.py
+@@ -65,7 +65,7 @@ def build_app(store: Store | None = None, clock: Clock | None = None) -> App:
+             availability=availability,
+             quotes=QuoteService(repos),
+             bookings=BookingService(repos, availability, clock, events),
+-            amendments=AmendmentService(repos, availability, events),
++            amendments=AmendmentService(repos, availability, invoicing, events),
+             returns=ReturnService(repos, invoicing, clock, events),
+             cancellations=CancellationService(repos, invoicing, clock, events),
+             reports=ReportService(repos, clock),
+diff --git a/hireline/services/amendments.py b/hireline/services/amendments.py
+index bfd6f86..c393ee9 100644
+--- a/hireline/services/amendments.py
++++ b/hireline/services/amendments.py
+@@ -7,10 +7,9 @@ from datetime import date
+ 
+ from hireline.core.errors import StateError, ValidationError
+ from hireline.core.events import EventBus
+-from hireline.core.money import percent_of
+ from hireline.domain.booking import ACTIVE, Booking
+ from hireline.services.availability import AvailabilityService
+-from hireline.services.tables import LONG_HIRE_DISCOUNTS, TIER_DISCOUNTS
++from hireline.services.invoicing import InvoicingService
+ from hireline.storage.repositories import Repositories
+ 
+ 
+@@ -21,24 +20,18 @@ class Extension:
+ 
+ 
+ class AmendmentService:
+-    def __init__(self, repos: Repositories, availability: AvailabilityService, events: EventBus) -> None:
++    def __init__(
++        self, repos: Repositories, availability: AvailabilityService, invoicing: InvoicingService, events: EventBus
++    ) -> None:
+         self.repos = repos
+         self.availability = availability
++        self.invoicing = invoicing
+         self.events = events
+ 
+     def _price(self, booking: Booking) -> int:
+         """The total for hire and delivery, with tax."""
+-        days = (booking.end - booking.start).days
+-        discount_bp = TIER_DISCOUNTS[booking.tier]
+-        for threshold, basis_points in LONG_HIRE_DISCOUNTS:
+-            if days >= threshold and basis_points > discount_bp:
+-                discount_bp = basis_points
+-        subtotal = booking.delivery_cents
+-        for line in booking.lines:
+-            weeks, rest = days // 7, days % 7
+-            gross = line.quantity * (weeks * line.week_cents + min(line.week_cents, rest * line.day_cents))
+-            subtotal += gross - percent_of(gross, discount_bp)
+-        return subtotal + percent_of(subtotal, booking.tax_bp)
++        lines, tax = self.invoicing.charges(booking)
++        return sum(line.amount_cents for line in lines) + tax
+ 
+     def extend(self, booking_id: str, new_end: date) -> Extension:
+         booking = self.repos.bookings.get(booking_id)
+diff --git a/hireline/services/invoicing.py b/hireline/services/invoicing.py
+index ca01a94..f37a894 100644
+--- a/hireline/services/invoicing.py
++++ b/hireline/services/invoicing.py
+@@ -4,30 +4,24 @@ from __future__ import annotations
+ 
+ from datetime import date
+ 
+-from hireline.core.money import percent_of
+ from hireline.domain.booking import Booking
+ from hireline.domain.invoice import Invoice, InvoiceLine
+-from hireline.services.tables import LONG_HIRE_DISCOUNTS, TIER_DISCOUNTS
++from hireline.services.pricing import PriceCalculator
+ from hireline.storage.repositories import Repositories
+ 
+ 
+ class InvoicingService:
+     def __init__(self, repos: Repositories) -> None:
+         self.repos = repos
++        self.prices = PriceCalculator()
+ 
+     def hire_lines(self, booking: Booking) -> list[InvoiceLine]:
+         days = booking.period.days
+-        long_bp = max((bp for threshold, bp in LONG_HIRE_DISCOUNTS if days >= threshold), default=0)
+-        discount_bp = max(long_bp, TIER_DISCOUNTS[booking.tier])
+         result = []
+         for line in booking.lines:
+             sku = self.repos.skus.get(line.sku)
+-            full_weeks = days // 7
+-            spare_cost = (days % 7) * line.day_cents
+-            if spare_cost > line.week_cents:
+-                spare_cost = line.week_cents
+-            gross = (full_weeks * line.week_cents + spare_cost) * line.quantity
+-            net = gross - percent_of(gross, discount_bp)
++            gross = self.prices.hire_charge(line.day_cents, line.week_cents, days, line.quantity)
++            net = gross - self.prices.discount(gross, booking.tier, days)
+             result.append(InvoiceLine("hire", sku.category, f"{line.quantity} x {sku.name}, {days} days", net))
+         return result
+ 
+@@ -36,7 +30,7 @@ class InvoicingService:
+         lines = self.hire_lines(booking)
+         if booking.delivery_cents:
+             lines.append(InvoiceLine("delivery", "delivery", "Delivery", booking.delivery_cents))
+-        tax = percent_of(sum(line.amount_cents for line in lines), booking.tax_bp)
++        tax = self.prices.tax(sum(line.amount_cents for line in lines), booking.tax_bp)
+         return lines, tax
+ 
+     def issue(
+diff --git a/hireline/services/pricing.py b/hireline/services/pricing.py
+new file mode 100644
+index 0000000..5bc6d89
+--- /dev/null
++++ b/hireline/services/pricing.py
+@@ -0,0 +1,22 @@
++"""Every rule that turns rates into money."""
++
++from __future__ import annotations
++
++from hireline.core.money import percent_of
++from hireline.services.tables import LONG_HIRE_DISCOUNTS, TIER_DISCOUNTS
++
++
++class PriceCalculator:
++    def hire_charge(self, day_cents: int, week_cents: int, days: int, quantity: int) -> int:
++        weeks, rest = divmod(days, 7)
++        return (weeks * week_cents + min(rest * day_cents, week_cents)) * quantity
++
++    def discount_bp(self, tier: str, days: int) -> int:
++        long_bp = max((bp for threshold, bp in LONG_HIRE_DISCOUNTS if days >= threshold), default=0)
++        return max(long_bp, TIER_DISCOUNTS[tier])
++
++    def tax(self, taxable_cents: int, tax_bp: int) -> int:
++        return percent_of(taxable_cents, tax_bp)
++
++    def discount(self, gross_cents: int, tier: str, days: int) -> int:
++        return percent_of(gross_cents, self.discount_bp(tier, days))
+diff --git a/hireline/services/quotes.py b/hireline/services/quotes.py
+index 86ebbd1..b47725e 100644
+--- a/hireline/services/quotes.py
++++ b/hireline/services/quotes.py
+@@ -5,8 +5,7 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ 
+ from hireline.core.dates import Period
+-from hireline.core.money import percent_of
+-from hireline.services.tables import LONG_HIRE_DISCOUNTS, TIER_DISCOUNTS
++from hireline.services.pricing import PriceCalculator
+ from hireline.storage.repositories import Repositories
+ 
+ 
+@@ -37,28 +36,22 @@ class Quote:
+ class QuoteService:
+     def __init__(self, repos: Repositories) -> None:
+         self.repos = repos
++        self.prices = PriceCalculator()
+ 
+     def quote(
+         self, depot_id: str, customer_id: str, period: Period, items: dict[str, int], *, delivery: bool
+     ) -> Quote:
+         depot = self.repos.depots.get(depot_id)
+         customer = self.repos.customers.get(customer_id)
+-        long_bp = 0
+-        for threshold, basis_points in LONG_HIRE_DISCOUNTS:
+-            if period.days >= threshold:
+-                long_bp = max(long_bp, basis_points)
+-        discount_bp = max(TIER_DISCOUNTS[customer.tier], long_bp)
+-
+         lines = []
+         deposit = 0
+         for sku_id, quantity in items.items():
+             sku = self.repos.skus.get(sku_id)
+-            weeks, rest = divmod(period.days, 7)
+-            unit = weeks * sku.week_cents + min(rest * sku.day_cents, sku.week_cents)
+-            gross = unit * quantity
+-            lines.append(QuoteLine(sku_id, quantity, gross, percent_of(gross, discount_bp)))
++            gross = self.prices.hire_charge(sku.day_cents, sku.week_cents, period.days, quantity)
++            discount = self.prices.discount(gross, customer.tier, period.days)
++            lines.append(QuoteLine(sku_id, quantity, gross, discount))
+             deposit += sku.deposit_cents * quantity
+ 
+         delivery_cents = depot.delivery_cents if delivery else 0
+         taxable = sum(line.net_cents for line in lines) + delivery_cents
+-        return Quote(lines, delivery_cents, percent_of(taxable, depot.tax_bp), deposit)
++        return Quote(lines, delivery_cents, self.prices.tax(taxable, depot.tax_bp), deposit)
