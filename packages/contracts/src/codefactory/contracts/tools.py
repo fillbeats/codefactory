@@ -261,8 +261,16 @@ class CreateTaskInput(_In):
         "A branch that does not exist yet is created from base_branch. The default branch only when the user asked "
         "to push straight to it.",
     )
-    deliver: Literal["pull_request", "branch"] = Field(
-        default="pull_request", description="Open a pull request (default) or only push a branch."
+    deliver: Literal["pull_request", "branch", "nothing"] = Field(
+        default="pull_request",
+        description="Open a pull request (default), only push a branch, or push nothing: the change is made and the "
+        "checks run, and that is the result.",
+    )
+    public_note: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=2000,
+        description="What the commit and pull request say instead of the task and the agent's answer.",
     )
     require_approval: bool = Field(default=True, description="Wait for the user's approval before pushing.")
     checks: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(

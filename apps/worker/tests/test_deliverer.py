@@ -239,3 +239,21 @@ def test_the_agents_words_in_a_pull_request_are_a_quote_that_does_nothing() -> N
     assert "@octocat" not in body and "@acme" not in body and "octocat" in body
     assert "Fixes #12" not in body and "closes acme/web#3" not in body and "#7" in body
     assert "a@b.com" in body and "`@app.route`" in body
+
+
+async def test_with_a_public_note_neither_the_prompt_nor_the_agents_words_are_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for open_pr, updates in ((None, False), (12, True)):
+        github = FakeGitHub(open_pr=open_pr)
+        task = record(branch="codefactory/hardening", updates_existing=updates)
+        delivery = task.spec.delivery.model_copy(update={"public_note": "Security hardening"})
+        secret_prompt = task.spec.model_copy(update={"prompt": "The admin route lets anyone in", "delivery": delivery})
+        assert task.result is not None
+        result = task.result.model_copy(update={"summary": "I closed the hole in /admin."})
+        task = task.model_copy(update={"spec": secret_prompt, "result": result, "title": "The admin route"})
+        outcome = PushOutcome(commit_sha="b" * 40, already_there=False, branch="codefactory/hardening")
+        await deliver(tmp_path, monkeypatch, github, task, outcome)
+        sent = github.calls("POST", "/issues/12/comments") if open_pr else github.calls("POST", "/pulls")
+        assert "Security hardening" in sent[0]["body"]
+        assert "admin" not in str(sent) and "hole" not in str(sent)

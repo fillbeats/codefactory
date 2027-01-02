@@ -192,6 +192,24 @@ async def test_checks_that_run_without_the_workspace_secrets_say_so() -> None:
     assert seqs == sorted(set(seqs)), "the run's events come after it"
 
 
+@pytest.mark.parametrize(("mode", "given"), [("none", {}), ("pull_request", {"NPM_TOKEN": "npm-fake-value"})])
+async def test_only_a_private_task_that_pushes_nothing_runs_without_secrets(mode: str, given: dict[str, str]) -> None:
+    from pydantic import SecretStr
+
+    from codefactory.store.vault import Vault
+
+    worker, store, factory, _, _ = rig()
+    vault = Vault(SecretStr(Vault.generate_key()))
+    await vault.put(store, owner="u1", repository="acme/web", name="NPM_TOKEN", value="npm-fake-value")
+    worker._vault = vault  # pyright: ignore[reportPrivateUsage]
+    spec = github_spec("t-private")
+    delivery = spec.delivery.model_copy(update={"public_note": "Security hardening", "mode": mode})
+    spec = spec.model_copy(update={"delivery": delivery})
+    await store.create_task(spec, owner="u1", title="t")
+    await worker.drain()
+    assert factory.made[0].calls[0]["check_env"] == given
+
+
 @pytest.mark.parametrize("lease_s", [0.06])
 async def test_lost_lease_leaves_the_task_alone(lease_s: float) -> None:
     factory = RunnerFactory(block=True)

@@ -132,6 +132,17 @@ async def test_what_the_model_chose_for_one_task_wins(superfill: Superfill, stor
     assert spec.delivery.mode == "branch"
 
 
+async def test_a_task_with_a_public_note_always_waits_for_approval(
+    superfill: Superfill, store: MemoryTaskStore
+) -> None:
+    await superfill.ok("save_settings", {"values": {"require_approval": False}})
+    for asked in (True, False):
+        sent = {**CREATE, "require_approval": asked, "public_note": "Security hardening", "task": f"fix {asked}"}
+        task_id = (await superfill.ok("create_task", sent))["data"]["task_id"]
+        spec = (await store.get_task(task_id)).spec  # type: ignore[union-attr]
+        assert spec.delivery.require_approval is True
+
+
 async def test_questions_and_live_runs_use_the_profile_and_limits(superfill: Superfill, store: MemoryTaskStore) -> None:
     await superfill.ok("save_settings", {"values": {"profile": "fast", "max_budget_usd": 3, "max_minutes": 15}})
     for tool, payload in (("explain_code", {"repository": "acme/web"}), ("run_app", {"repository": "acme/web"})):

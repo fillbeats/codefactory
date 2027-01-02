@@ -773,3 +773,16 @@ async def test_a_task_that_asks_the_user_shows_the_question_and_is_not_resumed(
     assert got["data"]["needs_input"] == question
     refused = await superfill.fail("resume_task", {"task_id": task_id})
     assert refused["code"] == "needs_input"
+
+
+async def test_a_task_can_run_its_checks_and_push_nothing(superfill: Superfill, store: MemoryTaskStore) -> None:
+    response = await superfill.ok("create_task", {**CREATE, "deliver": "nothing", "checks": ["true"]})
+    record = await store.get_task(response["data"]["task_id"])
+    assert record is not None and record.spec.delivery.mode == "none" and record.spec.checks == ["true"]
+    assert "public_note" not in record.spec.delivery.model_dump()  # an older machine would refuse the field
+
+
+async def test_a_public_note_is_kept_for_delivery(superfill: Superfill, store: MemoryTaskStore) -> None:
+    response = await superfill.ok("create_task", {**CREATE, "public_note": "Security hardening"})
+    record = await store.get_task(response["data"]["task_id"])
+    assert record is not None and record.spec.delivery.public_note == "Security hardening"

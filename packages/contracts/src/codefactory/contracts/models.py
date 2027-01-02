@@ -190,6 +190,15 @@ class Delivery(_Input):
     )
     pr_title: str | None = Field(default=None, max_length=200, description="Pull request title; None derives one.")
     draft: bool = Field(default=False, description="Open the pull request as a draft.")
+    public_note: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=2000,
+        exclude_if=lambda value: value is None,  # an older machine refuses a field it does not know
+        description="What GitHub is told instead of the prompt and the agent's answer: the branch name, commit "
+        "message, pull request title and body are made from it. For a task whose prompt must not be published, such "
+        "as the fix of a security flaw.",
+    )
 
 
 class TaskSpec(_Input):

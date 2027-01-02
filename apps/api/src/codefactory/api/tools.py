@@ -256,6 +256,9 @@ async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
         if not chosen("deliver", "pull_request"):
             deliver = "branch" if prefs.deliver == "branch" else "pull_request"
         checks = checks or list(prefs.default_checks)
+    if payload.public_note is not None:
+        # The words of such a task are not for publishing, so a person sees the change before it leaves.
+        require_approval = True
     spec = TaskSpec(
         id=new_id(),
         prompt=payload.task,
@@ -267,7 +270,12 @@ async def create_task(ctx: ToolContext, request: ToolRequest, payload: BaseModel
             user_id=request.user.id,
             connection_id=request.connection_id,
         ),
-        delivery=Delivery(mode=deliver, branch=payload.branch, require_approval=require_approval),
+        delivery=Delivery(
+            mode="none" if deliver == "nothing" else deliver,
+            branch=payload.branch,
+            require_approval=require_approval,
+            public_note=payload.public_note,
+        ),
         checks=checks,
         profile=profile,
         limits=limits,

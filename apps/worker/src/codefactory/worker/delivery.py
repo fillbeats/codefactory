@@ -38,7 +38,8 @@ def quoted(summary: str) -> list[str]:
 
 def asked(record: TaskRecord) -> list[str]:
     """The user's request as a quote, without a key or password they gave the agent in it."""
-    return [f"> {line}" for line in mask_keys(record.spec.prompt).strip().splitlines()[:40]]
+    said = record.spec.delivery.public_note or record.spec.prompt
+    return [f"> {line}" for line in mask_keys(said).strip().splitlines()[:40]]
 
 
 def keys(stats: DiffStats) -> list[str]:
@@ -54,7 +55,7 @@ def keys(stats: DiffStats) -> list[str]:
 def checks(record: TaskRecord) -> list[str]:
     """The checks with their commands, which may hold a key from the request too (``STRIPE_KEY=... npm test``)."""
     results = record.result.checks if record.result is not None else []
-    if not results:
+    if not results or record.spec.delivery.public_note:  # a command may name what must not be published
         return []
     said = record.spec.prompt
     commands = [" ".join(mask_keys(c.command, said_in=said).replace("`", "'").split()) for c in results]
@@ -66,7 +67,7 @@ def pull_request_body(record: TaskRecord) -> str:
     """Plain Markdown from what the run recorded. Agent text is quoted, never interpreted as instructions."""
     lines = ["### Task", "", *asked(record), ""]
     result = record.result
-    if result is not None and result.summary:
+    if result is not None and result.summary and not record.spec.delivery.public_note:
         lines += ["### What the agent did", "", *quoted(mask_keys(result.summary, said_in=record.spec.prompt)), ""]
     if result is not None and result.diff_stats is not None:
         stats = result.diff_stats
@@ -82,7 +83,7 @@ def update_comment(record: TaskRecord, delivery: DeliveryResult) -> str:
     lines = [f"Code Factory pushed {delivery.commit_sha[:10]} to this pull request.", "", "### Task", ""]
     lines += asked(record)
     result = record.result
-    if result is not None and result.summary:
+    if result is not None and result.summary and not record.spec.delivery.public_note:
         lines += ["", "### What changed", "", *quoted(mask_keys(result.summary, said_in=record.spec.prompt))]
     if result is not None and result.diff_stats is not None:
         lines += ["", *keys(result.diff_stats)]
@@ -182,7 +183,10 @@ class GitHubDeliverer:
         if target == branch:
             # Pushed straight to the target (the user asked for that): there is nothing to open a request for.
             return pushed
-        title = mask_keys(record.spec.delivery.pr_title or record.title)
+        note = record.spec.delivery.public_note
+        title = mask_keys(
+            record.spec.delivery.pr_title or (note.strip().splitlines()[0][:200] if note else record.title)
+        )
         number, url = await self._github.create_pull_request(
             token.token,
             repo.repository,

@@ -2064,3 +2064,17 @@ at one version, checked against its checksum, and none runs a script at install.
 Updating the bridge means making a new lock file in that folder (`npm install --package-lock-only`) and reading what
 changed. The CLIs in the sandbox image are still pinned at their top package only.
 
+## D-107. Checks without a push, and a public note (2027-01-02)
+
+Another service (`redbeats`, security review) gives Code Factory tasks whose prompt describes an unfixed flaw.
+
+- **`deliver: "nothing"`** in `create_task`: the change is made and the checks run, and nothing is pushed, whatever the
+  user's settings say. `require_approval` cannot do this: a user may have turned approval off.
+- **`public_note`**: the branch name, commit message, pull request title and body are made from it. The prompt, the
+  agent's answer and the check commands are left out of GitHub. Such a task always waits for approval before it pushes,
+  whatever the user's settings say. With `deliver: "nothing"` as well, its checks get none of the repository's stored
+  secrets: they may run a script that a model wrote to demonstrate a flaw.
+
+Both are new and optional. A task without `public_note` is sent to a machine as before; one with it needs a machine of
+this version, and an older one refuses it instead of publishing the prompt.
+

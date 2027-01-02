@@ -469,6 +469,9 @@ class Worker:
         repo = record.spec.repo
         if repo.kind != "github":
             return {}, None
+        if record.spec.delivery.public_note is not None and record.spec.delivery.mode == "none":
+            # Such checks may run a script a model wrote to demonstrate a flaw: it is given no stored secrets.
+            return {}, None
         try:
             if self._vault is not None:
                 return await self._vault.env_for(self._store, owner=record.owner, repository=repo.repository), None

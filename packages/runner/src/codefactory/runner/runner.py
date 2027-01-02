@@ -797,7 +797,8 @@ class TaskRunner:
         base_branch = baseline.branch or getattr(spec.repo, "base_branch", None)
         if not base_branch:
             raise RepoError("delivery_failed", "The repository's base branch is not known.")
-        branch = delivery.branch or default_branch(spec.prompt, spec.id)
+        said = delivery.public_note or spec.prompt  # what GitHub will see
+        branch = delivery.branch or default_branch(said, spec.id)
         # The clone started from this very branch (a pull request's branch the task continues on, or the base branch
         # the user asked to push straight to): the commit goes on top of it (contracts 1.7.0).
         updates_existing = baseline.branch is not None and branch == baseline.branch
@@ -812,7 +813,7 @@ class TaskRunner:
             workdir=ws.workdir,
             branch=branch,
             message=mask_keys(delivery.commit_message or "", said_in=spec.prompt)
-            or default_commit_message(spec.prompt, spec.id),
+            or default_commit_message(said, spec.id),
             base_sha=baseline.baseline_sha,
             merge_parent=merge_parent,
             tree=tree,
