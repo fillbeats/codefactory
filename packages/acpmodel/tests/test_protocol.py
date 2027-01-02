@@ -120,6 +120,107 @@ def test_fingerprints_ignore_tool_call_ids_but_not_content() -> None:
     assert fingerprint(history("x", "out"), [])[0] != a[0]  # different tools, different conversation
 
 
+_TERMINAL = {
+    "terminal": {
+        "type": "object",
+        "properties": {"command": {"type": "string"}, "security_risk": {"type": "string"}},
+        "required": ["command"],
+    }
+}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # As Claude Sonnet wrote it in an eval: no "arguments", and the brace that would have closed it.
+        '{"name": "terminal", "command": "npm test", "security_risk": "LOW"}}',
+        '{"name": "terminal", "command": "npm test", "security_risk": "LOW"}',
+        '{"name": "terminal", "arguments": {"command": "npm test", "security_risk": "LOW"}}}',
+    ],
+)
+def test_a_call_with_its_arguments_beside_the_name_or_a_brace_too_many_runs(body: str) -> None:
+    parsed = parse_reply(f"<tool_call>{body}</tool_call>", {"terminal"}, _TERMINAL)
+    assert parsed.errors == []
+    [call] = parsed.tool_calls
+    assert json.loads(call["function"]["arguments"]) == {"command": "npm test", "security_risk": "LOW"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"name": "terminal", "command": "npm test"} && rm -rf build',  # something else follows
+        '{"name": "terminal", "command": "npm test"}}}}',
+        '{"name": "terminal", "command": "npm te',  # cut off
+    ],
+)
+def test_other_broken_calls_are_still_refused(body: str) -> None:
+    parsed = parse_reply(f"<tool_call>{body}</tool_call>", {"terminal"}, _TERMINAL)
+    assert parsed.tool_calls == []
+    assert parsed.errors
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"name": "terminal", "cmd": "npm test"}',  # not a parameter of the tool
+        '{"name": "terminal", "security_risk": "LOW"}',  # the required one is missing
+    ],
+)
+def test_keys_that_are_not_the_tools_arguments_are_not_guessed_to_be(body: str) -> None:
+    parsed = parse_reply(f"<tool_call>{body}</tool_call>", {"terminal"}, _TERMINAL)
+    assert [json.loads(c["function"]["arguments"]) for c in parsed.tool_calls] == [{}]
+
+
+_CALL = '<tool_call>\n{"name": "terminal", "arguments": {"command": "ls"}}\n</tool_call>'
+
+
+def test_a_mention_of_the_tag_in_the_models_words_does_not_spoil_the_call_after_it() -> None:
+    parsed = parse_reply(
+        f"Calls use the `<tool_call>` format here; let me redo that.\n{_CALL}", {"terminal"}, _TERMINAL
+    )
+    assert parsed.errors == []
+    assert parsed.notes == []
+    assert [c["function"]["name"] for c in parsed.tool_calls] == ["terminal"]
+
+
+def test_a_call_left_open_before_another_is_not_run_and_the_model_is_told() -> None:
+    text = f'<tool_call>\n{{"name": "terminal", "arguments": {{"command": "rm -rf build"}}}}\n{_CALL}'
+    parsed = parse_reply(text, {"terminal"}, _TERMINAL)
+    assert [json.loads(c["function"]["arguments"]) for c in parsed.tool_calls] == [{"command": "ls"}]
+    assert "not closed" in parsed.notes[0]
+
+
+def test_a_command_of_one_tool_called_as_a_tool_goes_to_that_tool() -> None:
+    editor = {"file_editor": {"properties": {"command": {"enum": ["view", "str_replace"]}, "path": {}}}}
+    text = '<tool_call>{"name": "str_replace", "arguments": {"command": "str_replace", "path": "/a"}}</tool_call>'
+    parsed = parse_reply(text, {"file_editor"}, editor)
+    assert parsed.errors == []
+    assert [c["function"]["name"] for c in parsed.tool_calls] == ["file_editor"]
+    # Not when the arguments do not say the same command.
+    other = '<tool_call>{"name": "str_replace", "arguments": {"path": "/a"}}</tool_call>'
+    assert parse_reply(other, {"file_editor"}, editor).errors
+
+
+def test_the_format_quoted_back_is_not_a_call_and_the_real_calls_run() -> None:
+    text = (
+        '<invoke name="terminal">\n<parameter name="command">ls</parameter>\n</invoke>\n\n'
+        "Calls must use the format: <tool_call>{...}</tool_call>."
+    )
+    parsed = parse_reply(text, {"terminal"}, _TERMINAL)
+    assert parsed.errors == []
+    assert [json.loads(c["function"]["arguments"]) for c in parsed.tool_calls] == [{"command": "ls"}]
+    # With nothing else in the reply it is still a reply to ask again, never a message to the user.
+    assert parse_reply("<tool_call>{...}</tool_call>", {"terminal"}, _TERMINAL).errors
+
+
+def test_a_finish_written_flat_keeps_its_message() -> None:
+    """It used to be taken as a finish with no arguments: the summary, or a QUESTION for the user, was lost."""
+    finish: dict[str, dict[str, Any]] = {"finish": {"properties": {"message": {}}, "required": ["message"]}}
+    text = '<tool_call>{"name": "finish", "message": "QUESTION: which colours?"}</tool_call>'
+    [call] = parse_reply(text, {"finish"}, finish).tool_calls
+    assert json.loads(call["function"]["arguments"]) == {"message": "QUESTION: which colours?"}
+
+
 def test_raw_newlines_inside_json_strings_are_accepted() -> None:
     # The model often writes a heredoc with literal newlines inside the "command" string: invalid strict JSON.
     text = (

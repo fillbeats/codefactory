@@ -41,6 +41,10 @@ INVENTED_NOTE = (
     "your calls: everything from that line on was dropped, and no call in it ran."
 )
 
+UNCLOSED_NOTE = (
+    "A <tool_call> block in your last reply was not closed before the next one began: only the last one of the two ran."
+)
+
 PROTOCOL = """\
 # How you work here
 
@@ -389,16 +393,70 @@ def context_update(before: str, now: str, *, max_chars: int) -> str | None:
     return note if len(note) <= max_chars else None
 
 
+# The format as the model was told it, quoted back in its own words beside the calls it really made: no call.
+_PLACEHOLDERS = frozenset({"{...}", '{"name": ..., "arguments": {...}}', '{"name": "<tool name>", "arguments": {...}}'})
+
+
 def _load_call(raw: str) -> dict[str, Any]:
     body = raw.strip()
     if len(body) >= 2 * len(_FENCE) and body.startswith(_FENCE) and body.endswith(_FENCE):
         body = body[len(_FENCE) : -len(_FENCE)].removeprefix("json").strip()
     # strict=False: control characters (raw newlines, tabs) inside strings are allowed. Models write multi-line
     # shell commands that way; the intent is unambiguous, so asking again would only cost a turn.
-    value = parse_json(body, strict=False)
+    value = parse_json(_without_extra_braces(body), strict=False)
     if not isinstance(value, dict):
         raise ValueError("a tool call must be a JSON object")
     return cast(dict[str, Any], value)
+
+
+def _without_extra_braces(body: str) -> str:
+    """A complete JSON object followed by nothing but one or two closing braces, without them. Claude writes
+    ``{"name": "terminal", "command": "…"}}``: the closing brace of an "arguments" object it never opened. The whole
+    reply was refused and written again, every call in it."""
+    try:
+        _, end = json.JSONDecoder(strict=False).raw_decode(body)
+    except (ValueError, RecursionError):
+        return body  # parse_json says what is wrong
+    extra = "".join(body[end:].split())
+    return body[:end] if extra in ("}", "}}") else body
+
+
+def _flat_arguments(call: dict[str, Any], schema: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The arguments of a call written beside "name" instead of under "arguments", when they are this tool's: every
+    key is one of its parameters and none that it requires is missing. None when that is not certain."""
+    if "arguments" in call or schema is None:
+        return None
+    properties = cast(dict[str, Any], schema.get("properties") or {})
+    args = {key: value for key, value in call.items() if key != "name"}
+    # A tool may have a parameter called "name": then which "name" is meant is not certain.
+    if not args or "name" in properties or not set(args) <= set(properties):
+        return None
+    return args if set(cast(list[str], schema.get("required") or [])) <= set(args) else None
+
+
+def _call_after_a_mention(body: str) -> tuple[dict[str, Any], str] | None:
+    """The call in a block that begins with a mention of ``<tool_call>`` in the model's own words ("use the
+    <tool_call> format; let me redo that"): what follows the last opening inside it, and what came before. None when
+    that is no call either."""
+    at = body.rfind("<tool_call>")
+    if at < 0:
+        return None
+    try:
+        return _load_call(body[at + len("<tool_call>") :]), body[:at]
+    except ValueError:
+        return None
+
+
+def _tool_with_command(command: str, schemas: dict[str, dict[str, Any]]) -> str | None:
+    """The one tool that has ``command`` among the values of its "command" parameter: Claude calls ``str_replace``,
+    which is the file editor's command, as if it were a tool."""
+    found: list[str] = []
+    for name, schema in schemas.items():
+        properties = cast(dict[str, Any], schema.get("properties") or {})
+        values = cast(dict[str, Any], properties.get("command") or {}).get("enum")
+        if command in cast(list[object], values or []):
+            found.append(name)
+    return found[0] if len(found) == 1 else None
 
 
 def _typed(value: str, schema: dict[str, Any] | None) -> object:
@@ -444,7 +502,7 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
     invented = _invented_result(text)
     if invented is not None:
         return _cut_at_invented(text, invented, tool_names, schemas)
-    matches = list(blocks_of(text, TOOL_CALL))
+    matches = [m for m in blocks_of(text, TOOL_CALL) if m.body.strip() not in _PLACEHOLDERS]
     if not matches:
         invoked = _invoke_calls(text, schemas or {})
         if invoked:
@@ -477,14 +535,25 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
     content = text[: matches[0].start].strip()
     calls: list[dict[str, Any]] = []
     errors: list[str] = []
+    notes: list[str] = []
     for match in matches:
         try:
             call = _load_call(match.body)
         except ValueError as error:
-            errors.append(f"tool call is not valid JSON ({error}): {match.body.strip()[:200]}")
-            continue
+            found = _call_after_a_mention(match.body)
+            if found is None:
+                errors.append(f"tool call is not valid JSON ({error}): {match.body.strip()[:200]}")
+                continue
+            call, before = found
+            if '"name"' in before:
+                notes.append(UNCLOSED_NOTE)
         name = call.get("name")
-        args = call.get("arguments", {})
+        if isinstance(name, str) and name not in tool_names:
+            args = call.get("arguments")
+            if isinstance(args, dict) and cast(dict[str, Any], args).get("command") == name:
+                name = _tool_with_command(name, schemas or {}) or name
+        flat = _flat_arguments(call, (schemas or {}).get(name)) if isinstance(name, str) else None
+        args = flat if flat is not None else call.get("arguments", {})
         if isinstance(args, str):
             try:
                 args = parse_json(args, strict=False)
@@ -499,7 +568,7 @@ def parse_reply(text: str, tool_names: set[str], schemas: dict[str, dict[str, An
             continue
         calls.append(_openai_call(name, cast(dict[str, Any], args)))
     tail = text[matches[-1].end :].strip()
-    return _finish_alone(ParsedReply(content=content, tool_calls=calls, errors=errors, dropped_tail=tail))
+    return _finish_alone(ParsedReply(content=content, tool_calls=calls, errors=errors, dropped_tail=tail, notes=notes))
 
 
 def _invented_result(text: str) -> int | None:

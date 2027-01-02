@@ -2097,3 +2097,17 @@ Measured with `evals/perf/bench.py` (real sandbox and agent-server, a scripted m
 
 **Not done.** Kubernetes' readiness probe is unchanged. Not built or run on x86-64.
 
+
+## D-109. The ACP bridge reads the calls Claude nearly wrote right (2027-01-02)
+
+The evals showed the bridge refusing whole replies, every call in them, which the model then wrote again.
+
+- **Arguments beside `name`** instead of under `arguments`, also with the brace that would have closed it. Taken only
+  when every key is a parameter of that tool and none it requires is missing. Without the stray brace such a call was
+  accepted with *no* arguments: a `finish` lost its summary, or its question to the user.
+- **A mention of `<tool_call>`** in the model's own words before the call, and the format quoted back.
+- **`str_replace` called as a tool:** it goes to the one tool that has that command.
+- **Not guessed:** JSON that is broken inside a string (an unescaped quote in a command) is still refused.
+
+Over the 275 replies of two eval runs on `claude-acp-fast`: refused by the old parser 14, by the new one 6, none newly
+refused; two `finish` calls that had lost their message keep it.
