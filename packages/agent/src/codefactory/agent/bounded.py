@@ -43,6 +43,7 @@ KEEP_HEAD_CHARS = 6 * MIB
 KEEP_TAIL_CHARS = 1 * MIB
 """More than the runner keeps of a patch (5 MB, its beginning) or shows of a check (its end)."""
 PAGE_EVENTS = 4  # the server cuts output into pieces of at most 1 MB
+FIRST_POLL_SECONDS = 0.01  # most of the runner's commands (git, a test of a file) end in a few milliseconds
 POLL_SECONDS = 0.1
 POLL_FAILURES = 5  # in a row; a short break in the connection does not lose a check
 FINISH_MARGIN_SECONDS = 15.0  # the server ends the command at its timeout; this long to hear about it
@@ -214,7 +215,7 @@ def run_command(remote: RemoteWorkspace, command: str, cwd: str, timeout_s: floa
         log.warning("sandbox_command_not_started", error=type(error).__name__)
         return result(-1, note="The sandbox did not start the command.")
 
-    last, failures = -1, 0
+    last, failures, wait = -1, 0, FIRST_POLL_SECONDS
     while time.monotonic() - started < timeout_s + FINISH_MARGIN_SECONDS:
         try:
             items = _page(remote, command_id, after=last)
@@ -240,7 +241,8 @@ def run_command(remote: RemoteWorkspace, command: str, cwd: str, timeout_s: floa
                 timed_out = exit_code == -1 and time.monotonic() - started >= timeout_s
                 return result(exit_code, timed_out=timed_out)
         if not (progress and len(items) == PAGE_EVENTS):
-            time.sleep(POLL_SECONDS)
+            time.sleep(min(wait, POLL_SECONDS))
+            wait = min(wait * 2, POLL_SECONDS)
     _stop(remote, command_id)
     return result(None, timed_out=True)
 

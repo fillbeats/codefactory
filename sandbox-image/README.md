@@ -9,9 +9,9 @@ HTTP.
 | From | Contents |
 |---|---|
 | Base: `ghcr.io/openhands/agent-server:<AGENT_SERVER_VERSION>-python` | Debian 13, Python 3.13, Node 24 with npm and corepack, git, tini, jq, curl, make, gcc; the agent-server as entrypoint; user `openhands` (UID 10001); `/workspace/project` |
-| Added by our `Dockerfile` | `ripgrep`, `unzip`, `build-essential` (g++ and friends); `pnpm` and `yarn` through corepack, downloaded at build time; system git defaults (`user.name "Code Factory"`, `user.email codefactory@localhost`, `init.defaultBranch main`, `safe.directory /workspace/project`); labels with the pinned versions |
+| Added by our `Dockerfile` | `ripgrep`, `unzip`, `build-essential` (g++ and friends); `pnpm` and `yarn` through corepack, downloaded at build time; system git defaults (`user.name "Code Factory"`, `user.email codefactory@localhost`, `init.defaultBranch main`, `safe.directory /workspace/project`); labels with the pinned versions; the agent-server already unpacked in `/opt/_MEI00000001agent0` and `launcher/openhands-agent-server.c`, which starts it from there (D-108) |
 
-The entrypoint is unchanged and the image runs as `openhands`, not root. The base image's Chromium is still there, but
+The entrypoint is the base's with the launcher in place of the server. The image runs as `openhands`, not root. The base image's Chromium is still there, but
 Code Factory keeps the browser tool off (brief §2).
 
 Labels, read by `cf doctor` to compare the image with the installed SDK without starting a container:
@@ -57,7 +57,8 @@ about 5 s, idle at about 420 MB of memory and 35 processes.
   runner refuses a server whose `/server_info` version differs from the SDK. To upgrade: change `VERSION` and the SDK
   pin in the same change, rebuild, run `smoke.sh` and `make test-docker`, then the evals.
 - Add a tool only when agents keep needing it and it is not in the base. Each addition grows every sandbox.
-- Do not change the entrypoint or the user.
+- Do not change the entrypoint or the user. The launcher must keep the name `openhands-agent-server`: `nodump` knows the server
+  by it (D-108).
 
 ## Notes for the sandbox driver
 

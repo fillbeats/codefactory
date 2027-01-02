@@ -53,7 +53,9 @@ async def main() -> int:
     Path("/var/lib/codefactory/machine.key").write_text("the machine's key")
     os.chmod("/var/lib/codefactory/machine.key", 0o600)
     before = Path(AGENT_SERVER).stat().st_mtime_ns
-    sandboxes = ProcessSandboxProvider(Path("/work"), command=[AGENT_SERVER], run_as=users)
+    sandboxes = ProcessSandboxProvider(
+        Path("/work"), command=[os.environ.get("CODEFACTORY_AGENT_SERVER", AGENT_SERVER)], run_as=users
+    )
     spec = SandboxSpec(image="unused", ttl_seconds=600)
     evil, neighbour = await asyncio.gather(
         sandboxes.create(spec, owner="eval", task_id="evil"), sandboxes.create(spec, owner="eval", task_id="good")

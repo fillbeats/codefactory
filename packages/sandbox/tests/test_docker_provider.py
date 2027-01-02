@@ -281,6 +281,20 @@ async def test_wait_ready_polls_until_ready() -> None:
     assert [u.rsplit("/", 1)[1] for u in probe.urls] == ["ready", "ready", "ready", "server_info"]
 
 
+async def test_wait_ready_asks_again_soon_so_a_ready_sandbox_is_not_left_waiting() -> None:
+    slept: list[float] = []
+    provider, _, clock = make(Probe(*[503] * 12, 200))
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock.advance(seconds)
+
+    provider._sleep = sleep  # pyright: ignore[reportPrivateUsage]
+    handle = await provider.create(spec(), owner="a", task_id="t")
+    await provider.wait_ready(handle, timeout_s=30)
+    assert slept == [0.1, 0.2] + [0.25] * 10
+
+
 async def test_wait_ready_timeout_destroys_and_reports_redacted_logs() -> None:
     probe = Probe(503)
     provider, client, _ = make(probe)

@@ -2078,3 +2078,22 @@ Another service (`redbeats`, security review) gives Code Factory tasks whose pro
 Both are new and optional. A task without `public_note` is sent to a machine as before; one with it needs a machine of
 this version, and an older one refuses it instead of publishing the prompt.
 
+## D-108. A sandbox starts without unpacking its agent-server (2027-01-02)
+
+Waiting for the sandbox was the largest part of a task that is not the model. The agent-server is one PyInstaller file:
+every start unpacked 310 MB into `/tmp` before a line of it ran.
+
+- **Unpacked once, in the image.** `sandbox-image/launcher/openhands-agent-server.c` gives the program's bootloader the
+  environment its own parent process would have, pointing at the unpacked folder. Sandboxes write kilobytes at start
+  instead of 325 MB, which also was that much of each task's disk limit. The image is about 310 MB larger.
+- **A compiled launcher with the server's name,** not a script: `nodump.so` keeps its preload, and with it the server
+  unreadable to the agent, only for a process of that name.
+- **It leans on PyInstaller's own variables,** which may change. The image build starts the server and fails if it
+  unpacked itself again. Without the folder the launcher just starts the server, as before.
+- **Also:** the readiness probe backs off to 0.25 s instead of 2 s, and a command's output is asked for after 10 ms,
+  doubling to 100 ms, instead of after 100 ms.
+
+Measured with `evals/perf/bench.py` (real sandbox and agent-server, a scripted model).
+
+**Not done.** Kubernetes' readiness probe is unchanged. Not built or run on x86-64.
+

@@ -71,6 +71,17 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bounded, "FINISH_MARGIN_SECONDS", 0.05)
 
 
+def test_a_short_command_is_read_soon_and_a_long_one_is_asked_less_and_less_often(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slept: list[float] = []
+    monkeypatch.setattr(bounded, "POLL_SECONDS", 0.1)
+    monkeypatch.setattr("time.sleep", slept.append)
+    sandbox = Sandbox([*[[] for _ in range(6)], [out(0, "done", exit_code=0)]])
+    assert run_command(workspace(sandbox), "make", "/w", 5).stdout == "done"
+    assert slept == [0.01, 0.02, 0.04, 0.08, 0.1, 0.1]
+
+
 # ------------------------------------------------------------------------------------------------ what is kept
 
 

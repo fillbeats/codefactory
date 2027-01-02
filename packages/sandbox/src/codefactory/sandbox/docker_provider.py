@@ -88,6 +88,9 @@ expiry like a sandbox, so whoever removes those removes it; until then no cache 
 READY_LOG_LINES = 50
 PROBE_TIMEOUT_S = 2.0
 PORT_POLL_S = 0.1
+READY_FIRST_POLL_S = 0.1
+# Every task waits for its sandbox: a ready one is not left lying. Backing off to 2 s did, for up to that long.
+READY_POLL_S = 0.25
 FIREWALL_WAIT_S = 60
 # How long Docker may take to show a started container's published port. A deadline, not a count of attempts: on a
 # busy Docker Desktop one inspect took 3 s (harness run 2026-12-24, P4).
@@ -551,7 +554,7 @@ class DockerSandboxProvider:
 
     async def wait_ready(self, handle: SandboxHandle, *, timeout_s: float = 120) -> None:
         deadline = self._clock.monotonic() + timeout_s
-        delay = 0.2
+        delay = READY_FIRST_POLL_S
         ready_url = f"{handle.url}/ready"
         while True:
             if await asyncio.to_thread(self._probe, ready_url) == 200:
@@ -561,7 +564,7 @@ class DockerSandboxProvider:
             if self._clock.monotonic() >= deadline:
                 await self._fail_not_ready(handle, f"The agent-server was not ready after {timeout_s:.0f}s.")
             await self._sleep(delay)
-            delay = min(delay * 2, 2.0)
+            delay = min(delay * 2, READY_POLL_S)
         # /server_info is public; it answering proves the API (not only the health route) is up.
         if await asyncio.to_thread(self._probe, f"{handle.url}/server_info") != 200:
             await self._fail_not_ready(handle, "The agent-server is up but /server_info does not answer.")

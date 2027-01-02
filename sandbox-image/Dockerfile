@@ -7,7 +7,18 @@
 # agent-server image instead (D-3, "Revisit when").
 ARG AGENT_SERVER_VERSION=1.73.1
 ARG AGENT_SERVER_IMAGE=ghcr.io/openhands/agent-server:${AGENT_SERVER_VERSION}-python
-FROM ${AGENT_SERVER_IMAGE}
+# The agent-server unpacked once, here, instead of at the start of every sandbox (launcher/openhands-agent-server.c).
+# The server is started until it is up, so that everything is there, and the unpacked folder is taken.
+FROM ${AGENT_SERVER_IMAGE} AS unpacked
+USER root
+RUN set -eu; \
+    /usr/local/bin/openhands-agent-server --port 8000 >/tmp/start.log 2>&1 & \
+    for _ in $(seq 1 600); do grep -q "Application startup complete" /tmp/start.log 2>/dev/null && break; sleep 1; done; \
+    grep -q "Application startup complete" /tmp/start.log || { cat /tmp/start.log; exit 1; }; \
+    cp -a /tmp/_MEI*/. /opt/agent-server-unpacked; \
+    chmod -R a+rX,go-w /opt/agent-server-unpacked
+
+FROM ${AGENT_SERVER_IMAGE} AS image
 
 # Re-declared after FROM so they are visible in this stage.
 ARG AGENT_SERVER_VERSION
@@ -99,6 +110,13 @@ RUN npm install -g --no-audit --no-fund --loglevel=error --allow-scripts=@anthro
     && claude --version \
     && npm cache clean --force
 
+# The unpacked agent-server and the launcher that uses it.
+COPY --from=unpacked /opt/agent-server-unpacked /opt/_MEI00000001agent0
+COPY launcher/openhands-agent-server.c /tmp/launcher.c
+RUN mkdir -p /usr/local/lib/codefactory \
+    && gcc -O2 -Wall -Werror -o /usr/local/lib/codefactory/openhands-agent-server /tmp/launcher.c \
+    && rm /tmp/launcher.c
+
 # Read by `cf doctor` to compare the image with the installed SDK without starting a container.
 LABEL org.opencontainers.image.title="codefactory-sandbox" \
       org.opencontainers.image.description="Code Factory sandbox: beats agent-server plus coding toolchains" \
@@ -109,5 +127,19 @@ LABEL org.opencontainers.image.title="codefactory-sandbox" \
       codefactory.codex_version="${CODEX_VERSION}" \
       codefactory.claude_code_version="${CLAUDE_CODE_VERSION}"
 
-# Back to the base image's non-root user. The entrypoint (tini + agent-server) is inherited unchanged.
+# Back to the base image's non-root user, and the base image's entrypoint with the launcher in place of the server.
 USER openhands
+ENTRYPOINT ["tini", "--", "/usr/local/lib/codefactory/openhands-agent-server"]
+
+# The build fails if a new version of the server's packer no longer takes the shortcut, rather than every sandbox
+# quietly being slow again. In a stage of its own: what a started server leaves behind never reaches the image.
+FROM image AS checked
+RUN set -eu; \
+    /usr/local/lib/codefactory/openhands-agent-server --port 8000 >/tmp/start.log 2>&1 & \
+    for _ in $(seq 1 600); do grep -q "Application startup complete" /tmp/start.log 2>/dev/null && break; sleep 1; done; \
+    grep -q "Application startup complete" /tmp/start.log || { cat /tmp/start.log; exit 1; }; \
+    if ls -d /tmp/_MEI* >/dev/null 2>&1; then echo "the agent-server unpacked itself again"; exit 1; fi; \
+    touch /tmp/start-checked
+
+FROM image
+COPY --from=checked /tmp/start-checked /usr/local/lib/codefactory/start-checked
