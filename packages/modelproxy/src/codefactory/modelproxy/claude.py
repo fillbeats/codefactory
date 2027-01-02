@@ -7,12 +7,16 @@ It sends its requests here as it would to Anthropic; this swaps the pass for the
 Whoever holds the pass (the task's code can read it) gets no more than this: the task's one model, until the task ends,
 within the budget for an API key; nothing Anthropic charges extra for; and no request that makes Anthropic fetch an
 address, which would lead around the sandbox's network rules.
+
+The budget holds because each call is counted before it is sent, at the most it can cost, and corrected when its usage
+is known. A call whose end is never seen (the sandbox hung up) stays counted.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hmac
+import re
 import secrets
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
@@ -44,6 +48,19 @@ MAX_CALLS = 2000
 """Of one task. A subscription has no price to stop at; a task's own steps are far fewer than this."""
 MAX_IN_FLIGHT = 4
 READ_TIMEOUT_S = 840.0
+OUTPUT_CAP = 32_000
+"""Of one call of a task with a budget: Claude Code asks for 128,000, and each call is counted at what it may use."""
+MIN_OUTPUT = 1024
+"""Less than this is not worth a call: the budget is used up."""
+_IMAGE_CHARS = 20_000  # the most a picture costs, as text: the length of its base64 says nothing about it
+
+# Of the ``anthropic-beta`` values, those Claude Code sends (2.1.358, recorded). Others can switch on what costs extra,
+# runs on Anthropic's side or is billed where it is not reported.
+_BETAS = re.compile(
+    r"(?:claude-code|oauth|interleaved-thinking|context-management|per-turn-control|mid-conversation-tool-changes"
+    r"|thinking-token-count|advanced-tool-use|effort|thinking-display-updates|extended-cache-ttl|prompt-caching"
+    r"|prompt-caching-scope|fine-grained-tool-streaming|token-efficient-tools)-(?:\d{8}|\d{4}-\d{2}-\d{2})"
+)
 
 # Of the request's body: what cannot change who answers, at what price, or what Anthropic reaches out to.
 _FIELDS = frozenset(
@@ -82,8 +99,24 @@ def _error(status: int, message: str, kind: str = "invalid_request_error") -> JS
     return JSONResponse({"type": "error", "error": {"type": kind, "message": message}}, status_code=status)
 
 
+def _own_tool(tool: object) -> bool:
+    """Whether a tool runs where the request came from. Anthropic's own (web search, code execution, ...) run on its
+    side and cost extra."""
+    return isinstance(tool, dict) and cast(dict[str, Any], tool).get("type") in (None, "custom")
+
+
+def _own_addition(tool: object) -> bool:
+    """A tool added in the middle of a conversation: one already listed, or a new one of the task's own."""
+    if not isinstance(tool, dict):
+        return False
+    added = cast(dict[str, Any], tool)
+    if added.get("type") == "tool_reference":
+        return True
+    return added.get("type") == "tool_definition" and _own_tool(added.get("definition"))
+
+
 def refused_part(value: object, depth: int = 0) -> bool:
-    """Whether something in the messages has Anthropic fetch or look up what the request itself does not hold."""
+    """Whether something in the messages has Anthropic fetch, look up or run what the request itself does not hold."""
     if depth > 64:
         return True
     if isinstance(value, list):
@@ -94,9 +127,28 @@ def refused_part(value: object, depth: int = 0) -> bool:
     source = block.get("source")
     if isinstance(source, dict) and cast(dict[str, Any], source).get("type") in ("url", "file"):
         return True
-    if block.get("type") == "tool_use":  # its input is the model's own data, whatever its keys are called
+    kind = block.get("type")
+    if kind == "tool_addition" and not _own_addition(block.get("tool")):
+        return True
+    if kind == "tool_definition" and not _own_tool(block.get("definition")):
+        return True
+    # A tool call's input is the model's own data, whatever its keys are called.
+    return any(
+        refused_part(item, depth + 1) for key, item in block.items() if not (kind == "tool_use" and key == "input")
+    )
+
+
+def _only_clears(management: object) -> bool:
+    """Clearing old results is free. Compaction is a second model call, reported apart from the usage counted here."""
+    if management is None:
+        return True
+    if not isinstance(management, dict):
         return False
-    return any(refused_part(item, depth + 1) for item in block.values())
+    edits = cast(dict[str, Any], management).get("edits", [])
+    return isinstance(edits, list) and all(
+        isinstance(edit, dict) and str(cast(dict[str, Any], edit).get("type", "")).startswith("clear_")
+        for edit in cast(list[object], edits)
+    )
 
 
 def outgoing(body: dict[str, Any]) -> dict[str, Any] | str:
@@ -106,13 +158,43 @@ def outgoing(body: dict[str, Any]) -> dict[str, Any] | str:
     if tools is not None:
         if not isinstance(tools, list):
             return "tools must be a list."
-        for tool in cast(list[object], tools):
-            # Anthropic's own tools (web search, code execution, ...) run on its side and cost extra.
-            if not isinstance(tool, dict) or cast(dict[str, Any], tool).get("type") not in (None, "custom"):
-                return "Only tools that run in the task's sandbox are allowed."
+        if not all(_own_tool(tool) for tool in cast(list[object], tools)):
+            return "Only tools that run in the task's sandbox are allowed."
     if refused_part(sent.get("messages")) or refused_part(sent.get("system")):
-        return "Files and images must be in the request itself, not at an address."
+        return "Only the task's own tools, and files and images that are in the request itself, are allowed."
+    if not _only_clears(sent.get("context_management")):
+        return "Compaction by Anthropic is not available to a task."
     return sent
+
+
+def _chars(value: object, *, pictures: bool = True) -> int:
+    """The length of a request as text. Only a real image block counts as a picture: what the sandbox writes freely (a
+    tool call's input, a tool's schema) is read by the model word for word, whatever it is shaped like."""
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return sum(_chars(item, pictures=pictures) for item in cast(list[object], value))
+    if not isinstance(value, dict):
+        return 4
+    block = cast(dict[str, Any], value)
+    kind = block.get("type")
+    source = block.get("source")
+    if (
+        pictures
+        and kind == "image"
+        and isinstance(source, dict)
+        and cast(dict[str, Any], source).get("type") == "base64"
+    ):
+        return _IMAGE_CHARS + _chars({key: item for key, item in block.items() if key != "source"}, pictures=False)
+    return sum(
+        len(key) + _chars(item, pictures=pictures and not (kind == "tool_use" and key == "input"))
+        for key, item in block.items()
+    )
+
+
+def _input_estimate(body: dict[str, Any]) -> int:
+    """About how many tokens a request is, all at the full price."""
+    return sum(_chars(item, pictures=key in ("messages", "system")) for key, item in body.items()) // 4
 
 
 class _Usage:
@@ -121,11 +203,10 @@ class _Usage:
     def __init__(self) -> None:
         self.input = 0.0
         self.output = 0
-        self.written = 0
+        self.complete = False  # the last usage report of a stream came
         self._buffer = b""
 
     def feed(self, chunk: bytes) -> None:
-        self.written += len(chunk)
         *lines, self._buffer = (self._buffer + chunk).split(b"\n")
         if len(self._buffer) > MAX_BODY_BYTES:
             self._buffer = b""
@@ -159,6 +240,7 @@ class _Usage:
                 + _count(usage.get("cache_read_input_tokens")) * 0.1
             )
         self.output = max(self.output, _count(usage.get("output_tokens")))  # the stream reports a running total
+        self.complete = self.complete or event.get("type") == "message_delta"
 
 
 def _count(value: object) -> int:
@@ -277,6 +359,9 @@ class ClaudePassthrough:
             for name, value in request.headers.items()
             if name in _HEADERS or name.startswith(_HEADER_PREFIXES)
         }
+        if "anthropic-beta" in headers:
+            known = (value.strip() for value in headers["anthropic-beta"].split(","))
+            headers["anthropic-beta"] = ",".join(value for value in known if _BETAS.fullmatch(value))
         secret = self._credential.get_secret_value()
         if self._auth == "subscription":
             headers["authorization"] = f"Bearer {secret}"
@@ -318,24 +403,46 @@ class ClaudePassthrough:
         body = await self._body(request, state)
         if isinstance(body, Response):
             return body
-        content = json_bytes(body)
-        # The least it can cost: its text read from the cache. Spending is known only when a call has ended.
-        least = state.cost(len(content) // 4, 0) * 0.1
-        if state.calls >= MAX_CALLS or state.over_budget() or not state.affords(least):
-            return _error(402, "The task's model budget is used up.", "billing_error")
-        ticket = state.enter(limit=MAX_IN_FLIGHT, max_age_s=READ_TIMEOUT_S, now=_now(), least_usd=least)
+        estimate = _input_estimate(body)
+        limit = body.get("max_tokens")
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            return _error(400, "max_tokens must be a positive number.")
+        used_up = _error(402, "The task's model budget is used up.", "billing_error")
+        # With calls under way, what they were counted at and do not use is free again when they end.
+        wait = _error(429, "Wait for the task's other calls to end.", "rate_limit_error")
+        if state.calls >= MAX_CALLS:
+            return used_up
+        if state.over_budget():
+            return wait if state.busy() else used_up
+        if state.budget_usd is not None:
+            out_price = state.cost(0, 1_000_000) / 1_000_000
+            left = state.budget_usd - state.spent_usd - state.cost(estimate, 0)
+            affordable = int(left / out_price) if out_price else (OUTPUT_CAP if left >= 0 else 0)
+            allowed = min(limit, OUTPUT_CAP, affordable)
+            if allowed < min(limit, MIN_OUTPUT):
+                return wait if state.busy() else used_up
+            body["max_tokens"] = limit = allowed
+        ticket = state.enter(limit=MAX_IN_FLIGHT, max_age_s=READ_TIMEOUT_S, now=_now())
         if ticket is None:
             return _error(429, "Too many requests at once for this task.", "rate_limit_error")
         url = f"{self._upstream_url}/v1/messages"
         if request.query_params.get("beta") == "true":
             url += "?beta=true"
+        reserved = state.cost(estimate, limit)
+        state.spent_usd += reserved  # no await since the check above
+        state.calls += 1
         try:
             client = self._client()
             answer = await client.send(
-                client.build_request("POST", url, content=content, headers=self._headers(request)), stream=True
+                client.build_request("POST", url, content=json_bytes(body), headers=self._headers(request)),
+                stream=True,
             )
-        except httpx.HTTPError:
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            state.spent_usd -= reserved  # it never got there
             state.leave(ticket)
+            return _error(502, "Anthropic could not be reached.", "api_error")
+        except httpx.HTTPError:
+            state.leave(ticket)  # it may have been read and answered: it stays counted
             return _error(502, "Anthropic could not be reached.", "api_error")
         except BaseException:
             state.leave(ticket)
@@ -345,26 +452,39 @@ class ClaudePassthrough:
             for name, value in answer.headers.items()
             if name in _ANSWER_HEADERS or name.startswith(_ANSWER_PREFIXES)
         }
-        return StreamingResponse(self._relay(answer, state, ticket), status_code=answer.status_code, headers=headers)
+        relayed = self._relay(answer, state, ticket, reserved=reserved)
+        return StreamingResponse(relayed, status_code=answer.status_code, headers=headers)
 
-    async def _relay(self, answer: httpx.Response, state: GrantState, ticket: int) -> AsyncGenerator[bytes]:
+    async def _relay(
+        self,
+        answer: httpx.Response,
+        state: GrantState,
+        ticket: int,
+        *,
+        reserved: float,
+    ) -> AsyncGenerator[bytes]:
         usage = _Usage()
         streamed = answer.headers.get("content-type", "").startswith("text/event-stream")
         whole = bytearray()
+        ended = False
         try:
             async for chunk in answer.aiter_raw():
                 if streamed:
                     usage.feed(chunk)
                 else:
-                    usage.written += len(chunk)
                     whole += chunk
                 yield chunk
+            ended = True
         finally:
-            if not streamed and answer.is_success:
-                usage.take(bytes(whole))
-            # A stream the sandbox left early reports no output: what came through stands for it.
-            output = usage.output or (usage.written // 4 if answer.is_success else 0)
-            state.charge(round(usage.input), output)
+            actual = 0.0  # Anthropic charges nothing for a refusal or an error
+            if answer.is_success:
+                if not streamed:
+                    usage.take(bytes(whole))
+                    usage.complete = ended and usage.input > 0
+                actual = state.cost(round(usage.input), usage.output)
+                if not usage.complete:  # cut short: what was not reported may still be billed (thinking sends nothing)
+                    actual = max(reserved, actual)
+            state.spent_usd += actual - reserved
             state.leave(ticket)
             await answer.aclose()
 

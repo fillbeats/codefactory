@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -123,3 +125,19 @@ def test_the_lock_file_fixes_every_package_with_a_checksum() -> None:
     assert packages and all(entry["integrity"].startswith("sha512-") for entry in packages.values())
     assert all(entry["resolved"].startswith("https://registry.npmjs.org/") for entry in packages.values())
     assert not any(entry.get("hasInstallScript") for entry in packages.values())
+
+
+async def test_an_install_that_is_cancelled_does_not_leave_npm_running(tmp_path: Path) -> None:
+    npm = tmp_path / "npm"
+    npm.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\nexec sleep 30\n")
+    npm.chmod(0o755)
+    install = asyncio.create_task(claude.bridge_command(tmp_path / "home", {"PATH": "/usr/bin:/bin"}, npm=str(npm)))
+    async with asyncio.timeout(10):
+        while not (tmp_path / "pid").is_file() or not (tmp_path / "pid").read_text().strip():  # noqa: ASYNC110
+            await asyncio.sleep(0.05)
+    pid = int((tmp_path / "pid").read_text())
+    install.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await install
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

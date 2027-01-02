@@ -42,11 +42,14 @@ def environment(environ: Mapping[str, str]) -> dict[str, str]:
     return {**kept, "PYTHONUNBUFFERED": "1"}  # else what it says reaches the log file much later
 
 
-def _systemd_quoted(text: str) -> str:
-    """One word of a unit file: ``%`` and ``$`` are systemd's own, and a line break would start another setting."""
+def _systemd_quoted(text: str, *, command: bool = True) -> str:
+    """One word of a unit file: ``%`` is systemd's own, ``$`` too in a command (not in ``Environment=``), and a line
+    break would start another setting."""
     if "\n" in text or "\r" in text:
         raise ConfigError("service_invalid_value", "A value for the service holds a line break.")
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    if command:
+        escaped = escaped.replace("$", "$$")
     return f'"{escaped}"'
 
 
@@ -97,7 +100,7 @@ class Service:
                 }
             )
         words = " ".join(_systemd_quoted(word) for word in command)
-        variables = "".join(f"Environment={_systemd_quoted(f'{k}={v}')}\n" for k, v in env.items())
+        variables = "".join(f"Environment={_systemd_quoted(f'{k}={v}', command=False)}\n" for k, v in env.items())
         return (
             "[Unit]\nDescription=Code Factory: run my tasks on this computer\n"
             "StartLimitIntervalSec=0\n\n"  # Docker may take long to be there after a boot

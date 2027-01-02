@@ -2027,6 +2027,12 @@ Beside Claude as the model of the Beats agent (D-102), users asked for Claude Co
 - **What a pass is good for** (the task's code can read it): the task's one model, until the task ends, within the
   budget when billed to an API key; no tools that run at Anthropic, no paid extras, and no file or image by address,
   which would have led around the sandbox's network rules.
+- **Tightened in review, before the merge (2027-01-02).** Only the `anthropic-beta` values Claude Code was recorded to
+  send go on; a tool added in the middle of a conversation must be the task's own; context may be cleared but not
+  compacted by Anthropic, which is billed apart. A call is counted before it is sent, at the most it can cost, and
+  corrected from its usage, so hanging up does not make it free; of a task with a budget, one call gets at most 32,000
+  output tokens and no more than the budget still covers. `--pass-env` refuses the Claude credential itself. A new Claude
+  Code version in the image means recording its requests again: a beta it needs and is not listed is dropped.
 - **The user chooses what pays:** `--use-anthropic-key` (`ANTHROPIC_API_KEY`) or `--use-claude-login`
   (`CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`). Code Factory reads only these variables, never a Keychain or a
   login file.

@@ -648,6 +648,17 @@ async def _another_login(home: MachineHome, before: bytes) -> bool:
     return False
 
 
+def _no_credential_passed(claude: bool, passed: Mapping[str, str]) -> None:
+    """``--pass-env`` would put into the sandbox what Claude's pass-through is there to keep out of it."""
+    names = [name for name in passed if name in CREDENTIAL_ENV.values()]
+    if claude and names:
+        raise ConfigError(
+            "claude_credential_passed",
+            f"--pass-env {names[0]} would give tasks your Claude credential. Leave it out: Claude in a task works "
+            "without it.",
+        )
+
+
 async def _claude(
     login: bool, api_key: bool, mode: MachineMode, environ: Mapping[str, str]
 ) -> tuple[str | None, ClaudeCode | None]:
@@ -706,6 +717,7 @@ async def _up(
     home = MachineHome.default()
     config, key = home.load()
     say(f"codefactory {cli_version()} · {config.machine_name} · {mode} mode · {slots} task(s) at a time")
+    _no_credential_passed(claude or anthropic_key, passed)
     claude_host, claude_code = await _claude(claude, anthropic_key, mode, os.environ)
     room = await asyncio.to_thread(room_for, mode, disk_folders(home.root))
     apps = local_apps(mode, owner=sandbox_owner(config.machine_id), say=say, room=room)
@@ -905,6 +917,7 @@ async def _run_one(
     passed: Mapping[str, str],
 ) -> int:
     task_id = _task_id(task_id)
+    _no_credential_passed(claude or anthropic_key, passed)
     claude_host, claude_code = await _claude(claude, anthropic_key, mode, os.environ)
     home = MachineHome.default()
     config, key = home.load()

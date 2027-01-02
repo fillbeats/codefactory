@@ -12,8 +12,8 @@ What works, what is live, and what is known to be open. Reasons and details are 
   [`machines-overview.html`](machines-overview.html) in a browser.
 - **Live since 2027-01-01**, beside Superfill, with users' computers only: `https://codefactory.fillbeats.com`. The server runs
   no task itself. A new version reaches it when it is deployed again by hand.
-- **Waiting to be merged** (not on `main`, not deployed): Claude Code as the whole agent with an API key or a Claude login
-  (D-104), `codefactory service` to run again after a reboot (D-105), and the Claude bridge installed from a lock file (D-106).
+- **On `main`, not deployed yet:** Claude Code as the whole agent with an API key or a Claude login (D-104), `codefactory
+  service` to run again after a reboot (D-105), and the Claude bridge installed from a lock file (D-106).
 
 ## Completed
 
@@ -37,7 +37,7 @@ What works, what is live, and what is known to be open. Reasons and details are 
 
 | Check | Last result |
 |---|---|
-| Unit tests, types, lint, import rules | 2,999 pass on macOS, 1 skipped; 0 type errors (2027-01-02, with the branches above). Last on Linux: 2,946 (2026-12-30) |
+| Unit tests, types, lint, import rules | 3,018 pass on macOS, 1 skipped; 0 type errors (2027-01-02). Last on Linux: 2,946 (2026-12-30) |
 | Tests with a real Docker | 104 pass (2026-12-30) |
 | `evals/machines` with real agents, a browser, attacks and outages | 43 of 43 in one run (2026-12-30). New since the last status: a machine that loses its network in the middle of a task |
 | Fuzzing, 13 targets, `cf-attack` against our four services among them (1,474 attacks) | no finding (2026-12-30) |
@@ -46,7 +46,7 @@ What works, what is live, and what is known to be open. Reasons and details are 
 | Since smart routing was merged in (`a4778cb`): real tasks on a machine and on the worker, with cancel and resume | 7 of 7 (2026-12-30). The unit tests above are of this version; the other rows are of `6229e57`, before the merge |
 | Projects built by the agent and judged by tests of our own (testfactory N1 to N6) | all pass; N2 at the second try, N5 at the third, N6 after the fix of D-79 and a correction of its own tests (2026-12-29 and 30) |
 
-## After merging
+## To deploy what is on `main`
 
 1. Release a new sandbox image. It now holds Claude Code, so accept Anthropic's Commercial Terms first (D-104).
 2. Deploy again, and add `claude-native` to `CF_USER_PROFILES`.
@@ -95,8 +95,8 @@ Steps: [`deploy/README.md`](../deploy/README.md).
 - Some passwords in a request stay readable: four digits, a sentence that is a passphrase, `password word-word-word`.
 - Git LFS files are neither fetched nor uploaded; the agent is told (D-78).
 - Dependencies without a fixed version yet: `orjson`, `pillow`; packages of the base images (Trivy: API 53, worker 81, high).
-  In Superfill, the high findings under `linkedom` are fixed on its branch `linkedom-parser-fixes`, not merged. Four
-  moderate ones remain, under `drizzle-kit`, a development tool.
+  In Superfill, the high findings under `linkedom` are fixed on its `main`. The
+  moderate ones under `drizzle-kit`, a development tool, remain.
 
 **Open since going live**
 - Claude Code as the whole agent has run against a stand-in for Anthropic's API, not against the real one, and not on Linux.

@@ -61,7 +61,7 @@ async def test_on_linux_it_is_a_user_unit(tmp_path: Path) -> None:
     await service.install(["/h/my bin/codefactory", "up"], {"PATH": "/a%b:$HOME"}, system)
     unit = service.path.read_text()
     assert 'ExecStart="/h/my bin/codefactory" "up"' in unit
-    assert 'Environment="PATH=/a%%b:$$HOME"' in unit and "Restart=always" in unit
+    assert 'Environment="PATH=/a%%b:$HOME"' in unit and "Restart=always" in unit
     assert system.asked == [
         ["systemctl", "--user", "daemon-reload"],
         ["systemctl", "--user", "enable", "--now", "codefactory.service"],
@@ -82,3 +82,8 @@ async def test_what_the_system_refuses_is_said(tmp_path: Path) -> None:
     assert refused.value.code == "service_failed"
     with pytest.raises(ConfigError):
         await Service("darwin", tmp_path / "other", 1).restart(System())
+
+
+def test_a_dollar_is_doubled_in_the_command_only(tmp_path: Path) -> None:
+    unit = Service("linux", tmp_path, 501).definition(["/bin/a$b"], {"PATH": "/opt/c$d"}).decode()
+    assert 'ExecStart="/bin/a$$b"' in unit and 'Environment="PATH=/opt/c$d"' in unit

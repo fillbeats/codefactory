@@ -69,3 +69,11 @@ async def test_what_cannot_be_done_is_said(login: bool, key: bool, mode: str, en
     with pytest.raises(ConfigError) as refused:
         await cli._claude(login, key, mode, env)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
     assert refused.value.code == code
+
+
+def test_the_credential_is_never_passed_into_a_task() -> None:
+    cli._no_credential_passed(False, ENV)  # pyright: ignore[reportPrivateUsage]
+    for name in ENV:
+        with pytest.raises(ConfigError, match="would give tasks your Claude credential") as error:
+            cli._no_credential_passed(True, {name: ENV[name]})  # pyright: ignore[reportPrivateUsage]
+        assert ENV[name] not in str(error.value)

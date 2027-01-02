@@ -186,8 +186,14 @@ async def bridge_command(
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )  # fmt: skip
-            async with asyncio.timeout(INSTALL_TIMEOUT_S):
-                _, errors = await process.communicate()
+            try:
+                async with asyncio.timeout(INSTALL_TIMEOUT_S):
+                    _, errors = await process.communicate()
+            finally:
+                if process.returncode is None:  # timed out or cancelled
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
+                    await process.wait()
         except (OSError, TimeoutError) as error:
             raise ConfigError("claude_not_installed", "The Claude bridge could not be installed with npm.") from error
         if process.returncode != 0:
